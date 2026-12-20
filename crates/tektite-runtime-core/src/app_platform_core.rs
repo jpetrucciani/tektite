@@ -1151,40 +1151,34 @@ impl WorkerGroup {
                 if rc <= 0 {
                     continue;
                 }
-                loop {
-                    match listener.accept() {
-                        Ok((s, _)) => {
-                            let _ = s.set_nonblocking(false);
-                            let _ = s.set_nodelay(true);
-                            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-                            let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-                            // Pick the worker with the fewest active connections (round-robin tie-break)
-                            let mut best = rr_cursor;
-                            let mut best_load =
-                                grp.inboxes[best].active_conns.load(Ordering::Relaxed);
-                            for offset in 1..n {
-                                let idx = (rr_cursor + offset) % n;
-                                let load = grp.inboxes[idx].active_conns.load(Ordering::Relaxed);
-                                if load < best_load {
-                                    best = idx;
-                                    best_load = load;
-                                }
-                            }
-                            // Hard connection cap per worker prevents FD exhaustion under accept floods
-                            if best_load >= 4096 {
-                                drop(s);
-                                continue;
-                            }
-                            rr_cursor = (best + 1) % n;
-                            let target = &grp.inboxes[best];
-                            target.active_conns.fetch_add(1, Ordering::Relaxed);
-                            if let Ok(mut q) = target.queue.lock() {
-                                q.push_back(s);
-                            }
-                            target.wake();
+                while let Ok((s, _)) = listener.accept() {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_nodelay(true);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                    // Pick the worker with the fewest active connections (round-robin tie-break)
+                    let mut best = rr_cursor;
+                    let mut best_load = grp.inboxes[best].active_conns.load(Ordering::Relaxed);
+                    for offset in 1..n {
+                        let idx = (rr_cursor + offset) % n;
+                        let load = grp.inboxes[idx].active_conns.load(Ordering::Relaxed);
+                        if load < best_load {
+                            best = idx;
+                            best_load = load;
                         }
-                        Err(_) => break,
                     }
+                    // Hard connection cap per worker prevents FD exhaustion under accept floods
+                    if best_load >= 4096 {
+                        drop(s);
+                        continue;
+                    }
+                    rr_cursor = (best + 1) % n;
+                    let target = &grp.inboxes[best];
+                    target.active_conns.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut q) = target.queue.lock() {
+                        q.push_back(s);
+                    }
+                    target.wake();
                 }
             }
             // SAFETY: Close acceptor epoll fd on shutdown.

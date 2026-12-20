@@ -4,8 +4,9 @@ use crate::CodegenError;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Imm64;
 use cranelift_codegen::ir::{
-    AbiParam, Block as ClifBlock, ExternalName, FuncRef, GlobalValueData, InstBuilder, MemFlags,
-    Signature, StackSlot, StackSlotData, StackSlotKind, UserExternalName, Value, types,
+    AbiParam, ArgumentPurpose, Block as ClifBlock, ExternalName, FuncRef, GlobalValueData,
+    InstBuilder, MemFlags, Signature, StackSlot, StackSlotData, StackSlotKind, UserExternalName,
+    Value, types,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -74,8 +75,25 @@ pub(crate) fn mir_scalar_to_clif(ty: &MirType) -> types::Type {
     }
 }
 
+fn uses_win64_sret(mir: &MirModule, f: &MirFunction, call_conv: CallConv) -> bool {
+    if call_conv != CallConv::WindowsFastcall || f.export.is_none() {
+        return false;
+    }
+    matches!(
+        &f.ret_ty,
+        MirType::Struct(sname) if mir.structs.get(sname).is_some_and(|s| s.fields.len() > 1)
+    )
+}
+
 pub(crate) fn build_signature(mir: &MirModule, f: &MirFunction, call_conv: CallConv) -> Signature {
     let mut sig = Signature::new(call_conv);
+    let win64_sret = uses_win64_sret(mir, f, call_conv);
+    if win64_sret {
+        // Win64 C ABI returns structs > 8 bytes via a caller-allocated hidden `sret` pointer in rcx
+        // and returns that pointer in rax.
+        sig.params
+            .push(AbiParam::special(types::I64, ArgumentPurpose::StructReturn));
+    }
     for p in &f.params {
         if p.mode == tektite_mir::ParamModeAlias::Inout {
             // `inout` parameter passed by pointer
@@ -94,6 +112,10 @@ pub(crate) fn build_signature(mir: &MirModule, f: &MirFunction, call_conv: CallC
     }
     match &f.ret_ty {
         MirType::Void => {}
+        MirType::Struct(_) if win64_sret => {
+            // Cranelift handles `StructReturn` return-register convention automatically and
+            // requires `sig.returns` to be empty.
+        }
         MirType::Struct(sname) if f.export.is_some() => {
             if let Some(sinfo) = mir.structs.get(sname) {
                 for (_, fty, _) in &sinfo.fields {
@@ -264,8 +286,10 @@ pub(crate) fn lower_mir_fn_to_clif_with_sink(
     }
 
     // Bind incoming function parameters
+    let win64_sret = uses_win64_sret(mir, f, fb.func.signature.call_conv);
     let entry_params: Vec<Value> = fb.block_params(entry).to_vec();
-    let mut pidx = 0usize;
+    let sret_ptr = win64_sret.then(|| entry_params[0]);
+    let mut pidx = usize::from(win64_sret);
     for p in &f.params {
         if p.mode == tektite_mir::ParamModeAlias::Inout {
             if let Some(&v) = local_vars.get(&p.local) {
@@ -1257,7 +1281,15 @@ pub(crate) fn lower_mir_fn_to_clif_with_sink(
                     fb.ins().return_(&[]);
                 }
                 (true, MirType::Struct(_), Some(vr)) => {
-                    if let Some(vals) = struct_vregs.get(vr) {
+                    if let Some(sret) = sret_ptr {
+                        if let Some(vals) = struct_vregs.get(vr) {
+                            for (idx, val) in vals.iter().enumerate() {
+                                fb.ins()
+                                    .store(MemFlags::trusted(), *val, sret, (idx * 8) as i32);
+                            }
+                        }
+                        fb.ins().return_(&[]);
+                    } else if let Some(vals) = struct_vregs.get(vr) {
                         fb.ins().return_(vals);
                     } else {
                         let zeros = zero_return_values(&mut fb);

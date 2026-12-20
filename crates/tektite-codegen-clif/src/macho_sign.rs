@@ -359,8 +359,9 @@ pub fn ensure_adhoc_macho_signed(data: &mut Vec<u8>, identifier: &str) -> Result
     };
     data.truncate(raw_end);
     // Align signature offset to 16 bytes.
-    while (data.len() % 16) != 0 {
-        data.push(0);
+    let rem = data.len() & 15;
+    if rem != 0 {
+        data.resize(data.len() + (16 - rem), 0);
     }
     let sig_fileoff = data.len();
 
