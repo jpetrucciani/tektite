@@ -1,6 +1,7 @@
 //! MIR-to-Cranelift IR function lowering and constant-divisor arithmetic optimization.
 
 use crate::CodegenError;
+use crate::jit_slab::{JitFuncId, JitModule};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Imm64;
 use cranelift_codegen::ir::{
@@ -10,8 +11,6 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_jit::JITModule;
-use cranelift_module::{FuncId, Linkage, Module};
 use std::collections::{BTreeMap, BTreeSet};
 use tektite_mir::{
     BlockId, LocalId, MirBinOp, MirFunction, MirInst, MirModule, MirType, MirUnaryOp, Terminator,
@@ -19,18 +18,18 @@ use tektite_mir::{
 };
 
 pub(crate) struct RtFuncIds {
-    pub(crate) print_i64: FuncId,
-    pub(crate) print_f64: FuncId,
-    pub(crate) print_str: FuncId,
-    pub(crate) assert: FuncId,
-    pub(crate) assert_eq: FuncId,
-    pub(crate) slice_eq_u8: FuncId,
-    pub(crate) clock_now: FuncId,
-    pub(crate) clock_sleep: FuncId,
-    pub(crate) rand_next: FuncId,
-    pub(crate) trace_begin: FuncId,
-    pub(crate) trace_end: FuncId,
-    pub(crate) parquet_vwap: FuncId,
+    pub(crate) print_i64: JitFuncId,
+    pub(crate) print_f64: JitFuncId,
+    pub(crate) print_str: JitFuncId,
+    pub(crate) assert: JitFuncId,
+    pub(crate) assert_eq: JitFuncId,
+    pub(crate) slice_eq_u8: JitFuncId,
+    pub(crate) clock_now: JitFuncId,
+    pub(crate) clock_sleep: JitFuncId,
+    pub(crate) rand_next: JitFuncId,
+    pub(crate) trace_begin: JitFuncId,
+    pub(crate) trace_end: JitFuncId,
+    pub(crate) parquet_vwap: JitFuncId,
 }
 
 pub(crate) struct RtFuncRefs {
@@ -49,11 +48,11 @@ pub(crate) struct RtFuncRefs {
 }
 
 pub(crate) fn declare_rt_fn(
-    module: &mut JITModule,
+    module: &mut JitModule,
     name: &str,
     params: &[types::Type],
     returns: &[types::Type],
-) -> Result<FuncId, CodegenError> {
+) -> Result<JitFuncId, CodegenError> {
     let mut sig = module.make_signature();
     for &p in params {
         sig.params.push(AbiParam::new(p));
@@ -61,9 +60,7 @@ pub(crate) fn declare_rt_fn(
     for &r in returns {
         sig.returns.push(AbiParam::new(r));
     }
-    module
-        .declare_function(name, Linkage::Import, &sig)
-        .map_err(|e| CodegenError::Module(e.to_string()))
+    module.declare_import(name, &sig)
 }
 
 pub(crate) fn mir_scalar_to_clif(ty: &MirType) -> types::Type {

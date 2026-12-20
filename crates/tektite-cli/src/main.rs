@@ -2395,8 +2395,11 @@ fn find_std_module(base_dir: &Path, sub_path: &str) -> Option<PathBuf> {
 
 fn embedded_std_module(sub_path: &str) -> Option<&'static str> {
     match sub_path {
+        "bytes" => Some(include_str!("../../../std/bytes.tek")),
         "crypto" => Some(include_str!("../../../std/crypto.tek")),
+        "fs" => Some(include_str!("../../../std/fs.tek")),
         "net" => Some(include_str!("../../../std/net.tek")),
+        "sys_raw" => Some(include_str!("../../../std/sys_raw.tek")),
         "tui" => Some(include_str!("../../../std/tui.tek")),
         "web_http" => Some(include_str!("../../../std/web_http.tek")),
         "web_router" => Some(include_str!("../../../std/web_router.tek")),
@@ -2433,7 +2436,7 @@ fn resolve_local_imports(
             // Load pure-.tek stdlib implementations directly into native compilation units!
             if matches!(
                 sub.as_str(),
-                "crypto" | "net" | "web_http" | "web_router" | "tui"
+                "bytes" | "crypto" | "fs" | "net" | "sys_raw" | "web_http" | "web_router" | "tui"
             ) {
                 match find_std_module(base_dir, &sub) {
                     Some(p) => Some(p),

@@ -43,6 +43,10 @@ pub fn ct_eq_bufs(a_buf: i64, b_buf: i64) -> i64 {
 }
 
 // - Cryptographic hashes & MACs
+pub fn sha1_bytes(in_buf: Bytes) -> Bytes {
+    return crypto_sha1_buf(in_buf)
+}
+
 pub fn sha256_into(in_buf: i64, out_buf: i64) -> i64 {
     return crypto_sha256_buf(in_buf, out_buf)
 }

@@ -1,4 +1,31 @@
-//! std::sys_raw — Capability-gated OS & Linux systems primitives (`needs [SysRaw]` + `trusted`).
+//! std::sys_raw — Capability-gated OS & Linux systems primitives (`needs { SysRaw }` + `trusted`).
+
+// Portable `fd_open` flags (translated to native OS flags on Linux and macOS)
+pub const O_RDONLY: i64 = 0
+pub const O_WRONLY: i64 = 1
+pub const O_RDWR: i64 = 2
+pub const O_CREAT: i64 = 64
+pub const O_EXCL: i64 = 128
+pub const O_TRUNC: i64 = 512
+pub const O_APPEND: i64 = 1024
+pub const O_NONBLOCK: i64 = 2048
+pub const O_CLOEXEC: i64 = 524288
+
+// Linux `unshare(2)` namespace flags
+pub const CLONE_NEWNS: i64 = 131072
+pub const CLONE_NEWUTS: i64 = 67108864
+pub const CLONE_NEWUSER: i64 = 268435456
+pub const CLONE_NEWNET: i64 = 1073741824
+
+// Linux `mount(2)` and `umount2(2)` flags
+pub const MS_RDONLY: i64 = 1
+pub const MS_NOSUID: i64 = 2
+pub const MS_NODEV: i64 = 4
+pub const MS_NOEXEC: i64 = 8
+pub const MS_BIND: i64 = 4096
+pub const MS_REC: i64 = 16384
+pub const MS_PRIVATE: i64 = 262144
+pub const MNT_DETACH: i64 = 2
 
 pub fn pid() -> i64 {
     return sys_getpid()
@@ -6,6 +33,10 @@ pub fn pid() -> i64 {
 
 pub fn uid() -> i64 {
     return sys_getuid()
+}
+
+pub fn last_errno() -> i64 {
+    return sys_last_errno()
 }
 
 pub fn resolve_beneath(root: Str, rel: Str) -> i64 {
@@ -18,4 +49,12 @@ pub fn userns_available() -> i64 {
 
 pub fn tun_available() -> i64 {
     return sys_tun_available()
+}
+
+pub fn tty_cols() -> i64 {
+    return sys_tty_cols()
+}
+
+pub fn tty_rows() -> i64 {
+    return sys_tty_rows()
 }

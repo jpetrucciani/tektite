@@ -311,9 +311,25 @@ fn collect_block_stmt_starts(block: &Block, out: &mut BTreeSet<i64>) {
     }
 }
 
+fn is_std_source_file(unit: &CompiledUnit, file: tektite_span::FileId) -> bool {
+    let Some(sf) = unit.sources.get(file) else {
+        return false;
+    };
+    if sf.name.starts_with("<std/") {
+        return true;
+    }
+    Path::new(&sf.name)
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|dir| dir == "std")
+}
+
 fn total_executable_stmt_starts(unit: &CompiledUnit) -> BTreeSet<i64> {
     let mut out = BTreeSet::new();
     for item in &unit.hir.items {
+        if is_std_source_file(unit, item.span.file) {
+            continue;
+        }
         match &item.kind {
             HirItemKind::Fn(f) => collect_block_stmt_starts(&f.body, &mut out),
             HirItemKind::Test(t) => collect_block_stmt_starts(&t.body, &mut out),

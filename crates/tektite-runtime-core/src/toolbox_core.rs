@@ -88,6 +88,7 @@ unsafe extern "C" {
     fn gethostname(name: *mut u8, len: usize) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn uname(buf: *mut RawUtsName) -> i32;
+    #[allow(clashing_extern_declarations)]
     fn statvfs(path: *const std::ffi::c_char, buf: *mut RawStatVfs) -> i32;
 }
 

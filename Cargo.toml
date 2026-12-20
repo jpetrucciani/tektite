@@ -21,7 +21,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -51,8 +51,6 @@ clap = { version = "4.6", features = ["derive"] }
 clap_complete = "4.6"
 cranelift-codegen = { version = "0.116", features = ["all-arch"] }
 cranelift-frontend = "0.116"
-cranelift-jit = "0.116"
-cranelift-module = "0.116"
 cranelift-native = "0.116"
 flate2 = "1.1"
 jsonschema = "0.60"

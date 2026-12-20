@@ -241,3 +241,110 @@ fn tektite_new_scaffolds_working_unit_and_e2e_tests() {
     assert!(kinds.contains(&"unit"));
     assert!(kinds.contains(&"e2e"));
 }
+
+#[test]
+fn large_multi_module_package_jit_tests_with_runtime_intrinsics() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let proj = td.path().join("multi_mod_jit");
+    let src_dir = proj.join("src");
+    std::fs::create_dir_all(&src_dir).expect("mkdir src");
+
+    std::fs::write(
+        proj.join("tektite.toml"),
+        "[package]\nname = \"multi_mod_jit\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write tektite.toml");
+
+    // Generate 16 modules (~160 functions + per-module unit tests) invoking runtime intrinsics
+    // across modules to stress contiguous JIT slab layout, far calls (Reloc::Abs8 on AArch64),
+    // and I-cache invalidation.
+    const NUM_MODS: usize = 16;
+    const FNS_PER_MOD: usize = 10;
+
+    for m in 0..NUM_MODS {
+        let mut code = String::with_capacity(4096);
+        if m > 0 {
+            code.push_str(&format!("import mod_{:02}\n\n", m - 1));
+        }
+        for f in 0..FNS_PER_MOD {
+            if f == 0 {
+                if m == 0 {
+                    code.push_str(&format!(
+                        "pub fn m{m:02}_f{f}(x: i64) -> i64 {{\n    let s = str_concat(\"m{m:02}:\", str_from_i64(x))\n    return (x + str_len(s)) ^ (blake3_i64(x) & 1023)\n}}\n\n"
+                    ));
+                } else {
+                    let prev_m = m - 1;
+                    let prev_last = FNS_PER_MOD - 1;
+                    code.push_str(&format!(
+                        "pub fn m{m:02}_f{f}(x: i64) -> i64 {{\n    let s = str_concat(\"m{m:02}:\", str_from_i64(x))\n    return m{prev_m:02}_f{prev_last}(x + 1) + str_len(s)\n}}\n\n"
+                    ));
+                }
+            } else {
+                let prev_f = f - 1;
+                code.push_str(&format!(
+                    "pub fn m{m:02}_f{f}(x: i64) -> i64 {{\n    let b = buf_from_str(\"mod_{m:02}_fn_{f}\")\n    let c = buf_crc32(b) & 255\n    let _ = buf_free(b)\n    return m{m:02}_f{prev_f}(x) + c + {f}\n}}\n\n"
+                ));
+            }
+        }
+        if m % 4 == 0 {
+            let last_f = FNS_PER_MOD - 1;
+            code.push_str(&format!(
+                "test \"mod_{m:02}_chain_and_containers\" {{\n    let v = m{m:02}_f{last_f}(7)\n    let v2 = m{m:02}_f{last_f}(7)\n    assert_eq(v, v2)\n    let a = arr_new(4)\n    let _ = arr_push(a, 30)\n    let _ = arr_push(a, 10)\n    let _ = arr_push(a, 20)\n    let _ = arr_sort(a)\n    assert_eq(arr_get(a, 0), 10)\n    let _ = arr_free(a)\n}}\n"
+            ));
+        }
+        std::fs::write(src_dir.join(format!("mod_{m:02}.tek")), code).expect("write module");
+    }
+
+    let mut main_code = String::new();
+    for m in 0..NUM_MODS {
+        main_code.push_str(&format!("import mod_{m:02}\n"));
+    }
+    let last_m = NUM_MODS - 1;
+    let last_f = FNS_PER_MOD - 1;
+    main_code.push_str(&format!(
+        r#"
+pub fn main() -> i64 {{
+    return m{last_m:02}_f{last_f}(11)
+}}
+
+test "all_16_modules_chain_and_runtime_intrinsics" {{
+    let a = m{last_m:02}_f{last_f}(11)
+    let b = m{last_m:02}_f{last_f}(11)
+    assert_eq(a, b)
+
+    let mp = map_new()
+    let _ = map_set(mp, 1, a)
+    assert_eq(map_get(mp, 1, 0), a)
+    let _ = map_free(mp)
+
+    let joined = str_concat("ok-", str_from_i64(42))
+    assert_str_eq(joined, "ok-42")
+}}
+"#
+    ));
+    std::fs::write(src_dir.join("main.tek"), main_code).expect("write main.tek");
+
+    for jobs in ["1", "2"] {
+        let out = Command::new(tektite_bin())
+            .current_dir(&proj)
+            .args(["test", ".", "--json", "--jobs", jobs])
+            .output()
+            .expect("run tektite test on 16-module package");
+        assert!(
+            out.status.success(),
+            "jobs={jobs} failed: status={:?}\nstdout={}\nstderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+        assert_eq!(json["status"], "ok");
+        assert_eq!(json["summary"]["failed"], 0);
+        assert_eq!(json["summary"]["compile_errors"], 0);
+        assert!(
+            json["summary"]["passed"].as_u64().unwrap_or(0) >= 5,
+            "expected >= 5 passed tests across 16-module package, got {}",
+            json["summary"]
+        );
+    }
+}

@@ -49,6 +49,14 @@ pub fn tcp_listen_on(host: Str, port: i64, backlog: i64) -> i64 {
     return net_tcp_listen(host, port, backlog)
 }
 
+pub fn tcp_port(listen_fd: i64) -> i64 {
+    return net_tcp_port(listen_fd)
+}
+
+pub fn socket_fd(handle: i64) -> i64 {
+    return net_socket_fd(handle)
+}
+
 pub fn tcp_accept_ms(listen_fd: i64, timeout_ms: i64) -> i64 {
     return net_tcp_accept(listen_fd, timeout_ms)
 }
@@ -126,6 +134,10 @@ pub fn tls_recv_buf(handle: i64, buf: i64, max_bytes: i64) -> i64 {
 
 pub fn tls_kx(handle: i64) -> Str {
     return tls_kx_group(handle)
+}
+
+pub fn tls_socket_fd(handle: i64) -> i64 {
+    return tls_fd(handle)
 }
 
 pub fn tls_hangup(handle: i64) -> i64 {

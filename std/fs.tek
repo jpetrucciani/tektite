@@ -16,3 +16,21 @@ pub effect Fs {
     fn walk_files(root: Path) -> Vec<Path> ! IoError
     fn mmap_readonly(path: Path) -> MappedFile ! IoError
 }
+
+// Symlink-aware `lstat(2)` & POSIX filesystem helpers (for 9P2000.L, FUSE, and systems tools):
+pub fn lstat_mode(path: Str) -> i64 { return fs_lstat_mode(path) }
+pub fn lstat_size(path: Str) -> i64 { return fs_lstat_size(path) }
+pub fn lstat_mtime(path: Str) -> i64 { return fs_lstat_mtime(path) }
+pub fn lstat_atime(path: Str) -> i64 { return fs_lstat_atime(path) }
+pub fn lstat_ctime(path: Str) -> i64 { return fs_lstat_ctime(path) }
+pub fn lstat_ino(path: Str) -> i64 { return fs_lstat_ino(path) }
+pub fn lstat_nlink(path: Str) -> i64 { return fs_lstat_nlink(path) }
+pub fn lstat_uid(path: Str) -> i64 { return fs_lstat_uid(path) }
+pub fn lstat_gid(path: Str) -> i64 { return fs_lstat_gid(path) }
+pub fn truncate(path: Str, size: i64) -> i64 { return fs_truncate(path, size) }
+pub fn utimes(path: Str, atime_sec: i64, mtime_sec: i64) -> i64 { return fs_utimes(path, atime_sec, mtime_sec) }
+pub fn rmdir(path: Str) -> i64 { return fs_rmdir(path) }
+pub fn link(src: Str, dst: Str) -> i64 { return fs_link(src, dst) }
+pub fn fsync(fd: i64) -> i64 { return fs_fsync(fd) }
+pub fn chdir(path: Str) -> i64 { return fs_chdir(path) }
+pub fn statfs_json(path: Str) -> Str { return fs_statfs_json(path) }

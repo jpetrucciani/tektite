@@ -2090,6 +2090,8 @@ impl<'a> FnChecker<'a> {
                         "bytes_new"
                         | "bytes_from_str"
                         | "bytes_slice"
+                        | "base64_decode"
+                        | "crypto_sha1_buf"
                         | "l3_build_udp"
                         | "ws_encode_text"
                         | "mux_recv_bytes"
@@ -2097,6 +2099,10 @@ impl<'a> FnChecker<'a> {
                         | "mux_tcp_roundtrip"
                         | "mux_stdio_roundtrip"
                         | "io_read_chunk" => {
+                            return Ty::Struct("Bytes".to_string());
+                        }
+                        "fd_read" | "fd_read_exact" | "fd_pread" => {
+                            self.require_sys_raw_trusted(fname, expr.span);
                             return Ty::Struct("Bytes".to_string());
                         }
                         "bytebuf_new" | "bytebuf_from_str" | "bytebuf_read_file" => {
@@ -2233,6 +2239,8 @@ impl<'a> FnChecker<'a> {
                         | "test_http_url"
                         | "test_http_post_body"
                         | "bytes_to_str"
+                        | "base64_encode"
+                        | "fs_statfs_json"
                         | "ninep_l_read_str"
                         | "l3_udp_payload_str"
                         | "l3_udp_echo_roundtrip"
@@ -2243,6 +2251,7 @@ impl<'a> FnChecker<'a> {
                         | "proc_read_line"
                         | "sbuf_finish" => return Ty::Str,
                         "sys_mount_9p_cmd"
+                        | "sys_resolve_beneath_path"
                         | "proc_exec_stdout"
                         | "sys_nix_closure"
                         | "sys_write_resolv_conf" => {
@@ -2317,6 +2326,7 @@ impl<'a> FnChecker<'a> {
                         | "bytes_push_u32_le"
                         | "bytes_push_u32_be"
                         | "bytes_push_u64_le"
+                        | "bytes_push_u64_be"
                         | "bytes_push_bytes"
                         | "bytes_get_u8"
                         | "bytes_set_u8"
@@ -2325,10 +2335,12 @@ impl<'a> FnChecker<'a> {
                         | "bytes_read_u32_le"
                         | "bytes_read_u32_be"
                         | "bytes_read_u64_le"
+                        | "bytes_read_u64_be"
                         | "bytes_eq"
                         | "bytes_free"
                         | "sys_getpid"
                         | "sys_getuid"
+                        | "sys_last_errno"
                         | "sys_resolve_beneath"
                         | "sys_userns_available"
                         | "sys_tun_available"
@@ -2581,6 +2593,20 @@ impl<'a> FnChecker<'a> {
                         | "ctz64"
                         | "clz64"
                         | "fs_rmdir"
+                        | "fs_lstat_mode"
+                        | "fs_lstat_size"
+                        | "fs_lstat_mtime"
+                        | "fs_lstat_atime"
+                        | "fs_lstat_ctime"
+                        | "fs_lstat_ino"
+                        | "fs_lstat_nlink"
+                        | "fs_lstat_uid"
+                        | "fs_lstat_gid"
+                        | "fs_truncate"
+                        | "fs_utimes"
+                        | "fs_link"
+                        | "fs_fsync"
+                        | "fs_chdir"
                         | "unix_time_ms"
                         | "urandom_i64"
                         | "buf_new"
@@ -2639,10 +2665,13 @@ impl<'a> FnChecker<'a> {
                         | "net_udp_send_to"
                         | "net_udp_recv"
                         | "net_poll2"
+                        | "net_socket_fd"
+                        | "net_tcp_port"
                         | "tls_connect"
                         | "tls_set_timeout"
                         | "tls_write_buf"
                         | "tls_read_buf"
+                        | "tls_fd"
                         | "tls_close"
                         | "crypto_random_buf"
                         | "crypto_ct_eq_buf"
@@ -2702,7 +2731,41 @@ impl<'a> FnChecker<'a> {
                         | "proc_ifne"
                         | "proc_pee"
                         | "proc_mispipe"
-                        | "proc_parallel" => {
+                        | "proc_parallel"
+                        | "fd_open"
+                        | "fd_write"
+                        | "fd_write_all"
+                        | "fd_pwrite"
+                        | "fd_close"
+                        | "fd_set_nonblocking"
+                        | "fd_socketpair"
+                        | "fd_pair_left"
+                        | "fd_pair_right"
+                        | "fd_poll"
+                        | "proc_spawn"
+                        | "proc_stdin_fd"
+                        | "proc_stdout_fd"
+                        | "proc_stderr_fd"
+                        | "proc_close_stdin"
+                        | "proc_pid"
+                        | "proc_try_wait"
+                        | "proc_kill"
+                        | "pty_spawn"
+                        | "pty_master_fd"
+                        | "pty_resize"
+                        | "pty_try_wait"
+                        | "pty_wait"
+                        | "pty_kill"
+                        | "tty_enter_raw"
+                        | "tty_restore"
+                        | "sys_unshare"
+                        | "sys_write_id_maps"
+                        | "sys_mount"
+                        | "sys_umount"
+                        | "sys_fuse_mount"
+                        | "sys_tun_open"
+                        | "sys_net_if_up"
+                        | "sys_net_route_default" => {
                             self.require_sys_raw_trusted(fname, expr.span);
                             return Ty::I64;
                         }
@@ -3065,9 +3128,9 @@ impl<'a> FnChecker<'a> {
                     (
                         Ty::Struct(s),
                         "len" | "push_u8" | "push_u16_le" | "push_u16_be" | "push_u32_le"
-                        | "push_u32_be" | "push_u64_le" | "push_bytes" | "get_u8" | "set_u8"
-                        | "read_u16_le" | "read_u16_be" | "read_u32_le" | "read_u32_be"
-                        | "read_u64_le" | "eq",
+                        | "push_u32_be" | "push_u64_le" | "push_u64_be" | "push_bytes" | "get_u8"
+                        | "set_u8" | "read_u16_le" | "read_u16_be" | "read_u32_le" | "read_u32_be"
+                        | "read_u64_le" | "read_u64_be" | "eq",
                     ) if s == "Bytes" => Ty::I64,
                     (Ty::Struct(s), "to_str") if s == "ByteBuf" => Ty::Str,
                     (

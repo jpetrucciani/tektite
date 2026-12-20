@@ -464,6 +464,27 @@ mod imp {
             .unwrap_or_default()
     }
 
+    /// Return the underlying OS socket file descriptor for `fd_poll` multiplexing on Unix (`-1` on non-Unix or invalid handle).
+    pub fn tls_fd(handle: i64) -> i64 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            let Some(entry) = conns().lock().ok().and_then(|m| m.get(&handle).cloned()) else {
+                return -1;
+            };
+            entry
+                .stream
+                .lock()
+                .map(|st| i64::from(st.sock.as_raw_fd()))
+                .unwrap_or(-1)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = handle;
+            -1
+        }
+    }
+
     pub fn tls_close(handle: i64) -> i64 {
         let entry = conns().lock().ok().and_then(|mut m| m.remove(&handle));
         let Some(entry) = entry else {
@@ -511,6 +532,10 @@ mod imp {
         String::new()
     }
 
+    pub fn tls_fd(_handle: i64) -> i64 {
+        -1
+    }
+
     pub fn tls_close(_handle: i64) -> i64 {
         0
     }
@@ -520,7 +545,7 @@ mod imp {
 pub(crate) use imp::pq_crypto_provider;
 
 pub use imp::{
-    tls_close, tls_connect, tls_kx_group_name, tls_read_raw, tls_set_timeout, tls_write_raw,
+    tls_close, tls_connect, tls_fd, tls_kx_group_name, tls_read_raw, tls_set_timeout, tls_write_raw,
 };
 
 #[cfg(all(test, feature = "tls"))]

@@ -422,6 +422,9 @@ pub extern "C" fn tk_rt_proc_read_line(proc_id: i64) -> i64 {
 /// Close child stdin, wait for exit, remove handle, and return its exit code.
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_proc_wait(proc_id: i64) -> i64 {
+    if let Some(rc) = tektite_runtime_core::posix_sys::proc_wait_managed(proc_id) {
+        return rc;
+    }
     let proc_opt = proc_table()
         .lock()
         .ok()
@@ -562,6 +565,360 @@ pub extern "C" fn tk_rt_k8s_kubeconfig_server(path_id: i64) -> i64 {
     insert_str(tektite_runtime_core::net_egress::parse_kubeconfig_server(
         &p,
     ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_open(path_id: i64, flags: i64, mode: i64) -> i64 {
+    let p = get_str_cloned(path_id).unwrap_or_default();
+    tektite_runtime_core::posix_sys::fd_open(&p, flags, mode)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_read(fd: i64, max_len: i64) -> i64 {
+    crate::composite::insert_bytes(tektite_runtime_core::posix_sys::fd_read(fd, max_len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_read_exact(fd: i64, len: i64) -> i64 {
+    crate::composite::insert_bytes(tektite_runtime_core::posix_sys::fd_read_exact(fd, len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_write(fd: i64, data_id: i64) -> i64 {
+    let Some(bytes) = crate::composite::get_bytes_cloned(data_id) else {
+        return -1;
+    };
+    tektite_runtime_core::posix_sys::fd_write(fd, &bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_write_all(fd: i64, data_id: i64) -> i64 {
+    let Some(bytes) = crate::composite::get_bytes_cloned(data_id) else {
+        return -1;
+    };
+    tektite_runtime_core::posix_sys::fd_write_all(fd, &bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_pread(fd: i64, offset: i64, max_len: i64) -> i64 {
+    crate::composite::insert_bytes(tektite_runtime_core::posix_sys::fd_pread(
+        fd, offset, max_len,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_pwrite(fd: i64, offset: i64, data_id: i64) -> i64 {
+    let Some(bytes) = crate::composite::get_bytes_cloned(data_id) else {
+        return -1;
+    };
+    tektite_runtime_core::posix_sys::fd_pwrite(fd, offset, &bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_close(fd: i64) -> i64 {
+    tektite_runtime_core::posix_sys::fd_close(fd)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_set_nonblocking(fd: i64, enabled: i64) -> i64 {
+    tektite_runtime_core::posix_sys::fd_set_nonblocking(fd, enabled)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_socketpair() -> i64 {
+    tektite_runtime_core::posix_sys::fd_socketpair()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_pair_left(pair_id: i64) -> i64 {
+    tektite_runtime_core::posix_sys::fd_pair_left(pair_id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_pair_right(pair_id: i64) -> i64 {
+    tektite_runtime_core::posix_sys::fd_pair_right(pair_id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_last_errno() -> i64 {
+    tektite_runtime_core::posix_sys::last_errno()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_spawn(cmd: i64, args_svec: i64, cwd: i64, env_svec: i64) -> i64 {
+    let c = get_str_cloned(cmd).unwrap_or_default();
+    let args = if args_svec > 0 {
+        tektite_runtime_core::coreutils_core::svec_to_vec(args_svec)
+    } else {
+        Vec::new()
+    };
+    let cw = get_str_cloned(cwd).unwrap_or_default();
+    let env_kv = if env_svec > 0 {
+        tektite_runtime_core::coreutils_core::svec_to_vec(env_svec)
+    } else {
+        Vec::new()
+    };
+    tektite_runtime_core::posix_sys::proc_spawn(&c, &args, &cw, &env_kv)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_stdin_fd(h: i64) -> i64 {
+    tektite_runtime_core::posix_sys::proc_stdin_fd(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_stdout_fd(h: i64) -> i64 {
+    tektite_runtime_core::posix_sys::proc_stdout_fd(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_stderr_fd(h: i64) -> i64 {
+    tektite_runtime_core::posix_sys::proc_stderr_fd(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_close_stdin(h: i64) -> i64 {
+    tektite_runtime_core::posix_sys::proc_close_stdin(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_pid(h: i64) -> i64 {
+    tektite_runtime_core::posix_sys::proc_pid(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_try_wait(h: i64) -> i64 {
+    tektite_runtime_core::posix_sys::proc_try_wait(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_kill(h: i64, sig: i64) -> i64 {
+    let s = get_str_cloned(sig).unwrap_or_default();
+    tektite_runtime_core::posix_sys::proc_kill(h, &s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pty_spawn(cmd: i64, args_svec: i64, cwd: i64, rows: i64, cols: i64) -> i64 {
+    let c = get_str_cloned(cmd).unwrap_or_default();
+    let args = if args_svec > 0 {
+        tektite_runtime_core::coreutils_core::svec_to_vec(args_svec)
+    } else {
+        Vec::new()
+    };
+    let cw = get_str_cloned(cwd).unwrap_or_default();
+    tektite_runtime_core::posix_sys::pty_spawn(&c, &args, &cw, rows, cols)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pty_master_fd(h: i64) -> i64 {
+    tektite_runtime_core::posix_sys::pty_master_fd(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pty_resize(h: i64, rows: i64, cols: i64) -> i64 {
+    tektite_runtime_core::posix_sys::pty_resize(h, rows, cols)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pty_try_wait(h: i64) -> i64 {
+    tektite_runtime_core::posix_sys::pty_try_wait(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pty_wait(h: i64) -> i64 {
+    tektite_runtime_core::posix_sys::pty_wait(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pty_kill(h: i64, sig: i64) -> i64 {
+    let s = get_str_cloned(sig).unwrap_or_default();
+    tektite_runtime_core::posix_sys::pty_kill(h, &s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tty_enter_raw(fd: i64) -> i64 {
+    tektite_runtime_core::posix_sys::tty_enter_raw(fd)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tty_restore(fd: i64) -> i64 {
+    tektite_runtime_core::posix_sys::tty_restore(fd)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_resolve_beneath_path(root: i64, rel: i64) -> i64 {
+    let r = get_str_cloned(root).unwrap_or_default();
+    let p = get_str_cloned(rel).unwrap_or_default();
+    insert_str(tektite_runtime_core::posix_sys::resolve_beneath_path(
+        &r, &p,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_mode(path: i64) -> i64 {
+    let p = get_str_cloned(path).unwrap_or_default();
+    tektite_runtime_core::posix_sys::fs_lstat_field(
+        &p,
+        tektite_runtime_core::posix_sys::LstatField::Mode,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_size(path: i64) -> i64 {
+    let p = get_str_cloned(path).unwrap_or_default();
+    tektite_runtime_core::posix_sys::fs_lstat_field(
+        &p,
+        tektite_runtime_core::posix_sys::LstatField::Size,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_mtime(path: i64) -> i64 {
+    let p = get_str_cloned(path).unwrap_or_default();
+    tektite_runtime_core::posix_sys::fs_lstat_field(
+        &p,
+        tektite_runtime_core::posix_sys::LstatField::Mtime,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_atime(path: i64) -> i64 {
+    let p = get_str_cloned(path).unwrap_or_default();
+    tektite_runtime_core::posix_sys::fs_lstat_field(
+        &p,
+        tektite_runtime_core::posix_sys::LstatField::Atime,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_ctime(path: i64) -> i64 {
+    let p = get_str_cloned(path).unwrap_or_default();
+    tektite_runtime_core::posix_sys::fs_lstat_field(
+        &p,
+        tektite_runtime_core::posix_sys::LstatField::Ctime,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_ino(path: i64) -> i64 {
+    let p = get_str_cloned(path).unwrap_or_default();
+    tektite_runtime_core::posix_sys::fs_lstat_field(
+        &p,
+        tektite_runtime_core::posix_sys::LstatField::Ino,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_nlink(path: i64) -> i64 {
+    let p = get_str_cloned(path).unwrap_or_default();
+    tektite_runtime_core::posix_sys::fs_lstat_field(
+        &p,
+        tektite_runtime_core::posix_sys::LstatField::Nlink,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_uid(path: i64) -> i64 {
+    let p = get_str_cloned(path).unwrap_or_default();
+    tektite_runtime_core::posix_sys::fs_lstat_field(
+        &p,
+        tektite_runtime_core::posix_sys::LstatField::Uid,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_gid(path: i64) -> i64 {
+    let p = get_str_cloned(path).unwrap_or_default();
+    tektite_runtime_core::posix_sys::fs_lstat_field(
+        &p,
+        tektite_runtime_core::posix_sys::LstatField::Gid,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_truncate(path: i64, size: i64) -> i64 {
+    let p = get_str_cloned(path).unwrap_or_default();
+    tektite_runtime_core::posix_sys::fs_truncate(&p, size)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_utimes(path: i64, atime_sec: i64, mtime_sec: i64) -> i64 {
+    let p = get_str_cloned(path).unwrap_or_default();
+    tektite_runtime_core::posix_sys::fs_utimes(&p, atime_sec, mtime_sec)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_link(src: i64, dst: i64) -> i64 {
+    let s = get_str_cloned(src).unwrap_or_default();
+    let d = get_str_cloned(dst).unwrap_or_default();
+    tektite_runtime_core::posix_sys::fs_link(&s, &d)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_fsync(fd: i64) -> i64 {
+    tektite_runtime_core::posix_sys::fs_fsync(fd)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_chdir(path: i64) -> i64 {
+    let p = get_str_cloned(path).unwrap_or_default();
+    tektite_runtime_core::posix_sys::fs_chdir(&p)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_statfs_json(path: i64) -> i64 {
+    let p = get_str_cloned(path).unwrap_or_default();
+    insert_str(tektite_runtime_core::posix_sys::fs_statfs_json(&p))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_unshare(flags: i64) -> i64 {
+    tektite_runtime_core::posix_sys::sys_unshare(flags)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_write_id_maps(uid: i64, gid: i64) -> i64 {
+    tektite_runtime_core::posix_sys::sys_write_id_maps(uid, gid)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_mount(
+    source: i64,
+    target: i64,
+    fstype: i64,
+    flags: i64,
+    opts: i64,
+) -> i64 {
+    let s = get_str_cloned(source).unwrap_or_default();
+    let t = get_str_cloned(target).unwrap_or_default();
+    let fs = get_str_cloned(fstype).unwrap_or_default();
+    let o = get_str_cloned(opts).unwrap_or_default();
+    tektite_runtime_core::posix_sys::sys_mount(&s, &t, &fs, flags, &o)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_umount(target: i64, flags: i64) -> i64 {
+    let t = get_str_cloned(target).unwrap_or_default();
+    tektite_runtime_core::posix_sys::sys_umount(&t, flags)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_fuse_mount(mountpoint: i64, opts: i64) -> i64 {
+    let mp = get_str_cloned(mountpoint).unwrap_or_default();
+    let o = get_str_cloned(opts).unwrap_or_default();
+    tektite_runtime_core::posix_sys::sys_fuse_mount(&mp, &o)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_tun_open(ifname: i64) -> i64 {
+    let name = get_str_cloned(ifname).unwrap_or_default();
+    tektite_runtime_core::posix_sys::sys_tun_open(&name)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_net_if_up(ifname: i64, ipv4: i64, prefix_len: i64, mtu: i64) -> i64 {
+    let name = get_str_cloned(ifname).unwrap_or_default();
+    let ip = get_str_cloned(ipv4).unwrap_or_default();
+    tektite_runtime_core::posix_sys::sys_net_if_up(&name, &ip, prefix_len, mtu)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_net_route_default(ifname: i64, gw_ipv4: i64) -> i64 {
+    let name = get_str_cloned(ifname).unwrap_or_default();
+    let gw = get_str_cloned(gw_ipv4).unwrap_or_default();
+    tektite_runtime_core::posix_sys::sys_net_route_default(&name, &gw)
 }
 
 #[cfg(test)]

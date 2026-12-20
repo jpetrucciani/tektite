@@ -5506,3 +5506,75 @@ pub extern "C" fn tk_rt_thread_join(h: i64) -> i64 {
     let jh = jit_threads().lock().ok().and_then(|mut m| m.remove(&h));
     jh.and_then(|t| t.join().ok()).unwrap_or(0)
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_poll(arr_h: i64, timeout_ms: i64) -> i64 {
+    let fds = arr_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&arr_h).cloned())
+        .or_else(|| vec_table().lock().ok().and_then(|t| t.get(&arr_h).cloned()))
+        .unwrap_or_default();
+    tektite_runtime_core::posix_sys::fd_poll_slice(&fds, timeout_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_base64_encode(b_id: i64) -> i64 {
+    let bytes = crate::composite::get_bytes_cloned(b_id).unwrap_or_default();
+    insert_str(tektite_runtime_core::posix_sys::base64_encode_str(&bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_base64_decode(s_id: i64) -> i64 {
+    let txt = get_str_cloned(s_id).unwrap_or_default();
+    crate::composite::insert_bytes(tektite_runtime_core::posix_sys::base64_decode_bytes(&txt))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_sha1_buf(b_id: i64) -> i64 {
+    let bytes = crate::composite::get_bytes_cloned(b_id).unwrap_or_default();
+    crate::composite::insert_bytes(tektite_runtime_core::posix_sys::sha1_digest_20(&bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_fd_jit(handle: i64) -> i64 {
+    tektite_runtime_core::tls_client::tls_fd(handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_socket_fd(handle: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        net_sock_table()
+            .lock()
+            .ok()
+            .and_then(|tbl| match tbl.get(&handle)? {
+                NetSock::Tcp(s) => Some(i64::from(s.as_raw_fd())),
+                NetSock::Listener(l) => Some(i64::from(l.as_raw_fd())),
+                NetSock::Udp(u) => Some(i64::from(u.as_raw_fd())),
+                NetSock::Unix(u) => Some(i64::from(u.as_raw_fd())),
+            })
+            .unwrap_or(-1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = handle;
+        -1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_tcp_port(handle: i64) -> i64 {
+    net_sock_table()
+        .lock()
+        .ok()
+        .and_then(|tbl| match tbl.get(&handle)? {
+            NetSock::Listener(l) => l.local_addr().ok().map(|a| i64::from(a.port())),
+            NetSock::Tcp(s) => s.local_addr().ok().map(|a| i64::from(a.port())),
+            NetSock::Udp(u) => u.local_addr().ok().map(|a| i64::from(a.port())),
+            #[cfg(unix)]
+            NetSock::Unix(_) => None,
+        })
+        .unwrap_or(-1)
+}

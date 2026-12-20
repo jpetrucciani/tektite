@@ -167,6 +167,7 @@ jobs:
           SLIM: ${{ matrix.slim }}
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           set -euo pipefail
           mkdir -p "sysroot/${TARGET}"
@@ -263,6 +264,7 @@ jobs:
           IS_WINDOWS: ${{ matrix.is_windows }}
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           set -euo pipefail
           EXTRA_FLAGS=""
@@ -375,8 +377,11 @@ jobs:
             fi
           fi
 
-          # Smoke-test version & generate shell completions
+          # Smoke-test version, multi-module Cranelift JIT `tektite test`, & generate shell completions
           "${STAGE}/bin/tektite${EXE_EXT}" --version
+          if [[ "${IS_WINDOWS}" != "true" ]]; then
+            "${STAGE}/bin/tektite${EXE_EXT}" test examples/47_static_toolkit_cli
+          fi
           "${STAGE}/bin/tektite${EXE_EXT}" completions bash > "${STAGE}/share/bash-completion/completions/tektite"
           "${STAGE}/bin/tektite${EXE_EXT}" completions fish > "${STAGE}/share/fish/vendor_completions.d/tektite.fish"
           "${STAGE}/bin/tektite${EXE_EXT}" completions zsh > "${STAGE}/share/zsh/site-functions/_tektite"

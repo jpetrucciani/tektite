@@ -3,6 +3,7 @@
 //! and BLAKE3 shebang script binary caching.
 
 pub mod c_release;
+mod jit_slab;
 pub mod linker;
 mod lower;
 pub mod macho_sign;
@@ -14,10 +15,10 @@ pub use linker::*;
 use lower::*;
 
 use cranelift_codegen::ir::types;
+use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilderContext;
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module};
+use jit_slab::{FinalizedJit, JitFuncId, JitModule};
 use std::collections::BTreeMap;
 use tektite_mir::{MirInst, MirModule, MirType};
 use thiserror::Error;
@@ -42,8 +43,7 @@ pub enum CodegenError {
 
 /// Compiled in-memory JIT module for sub-500ms `tektite run` / `tektite test` / `tektite bench`.
 pub struct ClifJit {
-    module: JITModule,
-    funcs: BTreeMap<String, FuncId>,
+    jit: FinalizedJit,
     /// Keep string literal / embedded byte backing buffers alive for the lifetime of the JIT module.
     _buffers: Vec<Box<[u8]>>,
     /// Track CFI callbacks registered by this JIT instance so `Drop` unregisters them cleanly.
@@ -58,27 +58,94 @@ impl Drop for ClifJit {
     }
 }
 
+/// Build the Cranelift ISA flags shared by host JIT compilation and cross-arch relocation audits.
+pub(crate) fn jit_isa_flags(opt_speed: bool) -> Result<settings::Flags, CodegenError> {
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("opt_level", if opt_speed { "speed" } else { "none" })
+        .map_err(|e| CodegenError::Isa(e.to_string()))?;
+    flag_builder
+        .set("use_colocated_libcalls", "false")
+        .map_err(|e| CodegenError::Isa(e.to_string()))?;
+    // Keep `is_pic = false` alongside `colocated = false` on all `ExtFuncData` entries so
+    // Cranelift lowers every call on AArch64 and x86_64 to full 64-bit `Reloc::Abs8` loads
+    // instead of ±128 MiB `Arm64Call` (`BL`) or ±4 GiB `ADRP` GOT relocations.
+    flag_builder
+        .set("is_pic", "false")
+        .map_err(|e| CodegenError::Isa(e.to_string()))?;
+    Ok(settings::Flags::new(flag_builder))
+}
+
+struct CompiledJitUnit {
+    module: JitModule,
+    funcs: BTreeMap<String, JitFuncId>,
+    buffers: Vec<Box<[u8]>>,
+}
+
 impl ClifJit {
     /// Compile all functions in a [`MirModule`] to native host machine code via Cranelift JIT.
     pub fn compile(mir: &MirModule, opt_speed: bool) -> Result<Self, CodegenError> {
-        let mut flag_builder = settings::builder();
-        flag_builder
-            .set("opt_level", if opt_speed { "speed" } else { "none" })
-            .map_err(|e| CodegenError::Isa(e.to_string()))?;
-        flag_builder
-            .set("use_colocated_libcalls", "false")
-            .map_err(|e| CodegenError::Isa(e.to_string()))?;
-        flag_builder
-            .set("is_pic", "false")
-            .map_err(|e| CodegenError::Isa(e.to_string()))?;
-
+        let flags = jit_isa_flags(opt_speed)?;
         let isa_builder =
             cranelift_native::builder().map_err(|e| CodegenError::Isa(e.to_string()))?;
         let isa = isa_builder
-            .finish(settings::Flags::new(flag_builder))
+            .finish(flags)
             .map_err(|e| CodegenError::Isa(e.to_string()))?;
 
-        let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        let CompiledJitUnit {
+            module,
+            funcs,
+            buffers,
+        } = Self::compile_with_isa(mir, isa)?;
+        let jit = module.finalize()?;
+
+        // Register all compiler-emitted `FnAddr` targets in the runtime CFI callback registry
+        // with their exact verified signature tag before any user code runs.
+        let mut registered_callbacks = Vec::new();
+        for f in &mir.functions {
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let MirInst::FnAddr(_, target) = inst
+                        && let Some(&fid) = funcs.get(target)
+                        && let Some(tf) = mir.find_fn(target)
+                    {
+                        let all_i64 = tf.params.iter().all(|p| p.ty == MirType::I64);
+                        let sig_tag = if all_i64 && tf.ret_ty == MirType::I64 {
+                            match tf.params.len() {
+                                0 => tektite_runtime::stdlib_abi::CB_SIG_VOID_I64,
+                                1 => tektite_runtime::stdlib_abi::CB_SIG_I64_I64,
+                                2 => tektite_runtime::stdlib_abi::CB_SIG_I64_I64_I64,
+                                3 => tektite_runtime::stdlib_abi::CB_SIG_I64_3,
+                                4 => tektite_runtime::stdlib_abi::CB_SIG_I64_4,
+                                _ => 0,
+                            }
+                        } else {
+                            0
+                        };
+                        if sig_tag > 0
+                            && let Some(fn_ptr) = jit.get_fn_ptr_by_id(fid)
+                        {
+                            let ptr = fn_ptr as usize;
+                            tektite_runtime::stdlib_abi::register_callback(ptr, sig_tag);
+                            registered_callbacks.push((ptr, sig_tag));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            jit,
+            _buffers: buffers,
+            registered_callbacks,
+        })
+    }
+
+    fn compile_with_isa(
+        mir: &MirModule,
+        isa: OwnedTargetIsa,
+    ) -> Result<CompiledJitUnit, CodegenError> {
+        let mut jit_builder = JitModule::new(isa);
         jit_builder.symbol(
             "tk_rt_print_i64",
             tektite_runtime::tk_rt_print_i64 as *const u8,
@@ -2667,8 +2734,257 @@ impl ClifJit {
             "tk_rt_pg_pool_query_params",
             tektite_runtime::stdlib_abi::tk_rt_pg_pool_query_params as *const u8,
         );
+        // POSIX / Linux systems primitives (Groups 1-6)
+        jit_builder.symbol(
+            "tk_rt_bytes_push_u64_be",
+            tektite_runtime::composite::tk_rt_bytes_push_u64_be as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_bytes_read_u64_be",
+            tektite_runtime::composite::tk_rt_bytes_read_u64_be as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_base64_encode",
+            tektite_runtime::stdlib_abi::tk_rt_base64_encode as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_base64_decode",
+            tektite_runtime::stdlib_abi::tk_rt_base64_decode as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_crypto_sha1_buf",
+            tektite_runtime::stdlib_abi::tk_rt_crypto_sha1_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_tls_fd_jit",
+            tektite_runtime::stdlib_abi::tk_rt_tls_fd_jit as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_net_socket_fd",
+            tektite_runtime::stdlib_abi::tk_rt_net_socket_fd as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_net_tcp_port",
+            tektite_runtime::stdlib_abi::tk_rt_net_tcp_port as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fd_open",
+            tektite_runtime::sys_raw::tk_rt_fd_open as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fd_read",
+            tektite_runtime::sys_raw::tk_rt_fd_read as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fd_read_exact",
+            tektite_runtime::sys_raw::tk_rt_fd_read_exact as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fd_write",
+            tektite_runtime::sys_raw::tk_rt_fd_write as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fd_write_all",
+            tektite_runtime::sys_raw::tk_rt_fd_write_all as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fd_pread",
+            tektite_runtime::sys_raw::tk_rt_fd_pread as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fd_pwrite",
+            tektite_runtime::sys_raw::tk_rt_fd_pwrite as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fd_close",
+            tektite_runtime::sys_raw::tk_rt_fd_close as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fd_set_nonblocking",
+            tektite_runtime::sys_raw::tk_rt_fd_set_nonblocking as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fd_socketpair",
+            tektite_runtime::sys_raw::tk_rt_fd_socketpair as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fd_pair_left",
+            tektite_runtime::sys_raw::tk_rt_fd_pair_left as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fd_pair_right",
+            tektite_runtime::sys_raw::tk_rt_fd_pair_right as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fd_poll",
+            tektite_runtime::stdlib_abi::tk_rt_fd_poll as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sys_last_errno",
+            tektite_runtime::sys_raw::tk_rt_sys_last_errno as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_proc_spawn",
+            tektite_runtime::sys_raw::tk_rt_proc_spawn as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_proc_stdin_fd",
+            tektite_runtime::sys_raw::tk_rt_proc_stdin_fd as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_proc_stdout_fd",
+            tektite_runtime::sys_raw::tk_rt_proc_stdout_fd as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_proc_stderr_fd",
+            tektite_runtime::sys_raw::tk_rt_proc_stderr_fd as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_proc_close_stdin",
+            tektite_runtime::sys_raw::tk_rt_proc_close_stdin as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_proc_pid",
+            tektite_runtime::sys_raw::tk_rt_proc_pid as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_proc_try_wait",
+            tektite_runtime::sys_raw::tk_rt_proc_try_wait as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_proc_kill",
+            tektite_runtime::sys_raw::tk_rt_proc_kill as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_pty_spawn",
+            tektite_runtime::sys_raw::tk_rt_pty_spawn as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_pty_master_fd",
+            tektite_runtime::sys_raw::tk_rt_pty_master_fd as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_pty_resize",
+            tektite_runtime::sys_raw::tk_rt_pty_resize as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_pty_try_wait",
+            tektite_runtime::sys_raw::tk_rt_pty_try_wait as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_pty_wait",
+            tektite_runtime::sys_raw::tk_rt_pty_wait as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_pty_kill",
+            tektite_runtime::sys_raw::tk_rt_pty_kill as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_tty_enter_raw",
+            tektite_runtime::sys_raw::tk_rt_tty_enter_raw as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_tty_restore",
+            tektite_runtime::sys_raw::tk_rt_tty_restore as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sys_resolve_beneath_path",
+            tektite_runtime::sys_raw::tk_rt_sys_resolve_beneath_path as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_lstat_mode",
+            tektite_runtime::sys_raw::tk_rt_fs_lstat_mode as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_lstat_size",
+            tektite_runtime::sys_raw::tk_rt_fs_lstat_size as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_lstat_mtime",
+            tektite_runtime::sys_raw::tk_rt_fs_lstat_mtime as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_lstat_atime",
+            tektite_runtime::sys_raw::tk_rt_fs_lstat_atime as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_lstat_ctime",
+            tektite_runtime::sys_raw::tk_rt_fs_lstat_ctime as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_lstat_ino",
+            tektite_runtime::sys_raw::tk_rt_fs_lstat_ino as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_lstat_nlink",
+            tektite_runtime::sys_raw::tk_rt_fs_lstat_nlink as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_lstat_uid",
+            tektite_runtime::sys_raw::tk_rt_fs_lstat_uid as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_lstat_gid",
+            tektite_runtime::sys_raw::tk_rt_fs_lstat_gid as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_truncate",
+            tektite_runtime::sys_raw::tk_rt_fs_truncate as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_utimes",
+            tektite_runtime::sys_raw::tk_rt_fs_utimes as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_link",
+            tektite_runtime::sys_raw::tk_rt_fs_link as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_fsync",
+            tektite_runtime::sys_raw::tk_rt_fs_fsync as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_chdir",
+            tektite_runtime::sys_raw::tk_rt_fs_chdir as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_fs_statfs_json",
+            tektite_runtime::sys_raw::tk_rt_fs_statfs_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sys_unshare",
+            tektite_runtime::sys_raw::tk_rt_sys_unshare as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sys_write_id_maps",
+            tektite_runtime::sys_raw::tk_rt_sys_write_id_maps as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sys_mount",
+            tektite_runtime::sys_raw::tk_rt_sys_mount as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sys_umount",
+            tektite_runtime::sys_raw::tk_rt_sys_umount as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sys_fuse_mount",
+            tektite_runtime::sys_raw::tk_rt_sys_fuse_mount as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sys_tun_open",
+            tektite_runtime::sys_raw::tk_rt_sys_tun_open as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sys_net_if_up",
+            tektite_runtime::sys_raw::tk_rt_sys_net_if_up as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sys_net_route_default",
+            tektite_runtime::sys_raw::tk_rt_sys_net_route_default as *const u8,
+        );
 
-        let mut module = JITModule::new(jit_builder);
+        let mut module = jit_builder;
 
         let rt_ids = RtFuncIds {
             print_i64: declare_rt_fn(&mut module, "tk_rt_print_i64", &[types::I64], &[])?,
@@ -2719,9 +3035,7 @@ impl ClifJit {
         let mut funcs = BTreeMap::new();
         for f in &mir.functions {
             let sig = build_signature(mir, f, module.isa());
-            let fid = module
-                .declare_function(&f.name, Linkage::Export, &sig)
-                .map_err(|e| CodegenError::Module(e.to_string()))?;
+            let fid = module.declare_defined(&f.name, &sig)?;
             funcs.insert(f.name.clone(), fid);
         }
 
@@ -4704,6 +5018,145 @@ impl ClifJit {
                 "tk_rt_pg_pool_query_params",
                 &[types::I64, types::I64, types::I64],
             ),
+            // POSIX / Linux systems primitives (Groups 1-6)
+            (
+                "bytes_push_u64_be",
+                "tk_rt_bytes_push_u64_be",
+                &[types::I64, types::I64],
+            ),
+            (
+                "bytes_read_u64_be",
+                "tk_rt_bytes_read_u64_be",
+                &[types::I64, types::I64],
+            ),
+            ("base64_encode", "tk_rt_base64_encode", &[types::I64]),
+            ("base64_decode", "tk_rt_base64_decode", &[types::I64]),
+            ("crypto_sha1_buf", "tk_rt_crypto_sha1_buf", &[types::I64]),
+            ("tls_fd", "tk_rt_tls_fd_jit", &[types::I64]),
+            ("net_socket_fd", "tk_rt_net_socket_fd", &[types::I64]),
+            ("net_tcp_port", "tk_rt_net_tcp_port", &[types::I64]),
+            (
+                "fd_open",
+                "tk_rt_fd_open",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("fd_read", "tk_rt_fd_read", &[types::I64, types::I64]),
+            (
+                "fd_read_exact",
+                "tk_rt_fd_read_exact",
+                &[types::I64, types::I64],
+            ),
+            ("fd_write", "tk_rt_fd_write", &[types::I64, types::I64]),
+            (
+                "fd_write_all",
+                "tk_rt_fd_write_all",
+                &[types::I64, types::I64],
+            ),
+            (
+                "fd_pread",
+                "tk_rt_fd_pread",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "fd_pwrite",
+                "tk_rt_fd_pwrite",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("fd_close", "tk_rt_fd_close", &[types::I64]),
+            (
+                "fd_set_nonblocking",
+                "tk_rt_fd_set_nonblocking",
+                &[types::I64, types::I64],
+            ),
+            ("fd_socketpair", "tk_rt_fd_socketpair", &[]),
+            ("fd_pair_left", "tk_rt_fd_pair_left", &[types::I64]),
+            ("fd_pair_right", "tk_rt_fd_pair_right", &[types::I64]),
+            ("fd_poll", "tk_rt_fd_poll", &[types::I64, types::I64]),
+            ("sys_last_errno", "tk_rt_sys_last_errno", &[]),
+            (
+                "proc_spawn",
+                "tk_rt_proc_spawn",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("proc_stdin_fd", "tk_rt_proc_stdin_fd", &[types::I64]),
+            ("proc_stdout_fd", "tk_rt_proc_stdout_fd", &[types::I64]),
+            ("proc_stderr_fd", "tk_rt_proc_stderr_fd", &[types::I64]),
+            ("proc_close_stdin", "tk_rt_proc_close_stdin", &[types::I64]),
+            ("proc_pid", "tk_rt_proc_pid", &[types::I64]),
+            ("proc_try_wait", "tk_rt_proc_try_wait", &[types::I64]),
+            ("proc_kill", "tk_rt_proc_kill", &[types::I64, types::I64]),
+            (
+                "pty_spawn",
+                "tk_rt_pty_spawn",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("pty_master_fd", "tk_rt_pty_master_fd", &[types::I64]),
+            (
+                "pty_resize",
+                "tk_rt_pty_resize",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("pty_try_wait", "tk_rt_pty_try_wait", &[types::I64]),
+            ("pty_wait", "tk_rt_pty_wait", &[types::I64]),
+            ("pty_kill", "tk_rt_pty_kill", &[types::I64, types::I64]),
+            ("tty_enter_raw", "tk_rt_tty_enter_raw", &[types::I64]),
+            ("tty_restore", "tk_rt_tty_restore", &[types::I64]),
+            (
+                "sys_resolve_beneath_path",
+                "tk_rt_sys_resolve_beneath_path",
+                &[types::I64, types::I64],
+            ),
+            ("fs_lstat_mode", "tk_rt_fs_lstat_mode", &[types::I64]),
+            ("fs_lstat_size", "tk_rt_fs_lstat_size", &[types::I64]),
+            ("fs_lstat_mtime", "tk_rt_fs_lstat_mtime", &[types::I64]),
+            ("fs_lstat_atime", "tk_rt_fs_lstat_atime", &[types::I64]),
+            ("fs_lstat_ctime", "tk_rt_fs_lstat_ctime", &[types::I64]),
+            ("fs_lstat_ino", "tk_rt_fs_lstat_ino", &[types::I64]),
+            ("fs_lstat_nlink", "tk_rt_fs_lstat_nlink", &[types::I64]),
+            ("fs_lstat_uid", "tk_rt_fs_lstat_uid", &[types::I64]),
+            ("fs_lstat_gid", "tk_rt_fs_lstat_gid", &[types::I64]),
+            (
+                "fs_truncate",
+                "tk_rt_fs_truncate",
+                &[types::I64, types::I64],
+            ),
+            (
+                "fs_utimes",
+                "tk_rt_fs_utimes",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("fs_link", "tk_rt_fs_link", &[types::I64, types::I64]),
+            ("fs_fsync", "tk_rt_fs_fsync", &[types::I64]),
+            ("fs_chdir", "tk_rt_fs_chdir", &[types::I64]),
+            ("fs_statfs_json", "tk_rt_fs_statfs_json", &[types::I64]),
+            ("sys_unshare", "tk_rt_sys_unshare", &[types::I64]),
+            (
+                "sys_write_id_maps",
+                "tk_rt_sys_write_id_maps",
+                &[types::I64, types::I64],
+            ),
+            (
+                "sys_mount",
+                "tk_rt_sys_mount",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("sys_umount", "tk_rt_sys_umount", &[types::I64, types::I64]),
+            (
+                "sys_fuse_mount",
+                "tk_rt_sys_fuse_mount",
+                &[types::I64, types::I64],
+            ),
+            ("sys_tun_open", "tk_rt_sys_tun_open", &[types::I64]),
+            (
+                "sys_net_if_up",
+                "tk_rt_sys_net_if_up",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "sys_net_route_default",
+                "tk_rt_sys_net_route_default",
+                &[types::I64, types::I64],
+            ),
         ];
         for &(tek_name, c_sym, params) in stdlib_intrinsics {
             if !funcs.contains_key(tek_name) {
@@ -4751,63 +5204,19 @@ impl ClifJit {
             );
 
             let fid = funcs[&f.name];
-            module
-                .define_function(fid, &mut ctx)
-                .map_err(|e| CodegenError::Module(format!("in `{}`: {e}", f.name)))?;
+            module.define_function(fid, &mut ctx)?;
             module.clear_context(&mut ctx);
         }
 
-        module
-            .finalize_definitions()
-            .map_err(|e| CodegenError::Module(e.to_string()))?;
-
-        // Register all compiler-emitted `FnAddr` targets in the runtime CFI callback registry
-        // with their exact verified signature tag before any user code runs.
-        let mut registered_callbacks = Vec::new();
-        for f in &mir.functions {
-            for bb in &f.blocks {
-                for inst in &bb.insts {
-                    if let MirInst::FnAddr(_, target) = inst
-                        && let Some(&fid) = funcs.get(target)
-                        && let Some(tf) = mir.find_fn(target)
-                    {
-                        let all_i64 = tf.params.iter().all(|p| p.ty == MirType::I64);
-                        let sig_tag = if all_i64 && tf.ret_ty == MirType::I64 {
-                            match tf.params.len() {
-                                0 => tektite_runtime::stdlib_abi::CB_SIG_VOID_I64,
-                                1 => tektite_runtime::stdlib_abi::CB_SIG_I64_I64,
-                                2 => tektite_runtime::stdlib_abi::CB_SIG_I64_I64_I64,
-                                3 => tektite_runtime::stdlib_abi::CB_SIG_I64_3,
-                                4 => tektite_runtime::stdlib_abi::CB_SIG_I64_4,
-                                _ => 0,
-                            }
-                        } else {
-                            0
-                        };
-                        if sig_tag > 0 {
-                            let ptr = module.get_finalized_function(fid) as usize;
-                            tektite_runtime::stdlib_abi::register_callback(ptr, sig_tag);
-                            registered_callbacks.push((ptr, sig_tag));
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(Self {
+        Ok(CompiledJitUnit {
             module,
             funcs,
-            _buffers: buffers,
-            registered_callbacks,
+            buffers,
         })
     }
 
     pub fn get_fn_ptr(&self, name: &str) -> Result<*const u8, CodegenError> {
-        let fid = self
-            .funcs
-            .get(name)
-            .ok_or_else(|| CodegenError::FunctionNotFound(name.to_string()))?;
-        Ok(self.module.get_finalized_function(*fid))
+        self.jit.get_fn_ptr(name)
     }
 
     pub fn call_void(&self, name: &str) -> Result<(), CodegenError> {
@@ -5232,5 +5641,209 @@ pub fn main() -> i64 {
             win_sig.params[0].purpose,
             cranelift_codegen::ir::ArgumentPurpose::StructReturn
         );
+    }
+
+    #[test]
+    fn aarch64_jit_emits_zero_arm64_call_relocs_for_multi_function_module() {
+        use cranelift_codegen::binemit::Reloc;
+
+        let src = r#"
+fn helper_a(x: i64) -> i64 {
+    let s = str_concat("a:", str_from_i64(x))
+    return blake3_i64(x) ^ str_len(s)
+}
+
+fn helper_b(x: i64) -> i64 {
+    if x <= 0 {
+        return 1
+    }
+    return helper_a(x) + helper_b(x - 1)
+}
+
+pub fn entry(n: i64) -> i64 {
+    let b = buf_from_str("tektite-arm64-jit")
+    let c = buf_crc32(b)
+    let _ = buf_free(b)
+    return helper_b(n) ^ c
+}
+"#;
+        let mir = compile_src_to_mir(src);
+
+        for arm_triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-musl"] {
+            for opt_speed in [false, true] {
+                let triple: target_lexicon::Triple = arm_triple.parse().expect("parse triple");
+                let flags = jit_isa_flags(opt_speed).expect("jit flags");
+                let isa = cranelift_codegen::isa::lookup(triple)
+                    .expect("lookup aarch64 isa")
+                    .finish(flags)
+                    .expect("finish aarch64 isa");
+
+                let compiled =
+                    ClifJit::compile_with_isa(&mir, isa).expect("compile aarch64 jit module");
+                let relocs = compiled.module.all_reloc_kinds();
+                let arm64_calls = relocs.iter().filter(|&&k| k == Reloc::Arm64Call).count();
+                let got_relocs = relocs
+                    .iter()
+                    .filter(|&&k| k == Reloc::Aarch64AdrGotPage21)
+                    .count();
+                let abs8_relocs = relocs.iter().filter(|&&k| k == Reloc::Abs8).count();
+
+                assert_eq!(
+                    arm64_calls, 0,
+                    "{arm_triple} (opt={opt_speed}) emitted {arm64_calls} ±128 MiB Arm64Call relocs"
+                );
+                assert_eq!(
+                    got_relocs, 0,
+                    "{arm_triple} (opt={opt_speed}) emitted unexpected GOT relocs"
+                );
+                assert!(
+                    abs8_relocs >= 4,
+                    "{arm_triple} (opt={opt_speed}) expected >= 4 Abs8 far-call relocs, got {abs8_relocs}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jit_slab_arm64_call_exact_26bit_bounds_and_veneer_emission() {
+        use cranelift_codegen::binemit::Reloc;
+
+        let base_addr: usize = 0x0000_0001_0000_0000;
+        let mut buf = vec![0u8; 256];
+        let mut veneer_cursor = 64usize;
+
+        // Place bare `BL #0` (0x9400_0000) instructions at offsets 0, 4, 8, 12, 16, 20.
+        for slot in 0..6 {
+            buf[slot * 4..slot * 4 + 4].copy_from_slice(&0x9400_0000u32.to_le_bytes());
+        }
+
+        // 1. In-range positive (+4096 bytes -> +1024 words)
+        jit_slab::apply_relocation(
+            &mut buf,
+            base_addr,
+            0,
+            Reloc::Arm64Call,
+            base_addr + 4096,
+            0,
+            &mut veneer_cursor,
+        )
+        .expect("in-range +4096");
+        assert_eq!(
+            u32::from_le_bytes(buf[0..4].try_into().unwrap()),
+            0x9400_0400
+        );
+        assert_eq!(veneer_cursor, 64, "in-range call must not use a veneer");
+
+        // 2. Exact lower bound (-128 MiB = -(1 << 27) bytes -> -(1 << 25) words) is in-range
+        let exact_min_target = (base_addr + 4) - (1usize << 27);
+        jit_slab::apply_relocation(
+            &mut buf,
+            base_addr,
+            4,
+            Reloc::Arm64Call,
+            exact_min_target,
+            0,
+            &mut veneer_cursor,
+        )
+        .expect("exact -128 MiB");
+        assert_eq!(
+            u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+            0x9600_0000
+        );
+        assert_eq!(veneer_cursor, 64);
+
+        // 3. Exact +128 MiB (+(1 << 27) bytes -> +(1 << 25) words): OUT OF RANGE for signed imm26!
+        //    (cranelift-jit 0.116.1's buggy `diff >> 26 == 0` check silently corrupted this!)
+        let exact_pos_overflow = (base_addr + 8) + (1usize << 27);
+        jit_slab::apply_relocation(
+            &mut buf,
+            base_addr,
+            8,
+            Reloc::Arm64Call,
+            exact_pos_overflow,
+            0,
+            &mut veneer_cursor,
+        )
+        .expect("+128 MiB via veneer");
+        assert_eq!(
+            veneer_cursor, 80,
+            "+128 MiB overflow must emit a 16-byte veneer"
+        );
+        // Veneer at offset 64: ldr x16, #8; br x16; .quad exact_pos_overflow
+        assert_eq!(
+            u32::from_le_bytes(buf[64..68].try_into().unwrap()),
+            0x5800_0050
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[68..72].try_into().unwrap()),
+            0xD61F_0200
+        );
+        assert_eq!(
+            u64::from_le_bytes(buf[72..80].try_into().unwrap()),
+            exact_pos_overflow as u64
+        );
+        // BL at offset 8 must point to offset 64 (+56 bytes = +14 words = 0x0E)
+        assert_eq!(
+            u32::from_le_bytes(buf[8..12].try_into().unwrap()),
+            0x9400_000E
+        );
+
+        // 4. Multi-GiB far target (+8 GiB) -> emits second veneer at offset 80
+        let far_target = base_addr + 0x0000_0002_0000_1234;
+        jit_slab::apply_relocation(
+            &mut buf,
+            base_addr,
+            12,
+            Reloc::Arm64Call,
+            far_target,
+            0,
+            &mut veneer_cursor,
+        )
+        .expect("+8 GiB via veneer");
+        assert_eq!(veneer_cursor, 96);
+        assert_eq!(
+            u64::from_le_bytes(buf[88..96].try_into().unwrap()),
+            far_target as u64
+        );
+        // BL at offset 12 -> offset 80 (+68 bytes = +17 words = 0x11)
+        assert_eq!(
+            u32::from_le_bytes(buf[12..16].try_into().unwrap()),
+            0x9400_0011
+        );
+    }
+
+    #[test]
+    fn jit_executes_large_multi_function_module_with_runtime_intrinsics() {
+        let mut src = String::with_capacity(32 * 1024);
+        src.push_str("fn leaf_0(x: i64) -> i64 {\n    return (x * 3 + 7) ^ blake3_i64(x)\n}\n");
+        for i in 1..120 {
+            let prev = i - 1;
+            src.push_str(&format!(
+                "fn leaf_{i}(x: i64) -> i64 {{\n    let s = str_concat(\"m{i}:\", str_from_i64(x))\n    let n = str_len(s)\n    return leaf_{prev}(x + 1) + n + {i}\n}}\n"
+            ));
+        }
+        src.push_str(
+            r#"
+pub fn run_chain(seed: i64) -> i64 {
+    let b = buf_from_str("multi-module-jit-slab")
+    let c = buf_crc32(b)
+    let _ = buf_free(b)
+    let a = arr_new(4)
+    let _ = arr_push(a, 30)
+    let _ = arr_push(a, 10)
+    let _ = arr_push(a, 20)
+    let _ = arr_sort(a)
+    let first = arr_get(a, 0)
+    let _ = arr_free(a)
+    return leaf_119(seed) + c + first
+}
+"#,
+        );
+        let mir = compile_src_to_mir(&src);
+        let jit_unopt = ClifJit::compile(&mir, false).expect("compile unopt 120-fn jit");
+        let jit_opt = ClifJit::compile(&mir, true).expect("compile opt 120-fn jit");
+        let r0 = jit_unopt.call_i64_1("run_chain", 42).expect("exec unopt");
+        let r1 = jit_opt.call_i64_1("run_chain", 42).expect("exec opt");
+        assert_eq!(r0, r1, "unopt and opt JIT must agree on 120-fn chain");
     }
 }

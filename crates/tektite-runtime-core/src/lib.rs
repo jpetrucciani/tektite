@@ -23,6 +23,7 @@ pub mod moreutils_core;
 pub mod mux_stdio;
 pub mod net_egress;
 pub mod ninep_core;
+pub mod posix_sys;
 pub mod swiss_core;
 pub mod tls_client;
 #[cfg(feature = "toolbox")]

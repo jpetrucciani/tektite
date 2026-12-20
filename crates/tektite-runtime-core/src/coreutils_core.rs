@@ -1436,7 +1436,7 @@ pub fn svec_write_stdout(id: i64) -> i64 {
     if res.is_ok() { count } else { -1 }
 }
 
-pub(crate) fn svec_to_vec(id: i64) -> Vec<String> {
+pub fn svec_to_vec(id: i64) -> Vec<String> {
     svec_tbl()
         .read()
         .ok()

@@ -77,7 +77,36 @@ jobs:
           cargo build --release --locked --features "c_abi,tls" -p tektite-runtime-core
 
       - name: Tests
-        run: cargo test --workspace --locked
+        run: |
+          cargo test --workspace --locked
+          ./target/debug/tektite test examples/47_static_toolkit_cli
+          ./target/debug/tektite test examples/46_workspace_multibin
+
+  linux-arm64:
+    name: Linux ARM64 (aarch64-linux JIT & multi-module tests)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-arm64
+
+      - name: Build CLI & Runtime Staticlibs
+        run: |
+          cargo build --locked -p tektite-runtime -p tektite-cli
+          cargo build --release --locked --features "c_abi,tls" -p tektite-runtime-core
+
+      - name: ARM64 Cranelift JIT & Multi-Module Tests
+        run: |
+          cargo test -p tektite-codegen-clif --lib --locked
+          cargo test -p tektite-cli --test testing_framework --locked
+          ./target/debug/tektite test examples/47_static_toolkit_cli
+          ./target/debug/tektite test examples/46_workspace_multibin
 
   windows:
     name: Windows (x86_64-windows clippy & core tests)

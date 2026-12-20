@@ -271,6 +271,9 @@ fn inline_c_intrinsic_name(name: &str) -> Option<&'static str> {
         "net_udp_recv" => Some("tk_net_udp_recv"),
         "net_poll2" => Some("tk_net_poll2"),
         "net_peer_ip" => Some("tk_net_peer_ip"),
+        "net_socket_fd" => Some("tk_net_socket_fd"),
+        "net_tcp_port" => Some("tk_net_tcp_port"),
+        "fd_poll" => Some("tk_fd_poll"),
         // Post-Quantum / SSH crypto & streaming mTLS ByteBuf C11 bridges
         "crypto_random_buf" => Some("tk_crypto_random_buf"),
         "crypto_ct_eq_buf" => Some("tk_crypto_ct_eq_buf"),
@@ -465,6 +468,7 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "bytes_push_u32_le" => Some(("tk_rt_bytes_push_u32_le", 2)),
         "bytes_push_u32_be" => Some(("tk_rt_bytes_push_u32_be", 2)),
         "bytes_push_u64_le" => Some(("tk_rt_bytes_push_u64_le", 2)),
+        "bytes_push_u64_be" => Some(("tk_rt_bytes_push_u64_be", 2)),
         "bytes_push_bytes" => Some(("tk_rt_bytes_push_bytes", 2)),
         "bytes_get_u8" => Some(("tk_rt_bytes_get_u8", 2)),
         "bytes_set_u8" => Some(("tk_rt_bytes_set_u8", 3)),
@@ -473,9 +477,66 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "bytes_read_u32_le" => Some(("tk_rt_bytes_read_u32_le", 2)),
         "bytes_read_u32_be" => Some(("tk_rt_bytes_read_u32_be", 2)),
         "bytes_read_u64_le" => Some(("tk_rt_bytes_read_u64_le", 2)),
+        "bytes_read_u64_be" => Some(("tk_rt_bytes_read_u64_be", 2)),
         "bytes_slice" => Some(("tk_rt_bytes_slice", 3)),
         "bytes_eq" => Some(("tk_rt_bytes_eq", 2)),
         "bytes_free" => Some(("tk_rt_bytes_free", 1)),
+        "base64_encode" => Some(("tk_rt_base64_encode", 1)),
+        "base64_decode" => Some(("tk_rt_base64_decode", 1)),
+        "crypto_sha1_buf" => Some(("tk_rt_crypto_sha1_buf", 1)),
+        "fd_open" => Some(("tk_rt_fd_open", 3)),
+        "fd_read" => Some(("tk_rt_fd_read", 2)),
+        "fd_read_exact" => Some(("tk_rt_fd_read_exact", 2)),
+        "fd_write" => Some(("tk_rt_fd_write", 2)),
+        "fd_write_all" => Some(("tk_rt_fd_write_all", 2)),
+        "fd_pread" => Some(("tk_rt_fd_pread", 3)),
+        "fd_pwrite" => Some(("tk_rt_fd_pwrite", 3)),
+        "fd_close" => Some(("tk_rt_fd_close", 1)),
+        "fd_set_nonblocking" => Some(("tk_rt_fd_set_nonblocking", 2)),
+        "fd_socketpair" => Some(("tk_rt_fd_socketpair", 0)),
+        "fd_pair_left" => Some(("tk_rt_fd_pair_left", 1)),
+        "fd_pair_right" => Some(("tk_rt_fd_pair_right", 1)),
+        "sys_last_errno" => Some(("tk_rt_sys_last_errno", 0)),
+        "proc_spawn" => Some(("tk_rt_proc_spawn", 4)),
+        "proc_stdin_fd" => Some(("tk_rt_proc_stdin_fd", 1)),
+        "proc_stdout_fd" => Some(("tk_rt_proc_stdout_fd", 1)),
+        "proc_stderr_fd" => Some(("tk_rt_proc_stderr_fd", 1)),
+        "proc_close_stdin" => Some(("tk_rt_proc_close_stdin", 1)),
+        "proc_pid" => Some(("tk_rt_proc_pid", 1)),
+        "proc_try_wait" => Some(("tk_rt_proc_try_wait", 1)),
+        "proc_kill" => Some(("tk_rt_proc_kill", 2)),
+        "pty_spawn" => Some(("tk_rt_pty_spawn", 5)),
+        "pty_master_fd" => Some(("tk_rt_pty_master_fd", 1)),
+        "pty_resize" => Some(("tk_rt_pty_resize", 3)),
+        "pty_try_wait" => Some(("tk_rt_pty_try_wait", 1)),
+        "pty_wait" => Some(("tk_rt_pty_wait", 1)),
+        "pty_kill" => Some(("tk_rt_pty_kill", 2)),
+        "tty_enter_raw" => Some(("tk_rt_tty_enter_raw", 1)),
+        "tty_restore" => Some(("tk_rt_tty_restore", 1)),
+        "sys_resolve_beneath_path" => Some(("tk_rt_sys_resolve_beneath_path", 2)),
+        "fs_lstat_mode" => Some(("tk_rt_fs_lstat_mode", 1)),
+        "fs_lstat_size" => Some(("tk_rt_fs_lstat_size", 1)),
+        "fs_lstat_mtime" => Some(("tk_rt_fs_lstat_mtime", 1)),
+        "fs_lstat_atime" => Some(("tk_rt_fs_lstat_atime", 1)),
+        "fs_lstat_ctime" => Some(("tk_rt_fs_lstat_ctime", 1)),
+        "fs_lstat_ino" => Some(("tk_rt_fs_lstat_ino", 1)),
+        "fs_lstat_nlink" => Some(("tk_rt_fs_lstat_nlink", 1)),
+        "fs_lstat_uid" => Some(("tk_rt_fs_lstat_uid", 1)),
+        "fs_lstat_gid" => Some(("tk_rt_fs_lstat_gid", 1)),
+        "fs_truncate" => Some(("tk_rt_fs_truncate", 2)),
+        "fs_utimes" => Some(("tk_rt_fs_utimes", 3)),
+        "fs_link" => Some(("tk_rt_fs_link", 2)),
+        "fs_fsync" => Some(("tk_rt_fs_fsync", 1)),
+        "fs_chdir" => Some(("tk_rt_fs_chdir", 1)),
+        "fs_statfs_json" => Some(("tk_rt_fs_statfs_json", 1)),
+        "sys_unshare" => Some(("tk_rt_sys_unshare", 1)),
+        "sys_write_id_maps" => Some(("tk_rt_sys_write_id_maps", 2)),
+        "sys_mount" => Some(("tk_rt_sys_mount", 5)),
+        "sys_umount" => Some(("tk_rt_sys_umount", 2)),
+        "sys_fuse_mount" => Some(("tk_rt_sys_fuse_mount", 2)),
+        "sys_tun_open" => Some(("tk_rt_sys_tun_open", 1)),
+        "sys_net_if_up" => Some(("tk_rt_sys_net_if_up", 4)),
+        "sys_net_route_default" => Some(("tk_rt_sys_net_route_default", 2)),
         "sys_getpid" => Some(("tk_rt_sys_getpid", 0)),
         "sys_getuid" => Some(("tk_rt_sys_getuid", 0)),
         "sys_resolve_beneath" => Some(("tk_rt_sys_resolve_beneath", 2)),
@@ -631,6 +692,7 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "tls_connect" => Some(("tk_rt_tls_connect", 6)),
         "tls_set_timeout" => Some(("tk_rt_tls_set_timeout", 2)),
         "tls_kx_group" => Some(("tk_rt_tls_kx_group", 1)),
+        "tls_fd" => Some(("tk_rt_tls_fd", 1)),
         "tls_close" => Some(("tk_rt_tls_close", 1)),
         "tls_last_error" => Some(("tk_rt_tls_last_error", 0)),
         "svec_new" => Some(("tk_rt_svec_new", 0)),
@@ -1032,6 +1094,7 @@ fn emit_c11_unit(
     let mut uses_native_sync = false;
     let mut uses_simd = false;
     let mut uses_net = false;
+    let mut uses_fd_poll = false;
     let mut uses_crc32 = false;
     let mut uses_crypto_tls = false;
     let mut uses_tls_client = false;
@@ -1223,6 +1286,9 @@ fn emit_c11_unit(
                         }
                         if callee.starts_with("net_") {
                             uses_net = true;
+                        }
+                        if callee == "fd_poll" {
+                            uses_fd_poll = true;
                         }
                         if callee.starts_with("crypto_")
                             || matches!(callee.as_str(), "tls_write_buf" | "tls_read_buf")
@@ -1569,6 +1635,7 @@ static TK_NOINLINE uint64_t tk_c11_rand_u64(void) {
         && !uses_buf_str_bridge
         && !uses_crypto_tls
         && !uses_tls_client
+        && !uses_fd_poll
         && used_intrinsics
             .iter()
             .all(|&(sym, _)| is_native_c11_str_sym(sym));
@@ -1658,7 +1725,8 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
             && !uses_assets
             && !needs_rt_callback_reg
             && !uses_crypto_tls
-            && !uses_tls_client)
+            && !uses_tls_client
+            && !uses_fd_poll)
     {
         RuntimeTier::None
     } else if used_intrinsics
@@ -1700,6 +1768,12 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
         }
         if uses_net {
             out.push_str("#define TK_NEED_NET 1\n");
+        }
+        if uses_fd_poll {
+            out.push_str("#define TK_NEED_FD_POLL 1\n");
+            out.push_str(
+                "extern int64_t tk_rt_fd_poll_raw(const int64_t* ptr, int64_t len, int64_t timeout_ms);\n",
+            );
         }
         out.push_str(NATIVE_BUF_ARR_C11_PREAMBLE);
         if uses_native_composite {

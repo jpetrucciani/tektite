@@ -1859,6 +1859,23 @@ static TK_NOINLINE int64_t tk_net_peer_ip(int64_t fd) {
     return 0;
 #endif
 }
+
+static inline int64_t tk_net_socket_fd(int64_t fd) {
+    return fd >= 0 ? fd : -1;
+}
+
+static TK_NOINLINE int64_t tk_net_tcp_port(int64_t fd) {
+    if (fd < 0) return -1;
+    struct sockaddr_storage ss;
+    int slen = (int)sizeof(ss);
+    if (getsockname((SOCKET)fd, (struct sockaddr*)&ss, &slen) != 0) return -1;
+    if (ss.ss_family == AF_INET) {
+        return (int64_t)ntohs(((struct sockaddr_in*)&ss)->sin_port);
+    } else if (ss.ss_family == AF_INET6) {
+        return (int64_t)ntohs(((struct sockaddr_in6*)&ss)->sin6_port);
+    }
+    return -1;
+}
 #else
 static TK_NOINLINE int64_t tk_net_tcp_set_timeout(int64_t fd, int64_t timeout_ms) {
     if (fd < 0 || fd > 2147483647LL) return 0;
@@ -2175,7 +2192,32 @@ static TK_NOINLINE int64_t tk_net_peer_ip(int64_t fd) {
     return 0;
 #endif
 }
+
+static inline int64_t tk_net_socket_fd(int64_t fd) {
+    return (fd >= 0 && fd <= 2147483647LL) ? fd : -1;
+}
+
+static TK_NOINLINE int64_t tk_net_tcp_port(int64_t fd) {
+    if (fd < 0 || fd > 2147483647LL) return -1;
+    struct sockaddr_storage ss;
+    socklen_t slen = (socklen_t)sizeof(ss);
+    if (getsockname((int)fd, (struct sockaddr*)&ss, &slen) != 0) return -1;
+    if (ss.ss_family == AF_INET) {
+        return (int64_t)ntohs(((struct sockaddr_in*)&ss)->sin_port);
+    } else if (ss.ss_family == AF_INET6) {
+        return (int64_t)ntohs(((struct sockaddr_in6*)&ss)->sin6_port);
+    }
+    return -1;
+}
 #endif
+#endif
+
+#ifdef TK_NEED_FD_POLL
+static TK_NOINLINE int64_t tk_fd_poll(int64_t arr_h, int64_t timeout_ms) {
+    TkArr* a = tk_arr_lookup(arr_h);
+    if (!a) return tk_rt_fd_poll_raw(NULL, 0, timeout_ms);
+    return tk_rt_fd_poll_raw(a->ptr, a->len, timeout_ms);
+}
 #endif
 
 static inline int64_t tk_time_mono_us(void) {

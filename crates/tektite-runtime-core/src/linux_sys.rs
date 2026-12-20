@@ -98,7 +98,7 @@ struct PollFd {
     revents: i16,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[repr(C)]
 struct WinSize {
     ws_row: u16,
@@ -112,7 +112,6 @@ unsafe extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
     fn kill(pid: i32, sig: i32) -> i32;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
-    #[cfg(target_os = "linux")]
     fn ioctl(fd: i32, request: u64, ...) -> i32;
     #[cfg(target_os = "linux")]
     fn unshare(flags: i32) -> i32;
@@ -375,7 +374,7 @@ pub fn shutdown_requested() -> bool {
 }
 
 pub fn tty_cols() -> i64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         let mut ws = WinSize {
             ws_row: 0,
@@ -383,6 +382,9 @@ pub fn tty_cols() -> i64 {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        #[cfg(target_os = "macos")]
+        const TIOCGWINSZ: u64 = 0x4008_7468;
+        #[cfg(not(target_os = "macos"))]
         const TIOCGWINSZ: u64 = 0x5413;
         // SAFETY: Valid `WinSize` pointer passed to `TIOCGWINSZ`.
         let rc = unsafe { ioctl(1, TIOCGWINSZ, &mut ws as *mut WinSize) };
@@ -394,7 +396,7 @@ pub fn tty_cols() -> i64 {
 }
 
 pub fn tty_rows() -> i64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         let mut ws = WinSize {
             ws_row: 0,
@@ -402,6 +404,9 @@ pub fn tty_rows() -> i64 {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        #[cfg(target_os = "macos")]
+        const TIOCGWINSZ: u64 = 0x4008_7468;
+        #[cfg(not(target_os = "macos"))]
         const TIOCGWINSZ: u64 = 0x5413;
         // SAFETY: Valid `WinSize` pointer passed to `TIOCGWINSZ`.
         let rc = unsafe { ioctl(1, TIOCGWINSZ, &mut ws as *mut WinSize) };

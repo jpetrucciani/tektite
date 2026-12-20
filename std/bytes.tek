@@ -14,3 +14,20 @@ pub struct ByteMatch {
 pub struct MultiLiteral {
     pattern_count: usize,
 }
+
+// Symmetric 64-bit big-endian helpers & RFC 4648 Base64 encoding for `Bytes`
+pub fn push_u64_be(b: Bytes, val: i64) -> i64 {
+    return bytes_push_u64_be(b, val)
+}
+
+pub fn read_u64_be(b: Bytes, off: i64) -> i64 {
+    return bytes_read_u64_be(b, off)
+}
+
+pub fn encode_base64(b: Bytes) -> Str {
+    return base64_encode(b)
+}
+
+pub fn decode_base64(s: Str) -> Bytes {
+    return base64_decode(s)
+}

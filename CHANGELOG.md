@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-20
+
+### Added
+
+- **General-Purpose POSIX, Linux, and Binary-Encoding Systems Primitives (`crates/tektite-runtime-core/src/posix_sys.rs`, `core_abi.rs`, `tektite-runtime`, `tektite-types`, `tektite-mir`, `tektite-codegen-clif`, `std/*.tek`)**:
+  - **Group 1 — Raw File Descriptors, Multi-FD Poll & `errno` (`SysRaw` + `trusted`)**: Added `fd_open` (portable `O_*` flags translated Linux↔macOS), `fd_read`, `fd_read_exact`, `fd_write`, `fd_write_all`, `fd_pread`, `fd_pwrite`, `fd_close`, `fd_set_nonblocking`, `fd_socketpair`, `fd_pair_left`, `fd_pair_right`, `fd_poll` (POSIX `poll(2)` over arbitrary `IntArr`/`Vec<i64>` FD arrays), and thread-local `sys_last_errno`.
+  - **Group 2 — Binary Subprocesses, Real POSIX PTYs & Raw TTY (`SysRaw` + `trusted`)**: Added `proc_spawn` (real `argv`/`cwd`/`env_kv` without whitespace splitting), `proc_{stdin,stdout,stderr}_fd`, `proc_close_stdin`, `proc_{pid,try_wait,wait,kill}`, `pty_spawn` (`posix_openpt`/`grantpt`/`unlockpt`/`setsid`/`TIOCSCTTY`/`TIOCSWINSZ`), `pty_{master_fd,resize,try_wait,wait,kill}`, and `tty_{enter_raw,restore}`; fixed `sys_tty_cols`/`sys_tty_rows` on macOS (`TIOCGWINSZ = 0x40087468`).
+  - **Group 3 — Symlink-Aware & POSIX Filesystem Completeness**: Added `sys_resolve_beneath_path`, `fs_lstat_{mode,size,mtime,atime,ctime,ino,nlink,uid,gid}`, `fs_truncate`, `fs_utimes` (`utimensat` with `AT_SYMLINK_NOFOLLOW`), `fs_link`, `fs_fsync`, `fs_chdir`, and `fs_statfs_json` (`statvfs`).
+  - **Group 4 & 5 — Linux Namespaces, Mounts, `/dev/fuse` & TUN/Netlink Setup (`SysRaw` + `trusted`)**: Added `sys_unshare`, `sys_write_id_maps`, `sys_mount`, `sys_umount`, `sys_fuse_mount` (direct userns/root `mount("fuse", ...)` with `fusermount3`/`fusermount` `_FUSE_COMMFD` `SCM_RIGHTS` fallback), `sys_tun_open`, `sys_net_if_up`, and `sys_net_route_default`.
+  - **Group 6 — Binary Encoding, Base64, SHA-1 & Unified Socket/TLS FDs**: Added `bytes_push_u64_be`/`bytes_read_u64_be` (with `.push_u64_be`/`.read_u64_be` method syntax), `base64_encode`/`base64_decode`, `crypto_sha1_buf` (20-byte FIPS 180-4 digest for RFC 6455 WebSocket handshakes), `tls_fd`, `net_socket_fd`, and `net_tcp_port`, plus portable `O_*`/`CLONE_NEW*`/`MS_*`/`MNT_DETACH` constants and wrappers in `std/{sys_raw,bytes,fs,crypto,net}.tek`.
+  - Verified parity across Cranelift JIT (`tektite test`) and AOT C11 (`tektite build --release`) alongside `SysRaw`/`trusted` capability enforcement in `crates/tektite-cli/tests/posix_systems_primitives.rs`.
+
+### Fixed
+
+- **ARM64 Cranelift JIT Contiguous W^X Slab & Far-Call Relocator (`crates/tektite-codegen-clif/src/{jit_slab.rs,lib.rs,lower.rs}`)**:
+  - Replaced `cranelift-jit` 0.116.1 with a dedicated single-contiguous-slab `memmap2` W^X JIT loader (`jit_slab.rs`) that lowers every user function and imported host runtime symbol with `is_pic = false`, `use_colocated_libcalls = false`, and `ExtFuncData { colocated: false }` (`Reloc::Abs8` full 64-bit indirect calls), eliminating ±128 MiB `Reloc::Arm64Call` (`BL`) panics on `aarch64-darwin` and silent off-by-one `diff >> 26` wrap / musl `mallocng` heap-page `mprotect` segfaults on `aarch64-linux`.
+  - Added automatic 16-byte in-slab AArch64 (`ldr x16, #8; br x16; .quad addr`) and x86_64 (`jmp [rip+0]; .quad addr`) veneer generation with exact signed 26-bit / 32-bit range checks, self-contained C ABI math/mem libcall shims for static musl binaries, and explicit I-cache coherency (`sys_icache_invalidate` + `MAP_JIT`/`pthread_jit_write_protect_np` fallback on `aarch64-darwin`, ARMv8 EL0 `CTR_EL0`/`DC CVAU`/`IC IVAU`/`DSB ISH`/`ISB` + `SYS_membarrier` on `aarch64-linux`, and `FlushInstructionCache` on Windows).
+  - Added cross-target AArch64 zero-`Arm64Call` relocation audits, signed 26-bit boundary + veneer unit tests, a 16-module `tektite test` JIT integration suite, and an `ubuntu-24.04-arm` (`aarch64-linux`) CI job alongside `aarch64-darwin` multi-module `tektite test` verification.
+- **macOS Release Archive Deployment Target (`.github/workflows/release.yml`)**:
+  - Pinned `MACOSX_DEPLOYMENT_TARGET=14.0` when building `aarch64-apple-darwin` release binaries and `libtektite_runtime_core.a` sysroots to preserve macOS 14+ compatibility and silence `ld` newer-macOS-version warnings under Nix `apple-sdk-14.4`.
+
 ## [0.1.1] - 2026-12-20
 
 ### Fixed
@@ -51,6 +72,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - 9 TLA+ formal models verified exhaustively with `everystate` and paired with 10 mutation-kill configs (`RforkNursery`, `WalCrashRecovery`, `Back9MuxFlowControl`, `EpollWorkerBalancer`, `RcuCacheCoherence`, `AuthSessionSecurity`, `Http11Parser`, `GenerationalHandleRaii`, `SyncMpmcChannel`), live `qemu-aarch64` differential tests + `everystate conform` trace conformance (`TEKTITE_REQUIRE_DEEP_VERIFY=1`), documented in `docs/VERIFICATION.md`.
   - 49 runnable examples (`examples/01`–`49`), including verified contracts & termination (`49_verified_contracts.tek`), the pure-`.tek` Bubbletea Elm-Architecture TUI (`std/tui.tek`, `examples/45_bubbletea_tui.tek`, cross-platform termios + `SIGWINCH` resize + SGR 1006 mouse + bracketed paste + DEC 2026 synchronized line-diff rendering + Lipgloss layout & Bubbles widgets), multi-package/multi-`[[bin]]` systems workspace (`46_workspace_multibin/`), multi-module pure-`.tek` multi-call static CLI toolkit (`47_static_toolkit_cli/`), post-quantum OpenSSH `mlkem768x25519-sha256` & mTLS showcase (`48_pq_ssh_kex_and_mtls.tek`), `42_htmx_todo_webapp.tek`, `43_teknews_hn.tek`, `44_pure_tek_web_server.tek`, agent coding skill (`skills/tektite/SKILL.md`), and cross-language benchmark suites (`benches/compare/`).
 
-[Unreleased]: https://github.com/jpetrucciani/tektite/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/jpetrucciani/tektite/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/jpetrucciani/tektite/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/jpetrucciani/tektite/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/jpetrucciani/tektite/releases/tag/v0.1.0

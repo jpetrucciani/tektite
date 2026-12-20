@@ -274,6 +274,17 @@ pub extern "C" fn tk_rt_bytes_push_u64_le(buf_id: i64, val: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_bytes_push_u64_be(buf_id: i64, val: i64) -> i64 {
+    if let Ok(mut t) = bytes_table().lock()
+        && let Some(v) = t.get_mut(&buf_id)
+    {
+        v.extend_from_slice(&(val as u64).to_be_bytes());
+        return v.len() as i64;
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_bytes_push_bytes(dst_id: i64, src_id: i64) -> i64 {
     let Some(src) = get_bytes_cloned(src_id) else {
         return -1;
@@ -395,6 +406,23 @@ pub extern "C" fn tk_rt_bytes_read_u64_le(buf_id: i64, off: i64) -> i64 {
             let v = t.get(&buf_id)?;
             let slice: [u8; 8] = v.get(i..i + 8)?.try_into().ok()?;
             Some(u64::from_le_bytes(slice) as i64)
+        })
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_bytes_read_u64_be(buf_id: i64, off: i64) -> i64 {
+    if off < 0 {
+        return -1;
+    }
+    let i = off as usize;
+    bytes_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let v = t.get(&buf_id)?;
+            let slice: [u8; 8] = v.get(i..i + 8)?.try_into().ok()?;
+            Some(u64::from_be_bytes(slice) as i64)
         })
         .unwrap_or(-1)
 }

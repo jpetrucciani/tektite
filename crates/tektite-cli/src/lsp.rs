@@ -1161,9 +1161,14 @@ fn compute_code_actions(uri: &str, src: &str) -> Vec<Value> {
                 Some("std::net_l3")
             } else if ident.starts_with("chan_") {
                 Some("std::chan")
-            } else if ident.starts_with("bytes_") {
+            } else if ident.starts_with("bytes_") || ident.starts_with("base64_") {
                 Some("std::bytes")
-            } else if ident.starts_with("sys_") {
+            } else if ident.starts_with("sys_")
+                || ident.starts_with("fd_")
+                || ident.starts_with("pty_")
+                || ident.starts_with("tty_")
+                || ident.starts_with("proc_")
+            {
                 Some("std::sys_raw")
             } else if ident.starts_with("test_") {
                 Some("std::test")

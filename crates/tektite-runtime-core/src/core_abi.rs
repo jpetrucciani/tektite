@@ -957,6 +957,16 @@ pub extern "C" fn tk_rt_bytes_push_u64_le(b: i64, v: i64) -> i64 {
     -1
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_bytes_push_u64_be(b: i64, v: i64) -> i64 {
+    if let Ok(mut t) = bytes_tbl().lock()
+        && let Some(vec) = t.get_mut(&b)
+    {
+        vec.extend_from_slice(&(v as u64).to_be_bytes());
+        return vec.len() as i64;
+    }
+    -1
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_bytes_push_bytes(dst: i64, src: i64) -> i64 {
     let Some(data) = get_bytes(src) else {
         return -1;
@@ -1067,6 +1077,18 @@ pub extern "C" fn tk_rt_bytes_read_u64_le(b: i64, off: i64) -> i64 {
         .lock()
         .ok()
         .and_then(|t| Some(u64::from_le_bytes(t.get(&b)?.get(i..i + 8)?.try_into().ok()?) as i64))
+        .unwrap_or(-1)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_bytes_read_u64_be(b: i64, off: i64) -> i64 {
+    if off < 0 {
+        return -1;
+    }
+    let i = off as usize;
+    bytes_tbl()
+        .lock()
+        .ok()
+        .and_then(|t| Some(u64::from_be_bytes(t.get(&b)?.get(i..i + 8)?.try_into().ok()?) as i64))
         .unwrap_or(-1)
 }
 #[unsafe(no_mangle)]
@@ -1440,6 +1462,9 @@ pub extern "C" fn tk_rt_proc_read_line(pid: i64) -> i64 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_proc_wait(pid: i64) -> i64 {
+    if let Some(rc) = crate::posix_sys::proc_wait_managed(pid) {
+        return rc;
+    }
     let opt = proc_tbl().lock().ok().and_then(|mut t| t.remove(&pid));
     let Some(mut p) = opt else { return -1 };
     drop(p.stdin.take());
@@ -4353,4 +4378,363 @@ pub extern "C" fn tk_rt_tls_close(handle: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_tls_last_error() -> i64 {
     insert_str(crate::tls_client::tls_last_error())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_fd(handle: i64) -> i64 {
+    crate::tls_client::tls_fd(handle)
+}
+
+// ---------- POSIX / Linux Systems Primitives (Groups 1-6) ----------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_open(path: i64, flags: i64, mode: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::posix_sys::fd_open(&p, flags, mode)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_read(fd: i64, max_len: i64) -> i64 {
+    insert_bytes(crate::posix_sys::fd_read(fd, max_len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_read_exact(fd: i64, len: i64) -> i64 {
+    insert_bytes(crate::posix_sys::fd_read_exact(fd, len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_write(fd: i64, data: i64) -> i64 {
+    let Some(bytes) = get_bytes(data) else {
+        return -1;
+    };
+    crate::posix_sys::fd_write(fd, &bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_write_all(fd: i64, data: i64) -> i64 {
+    let Some(bytes) = get_bytes(data) else {
+        return -1;
+    };
+    crate::posix_sys::fd_write_all(fd, &bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_pread(fd: i64, offset: i64, max_len: i64) -> i64 {
+    insert_bytes(crate::posix_sys::fd_pread(fd, offset, max_len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_pwrite(fd: i64, offset: i64, data: i64) -> i64 {
+    let Some(bytes) = get_bytes(data) else {
+        return -1;
+    };
+    crate::posix_sys::fd_pwrite(fd, offset, &bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_close(fd: i64) -> i64 {
+    crate::posix_sys::fd_close(fd)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_set_nonblocking(fd: i64, enabled: i64) -> i64 {
+    crate::posix_sys::fd_set_nonblocking(fd, enabled)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_socketpair() -> i64 {
+    crate::posix_sys::fd_socketpair()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_pair_left(pair_id: i64) -> i64 {
+    crate::posix_sys::fd_pair_left(pair_id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fd_pair_right(pair_id: i64) -> i64 {
+    crate::posix_sys::fd_pair_right(pair_id)
+}
+
+/// # Safety
+/// Caller must pass a valid pointer to `len` contiguous `i64` file descriptors (or null when `len == 0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_fd_poll_raw(fds_ptr: *const i64, len: i64, timeout_ms: i64) -> i64 {
+    if len <= 0 || fds_ptr.is_null() {
+        return crate::posix_sys::fd_poll_slice(&[], timeout_ms);
+    }
+    let slice = unsafe { std::slice::from_raw_parts(fds_ptr, len as usize) };
+    crate::posix_sys::fd_poll_slice(slice, timeout_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_last_errno() -> i64 {
+    crate::posix_sys::last_errno()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_spawn(cmd: i64, args_svec: i64, cwd: i64, env_svec: i64) -> i64 {
+    let c = get_str(cmd).unwrap_or_default();
+    let args = if args_svec > 0 {
+        crate::coreutils_core::svec_to_vec(args_svec)
+    } else {
+        Vec::new()
+    };
+    let cw = get_str(cwd).unwrap_or_default();
+    let env_kv = if env_svec > 0 {
+        crate::coreutils_core::svec_to_vec(env_svec)
+    } else {
+        Vec::new()
+    };
+    crate::posix_sys::proc_spawn(&c, &args, &cw, &env_kv)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_stdin_fd(h: i64) -> i64 {
+    crate::posix_sys::proc_stdin_fd(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_stdout_fd(h: i64) -> i64 {
+    crate::posix_sys::proc_stdout_fd(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_stderr_fd(h: i64) -> i64 {
+    crate::posix_sys::proc_stderr_fd(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_close_stdin(h: i64) -> i64 {
+    crate::posix_sys::proc_close_stdin(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_pid(h: i64) -> i64 {
+    crate::posix_sys::proc_pid(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_try_wait(h: i64) -> i64 {
+    crate::posix_sys::proc_try_wait(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_kill(h: i64, sig: i64) -> i64 {
+    let s = get_str(sig).unwrap_or_default();
+    crate::posix_sys::proc_kill(h, &s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pty_spawn(cmd: i64, args_svec: i64, cwd: i64, rows: i64, cols: i64) -> i64 {
+    let c = get_str(cmd).unwrap_or_default();
+    let args = if args_svec > 0 {
+        crate::coreutils_core::svec_to_vec(args_svec)
+    } else {
+        Vec::new()
+    };
+    let cw = get_str(cwd).unwrap_or_default();
+    crate::posix_sys::pty_spawn(&c, &args, &cw, rows, cols)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pty_master_fd(h: i64) -> i64 {
+    crate::posix_sys::pty_master_fd(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pty_resize(h: i64, rows: i64, cols: i64) -> i64 {
+    crate::posix_sys::pty_resize(h, rows, cols)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pty_try_wait(h: i64) -> i64 {
+    crate::posix_sys::pty_try_wait(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pty_wait(h: i64) -> i64 {
+    crate::posix_sys::pty_wait(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pty_kill(h: i64, sig: i64) -> i64 {
+    let s = get_str(sig).unwrap_or_default();
+    crate::posix_sys::pty_kill(h, &s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tty_enter_raw(fd: i64) -> i64 {
+    crate::posix_sys::tty_enter_raw(fd)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tty_restore(fd: i64) -> i64 {
+    crate::posix_sys::tty_restore(fd)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_resolve_beneath_path(root: i64, rel: i64) -> i64 {
+    let r = get_str(root).unwrap_or_default();
+    let p = get_str(rel).unwrap_or_default();
+    insert_str(crate::posix_sys::resolve_beneath_path(&r, &p))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_mode(path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::posix_sys::fs_lstat_field(&p, crate::posix_sys::LstatField::Mode)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_size(path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::posix_sys::fs_lstat_field(&p, crate::posix_sys::LstatField::Size)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_mtime(path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::posix_sys::fs_lstat_field(&p, crate::posix_sys::LstatField::Mtime)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_atime(path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::posix_sys::fs_lstat_field(&p, crate::posix_sys::LstatField::Atime)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_ctime(path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::posix_sys::fs_lstat_field(&p, crate::posix_sys::LstatField::Ctime)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_ino(path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::posix_sys::fs_lstat_field(&p, crate::posix_sys::LstatField::Ino)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_nlink(path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::posix_sys::fs_lstat_field(&p, crate::posix_sys::LstatField::Nlink)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_uid(path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::posix_sys::fs_lstat_field(&p, crate::posix_sys::LstatField::Uid)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_lstat_gid(path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::posix_sys::fs_lstat_field(&p, crate::posix_sys::LstatField::Gid)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_truncate(path: i64, size: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::posix_sys::fs_truncate(&p, size)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_utimes(path: i64, atime_sec: i64, mtime_sec: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::posix_sys::fs_utimes(&p, atime_sec, mtime_sec)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_link(src: i64, dst: i64) -> i64 {
+    let s = get_str(src).unwrap_or_default();
+    let d = get_str(dst).unwrap_or_default();
+    crate::posix_sys::fs_link(&s, &d)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_fsync(fd: i64) -> i64 {
+    crate::posix_sys::fs_fsync(fd)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_chdir(path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::posix_sys::fs_chdir(&p)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_statfs_json(path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    insert_str(crate::posix_sys::fs_statfs_json(&p))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_unshare(flags: i64) -> i64 {
+    crate::posix_sys::sys_unshare(flags)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_write_id_maps(uid: i64, gid: i64) -> i64 {
+    crate::posix_sys::sys_write_id_maps(uid, gid)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_mount(
+    source: i64,
+    target: i64,
+    fstype: i64,
+    flags: i64,
+    opts: i64,
+) -> i64 {
+    let s = get_str(source).unwrap_or_default();
+    let t = get_str(target).unwrap_or_default();
+    let fs = get_str(fstype).unwrap_or_default();
+    let o = get_str(opts).unwrap_or_default();
+    crate::posix_sys::sys_mount(&s, &t, &fs, flags, &o)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_umount(target: i64, flags: i64) -> i64 {
+    let t = get_str(target).unwrap_or_default();
+    crate::posix_sys::sys_umount(&t, flags)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_fuse_mount(mountpoint: i64, opts: i64) -> i64 {
+    let mp = get_str(mountpoint).unwrap_or_default();
+    let o = get_str(opts).unwrap_or_default();
+    crate::posix_sys::sys_fuse_mount(&mp, &o)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_tun_open(ifname: i64) -> i64 {
+    let name = get_str(ifname).unwrap_or_default();
+    crate::posix_sys::sys_tun_open(&name)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_net_if_up(ifname: i64, ipv4: i64, prefix_len: i64, mtu: i64) -> i64 {
+    let name = get_str(ifname).unwrap_or_default();
+    let ip = get_str(ipv4).unwrap_or_default();
+    crate::posix_sys::sys_net_if_up(&name, &ip, prefix_len, mtu)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_net_route_default(ifname: i64, gw_ipv4: i64) -> i64 {
+    let name = get_str(ifname).unwrap_or_default();
+    let gw = get_str(gw_ipv4).unwrap_or_default();
+    crate::posix_sys::sys_net_route_default(&name, &gw)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_base64_encode(b: i64) -> i64 {
+    let bytes = get_bytes(b).unwrap_or_default();
+    insert_str(crate::posix_sys::base64_encode_str(&bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_base64_decode(s: i64) -> i64 {
+    let txt = get_str(s).unwrap_or_default();
+    insert_bytes(crate::posix_sys::base64_decode_bytes(&txt))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_sha1_buf(b: i64) -> i64 {
+    let bytes = get_bytes(b).unwrap_or_default();
+    insert_bytes(crate::posix_sys::sha1_digest_20(&bytes))
 }
