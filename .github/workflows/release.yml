@@ -77,34 +77,39 @@ jobs:
           echo "Ready to build and release ${TAG}."
 
   verify:
-    name: Release Verification Gate (fmt, clippy, tests, TLA+)
+    name: Release Verification Gate (Nix default.nix — fmt, clippy, tests, TLA+)
     needs: check
     if: needs.check.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      - uses: jpetrucciani/actions/nix/setup@7235e5692c8aa8906e6c1827313a0a72d3b190e3
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
         with:
-          key: release-verify
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-nix-release-verify-${{ hashFiles('default.nix', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nix-release-verify-
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Format, Clippy, Workspace Tests & TLA+
+      - name: Format, Clippy, Workspace Tests & TLA+ (Nix default.nix)
         run: |
+          nix-shell default.nix --run 'bash -euo pipefail -s' <<'EOF'
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy -p tektite-runtime-core --features "c_abi,tls" --all-targets --locked -- -D warnings
           cargo build --locked -p tektite-runtime
           cargo build --release --locked --features "c_abi,tls" -p tektite-runtime-core
           cargo test --workspace --locked
+          npm install --no-save --prefix "${RUNNER_TEMP}/npm-global" everystate@0.4.12
+          export PATH="${RUNNER_TEMP}/npm-global/node_modules/.bin:${PATH}"
           ./scripts/verify-tla.sh
+          EOF
 
   cross-sysroots:
     name: Build Cross-Target Runtime Sysroot (${{ matrix.target }})

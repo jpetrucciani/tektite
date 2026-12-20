@@ -311,7 +311,7 @@ static TK_NOINLINE int64_t tk_fs_rmdir(int64_t path_id) {
 }
 #endif
 
-static TK_COLD void tk_buf_grow(TkBuf* b, int64_t need) {
+static TK_NOIPA TK_COLD void tk_buf_grow(TkBuf* b, int64_t need) {
     if (need < 0 || need > (1LL << 38)) {
         fprintf(stderr, "tektite: buffer allocation limit exceeded\n");
         exit(1);
@@ -344,7 +344,7 @@ static TK_COLD void tk_buf_grow(TkBuf* b, int64_t need) {
     b->alive = 1U;
 }
 
-static TK_NOINLINE int64_t tk_buf_new(int64_t cap) {
+static TK_NOIPA int64_t tk_buf_new(int64_t cap) {
     if (cap > (1LL << 38)) { fprintf(stderr, "tektite: buffer allocation limit exceeded\n"); exit(1); }
     int64_t c = cap > 16 ? cap : 16;
     size_t mlen = 0;
@@ -1403,7 +1403,7 @@ static TK_NOINLINE int64_t tk_buf_reverse_range(int64_t h, int64_t start, int64_
     return 0;
 }
 
-static TK_NOINLINE void tk_arr_grow(TkArr* a, int64_t need) {
+static TK_NOIPA void tk_arr_grow(TkArr* a, int64_t need) {
     if (need < 0 || need > (1LL << 34)) {
         fprintf(stderr, "tektite: array allocation limit exceeded\n");
         exit(1);
@@ -1435,7 +1435,7 @@ static TK_NOINLINE void tk_arr_grow(TkArr* a, int64_t need) {
     a->cap = cap;
 }
 
-static TK_NOINLINE int64_t tk_arr_new(int64_t cap) {
+static TK_NOIPA int64_t tk_arr_new(int64_t cap) {
     if (cap > (1LL << 34)) { fprintf(stderr, "tektite: array allocation limit exceeded\n"); exit(1); }
     int64_t c = cap > 16 ? cap : 16;
     size_t mlen = 0;
@@ -1507,7 +1507,7 @@ TK_INLINE int64_t tk_arr_push(int64_t h, int64_t val) {
     return tk_arr_push_ptr(tk_arr_lookup(h), val);
 }
 
-static TK_NOINLINE int64_t tk_arr_resize(int64_t h, int64_t new_len) {
+static TK_NOIPA int64_t tk_arr_resize(int64_t h, int64_t new_len) {
     TkArr* a = tk_arr_lookup(h);
     if (!a) return 0;
     if (new_len < 0) new_len = 0;

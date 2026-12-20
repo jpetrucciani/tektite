@@ -14,50 +14,45 @@ env:
 
 jobs:
   rust:
-    name: Rust (fmt, clippy, tests)
+    name: Rust (Nix default.nix — fmt, clippy, tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: jpetrucciani/actions/nix/setup@7235e5692c8aa8906e6c1827313a0a72d3b190e3
+
+      - uses: actions/cache@v4
         with:
-          components: clippy, rustfmt
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-nix-cargo-${{ hashFiles('default.nix', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nix-cargo-
 
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
+      - name: Format, Clippy, Staticlibs & Workspace Tests (Nix default.nix)
+        env:
+          TEKTITE_REQUIRE_DEEP_VERIFY: '1'
         run: |
+          nix-shell default.nix --run 'bash -euo pipefail -s' <<'EOF'
+          cargo fmt --all -- --check
+
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p tektite-runtime-core --features "c_abi,tls" --all-targets -- -D warnings
           cargo clippy -p tektite-runtime-core --no-default-features --features "c_abi,web" --all-targets -- -D warnings
           cargo clippy -p tektite-runtime-core --no-default-features --features c_abi --all-targets -- -D warnings
 
-      - name: Install QEMU user-mode & everystate for deep verification
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user
+          npm install --no-save --prefix "${RUNNER_TEMP}/npm-global" everystate@0.4.12
+          export PATH="${RUNNER_TEMP}/npm-global/node_modules/.bin:${PATH}"
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Install everystate CLI
-        run: npm install -g everystate@0.4.12
-
-      - name: Build host runtime staticlibs for AOT integration tests
-        run: |
           cargo build --locked -p tektite-runtime
           cargo build --release --locked --features "c_abi,tls" -p tektite-runtime-core
 
-      - name: Tests
-        env:
-          TEKTITE_REQUIRE_DEEP_VERIFY: '1'
-        run: |
           cargo test --workspace --locked
           cargo test -p tektite-runtime-core --features "c_abi,tls" --lib --locked
+          EOF
 
   macos:
     name: macOS (aarch64-darwin clippy & tests)

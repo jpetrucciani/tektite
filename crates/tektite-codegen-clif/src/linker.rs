@@ -1144,9 +1144,10 @@ int main(int argc, char** argv) {{
                     ]);
                 }
                 if !used_zig && gcc_has_ipacp_max_expr_bug(cmd.get_program()) {
-                    // Workaround for GCC 16.2.0 `-fipa-cp` miscompilation where a `PASS THROUGH`
-                    // jump function with `op max_expr C` (e.g. `cap > 16 ? cap : 16`) can be
-                    // wrongly constant-propagated to `C` across static callees.
+                    // Workaround for GCC 15/16 `-fipa-cp` miscompilation where a `PASS THROUGH`
+                    // jump function with `op max_expr C` (e.g. `cap > 16 ? cap : 16` or
+                    // `new_len < 0 ? 0 : new_len`) can be wrongly constant-propagated to `C`
+                    // across static callees (deleting the `while (cap < need)` loop in `tk_arr_grow`).
                     cmd.arg("-fno-ipa-cp");
                 }
                 if should_use_march_native(is_cross_target, is_true_static_musl) {
@@ -1639,7 +1640,7 @@ fn gcc_has_ipacp_max_expr_bug(cc_prog: &std::ffi::OsStr) -> bool {
     {
         return cached;
     }
-    let disk_key = exe_fingerprint(cc_prog).map(|fp| format!("gcc16:{fp}"));
+    let disk_key = exe_fingerprint(cc_prog).map(|fp| format!("gcc_ipacp:{fp}"));
     if let Some(ref k) = disk_key
         && let Some(cached) = probe_cache_get(k)
     {
@@ -1648,7 +1649,7 @@ fn gcc_has_ipacp_max_expr_bug(cc_prog: &std::ffi::OsStr) -> bool {
         }
         return cached;
     }
-    let is_gcc16 = (|| -> Option<bool> {
+    let has_ipacp_bug = (|| -> Option<bool> {
         let ver_out = Command::new(cc_prog).arg("--version").output().ok()?;
         if !ver_out.status.success() {
             return Some(false);
@@ -1664,16 +1665,16 @@ fn gcc_has_ipacp_max_expr_bug(cc_prog: &std::ffi::OsStr) -> bool {
         }
         let dv = String::from_utf8_lossy(&dump.stdout);
         let major = dv.trim().split('.').next().unwrap_or("");
-        Some(major == "16")
+        Some(matches!(major, "15" | "16"))
     })()
     .unwrap_or(false);
     if let Some(ref k) = disk_key {
-        probe_cache_set(k, is_gcc16);
+        probe_cache_set(k, has_ipacp_bug);
     }
     if let Ok(mut guard) = map.lock() {
-        guard.insert(cc_prog.to_os_string(), is_gcc16);
+        guard.insert(cc_prog.to_os_string(), has_ipacp_bug);
     }
-    is_gcc16
+    has_ipacp_bug
 }
 
 /// Probe whether `mcc` supports `-static-pie` (cached in-process AND on disk by binary fingerprint).

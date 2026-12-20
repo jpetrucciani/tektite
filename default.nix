@@ -63,9 +63,10 @@ let
       openssl
     ];
     verify = [
-      qemu-user
       nodejs_22
       pnpm
+    ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+      qemu-user
     ];
     scripts = pkgs.lib.attrsets.attrValues scripts;
   };

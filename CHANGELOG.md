@@ -15,6 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Made post-call shadow cache invalidation fail closed whenever a mutating builtin's target handle origin is unresolved (`None`), properly handled arg-1 buffer mutators (`net_read_buf`, `net_udp_recv`, `net_udp_recv_from`, `tls_read_buf`, `buf_readdir_typed`), and reloaded `l_<id>_len` from `_tb->len` in the `buf_resize` fast path.
   - Hardened `escaped_locals` / `copied_from_locals` to track store-forwarded VRegs and `MirInst::StructConstruct` fields so escaped handles are never misclassified as `fresh_unique`.
   - Added regression test `shadow_cache_invalidation_across_forwarded_resize_and_escape` covering Cranelift JIT, default C11, `--release`, and `--sanitize=address` (ASan/UBSan/LSan) in `crates/tektite-cli/tests/tier1_mem_safety.rs`.
+- **GCC 15/16 `-fipa-cp` `max_expr` Miscompilation Guard (`crates/tektite-codegen-clif/src/{linker.rs,c_runtime/buf_arr.h}`)**:
+  - Extended the `-fno-ipa-cp` release compiler guard from GCC 16 to GCC 15 and 16 (preventing GCC 15 on Ubuntu 26.04 from constant-propagating `new_len = max(new_len, 0)` as `0` into `tk_arr_grow` and eliding the capacity-doubling loop), and marked `tk_arr_grow`, `tk_buf_grow`, `tk_arr_new`, `tk_buf_new`, and `tk_arr_resize` with `TK_NOIPA` for defense in depth.
 
 ### Added
 
