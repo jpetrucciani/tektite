@@ -50,7 +50,7 @@ jobs:
       - name: Build host runtime staticlibs for AOT integration tests
         run: |
           cargo build --locked -p tektite-runtime
-          cargo build --locked --features "c_abi,tls" -p tektite-runtime-core
+          cargo build --release --locked --features "c_abi,tls" -p tektite-runtime-core
 
       - name: Tests
         env:
@@ -79,7 +79,7 @@ jobs:
       - name: Build host runtime staticlibs for AOT integration tests
         run: |
           cargo build --locked -p tektite-runtime
-          cargo build --locked --features "c_abi,tls" -p tektite-runtime-core
+          cargo build --release --locked --features "c_abi,tls" -p tektite-runtime-core
 
       - name: Tests
         run: cargo test --workspace --locked

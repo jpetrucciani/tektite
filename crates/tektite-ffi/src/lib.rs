@@ -516,11 +516,12 @@ pub fn compile_python_abi3_so(
     let c_path = out_so.with_extension("abi3.c");
     std::fs::write(&c_path, &bundle.c_abi3_source)?;
 
-    let out = Command::new("cc")
+    let mut cmd = Command::new("cc");
+    cmd.args(["-O2", "-shared", "-fPIC"]);
+    #[cfg(target_os = "macos")]
+    cmd.args(["-undefined", "dynamic_lookup"]);
+    let out = cmd
         .args([
-            "-O2",
-            "-shared",
-            "-fPIC",
             "-I",
             &inc_dir.display().to_string(),
             &c_path.display().to_string(),
