@@ -47,6 +47,11 @@ jobs:
       - name: Install everystate CLI
         run: npm install -g everystate@0.4.12
 
+      - name: Build host runtime staticlibs for AOT integration tests
+        run: |
+          cargo build --locked -p tektite-runtime
+          cargo build --locked --features "c_abi,tls" -p tektite-runtime-core
+
       - name: Tests
         env:
           TEKTITE_REQUIRE_DEEP_VERIFY: '1'
@@ -70,6 +75,11 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p tektite-runtime-core --features "c_abi,tls" --all-targets -- -D warnings
+
+      - name: Build host runtime staticlibs for AOT integration tests
+        run: |
+          cargo build --locked -p tektite-runtime
+          cargo build --locked --features "c_abi,tls" -p tektite-runtime-core
 
       - name: Tests
         run: cargo test --workspace --locked

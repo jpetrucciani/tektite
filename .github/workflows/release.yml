@@ -101,6 +101,8 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy -p tektite-runtime-core --features "c_abi,tls" --all-targets --locked -- -D warnings
+          cargo build --locked -p tektite-runtime
+          cargo build --locked --features "c_abi,tls" -p tektite-runtime-core
           cargo test --workspace --locked
           ./scripts/verify-tla.sh
 
