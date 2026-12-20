@@ -1,0 +1,83 @@
+#!/usr/bin/env -S tektite run
+//! schema: schemas/orders.proto
+// Transparent Protobuf 3 Order Risk & Routing Engine.
+// `//! schema: schemas/orders.proto` compiles `Side` enum and `Order` struct
+// (`derive(Json, Parquet)`) directly into tek-space before typechecking.
+
+derive(Json)
+pub struct RiskLimits {
+    pub max_order_qty: i64,
+    pub max_notional_cents: i64,
+    pub max_slippage_bps: i64,
+}
+
+pub fn order_notional_cents(qty: i64, limit_px_cents: i64) -> i64
+    where qty > 0 && limit_px_cents > 0
+{
+    return qty * limit_px_cents
+}
+
+pub fn fee_bps(notional_cents: i64, rate_bps: i64) -> i64
+    where notional_cents >= 0 && rate_bps >= 0
+{
+    return (notional_cents * rate_bps) / 10000
+}
+
+pub fn passes_pretrade_risk(
+    qty: i64,
+    limit_px_cents: i64,
+    max_qty: i64,
+    max_notional_cents: i64,
+) -> bool
+    where max_qty > 0 && max_notional_cents > 0
+{
+    if qty <= 0 || limit_px_cents <= 0 {
+        return false
+    }
+    if qty > max_qty {
+        return false
+    }
+    return qty * limit_px_cents <= max_notional_cents
+}
+
+pub fn route_venue_id(qty: i64, is_urgent: bool) -> i64
+    where qty > 0
+{
+    if is_urgent {
+        return 1
+    }
+    if qty >= 1000 {
+        return 2
+    }
+    return 3
+}
+
+pub fn main() -> i64 {
+    var checksum = 0
+    for i in 1..=2000000 {
+        let qty = (i % 600) + 1
+        let px = 10000 + (i % 150) * 50
+        if qty > 0 && px > 0 {
+            if passes_pretrade_risk(qty, px, 500, 7500000) {
+                let notional = order_notional_cents(qty, px)
+                if notional >= 0 {
+                    let fee = fee_bps(notional, 5)
+                    let venue = route_venue_id(qty, i % 7 == 0)
+                    checksum += fee + venue
+                }
+            }
+        }
+    }
+    return checksum % 256
+}
+
+test "proto_order_risk_and_routing" {
+    assert(passes_pretrade_risk(100, 15000, 500, 5000000))
+    assert(!passes_pretrade_risk(600, 15000, 500, 5000000))
+    assert(!passes_pretrade_risk(400, 20000, 500, 5000000))
+    assert_eq(order_notional_cents(250, 18500), 4625000)
+    assert_eq(fee_bps(4625000, 5), 2312)
+    assert_eq(route_venue_id(100, true), 1)
+    assert_eq(route_venue_id(2500, false), 2)
+    assert_eq(route_venue_id(100, false), 3)
+}

@@ -1,0 +1,21 @@
+//! std::chan — Bounded multi-producer/multi-consumer channels and `select`.
+
+pub fn channel(cap: i64) -> i64 {
+    return chan_new(cap)
+}
+
+pub fn send(ch: i64, val: i64) -> i64 {
+    return chan_send(ch, val)
+}
+
+pub fn recv(ch: i64) -> i64 {
+    return chan_recv(ch)
+}
+
+pub fn select2(c1: i64, c2: i64) -> i64 {
+    return chan_select2(c1, c2)
+}
+
+pub fn close(ch: i64) -> i64 {
+    return chan_close(ch)
+}

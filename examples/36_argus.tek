@@ -1,0 +1,206 @@
+#!/usr/bin/env -S tektite run
+//! argus — A fast, zero-dependency, multi-threaded HTTP request logger & Prometheus sidecar.
+//! Concise Tektite recreation of https://github.com/jpetrucciani/argus:
+//!   • Declarative `cmd(...)` + `derive(Cli)` + `arg(...)` with 5-shell completions & manpages
+//!   • `StrMap` + `for (k, v) in map` tracking arbitrary HTTP methods & status codes
+//!   • Concurrent multi-worker `http_serve_fn` + graceful `SIGINT`/`SIGTERM` shutdown
+
+cmd(name = "argus", version = "0.1.1", about = "A fast and simple HTTP request logger!")
+derive(Cli)
+struct ArgusArgs {
+    arg(short = "l", env = "ARGUS_IP", help = "Address to bind")
+    listen_addr: Str = "0.0.0.0",
+
+    arg(short = "p", env = "ARGUS_PORT", help = "Port to listen on (0 for ephemeral)")
+    port: i64 = 8080,
+
+    arg(short = "H", env = "ARGUS_RESPONSE_HEADERS", help = "Comma-separated Key:Value headers")
+    response_headers: Str = "",
+
+    arg(short = "b", env = "ARGUS_RESPONSE_BODY", help = "Custom response body")
+    response_body: Str = "",
+
+    arg(short = "f", env = "ARGUS_RESPONSE_BODY_FILE", help = "Path to response body file")
+    response_body_file: Path = "",
+
+    arg(short = "r", env = "ARGUS_FILTER_ROUTES", help = "Comma-separated route prefixes to log")
+    filter_routes: Str = "",
+
+    arg(short = "m", env = "ARGUS_FILTER_METHODS", help = "Comma-separated HTTP methods to log")
+    filter_methods: Str = "",
+
+    arg(short = "s", env = "ARGUS_RESPONSE_STATUS", help = "HTTP response status code")
+    response_status: i64 = 200,
+
+    arg(short = "D", env = "ARGUS_DISABLE_METRICS", help = "Disable /metrics Prometheus endpoint")
+    disable_metrics: bool = false,
+
+    arg(short = "w", env = "ARGUS_WORKERS", help = "Concurrent HTTP worker threads")
+    workers: i64 = 4,
+
+    arg(short = "n", help = "Exit cleanly after N requests (0 = run until SIGINT/SIGTERM)")
+    max_requests: i64 = 0,
+}
+
+pub fn csv_matches_prefix(csv: Str, target: Str) -> i64 {
+    if csv.len() == 0 {
+        return 1
+    }
+    let n = csv.split_count(",")
+    var i = 0
+    while i < n {
+        let item = csv.split_get(",", i).trim()
+        if item.len() > 0 && target.starts_with(item) == 1 {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+pub fn csv_matches_exact(csv: Str, target: Str) -> i64 {
+    if csv.len() == 0 {
+        return 1
+    }
+    let n = csv.split_count(",")
+    var i = 0
+    while i < n {
+        let item = csv.split_get(",", i).trim()
+        if item.len() > 0 && item.eq(target) == 1 {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+pub fn format_log_entry(ts: Str, method: Str, uri: Str, headers_json: Str, body: Str) -> Str {
+    let em = json_escape(method)
+    let eu = json_escape(uri)
+    let eb = json_escape(body)
+    return f"{{\"timestamp\":\"{ts}\",\"method\":\"{em}\",\"uri\":\"{eu}\",\"headers\":{headers_json},\"body\":\"{eb}\"}}"
+}
+
+pub fn render_argus_metrics(totals: StrMap, methods: StrMap, statuses: StrMap) -> Str {
+    let total = totals.get_i64("requests")
+    var out = "# HELP argus_total_requests Total number of requests\n"
+    out = f"{out}# TYPE argus_total_requests counter\nargus_total_requests {total}\n"
+    out = f"{out}# HELP argus_requests_by_method Number of requests by HTTP method\n# TYPE argus_requests_by_method counter\n"
+    for (method, cnt) in methods {
+        out = f"{out}argus_requests_by_method{{method=\"{method}\"}} {cnt}\n"
+    }
+    out = f"{out}# HELP argus_responses_by_status Number of responses by HTTP status code\n# TYPE argus_responses_by_status counter\n"
+    for (code, cnt) in statuses {
+        out = f"{out}argus_responses_by_status{{status=\"{code}\"}} {cnt}\n"
+    }
+    return out
+}
+
+pub fn handle_argus_request(req: i64) -> i64 {
+    let cfg = smap_named("argus_cfg")
+    let totals = smap_named("argus_totals")
+    let methods = smap_named("argus_methods")
+    let statuses = smap_named("argus_statuses")
+
+    let disable_metrics = cfg.get_i64("disable_metrics")
+    let method = http_req_method(req)
+    let uri = http_req_uri(req)
+
+    if disable_metrics == 0 && method.eq("GET") == 1 && uri.eq("/metrics") == 1 {
+        let prom = render_argus_metrics(totals, methods, statuses)
+        let _ = http_respond(req, 200, "text/plain; version=0.0.4", "", prom)
+        return 0
+    }
+
+    if disable_metrics == 0 {
+        let _ = totals.inc("requests", 1)
+        let _ = methods.inc(method, 1)
+    }
+
+    let filter_routes = cfg.get("filter_routes")
+    let filter_methods = cfg.get("filter_methods")
+    if csv_matches_prefix(filter_routes, uri) == 1 && csv_matches_exact(filter_methods, method) == 1 {
+        let entry = format_log_entry(
+            time_utc_rfc3339(),
+            method,
+            uri,
+            http_req_headers_json(req),
+            http_req_body(req),
+        )
+        let _ = entry.print()
+    }
+
+    let resp_status = cfg.get_i64("response_status")
+    let resp_hdrs = cfg.get("response_headers")
+    let resp_file = cfg.get("response_body_file")
+    let resp_body_opt = cfg.get("response_body")
+
+    var body = "{\"status\":\"ok\"}\n"
+    var ct = "application/json"
+    if resp_file.len() > 0 {
+        body = fs_read_str(resp_file)
+        ct = "text/plain"
+    } else if resp_body_opt.len() > 0 {
+        body = f"{resp_body_opt}\n"
+        ct = "text/plain"
+    }
+
+    let _ = http_respond(req, resp_status, ct, resp_hdrs, body)
+    if disable_metrics == 0 {
+        let _ = statuses.inc(f"{resp_status}", 1)
+    }
+    return 0
+}
+
+pub fn main() -> i64 {
+    let args = ArgusArgs::parse()
+
+    let cfg = smap_named("argus_cfg")
+    let _ = cfg.set("response_headers", args.response_headers)
+    let _ = cfg.set("response_body", args.response_body)
+    let _ = cfg.set("response_body_file", args.response_body_file)
+    let _ = cfg.set("filter_routes", args.filter_routes)
+    let _ = cfg.set("filter_methods", args.filter_methods)
+    let _ = cfg.set_i64("response_status", args.response_status)
+    let _ = cfg.set_i64("disable_metrics", args.disable_metrics)
+
+    let srv = http_listen(args.listen_addr, args.port)
+    if srv < 0 {
+        let _ = eprint_str(f"argus: failed to bind {args.listen_addr}:{args.port}")
+        return 1
+    }
+    let bound_port = http_port(srv)
+    let _ = eprint_str(
+        f"argus listening on http://{args.listen_addr}:{bound_port} (workers={args.workers}, metrics_disabled={args.disable_metrics})",
+    )
+
+    let _ = http_serve_fn(srv, args.workers, args.max_requests, handle_argus_request)
+    let _ = http_close(srv)
+    return 0
+}
+
+test "argus_arbitrary_methods_smap_for_kv_and_derive_cli" {
+    let a = ArgusArgs::parse_argv("-l 127.0.0.1 -p 9123 -s 202 -w 8")
+    assert_str_eq(a.listen_addr, "127.0.0.1")
+    assert_eq(a.port, 9123)
+    assert_eq(a.response_status, 202)
+    assert_eq(a.workers, 8)
+
+    let totals = smap_new()
+    let methods = smap_new()
+    let statuses = smap_new()
+    let _ = totals.inc("requests", 4)
+    let _ = methods.inc("DELETE", 1)
+    let _ = methods.inc("PATCH", 2)
+    let _ = methods.inc("PUT", 1)
+    let _ = statuses.inc("202", 3)
+    let _ = statuses.inc("404", 1)
+
+    let prom = render_argus_metrics(totals, methods, statuses)
+    assert_contains(prom, "argus_total_requests 4")
+    assert_contains(prom, "argus_requests_by_method{method=\"DELETE\"} 1")
+    assert_contains(prom, "argus_requests_by_method{method=\"PATCH\"} 2")
+    assert_contains(prom, "argus_requests_by_method{method=\"PUT\"} 1")
+    assert_contains(prom, "argus_responses_by_status{status=\"202\"} 3")
+    assert_contains(prom, "argus_responses_by_status{status=\"404\"} 1")
+}

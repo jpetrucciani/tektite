@@ -1,0 +1,1551 @@
+// Tektite Standard Library: std::tui (100% Pure `.tek` Elm-Architecture TUI Framework)
+//
+// Bubbletea (Elm Model / Update / View / Cmd) + Lipgloss (ANSI styling & layout) +
+// Bubbles (TextInput, List, Viewport, Spinner, Progress, Tabs, KeyHelp, ConfirmModal)
+// implemented completely in pure native Tektite on top of the minimal runtime terminal
+// primitives (`tui_enter`, `tui_leave`, `tui_cols`, `tui_rows`, `tui_poll_event`,
+// `tui_enable_mouse`, `tui_set_title`, `tui_render_diff`).
+
+pub struct ScreenSize {
+    pub cols: i64,
+    pub rows: i64,
+}
+
+pub fn get_screen_size() -> ScreenSize {
+    return ScreenSize { cols: tui_cols(), rows: tui_rows() }
+}
+
+// ============================================================================
+// 1. ANSI-Aware Measurement, Truncation, Padding & Lipgloss-Style Styling
+// ============================================================================
+
+fn tui_buf_finish(b: i64) -> Str {
+    let s = buf_to_str(b, 0, buf_len(b))
+    let _ = buf_free(b)
+    return s
+}
+
+/// Count visible Unicode codepoints in `s`, ignoring ANSI CSI escape sequences (`\x1b[...m`).
+pub fn tui_ansi_len(s: Str) -> i64 {
+    let b = buf_from_str(s)
+    let n = buf_len(b)
+    var i = 0
+    var esc_state = 0 // 0 = normal, 1 = saw ESC, 2 = inside CSI (`ESC [`)
+    var vis = 0
+    while i < n {
+        let c = buf_get(b, i)
+        if esc_state == 1 {
+            if c == 91 {
+                esc_state = 2
+            } else {
+                esc_state = 0
+            }
+        } else if esc_state == 2 {
+            // Final byte of CSI sequence is in 0x40..=0x7E
+            if c >= 64 && c <= 126 {
+                esc_state = 0
+            }
+        } else if c == 27 {
+            esc_state = 1
+        } else if c < 128 || c >= 192 {
+            // Count ASCII and UTF-8 leading bytes (skip UTF-8 continuation bytes 0x80..=0xBF)
+            vis = vis + 1
+        }
+        i = i + 1
+    }
+    let _ = buf_free(b)
+    return vis
+}
+
+/// Truncate `s` to at most `max_w` visible cells while preserving ANSI escape sequences
+/// and cleanly resetting SGR state if truncation occurred.
+pub fn tui_truncate(s: Str, max_w: i64) -> Str {
+    if max_w <= 0 {
+        return ""
+    }
+    if tui_ansi_len(s) <= max_w {
+        return s
+    }
+    let b = buf_from_str(s)
+    let n = buf_len(b)
+    let out = buf_new(n + 8)
+    var i = 0
+    var esc_state = 0 // 0 = normal, 1 = saw ESC, 2 = inside CSI (`ESC [`)
+    var vis = 0
+    while i < n {
+        let c = buf_get(b, i)
+        if esc_state == 1 {
+            let _ = buf_push(out, c)
+            if c == 91 {
+                esc_state = 2
+            } else {
+                esc_state = 0
+            }
+            i = i + 1
+        } else if esc_state == 2 {
+            let _ = buf_push(out, c)
+            if c >= 64 && c <= 126 {
+                esc_state = 0
+            }
+            i = i + 1
+        } else if c == 27 {
+            esc_state = 1
+            let _ = buf_push(out, c)
+            i = i + 1
+        } else {
+            // Determine UTF-8 sequence length
+            var seq_len = 1
+            if c >= 240 {
+                seq_len = 4
+            } else if c >= 224 {
+                seq_len = 3
+            } else if c >= 192 {
+                seq_len = 2
+            }
+            if vis + 1 > max_w {
+                break
+            }
+            var k = 0
+            while k < seq_len && (i + k) < n {
+                let _ = buf_push(out, buf_get(b, i + k))
+                k = k + 1
+            }
+            vis = vis + 1
+            i = i + seq_len
+        }
+    }
+    let _ = buf_push_str(out, "\x1b[0m")
+    let _ = buf_free(b)
+    return tui_buf_finish(out)
+}
+
+/// Truncate `s` to `max_w` visible cells, appending `"…"` if shortened.
+pub fn tui_truncate_ellipsis(s: Str, max_w: i64) -> Str {
+    if max_w <= 0 {
+        return ""
+    }
+    if tui_ansi_len(s) <= max_w {
+        return s
+    }
+    if max_w == 1 {
+        return "…"
+    }
+    let head = tui_truncate(s, max_w - 1)
+    return f"{head}…"
+}
+
+/// Repeat string `ch` `n` times.
+pub fn tui_repeat(ch: Str, n: i64) -> Str {
+    if n <= 0 {
+        return ""
+    }
+    let out = buf_new(n * ch.len() + 8)
+    var i = 0
+    while i < n {
+        let _ = buf_push_str(out, ch)
+        i = i + 1
+    }
+    return tui_buf_finish(out)
+}
+
+/// Pad `s` on the right with spaces to exact visible `width` (truncating if wider).
+pub fn tui_pad_right(s: Str, width: i64) -> Str {
+    if width <= 0 {
+        return ""
+    }
+    let vis = tui_ansi_len(s)
+    if vis >= width {
+        return tui_truncate(s, width)
+    }
+    let pad = tui_repeat(" ", width - vis)
+    return f"{s}{pad}"
+}
+
+/// Pad `s` on the left with spaces to exact visible `width`.
+pub fn tui_pad_left(s: Str, width: i64) -> Str {
+    if width <= 0 {
+        return ""
+    }
+    let vis = tui_ansi_len(s)
+    if vis >= width {
+        return tui_truncate(s, width)
+    }
+    let pad = tui_repeat(" ", width - vis)
+    return f"{pad}{s}"
+}
+
+/// Center `s` inside `width` visible cells.
+pub fn tui_pad_center(s: Str, width: i64) -> Str {
+    if width <= 0 {
+        return ""
+    }
+    let vis = tui_ansi_len(s)
+    if vis >= width {
+        return tui_truncate(s, width)
+    }
+    let rem = width - vis
+    let left = rem / 2
+    let right = rem - left
+    let lp = tui_repeat(" ", left)
+    let rp = tui_repeat(" ", right)
+    return f"{lp}{s}{rp}"
+}
+
+/// Wrap `s` with ANSI SGR parameters `code` (e.g. `"1;36"`) and reset `\x1b[0m`.
+pub fn tui_style(s: Str, code: Str) -> Str {
+    return f"\x1b[{code}m{s}\x1b[0m"
+}
+
+pub fn tui_bold(s: Str) -> Str { return f"\x1b[1m{s}\x1b[0m" }
+pub fn tui_dim(s: Str) -> Str { return f"\x1b[2m{s}\x1b[0m" }
+pub fn tui_italic(s: Str) -> Str { return f"\x1b[3m{s}\x1b[0m" }
+pub fn tui_underline(s: Str) -> Str { return f"\x1b[4m{s}\x1b[0m" }
+pub fn tui_reverse(s: Str) -> Str { return f"\x1b[7m{s}\x1b[0m" }
+pub fn tui_strike(s: Str) -> Str { return f"\x1b[9m{s}\x1b[0m" }
+
+/// 256-color foreground styling (Lipgloss palette).
+pub fn tui_fg(s: Str, color_256: i64) -> Str {
+    return f"\x1b[38;5;{color_256}m{s}\x1b[0m"
+}
+
+/// 256-color background styling.
+pub fn tui_bg(s: Str, color_256: i64) -> Str {
+    return f"\x1b[48;5;{color_256}m{s}\x1b[0m"
+}
+
+/// 24-bit Truecolor RGB foreground styling.
+pub fn tui_rgb_fg(s: Str, r: i64, g: i64, b: i64) -> Str {
+    return f"\x1b[38;2;{r};{g};{b}m{s}\x1b[0m"
+}
+
+/// 24-bit Truecolor RGB background styling.
+pub fn tui_rgb_bg(s: Str, r: i64, g: i64, b: i64) -> Str {
+    return f"\x1b[48;2;{r};{g};{b}m{s}\x1b[0m"
+}
+
+pub fn tui_red(s: Str) -> Str { return f"\x1b[31m{s}\x1b[0m" }
+pub fn tui_green(s: Str) -> Str { return f"\x1b[32m{s}\x1b[0m" }
+pub fn tui_yellow(s: Str) -> Str { return f"\x1b[33m{s}\x1b[0m" }
+pub fn tui_blue(s: Str) -> Str { return f"\x1b[34m{s}\x1b[0m" }
+pub fn tui_magenta(s: Str) -> Str { return f"\x1b[35m{s}\x1b[0m" }
+pub fn tui_cyan(s: Str) -> Str { return f"\x1b[36m{s}\x1b[0m" }
+pub fn tui_gray(s: Str) -> Str { return f"\x1b[90m{s}\x1b[0m" }
+pub fn tui_white(s: Str) -> Str { return f"\x1b[97m{s}\x1b[0m" }
+
+/// Styled pill/badge (` label `) with 256-color background and foreground.
+pub fn tui_badge(label: Str, bg_256: i64, fg_256: i64) -> Str {
+    return f"\x1b[1;48;5;{bg_256};38;5;{fg_256}m {label} \x1b[0m"
+}
+
+// ============================================================================
+// 2. Lipgloss-Style Layout Engine (Borders, Padding, HStack, VStack, Center)
+// ============================================================================
+
+/// Split a multiline string into lines (`\n` and `\r\n` aware) in O(N) time.
+pub fn tui_split_lines(s: Str) -> StrVec {
+    let out = svec_new()
+    let b = buf_from_str(s)
+    let n = buf_len(b)
+    var pos = 0
+    while pos <= n {
+        let nl = buf_find_byte(b, 10, pos)
+        var end = if nl >= 0 { nl } else { n }
+        if end > pos && buf_get(b, end - 1) == 13 {
+            end = end - 1
+        }
+        let _ = svec_push(out, s.slice(pos, end))
+        if nl < 0 {
+            break
+        }
+        pos = nl + 1
+    }
+    let _ = buf_free(b)
+    return out
+}
+
+/// Render a bordered box around `body` with exact visible `width`.
+/// `style`: 0 = normal (`┌─┐`), 1 = rounded (`╭─╮`), 2 = double (`╔═╗`), 3 = thick (`┏━┓`), 4 = ASCII (`+-+`).
+/// `border_fg`: 256-color foreground code for the border (`< 0` for uncolored default).
+pub fn tui_border_colored(title: Str, body: Str, width: i64, style: i64, border_fg: i64) -> Str {
+    var w = width
+    if w < 6 { w = 6 }
+    let inner = w - 2
+    var tl = "┌"
+    var tr = "┐"
+    var bl = "└"
+    var br = "┘"
+    var hz = "─"
+    var vt = "│"
+    if style == 1 {
+        tl = "╭"
+        tr = "╮"
+        bl = "╰"
+        br = "╯"
+    } else if style == 2 {
+        tl = "╔"
+        tr = "╗"
+        bl = "╚"
+        br = "╝"
+        hz = "═"
+        vt = "║"
+    } else if style == 3 {
+        tl = "┏"
+        tr = "┓"
+        bl = "┗"
+        br = "┛"
+        hz = "━"
+        vt = "┃"
+    } else if style == 4 {
+        tl = "+"
+        tr = "+"
+        bl = "+"
+        br = "+"
+        hz = "-"
+        vt = "|"
+    }
+    let b_on = if border_fg >= 0 { f"\x1b[38;5;{border_fg}m" } else { "" }
+    let b_off = if border_fg >= 0 { "\x1b[0m" } else { "" }
+
+    let out = buf_new(body.len() + w * 4 + 64)
+    // Top border with optional title
+    let _ = buf_push_str(out, b_on)
+    let _ = buf_push_str(out, tl)
+    if title.len() > 0 && inner >= 4 {
+        let t_trunc = tui_truncate_ellipsis(title, inner - 2)
+        let t_vis = tui_ansi_len(t_trunc)
+        let _ = buf_push_str(out, hz)
+        let _ = buf_push_str(out, b_off)
+        let _ = buf_push_str(out, " ")
+        let _ = buf_push_str(out, t_trunc)
+        let _ = buf_push_str(out, " ")
+        let _ = buf_push_str(out, b_on)
+        let rem = inner - t_vis - 3
+        if rem > 0 {
+            let _ = buf_push_str(out, tui_repeat(hz, rem))
+        }
+    } else {
+        let _ = buf_push_str(out, tui_repeat(hz, inner))
+    }
+    let _ = buf_push_str(out, tr)
+    let _ = buf_push_str(out, b_off)
+    let _ = buf_push_str(out, "\n")
+
+    // Body lines
+    let lines = tui_split_lines(body)
+    var nlines = lines.len()
+    // Avoid an extra blank line when `body` ends with a trailing newline
+    if nlines > 1 && lines.get(nlines - 1).len() == 0 {
+        nlines = nlines - 1
+    }
+    var i = 0
+    while i < nlines {
+        let line = lines.get(i)
+        let padded = tui_pad_right(line, inner)
+        let _ = buf_push_str(out, b_on)
+        let _ = buf_push_str(out, vt)
+        let _ = buf_push_str(out, b_off)
+        let _ = buf_push_str(out, padded)
+        let _ = buf_push_str(out, b_on)
+        let _ = buf_push_str(out, vt)
+        let _ = buf_push_str(out, b_off)
+        let _ = buf_push_str(out, "\n")
+        i = i + 1
+    }
+    let _ = svec_free(lines)
+
+    // Bottom border
+    let _ = buf_push_str(out, b_on)
+    let _ = buf_push_str(out, bl)
+    let _ = buf_push_str(out, tui_repeat(hz, inner))
+    let _ = buf_push_str(out, br)
+    let _ = buf_push_str(out, b_off)
+
+    return tui_buf_finish(out)
+}
+
+/// Render an uncolored bordered box (`style`: 0=normal, 1=rounded, 2=double, 3=thick, 4=ascii).
+pub fn tui_border(title: Str, body: Str, width: i64, style: i64) -> Str {
+    return tui_border_colored(title, body, width, style, -1)
+}
+
+/// Add horizontal (`pad_x`) and vertical (`pad_y`) padding around multiline `body`.
+pub fn tui_pad_box(body: Str, pad_x: i64, pad_y: i64) -> Str {
+    let lines = tui_split_lines(body)
+    var n = lines.len()
+    if n > 1 && lines.get(n - 1).len() == 0 {
+        n = n - 1
+    }
+    let px = tui_repeat(" ", pad_x)
+    let out = buf_new(body.len() + n * (pad_x * 2 + 2) + 32)
+    var y = 0
+    while y < pad_y {
+        let _ = buf_push_str(out, "\n")
+        y = y + 1
+    }
+    var i = 0
+    while i < n {
+        if i > 0 {
+            let _ = buf_push_str(out, "\n")
+        }
+        let _ = buf_push_str(out, px)
+        let _ = buf_push_str(out, lines.get(i))
+        let _ = buf_push_str(out, px)
+        i = i + 1
+    }
+    var y2 = 0
+    while y2 < pad_y {
+        let _ = buf_push_str(out, "\n")
+        y2 = y2 + 1
+    }
+    let _ = svec_free(lines)
+    return tui_buf_finish(out)
+}
+
+/// Join two multiline blocks side-by-side (`Lipgloss JoinHorizontal`) with `gap` spaces between them.
+pub fn tui_hstack(left: Str, right: Str, gap: i64) -> Str {
+    let ll = tui_split_lines(left)
+    let rl = tui_split_lines(right)
+    var ln = ll.len()
+    if ln > 1 && ll.get(ln - 1).len() == 0 { ln = ln - 1 }
+    var rn = rl.len()
+    if rn > 1 && rl.get(rn - 1).len() == 0 { rn = rn - 1 }
+
+    // Find max visible width of left block
+    var lw = 0
+    var i = 0
+    while i < ln {
+        let w = tui_ansi_len(ll.get(i))
+        if w > lw { lw = w }
+        i = i + 1
+    }
+
+    let rows = if ln > rn { ln } else { rn }
+    let sep = tui_repeat(" ", gap)
+    let out = buf_new(left.len() + right.len() + rows * (gap + 8) + 32)
+    var r = 0
+    while r < rows {
+        if r > 0 {
+            let _ = buf_push_str(out, "\n")
+        }
+        let l_line = if r < ln { ll.get(r) } else { "" }
+        let r_line = if r < rn { rl.get(r) } else { "" }
+        let _ = buf_push_str(out, tui_pad_right(l_line, lw))
+        let _ = buf_push_str(out, sep)
+        let _ = buf_push_str(out, r_line)
+        r = r + 1
+    }
+    let _ = svec_free(ll)
+    let _ = svec_free(rl)
+    return tui_buf_finish(out)
+}
+
+/// Stack two multiline blocks vertically (`Lipgloss JoinVertical`).
+pub fn tui_vstack(top: Str, bottom: Str) -> Str {
+    if top.len() == 0 { return bottom }
+    if bottom.len() == 0 { return top }
+    if top.ends_with("\n") == 1 {
+        return f"{top}{bottom}"
+    }
+    return f"{top}\n{bottom}"
+}
+
+/// Center multiline `content` inside a `(cols x rows)` canvas (`Lipgloss Place`).
+pub fn tui_place_center(cols: i64, rows: i64, content: Str) -> Str {
+    let lines = tui_split_lines(content)
+    var n = lines.len()
+    if n > 1 && lines.get(n - 1).len() == 0 { n = n - 1 }
+    var max_w = 0
+    var i = 0
+    while i < n {
+        let w = tui_ansi_len(lines.get(i))
+        if w > max_w { max_w = w }
+        i = i + 1
+    }
+    var top_pad = (rows - n) / 2
+    if top_pad < 0 { top_pad = 0 }
+    var left_pad = (cols - max_w) / 2
+    if left_pad < 0 { left_pad = 0 }
+    let lp = tui_repeat(" ", left_pad)
+    let out = buf_new(content.len() + rows * 4 + n * left_pad + 32)
+    var r = 0
+    while r < top_pad {
+        let _ = buf_push_str(out, "\n")
+        r = r + 1
+    }
+    var j = 0
+    while j < n {
+        if j > 0 {
+            let _ = buf_push_str(out, "\n")
+        }
+        let _ = buf_push_str(out, lp)
+        let _ = buf_push_str(out, lines.get(j))
+        j = j + 1
+    }
+    let _ = svec_free(lines)
+    return tui_buf_finish(out)
+}
+
+// ============================================================================
+// 3. Bubbletea Elm Architecture (Msg, Cmd, Program Loop & Headless Harness)
+// ============================================================================
+
+// --- Msg helpers ---
+
+pub fn tui_msg_is_tick(msg: Str) -> i64 {
+    return if msg.eq("tick") == 1 { 1 } else { 0 }
+}
+
+pub fn tui_msg_is_resize(msg: Str) -> i64 {
+    return msg.starts_with("resize:")
+}
+
+pub fn tui_msg_resize_cols(msg: Str) -> i64 {
+    if msg.starts_with("resize:") == 0 { return tui_cols() }
+    return msg.split_get(":", 1).to_i64(80)
+}
+
+pub fn tui_msg_resize_rows(msg: Str) -> i64 {
+    if msg.starts_with("resize:") == 0 { return tui_rows() }
+    return msg.split_get(":", 2).to_i64(24)
+}
+
+pub fn tui_msg_is_mouse(msg: Str) -> i64 {
+    return msg.starts_with("mouse:")
+}
+
+/// Mouse action: `"down"`, `"up"`, `"drag"`, `"scroll_up"`, or `"scroll_down"`.
+pub fn tui_msg_mouse_action(msg: Str) -> Str {
+    if msg.starts_with("mouse:") == 0 { return "" }
+    return msg.split_get(":", 1)
+}
+
+/// Mouse button (`"left"`, `"middle"`, `"right"`, or `""` for scroll events).
+pub fn tui_msg_mouse_button(msg: Str) -> Str {
+    if msg.starts_with("mouse:") == 0 { return "" }
+    let act = msg.split_get(":", 1)
+    if act.eq("scroll_up") == 1 || act.eq("scroll_down") == 1 {
+        return ""
+    }
+    return msg.split_get(":", 2)
+}
+
+/// 1-based terminal column (X) of a mouse event.
+pub fn tui_msg_mouse_x(msg: Str) -> i64 {
+    if msg.starts_with("mouse:") == 0 { return 0 }
+    let act = msg.split_get(":", 1)
+    if act.eq("scroll_up") == 1 || act.eq("scroll_down") == 1 {
+        return msg.split_get(":", 2).to_i64(0)
+    }
+    return msg.split_get(":", 3).to_i64(0)
+}
+
+/// 1-based terminal row (Y) of a mouse event.
+pub fn tui_msg_mouse_y(msg: Str) -> i64 {
+    if msg.starts_with("mouse:") == 0 { return 0 }
+    let act = msg.split_get(":", 1)
+    if act.eq("scroll_up") == 1 || act.eq("scroll_down") == 1 {
+        return msg.split_get(":", 3).to_i64(0)
+    }
+    return msg.split_get(":", 4).to_i64(0)
+}
+
+pub fn tui_msg_is_paste(msg: Str) -> i64 {
+    return msg.starts_with("paste:")
+}
+
+pub fn tui_msg_paste_text(msg: Str) -> Str {
+    if msg.starts_with("paste:") == 0 { return "" }
+    return msg.slice(6, msg.len())
+}
+
+pub fn tui_msg_is_custom(msg: Str, tag: Str) -> i64 {
+    return msg.starts_with(f"custom:{tag}:")
+}
+
+pub fn tui_msg_custom(tag: Str, payload: Str) -> Str {
+    return f"custom:{tag}:{payload}"
+}
+
+pub fn tui_msg_custom_payload(msg: Str) -> Str {
+    if msg.starts_with("custom:") == 0 { return "" }
+    let rest = msg.slice(7, msg.len())
+    let idx = rest.index_of(":")
+    if idx < 0 { return "" }
+    return rest.slice(idx + 1, rest.len())
+}
+
+/// Returns `1` if `msg` is a keyboard event (non-empty and not tick/resize/mouse/paste/custom).
+pub fn tui_msg_is_key(msg: Str) -> i64 {
+    if msg.len() == 0 { return 0 }
+    if msg.eq("tick") == 1 { return 0 }
+    if msg.starts_with("resize:") == 1 { return 0 }
+    if msg.starts_with("mouse:") == 1 { return 0 }
+    if msg.starts_with("paste:") == 1 { return 0 }
+    if msg.starts_with("custom:") == 1 { return 0 }
+    return 1
+}
+
+pub fn tui_msg_key(msg: Str, expected: Str) -> i64 {
+    return if msg.eq(expected) == 1 { 1 } else { 0 }
+}
+
+// --- Declarative Cmd constructors (Bubbletea `tea.Cmd`) ---
+
+pub fn tui_cmd_none() -> Str { return "" }
+pub fn tui_cmd_quit() -> Str { return "quit" }
+pub fn tui_cmd_title(title: Str) -> Str { return f"title:{title}" }
+pub fn tui_cmd_mouse(enable: i64) -> Str { return f"mouse:{enable}" }
+pub fn tui_cmd_tick(ms: i64) -> Str { return f"tick:{ms}" }
+pub fn tui_cmd_interval(ms: i64) -> Str { return f"interval:{ms}" }
+pub fn tui_cmd_emit(msg: Str) -> Str { return f"emit:{msg}" }
+
+/// Batch two commands together (Bubbletea `tea.Batch`).
+pub fn tui_cmd_batch(a: Str, b: Str) -> Str {
+    if a.len() == 0 { return b }
+    if b.len() == 0 { return a }
+    return f"{a}\x1f{b}"
+}
+
+// --- Elm Program State & Loop (`tea.Program`) ---
+
+fn tui_map_handle() -> i64 {
+    let m = smap_new()
+    let _ = smap_set_i64(m, "__self", m)
+    return smap_get_i64(m, "__self")
+}
+
+/// Create a new Elm TUI Program (`tick_ms <= 0` disables periodic ticks; `mouse = 1` enables SGR mouse).
+pub fn tui_prog_new(tick_ms: i64, mouse: i64) -> i64 {
+    let p = tui_map_handle()
+    let q = svec_new()
+    let _ = smap_set_i64(p, "running", 1)
+    let _ = smap_set_i64(p, "tick_ms", tick_ms)
+    let _ = smap_set_i64(p, "mouse", mouse)
+    let _ = smap_set_i64(p, "next_tick", 0)
+    let _ = smap_set_i64(p, "oneshot_tick", 0)
+    let _ = smap_set_i64(p, "queue_h", q)
+    let _ = smap_set_i64(p, "queue_head", 0)
+    let _ = smap_set_i64(p, "started", 0)
+    let _ = smap_set(p, "cur_msg", "")
+    let _ = smap_set(p, "pending_cmd", "")
+    let _ = smap_set(p, "last_view", "")
+    return p
+}
+
+/// Push a synthetic `Msg` into the program's event queue (also used for headless tests).
+pub fn tui_prog_push_msg(p: i64, msg: Str) -> i64 {
+    if msg.len() == 0 { return 0 }
+    let q = smap_get_i64(p, "queue_h")
+    let _ = svec_push(q, msg)
+    return 1
+}
+
+fn tui_prog_pop_msg(p: i64) -> Str {
+    let q = smap_get_i64(p, "queue_h")
+    let head = smap_get_i64(p, "queue_head")
+    let len = svec_len(q)
+    if head >= len {
+        return ""
+    }
+    let m = svec_get(q, head)
+    let next_head = head + 1
+    if next_head >= len {
+        // Reset queue once drained so memory stays bounded
+        let _ = svec_free(q)
+        let nq = svec_new()
+        let _ = smap_set_i64(p, "queue_h", nq)
+        let _ = smap_set_i64(p, "queue_head", 0)
+    } else {
+        let _ = smap_set_i64(p, "queue_head", next_head)
+    }
+    return m
+}
+
+/// Enter raw mode, alternate screen, signals, optional mouse, and enqueue initial `resize` msg.
+pub fn tui_prog_start(p: i64) -> i64 {
+    let _ = sys_install_signals()
+    let _ = tui_enter()
+    if smap_get_i64(p, "mouse") != 0 {
+        let _ = tui_enable_mouse(1)
+    }
+    let now_ms = time_mono_us() / 1000
+    let tick_ms = smap_get_i64(p, "tick_ms")
+    if tick_ms > 0 {
+        let _ = smap_set_i64(p, "next_tick", now_ms + tick_ms)
+    }
+    let _ = smap_set_i64(p, "started", 1)
+    let _ = smap_set_i64(p, "running", 1)
+    let _ = tui_prog_push_msg(p, f"resize:{tui_cols()}:{tui_rows()}")
+    return 1
+}
+
+/// Restore terminal state and leave alternate screen.
+pub fn tui_prog_stop(p: i64) -> i64 {
+    if smap_get_i64(p, "started") != 0 {
+        let _ = tui_leave()
+        let _ = smap_set_i64(p, "started", 0)
+    }
+    let _ = smap_set_i64(p, "running", 0)
+    return 0
+}
+
+pub fn tui_prog_running(p: i64) -> i64 {
+    return smap_get_i64(p, "running")
+}
+
+/// Render `frame` via zero-flicker synchronized diff renderer (`tui_render_diff`).
+pub fn tui_prog_draw(p: i64, frame: Str) -> i64 {
+    let _ = smap_set(p, "last_view", frame)
+    if smap_get_i64(p, "started") != 0 {
+        return tui_render_diff(frame)
+    }
+    return 0
+}
+
+fn tui_prog_exec_single_cmd(p: i64, cmd: Str) -> i64 {
+    if cmd.len() == 0 {
+        return 0
+    }
+    if cmd.eq("quit") == 1 {
+        let _ = smap_set_i64(p, "running", 0)
+        return 1
+    }
+    if cmd.starts_with("title:") == 1 {
+        if smap_get_i64(p, "started") != 0 {
+            let _ = tui_set_title(cmd.slice(6, cmd.len()))
+        }
+        return 1
+    }
+    if cmd.starts_with("mouse:") == 1 {
+        let en = cmd.slice(6, cmd.len()).to_i64(0)
+        let _ = smap_set_i64(p, "mouse", en)
+        if smap_get_i64(p, "started") != 0 {
+            let _ = tui_enable_mouse(en)
+        }
+        return 1
+    }
+    if cmd.starts_with("interval:") == 1 {
+        let ms = cmd.slice(9, cmd.len()).to_i64(0)
+        let _ = smap_set_i64(p, "tick_ms", ms)
+        if ms > 0 {
+            let _ = smap_set_i64(p, "next_tick", (time_mono_us() / 1000) + ms)
+        } else {
+            let _ = smap_set_i64(p, "next_tick", 0)
+        }
+        return 1
+    }
+    if cmd.starts_with("tick:") == 1 {
+        let ms = cmd.slice(5, cmd.len()).to_i64(0)
+        let _ = smap_set_i64(p, "oneshot_tick", (time_mono_us() / 1000) + ms)
+        return 1
+    }
+    if cmd.starts_with("emit:") == 1 {
+        let _ = tui_prog_push_msg(p, cmd.slice(5, cmd.len()))
+        return 1
+    }
+    return 0
+}
+
+/// Execute a single or batched `Cmd` returned by `update`.
+pub fn tui_prog_exec_cmd(p: i64, cmd: Str) -> i64 {
+    if cmd.len() == 0 {
+        return 0
+    }
+    let n = cmd.split_count("\x1f")
+    var i = 0
+    while i < n {
+        let _ = tui_prog_exec_single_cmd(p, cmd.split_get("\x1f", i))
+        i = i + 1
+    }
+    return 1
+}
+
+/// Poll the next Elm `Msg` (queued emit > OS signal > terminal key/mouse/resize/paste > tick).
+pub fn tui_prog_next_msg(p: i64) -> Str {
+    let queued = tui_prog_pop_msg(p)
+    if queued.len() > 0 {
+        return queued
+    }
+    if sys_poll_signal() != 0 {
+        let _ = smap_set_i64(p, "running", 0)
+        return "ctrl-c"
+    }
+
+    let now_ms = time_mono_us() / 1000
+    let tick_ms = smap_get_i64(p, "tick_ms")
+    let next_tick = smap_get_i64(p, "next_tick")
+    let oneshot = smap_get_i64(p, "oneshot_tick")
+
+    var wait_ms = 250
+    if tick_ms > 0 && next_tick > 0 {
+        let rem = next_tick - now_ms
+        if rem <= 0 {
+            let _ = smap_set_i64(p, "next_tick", now_ms + tick_ms)
+            return "tick"
+        }
+        if rem < wait_ms { wait_ms = rem }
+    }
+    if oneshot > 0 {
+        let rem2 = oneshot - now_ms
+        if rem2 <= 0 {
+            let _ = smap_set_i64(p, "oneshot_tick", 0)
+            return "tick"
+        }
+        if rem2 < wait_ms { wait_ms = rem2 }
+    }
+
+    let ev = tui_poll_event(wait_ms)
+    if ev.len() > 0 {
+        return ev
+    }
+
+    let after_ms = time_mono_us() / 1000
+    if oneshot > 0 && after_ms >= oneshot {
+        let _ = smap_set_i64(p, "oneshot_tick", 0)
+        return "tick"
+    }
+    if tick_ms > 0 && next_tick > 0 && after_ms >= next_tick {
+        let _ = smap_set_i64(p, "next_tick", after_ms + tick_ms)
+        return "tick"
+    }
+    return ""
+}
+
+// --- Callback-driven `tui_program_run` (Bubbletea `tea.NewProgram(...).Run()`) ---
+
+pub fn tui_prog_cur_msg(p: i64) -> Str {
+    return smap_get(p, "cur_msg")
+}
+
+pub fn tui_prog_set_cmd(p: i64, cmd: Str) -> i64 {
+    let _ = smap_set(p, "pending_cmd", cmd)
+    return 1
+}
+
+pub fn tui_prog_set_view(p: i64, frame: Str) -> i64 {
+    let _ = smap_set(p, "last_view", frame)
+    return 1
+}
+
+/// Run a full interactive Elm-Architecture program using capturing closures:
+/// - `update_cb(prog)`: reads `tui_prog_cur_msg(prog)` and calls `tui_prog_set_cmd(prog, cmd)`
+/// - `view_cb(prog)`: calls `tui_prog_set_view(prog, rendered_frame)`
+pub fn tui_program_run(p: i64, update_cb: i64, view_cb: i64) -> i64 {
+    let _ = tui_prog_start(p)
+    // Initial view render
+    let _ = view_cb(p)
+    let _ = tui_prog_draw(p, smap_get(p, "last_view"))
+    while tui_prog_running(p) == 1 {
+        let msg = tui_prog_next_msg(p)
+        if msg.len() > 0 {
+            let _ = smap_set(p, "cur_msg", msg)
+            let _ = smap_set(p, "pending_cmd", "")
+            let _ = update_cb(p)
+            let cmd = smap_get(p, "pending_cmd")
+            let _ = tui_prog_exec_cmd(p, cmd)
+            if tui_prog_running(p) == 1 {
+                let _ = view_cb(p)
+                let _ = tui_prog_draw(p, smap_get(p, "last_view"))
+            }
+        }
+    }
+    let _ = tui_prog_stop(p)
+    return 0
+}
+
+pub fn tui_prog_free(p: i64) -> i64 {
+    if p == 0 { return 0 }
+    let q = smap_get_i64(p, "queue_h")
+    if q != 0 {
+        let _ = svec_free(q)
+    }
+    let _ = smap_free(p)
+    return 1
+}
+
+/// Deterministic headless Elm step for unit tests (no TTY required!).
+/// Drains all queued messages through `update_cb` and returns the rendered `view_cb` frame.
+pub fn tui_prog_step_headless(p: i64, update_cb: i64, view_cb: i64) -> Str {
+    var steps = 0
+    while tui_prog_running(p) == 1 && steps < 1024 {
+        let msg = tui_prog_pop_msg(p)
+        if msg.len() == 0 {
+            break
+        }
+        let _ = smap_set(p, "cur_msg", msg)
+        let _ = smap_set(p, "pending_cmd", "")
+        let _ = update_cb(p)
+        let _ = tui_prog_exec_cmd(p, smap_get(p, "pending_cmd"))
+        steps = steps + 1
+    }
+    let _ = view_cb(p)
+    return smap_get(p, "last_view")
+}
+
+// ============================================================================
+// 4. Bubbles-Style Pure-`.tek` Stateful Components
+// ============================================================================
+
+// --- 4A. TextInput (single-line editor with cursor, placeholder, paste, Ctrl shortcuts) ---
+
+pub fn tui_input_new(placeholder: Str, prompt: Str) -> i64 {
+    let m = tui_map_handle()
+    let _ = smap_set(m, "val", "")
+    let _ = smap_set(m, "ph", placeholder)
+    let _ = smap_set(m, "prompt", prompt)
+    let _ = smap_set_i64(m, "cur", 0)
+    let _ = smap_set_i64(m, "focus", 1)
+    return m
+}
+
+pub fn tui_input_focus(inp: i64, focused: i64) -> i64 {
+    let _ = smap_set_i64(inp, "focus", if focused != 0 { 1 } else { 0 })
+    return 1
+}
+
+pub fn tui_input_value(inp: i64) -> Str {
+    return smap_get(inp, "val")
+}
+
+pub fn tui_input_cursor(inp: i64) -> i64 {
+    return smap_get_i64(inp, "cur")
+}
+
+pub fn tui_input_set_value(inp: i64, val: Str) -> i64 {
+    let _ = smap_set(inp, "val", val)
+    let _ = smap_set_i64(inp, "cur", val.len())
+    return 1
+}
+
+pub fn tui_input_free(inp: i64) -> i64 {
+    if inp == 0 { return 0 }
+    let _ = smap_free(inp)
+    return 1
+}
+
+fn tui_utf8_prev_boundary(s: Str, pos: i64) -> i64 {
+    if pos <= 0 { return 0 }
+    let b = buf_from_str(s)
+    var p = pos - 1
+    if p >= buf_len(b) { p = buf_len(b) - 1 }
+    while p > 0 {
+        let c = buf_get(b, p)
+        if c < 128 || c >= 192 {
+            break
+        }
+        p = p - 1
+    }
+    let _ = buf_free(b)
+    return p
+}
+
+fn tui_utf8_next_boundary(s: Str, pos: i64) -> i64 {
+    let b = buf_from_str(s)
+    let n = buf_len(b)
+    if pos >= n {
+        let _ = buf_free(b)
+        return n
+    }
+    var p = pos + 1
+    while p < n {
+        let c = buf_get(b, p)
+        if c < 128 || c >= 192 {
+            break
+        }
+        p = p + 1
+    }
+    let _ = buf_free(b)
+    return p
+}
+
+/// Update `TextInput` with `msg`. Returns `1` if state changed, `0` otherwise.
+pub fn tui_input_update(inp: i64, msg: Str) -> i64 {
+    if smap_get_i64(inp, "focus") == 0 {
+        return 0
+    }
+    var val = smap_get(inp, "val")
+    var cur = smap_get_i64(inp, "cur")
+    let n = val.len()
+    if cur < 0 { cur = 0 }
+    if cur > n { cur = n }
+
+    if msg.starts_with("paste:") == 1 {
+        let ptxt = msg.slice(6, msg.len()).replace("\n", " ").replace("\r", "")
+        let left = val.slice(0, cur)
+        let right = val.slice(cur, n)
+        let _ = smap_set(inp, "val", f"{left}{ptxt}{right}")
+        let _ = smap_set_i64(inp, "cur", cur + ptxt.len())
+        return 1
+    }
+    if msg.eq("left") == 1 || msg.eq("ctrl-b") == 1 {
+        if cur > 0 {
+            let _ = smap_set_i64(inp, "cur", tui_utf8_prev_boundary(val, cur))
+            return 1
+        }
+        return 0
+    }
+    if msg.eq("right") == 1 || msg.eq("ctrl-f") == 1 {
+        if cur < n {
+            let _ = smap_set_i64(inp, "cur", tui_utf8_next_boundary(val, cur))
+            return 1
+        }
+        return 0
+    }
+    if msg.eq("home") == 1 || msg.eq("ctrl-a") == 1 {
+        let _ = smap_set_i64(inp, "cur", 0)
+        return 1
+    }
+    if msg.eq("end") == 1 || msg.eq("ctrl-e") == 1 {
+        let _ = smap_set_i64(inp, "cur", n)
+        return 1
+    }
+    if msg.eq("backspace") == 1 {
+        if cur > 0 {
+            let prev = tui_utf8_prev_boundary(val, cur)
+            let left = val.slice(0, prev)
+            let right = val.slice(cur, n)
+            let _ = smap_set(inp, "val", f"{left}{right}")
+            let _ = smap_set_i64(inp, "cur", prev)
+            return 1
+        }
+        return 0
+    }
+    if msg.eq("delete") == 1 || msg.eq("ctrl-d") == 1 {
+        if cur < n {
+            let nxt = tui_utf8_next_boundary(val, cur)
+            let left = val.slice(0, cur)
+            let right = val.slice(nxt, n)
+            let _ = smap_set(inp, "val", f"{left}{right}")
+            return 1
+        }
+        return 0
+    }
+    if msg.eq("ctrl-u") == 1 {
+        let right = val.slice(cur, n)
+        let _ = smap_set(inp, "val", right)
+        let _ = smap_set_i64(inp, "cur", 0)
+        return 1
+    }
+    if msg.eq("ctrl-k") == 1 {
+        let left = val.slice(0, cur)
+        let _ = smap_set(inp, "val", left)
+        return 1
+    }
+    if msg.eq("ctrl-w") == 1 {
+        var j = cur
+        while j > 0 && val.slice(j - 1, j).eq(" ") == 1 {
+            j = j - 1
+        }
+        while j > 0 && val.slice(j - 1, j).eq(" ") == 0 {
+            j = j - 1
+        }
+        let left = val.slice(0, j)
+        let right = val.slice(cur, n)
+        let _ = smap_set(inp, "val", f"{left}{right}")
+        let _ = smap_set_i64(inp, "cur", j)
+        return 1
+    }
+    // Insert printable single ASCII or UTF-8 scalar (reject control/named keys)
+    if tui_msg_is_key(msg) == 1 && msg.len() == 1 {
+        let b = buf_from_str(msg)
+        let ch = buf_get(b, 0)
+        let _ = buf_free(b)
+        if ch >= 32 && ch < 127 {
+            let left = val.slice(0, cur)
+            let right = val.slice(cur, n)
+            let _ = smap_set(inp, "val", f"{left}{msg}{right}")
+            let _ = smap_set_i64(inp, "cur", cur + 1)
+            return 1
+        }
+    }
+    return 0
+}
+
+/// Render `TextInput` at `width` visible cells.
+pub fn tui_input_view(inp: i64, width: i64) -> Str {
+    let prompt = smap_get(inp, "prompt")
+    let val = smap_get(inp, "val")
+    let ph = smap_get(inp, "ph")
+    let focus = smap_get_i64(inp, "focus")
+    var cur = smap_get_i64(inp, "cur")
+    let n = val.len()
+    if cur < 0 { cur = 0 }
+    if cur > n { cur = n }
+
+    var body = ""
+    if n == 0 {
+        if focus == 1 {
+            if ph.len() > 0 {
+                let c0 = tui_reverse(ph.slice(0, 1))
+                let rest = tui_dim(ph.slice(1, ph.len()))
+                body = f"{c0}{rest}"
+            } else {
+                body = tui_reverse(" ")
+            }
+        } else {
+            body = tui_dim(ph)
+        }
+    } else if focus == 1 {
+        let left = val.slice(0, cur)
+        if cur < n {
+            let ch = tui_reverse(val.slice(cur, cur + 1))
+            let right = val.slice(cur + 1, n)
+            body = f"{left}{ch}{right}"
+        } else {
+            let blk = tui_reverse(" ")
+            body = f"{left}{blk}"
+        }
+    } else {
+        body = val
+    }
+    let full = f"{prompt}{body}"
+    return tui_pad_right(full, width)
+}
+
+// --- 4B. List (virtual-scrolling selectable list with live substring filter + mouse wheel) ---
+
+fn tui_list_rebuild_filter(lst: i64) -> i64 {
+    let items = smap_get_i64(lst, "items_h")
+    let old_vis = smap_get_i64(lst, "vis_h")
+    if old_vis != 0 {
+        let _ = arr_free(old_vis)
+    }
+    let vis = arr_new(16)
+    let q = smap_get(lst, "filter").to_lower()
+    let n = svec_len(items)
+    var i = 0
+    while i < n {
+        let it = svec_get(items, i)
+        if q.len() == 0 || it.to_lower().contains(q) == 1 {
+            let _ = arr_push(vis, i)
+        }
+        i = i + 1
+    }
+    let _ = smap_set_i64(lst, "vis_h", vis)
+    let cnt = arr_len(vis)
+    var cur = smap_get_i64(lst, "cur")
+    if cur >= cnt { cur = cnt - 1 }
+    if cur < 0 { cur = 0 }
+    let _ = smap_set_i64(lst, "cur", cur)
+    let _ = smap_set_i64(lst, "off", 0)
+    return cnt
+}
+
+pub fn tui_list_new(items: StrVec, height: i64) -> i64 {
+    let m = tui_map_handle()
+    let owned = svec_new()
+    var i = 0
+    let n = items.len()
+    while i < n {
+        let _ = svec_push(owned, items.get(i))
+        i = i + 1
+    }
+    let _ = smap_set_i64(m, "items_h", owned)
+    let _ = smap_set_i64(m, "vis_h", 0)
+    let _ = smap_set_i64(m, "height", if height < 1 { 1 } else { height })
+    let _ = smap_set_i64(m, "cur", 0)
+    let _ = smap_set_i64(m, "off", 0)
+    let _ = smap_set(m, "filter", "")
+    let _ = tui_list_rebuild_filter(m)
+    return m
+}
+
+pub fn tui_list_set_items(lst: i64, items: StrVec) -> i64 {
+    let old = smap_get_i64(lst, "items_h")
+    if old != 0 {
+        let _ = svec_free(old)
+    }
+    let owned = svec_new()
+    var i = 0
+    let n = items.len()
+    while i < n {
+        let _ = svec_push(owned, items.get(i))
+        i = i + 1
+    }
+    let _ = smap_set_i64(lst, "items_h", owned)
+    return tui_list_rebuild_filter(lst)
+}
+
+pub fn tui_list_push(lst: i64, item: Str) -> i64 {
+    let items = smap_get_i64(lst, "items_h")
+    let _ = svec_push(items, item)
+    return tui_list_rebuild_filter(lst)
+}
+
+pub fn tui_list_set_height(lst: i64, height: i64) -> i64 {
+    let _ = smap_set_i64(lst, "height", if height < 1 { 1 } else { height })
+    return 1
+}
+
+pub fn tui_list_set_filter(lst: i64, query: Str) -> i64 {
+    let _ = smap_set(lst, "filter", query)
+    return tui_list_rebuild_filter(lst)
+}
+
+pub fn tui_list_filter(lst: i64) -> Str {
+    return smap_get(lst, "filter")
+}
+
+pub fn tui_list_count(lst: i64) -> i64 {
+    let vis = smap_get_i64(lst, "vis_h")
+    return arr_len(vis)
+}
+
+pub fn tui_list_cursor(lst: i64) -> i64 {
+    return smap_get_i64(lst, "cur")
+}
+
+/// Returns the original item index of the currently selected row (or `-1` if empty).
+pub fn tui_list_selected(lst: i64) -> i64 {
+    let vis = smap_get_i64(lst, "vis_h")
+    let cnt = arr_len(vis)
+    let cur = smap_get_i64(lst, "cur")
+    if cnt <= 0 || cur < 0 || cur >= cnt {
+        return -1
+    }
+    return arr_get(vis, cur)
+}
+
+pub fn tui_list_selected_item(lst: i64) -> Str {
+    let idx = tui_list_selected(lst)
+    if idx < 0 { return "" }
+    let items = smap_get_i64(lst, "items_h")
+    return svec_get(items, idx)
+}
+
+/// Update `List` with keyboard/mouse navigation messages. Returns `1` if cursor moved.
+pub fn tui_list_update(lst: i64, msg: Str) -> i64 {
+    let vis = smap_get_i64(lst, "vis_h")
+    let cnt = arr_len(vis)
+    if cnt <= 0 { return 0 }
+    let h = smap_get_i64(lst, "height")
+    var cur = smap_get_i64(lst, "cur")
+    var off = smap_get_i64(lst, "off")
+    let old_cur = cur
+
+    if msg.eq("down") == 1 || msg.eq("j") == 1 || tui_msg_mouse_action(msg).eq("scroll_down") == 1 {
+        if cur + 1 < cnt { cur = cur + 1 }
+    } else if msg.eq("up") == 1 || msg.eq("k") == 1 || tui_msg_mouse_action(msg).eq("scroll_up") == 1 {
+        if cur > 0 { cur = cur - 1 }
+    } else if msg.eq("pgdn") == 1 || msg.eq("ctrl-d") == 1 {
+        cur = cur + h
+        if cur >= cnt { cur = cnt - 1 }
+    } else if msg.eq("pgup") == 1 || msg.eq("ctrl-u") == 1 {
+        cur = cur - h
+        if cur < 0 { cur = 0 }
+    } else if msg.eq("home") == 1 || msg.eq("g") == 1 {
+        cur = 0
+    } else if msg.eq("end") == 1 || msg.eq("G") == 1 {
+        cur = cnt - 1
+    }
+
+    if cur < off { off = cur }
+    if cur >= off + h { off = cur - h + 1 }
+    if off < 0 { off = 0 }
+    let _ = smap_set_i64(lst, "cur", cur)
+    let _ = smap_set_i64(lst, "off", off)
+    return if cur != old_cur { 1 } else { 0 }
+}
+
+/// Render `List` for `width` columns (`focused`: 1 highlights selection brightly, 0 dimmed).
+pub fn tui_list_view(lst: i64, width: i64, focused: i64) -> Str {
+    let items = smap_get_i64(lst, "items_h")
+    let vis = smap_get_i64(lst, "vis_h")
+    let cnt = arr_len(vis)
+    let h = smap_get_i64(lst, "height")
+    let cur = smap_get_i64(lst, "cur")
+    let off = smap_get_i64(lst, "off")
+
+    let out = buf_new(h * (width + 24) + 64)
+    if cnt == 0 {
+        let _ = buf_push_str(out, tui_pad_right(tui_dim("  (no matching items)"), width))
+        var r = 1
+        while r < h {
+            let _ = buf_push_str(out, "\n")
+            let _ = buf_push_str(out, tui_repeat(" ", width))
+            r = r + 1
+        }
+        return tui_buf_finish(out)
+    }
+
+    var row = 0
+    while row < h {
+        if row > 0 {
+            let _ = buf_push_str(out, "\n")
+        }
+        let vi = off + row
+        if vi < cnt {
+            let orig_idx = arr_get(vis, vi)
+            let label = svec_get(items, orig_idx)
+            let trunc = tui_truncate_ellipsis(label, width - 3)
+            if vi == cur {
+                if focused != 0 {
+                    let line = tui_pad_right(f" ▸ {trunc}", width)
+                    let _ = buf_push_str(out, f"\x1b[1;48;5;62;38;5;231m{line}\x1b[0m")
+                } else {
+                    let line = tui_pad_right(f" ▸ {trunc}", width)
+                    let _ = buf_push_str(out, f"\x1b[48;5;238;38;5;252m{line}\x1b[0m")
+                }
+            } else {
+                let _ = buf_push_str(out, tui_pad_right(f"   {trunc}", width))
+            }
+        } else {
+            let _ = buf_push_str(out, tui_repeat(" ", width))
+        }
+        row = row + 1
+    }
+    return tui_buf_finish(out)
+}
+
+pub fn tui_list_free(lst: i64) -> i64 {
+    if lst == 0 { return 0 }
+    let items = smap_get_i64(lst, "items_h")
+    if items != 0 { let _ = svec_free(items) }
+    let vis = smap_get_i64(lst, "vis_h")
+    if vis != 0 { let _ = arr_free(vis) }
+    let _ = smap_free(lst)
+    return 1
+}
+
+// --- 4C. Viewport (scrollable multiline content pane with right-edge scrollbar) ---
+
+pub fn tui_viewport_new(content: Str, width: i64, height: i64) -> i64 {
+    let m = tui_map_handle()
+    let lines = tui_split_lines(content)
+    let _ = smap_set_i64(m, "lines_h", lines)
+    let _ = smap_set_i64(m, "width", if width < 4 { 4 } else { width })
+    let _ = smap_set_i64(m, "height", if height < 1 { 1 } else { height })
+    let _ = smap_set_i64(m, "off", 0)
+    return m
+}
+
+pub fn tui_viewport_set_content(vp: i64, content: Str) -> i64 {
+    let old = smap_get_i64(vp, "lines_h")
+    if old != 0 {
+        let _ = svec_free(old)
+    }
+    let lines = tui_split_lines(content)
+    let _ = smap_set_i64(vp, "lines_h", lines)
+    let _ = smap_set_i64(vp, "off", 0)
+    return svec_len(lines)
+}
+
+pub fn tui_viewport_set_size(vp: i64, width: i64, height: i64) -> i64 {
+    let _ = smap_set_i64(vp, "width", if width < 4 { 4 } else { width })
+    let _ = smap_set_i64(vp, "height", if height < 1 { 1 } else { height })
+    return 1
+}
+
+pub fn tui_viewport_offset(vp: i64) -> i64 {
+    return smap_get_i64(vp, "off")
+}
+
+pub fn tui_viewport_scroll_pct(vp: i64) -> i64 {
+    let lines = smap_get_i64(vp, "lines_h")
+    let total = svec_len(lines)
+    let h = smap_get_i64(vp, "height")
+    if total <= h { return 100 }
+    let max_off = total - h
+    let off = smap_get_i64(vp, "off")
+    return (off * 100) / max_off
+}
+
+pub fn tui_viewport_update(vp: i64, msg: Str) -> i64 {
+    let lines = smap_get_i64(vp, "lines_h")
+    let total = svec_len(lines)
+    let h = smap_get_i64(vp, "height")
+    var max_off = total - h
+    if max_off < 0 { max_off = 0 }
+    var off = smap_get_i64(vp, "off")
+    let old_off = off
+
+    if msg.eq("down") == 1 || msg.eq("j") == 1 || tui_msg_mouse_action(msg).eq("scroll_down") == 1 {
+        off = off + 1
+    } else if msg.eq("up") == 1 || msg.eq("k") == 1 || tui_msg_mouse_action(msg).eq("scroll_up") == 1 {
+        off = off - 1
+    } else if msg.eq("pgdn") == 1 || msg.eq("d") == 1 {
+        off = off + (h / 2 + 1)
+    } else if msg.eq("pgup") == 1 || msg.eq("u") == 1 {
+        off = off - (h / 2 + 1)
+    } else if msg.eq("home") == 1 || msg.eq("g") == 1 {
+        off = 0
+    } else if msg.eq("end") == 1 || msg.eq("G") == 1 {
+        off = max_off
+    }
+
+    if off < 0 { off = 0 }
+    if off > max_off { off = max_off }
+    let _ = smap_set_i64(vp, "off", off)
+    return if off != old_off { 1 } else { 0 }
+}
+
+pub fn tui_viewport_view(vp: i64) -> Str {
+    let lines = smap_get_i64(vp, "lines_h")
+    let total = svec_len(lines)
+    let w = smap_get_i64(vp, "width")
+    let h = smap_get_i64(vp, "height")
+    let off = smap_get_i64(vp, "off")
+    let body_w = if w > 2 { w - 2 } else { w }
+
+    var thumb_pos = 0
+    if total > h && h > 1 {
+        thumb_pos = (off * (h - 1)) / (total - h)
+    }
+
+    let out = buf_new(h * (w + 16) + 32)
+    var r = 0
+    while r < h {
+        if r > 0 {
+            let _ = buf_push_str(out, "\n")
+        }
+        let idx = off + r
+        let txt = if idx < total { svec_get(lines, idx) } else { "" }
+        let _ = buf_push_str(out, tui_pad_right(txt, body_w))
+        if w > 2 {
+            let _ = buf_push_str(out, " ")
+            if total <= h {
+                let _ = buf_push_str(out, tui_dim("│"))
+            } else if r == thumb_pos {
+                let _ = buf_push_str(out, tui_fg("┃", 81))
+            } else {
+                let _ = buf_push_str(out, tui_dim("│"))
+            }
+        }
+        r = r + 1
+    }
+    return tui_buf_finish(out)
+}
+
+pub fn tui_viewport_free(vp: i64) -> i64 {
+    if vp == 0 { return 0 }
+    let lines = smap_get_i64(vp, "lines_h")
+    if lines != 0 { let _ = svec_free(lines) }
+    let _ = smap_free(vp)
+    return 1
+}
+
+// --- 4D. Spinner, Progress, Tabs, KeyHelp, ConfirmModal ---
+
+/// Animated spinner glyph for `tick`.
+/// `style`: 0 = Braille dots, 1 = ASCII line, 2 = Pulse quadrants, 3 = Mini bounce.
+pub fn tui_spinner_frame(tick: i64, style: i64) -> Str {
+    if style == 1 {
+        let m = ((tick % 4) + 4) % 4
+        if m == 0 { return "|" }
+        if m == 1 { return "/" }
+        if m == 2 { return "-" }
+        return "\\"
+    }
+    if style == 2 {
+        let m = ((tick % 4) + 4) % 4
+        if m == 0 { return "◐" }
+        if m == 1 { return "◓" }
+        if m == 2 { return "◑" }
+        return "◒"
+    }
+    if style == 3 {
+        let m = ((tick % 8) + 8) % 8
+        if m == 0 { return "⠁" }
+        if m == 1 { return "⠂" }
+        if m == 2 { return "⠄" }
+        if m == 3 { return "⡀" }
+        if m == 4 { return "⢀" }
+        if m == 5 { return "⠠" }
+        if m == 6 { return "⠐" }
+        return "⠈"
+    }
+    let m = ((tick % 10) + 10) % 10
+    if m == 0 { return "⠋" }
+    if m == 1 { return "⠙" }
+    if m == 2 { return "⠹" }
+    if m == 3 { return "⠸" }
+    if m == 4 { return "⠼" }
+    if m == 5 { return "⠴" }
+    if m == 6 { return "⠦" }
+    if m == 7 { return "⠧" }
+    if m == 8 { return "⠇" }
+    return "⠏"
+}
+
+/// Styled smooth horizontal progress bar (`━━━━──── 64%`).
+pub fn tui_progress_view(pct: i64, width: i64, fg_256: i64) -> Str {
+    var p = pct
+    if p < 0 { p = 0 }
+    if p > 100 { p = 100 }
+    var bar_w = width - 5
+    if bar_w < 4 { bar_w = 4 }
+    let filled = (p * bar_w) / 100
+    let empty = bar_w - filled
+    let f_seg = tui_fg(tui_repeat("━", filled), fg_256)
+    let e_seg = tui_dim(tui_repeat("─", empty))
+    let pct_s = tui_pad_left(f"{p}%", 4)
+    return f"{f_seg}{e_seg} {pct_s}"
+}
+
+/// Render a horizontal tab bar (`tabs` handle from `svec_new()` or `smap_get_i64`) with highlighted `active` tab index.
+pub fn tui_tabs_view(tabs: i64, active: i64, width: i64) -> Str {
+    let out = buf_new(width * 2 + 64)
+    let n = svec_len(tabs)
+    var i = 0
+    while i < n {
+        if i > 0 {
+            let _ = buf_push_str(out, " ")
+        }
+        let name = svec_get(tabs, i)
+        if i == active {
+            let _ = buf_push_str(out, tui_badge(name, 62, 231))
+        } else {
+            let _ = buf_push_str(out, f"\x1b[48;5;236;38;5;250m {name} \x1b[0m")
+        }
+        i = i + 1
+    }
+    let line = tui_buf_finish(out)
+    return tui_pad_right(line, width)
+}
+
+/// Render a Bubbletea-style keybinding help bar from comma-separated `"key=desc,key2=desc2"` pairs.
+pub fn tui_help_view(pairs_csv: Str, width: i64) -> Str {
+    let out = buf_new(width * 2 + 64)
+    let n = pairs_csv.split_count(",")
+    var i = 0
+    while i < n {
+        let pair = pairs_csv.split_get(",", i).trim()
+        if pair.len() > 0 {
+            if i > 0 {
+                let _ = buf_push_str(out, tui_dim(" • "))
+            }
+            let eq = pair.index_of("=")
+            if eq > 0 {
+                let k = pair.slice(0, eq)
+                let d = pair.slice(eq + 1, pair.len())
+                let _ = buf_push_str(out, tui_bold(tui_fg(k, 81)))
+                let _ = buf_push_str(out, " ")
+                let _ = buf_push_str(out, tui_dim(d))
+            } else {
+                let _ = buf_push_str(out, tui_dim(pair))
+            }
+        }
+        i = i + 1
+    }
+    let line = tui_buf_finish(out)
+    return tui_pad_right(line, width)
+}
+
+/// Render a styled Yes/No confirmation modal dialog box.
+pub fn tui_confirm_view(title: Str, question: Str, yes_focused: i64, width: i64) -> Str {
+    let inner = if width > 4 { width - 4 } else { 16 }
+    let yes_btn = if yes_focused != 0 {
+        tui_badge("Yes", 196, 231)
+    } else {
+        tui_badge("Yes", 238, 250)
+    }
+    let no_btn = if yes_focused == 0 {
+        tui_badge("No", 62, 231)
+    } else {
+        tui_badge("No", 238, 250)
+    }
+    let btns = tui_pad_center(f"{yes_btn}   {no_btn}", inner)
+    let q_line = tui_pad_center(question, inner)
+    let body = f"\n{q_line}\n\n{btns}\n"
+    return tui_border_colored(title, body, width, 1, 203)
+}

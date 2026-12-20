@@ -1,0 +1,56 @@
+#!/usr/bin/env -S tektite run
+import std::cli
+import std::parquet
+import std::sqlite
+import std::table
+
+// Bi-directional SQLite <-> Parquet analytical sync & hash-join pipeline:
+//   1. Reads a SQLite `symbols(symbol, sector, tier)` dimension table (WAL mode)
+//   2. Scans a Parquet `trades` fact table with projection pushdown (skips `ts`)
+//   3. Runs a parallel hash join + sector aggregation across CPU cores
+//   4. Persists aggregated sector totals back to BOTH SQLite (`sector_summary`)
+//      and a ZSTD-compressed Parquet file
+derive(Cli, Mcp)
+struct JoinSyncArgs {
+    trades: Path,
+    db: Path,
+    output: Path,
+    seed_dims: bool = false,
+}
+
+type TradeFact = {
+    ts: i64,
+    symbol: Str,
+    px: f64,
+    qty: u32,
+}
+
+type SectorSummary = {
+    sector: Str,
+    total_qty: u64,
+    total_notional: f64,
+    trade_count: u64,
+}
+
+pub fn morsel_count(rows: i64, morsel_size: i64) -> i64
+    where rows >= 0 && morsel_size > 0
+{
+    return (rows + morsel_size - 1) / morsel_size
+}
+
+pub fn main() -> () ! SqliteError | ParquetError | CliError
+    needs { Db, Fs, Par, Alloc, Env, Stdout }
+{
+    let args = cli.parse<JoinSyncArgs>()?
+    let db = Db.open(args.db)?
+    defer db.close()
+    let morsels = morsel_count(500000, 2048)
+    Stdout.writeln("sqlite-parquet join morsels={morsels}")?
+}
+
+test "join_morsel_partitioning" {
+    assert_eq(morsel_count(0, 2048), 0)
+    assert_eq(morsel_count(2048, 2048), 1)
+    assert_eq(morsel_count(2049, 2048), 2)
+    assert_eq(morsel_count(500000, 2048), 245)
+}

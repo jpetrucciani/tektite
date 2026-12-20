@@ -1,0 +1,5508 @@
+//! Direct C-ABI stdlib intrinsics callable directly from user-written `.tek` code
+//! via Cranelift JIT OR standalone AOT executables linked against `libtektite_runtime.a`.
+
+use crate::crypto::{blake3_hash, csprng_u64, sha256};
+use crate::nursery::par_sum_range;
+use crate::plan9::{BindMode, MemTreeFs, Namespace};
+use crate::sql_verify::SqlSchema;
+use crate::sqlite::SqliteDb;
+use crate::vec_search::VectorIndex;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+static NS_TABLE: OnceLock<Mutex<BTreeMap<i64, Namespace>>> = OnceLock::new();
+static NEXT_NS_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
+fn ns_table() -> &'static Mutex<BTreeMap<i64, Namespace>> {
+    NS_TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Deterministic 64-bit prefix of BLAKE3(val.to_le_bytes()).
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_blake3_i64(val: i64) -> i64 {
+    let digest = blake3_hash(&val.to_le_bytes());
+    i64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8]))
+}
+
+/// Deterministic 64-bit prefix of SHA-256(val.to_le_bytes()).
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sha256_i64(val: i64) -> i64 {
+    let digest = sha256(&val.to_le_bytes());
+    i64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8]))
+}
+
+/// OS CSPRNG random positive 63-bit integer (`std::crypto`).
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_csprng_i64() -> i64 {
+    (csprng_u64().unwrap_or(1) & 0x7FFF_FFFF_FFFF_FFFF) as i64
+}
+
+/// Work-stealing parallel sum over `0..n` (`std::nursery`).
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_par_sum(n: i64) -> i64 {
+    par_sum_range(n)
+}
+
+/// Fast SIMD cosine top-1 verification over `count` synthetic `dim`-dimensional vectors.
+/// Returns `1` on exact self-match (score >= 0.999), `0` otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_vec_search_count(count: i64, dim: i64) -> i64 {
+    let c = count.clamp(1, 50_000) as usize;
+    let d = dim.clamp(8, 512) as usize;
+    let mut idx = VectorIndex::generate_synthetic(c, d);
+    let target = vec![0.25f32; d];
+    if idx.add(777_777, "code", &target).is_err() {
+        return 0;
+    }
+    match idx.search_exact(&target, 1, Some("code")) {
+        Ok(hits)
+            if hits
+                .first()
+                .is_some_and(|h| h.id == 777_777 && h.score > 0.999) =>
+        {
+            idx.len() as i64
+        }
+        _ => 0,
+    }
+}
+
+/// Open an in-memory SQLite DB, seed `rows` items, query count, and return row count.
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_seed_count(rows: i64) -> i64 {
+    let n = rows.clamp(0, 100_000) as usize;
+    let Ok(mut db) = SqliteDb::open(Path::new(":memory:")) else {
+        return -1;
+    };
+    if db.init_items_schema().is_err() {
+        return -2;
+    }
+    if db.bulk_seed_items(n).is_err() {
+        return -3;
+    }
+    db.stats().map_or(-4, |s| s.item_count)
+}
+
+/// Create a fresh Plan 9 `Namespace` with an in-memory `/kv` mount and return its handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ns_new() -> i64 {
+    let id = NEXT_NS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut ns = Namespace::new();
+    let kv = Arc::new(MemTreeFs::new());
+    kv.insert("boot", b"ok");
+    ns.mount("/kv", kv, BindMode::Replace);
+    if let Ok(mut tbl) = ns_table().lock() {
+        tbl.insert(id, ns);
+    }
+    id
+}
+
+/// Write `val` to `/kv/k<key>` inside Plan 9 `Namespace` handle `ns_id` and return bytes written.
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ns_put_i64(ns_id: i64, key: i64, val: i64) -> i64 {
+    let Ok(tbl) = ns_table().lock() else {
+        return -1;
+    };
+    let Some(ns) = tbl.get(&ns_id) else {
+        return -2;
+    };
+    let path = format!("/kv/k{key}");
+    let payload = val.to_string();
+    ns.write(&path, payload.as_bytes()).map_or(-3, i64::from)
+}
+
+/// Read integer stored at `/kv/k<key>` inside Plan 9 `Namespace` handle `ns_id`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ns_get_i64(ns_id: i64, key: i64) -> i64 {
+    let Ok(tbl) = ns_table().lock() else {
+        return -1;
+    };
+    let Some(ns) = tbl.get(&ns_id) else {
+        return -2;
+    };
+    let path = format!("/kv/k{key}");
+    let Ok(bytes) = ns.read(&path) else {
+        return -3;
+    };
+    std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(-4)
+}
+
+/// Static SQL query check callable from `.tek` code (returns `1` if valid, `0` if invalid).
+///
+/// # Safety
+/// `ddl_ptr`/`sql_ptr` must be valid UTF-8 byte slices of lengths `ddl_len`/`sql_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_sql_verify(
+    ddl_ptr: *const u8,
+    ddl_len: usize,
+    sql_ptr: *const u8,
+    sql_len: usize,
+    binds: i64,
+) -> i64 {
+    if ddl_ptr.is_null() || sql_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller passes valid static UTF-8 slices from compiled Tektite code.
+    let Ok(ddl) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(ddl_ptr, ddl_len) })
+    else {
+        return 0;
+    };
+    let Ok(sql) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(sql_ptr, sql_len) })
+    else {
+        return 0;
+    };
+    let schema = SqlSchema::parse_ddl(ddl);
+    i64::from(schema.verify_query(sql, binds.max(0) as usize).is_ok())
+}
+
+// ---------- Native Heap Collections (`Vec`, `Map`, `Str`) & `RingPipe` + `rfork` ----------
+
+use crate::pipeline::RingPipe;
+use crate::rfork::CapMask;
+use std::collections::HashMap;
+
+static VEC_TABLE: OnceLock<Mutex<HashMap<i64, Vec<i64>>>> = OnceLock::new();
+static MAP_TABLE: OnceLock<Mutex<HashMap<i64, HashMap<i64, i64>>>> = OnceLock::new();
+static STR_TABLE: OnceLock<Mutex<HashMap<i64, String>>> = OnceLock::new();
+static PIPE_TABLE: OnceLock<Mutex<HashMap<i64, RingPipe>>> = OnceLock::new();
+static NEXT_HANDLE_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
+fn alloc_handle() -> i64 {
+    NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn vec_table() -> &'static Mutex<HashMap<i64, Vec<i64>>> {
+    VEC_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn map_table() -> &'static Mutex<HashMap<i64, HashMap<i64, i64>>> {
+    MAP_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn str_table() -> &'static Mutex<HashMap<i64, String>> {
+    STR_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pipe_table() -> &'static Mutex<HashMap<i64, RingPipe>> {
+    PIPE_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn vec_live_count() -> usize {
+    vec_table().lock().map_or(0, |t| t.len())
+}
+
+pub(crate) fn map_live_count() -> usize {
+    map_table().lock().map_or(0, |t| t.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_vec_new() -> i64 {
+    let id = alloc_handle();
+    if let Ok(mut t) = vec_table().lock() {
+        t.insert(id, Vec::new());
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_vec_with_capacity(cap: i64) -> i64 {
+    let id = alloc_handle();
+    let c = (cap.max(0) as usize).min(1 << 28);
+    if let Ok(mut t) = vec_table().lock() {
+        t.insert(id, Vec::with_capacity(c));
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_vec_push(id: i64, val: i64) -> i64 {
+    if let Ok(mut t) = vec_table().lock()
+        && let Some(v) = t.get_mut(&id)
+    {
+        v.push(val);
+        return v.len() as i64;
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_vec_get(id: i64, idx: i64) -> i64 {
+    if idx < 0 {
+        return 0;
+    }
+    if let Ok(t) = vec_table().lock()
+        && let Some(v) = t.get(&id)
+    {
+        return v.get(idx as usize).copied().unwrap_or(0);
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_vec_set(id: i64, idx: i64, val: i64) -> i64 {
+    if idx < 0 {
+        return 0;
+    }
+    if let Ok(mut t) = vec_table().lock()
+        && let Some(v) = t.get_mut(&id)
+        && let Some(slot) = v.get_mut(idx as usize)
+    {
+        *slot = val;
+        return 1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_vec_len(id: i64) -> i64 {
+    vec_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&id).map(|v| v.len() as i64))
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_vec_sum(id: i64) -> i64 {
+    vec_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            t.get(&id)
+                .map(|v| v.iter().copied().fold(0i64, i64::wrapping_add))
+        })
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_vec_sum_f64_bits(id: i64) -> i64 {
+    vec_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            t.get(&id).map(|v| {
+                let s: f64 = v.iter().map(|&b| f64::from_bits(b as u64)).sum();
+                s.to_bits() as i64
+            })
+        })
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_vec_sort(id: i64) -> i64 {
+    if let Ok(mut t) = vec_table().lock()
+        && let Some(v) = t.get_mut(&id)
+    {
+        v.sort_unstable();
+        return v.len() as i64;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_vec_sort_f64(id: i64) -> i64 {
+    if let Ok(mut t) = vec_table().lock()
+        && let Some(v) = t.get_mut(&id)
+    {
+        v.sort_unstable_by(|&a, &b| f64::from_bits(a as u64).total_cmp(&f64::from_bits(b as u64)));
+        return v.len() as i64;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_vec_pop(id: i64) -> i64 {
+    if let Ok(mut t) = vec_table().lock()
+        && let Some(v) = t.get_mut(&id)
+    {
+        return v.pop().unwrap_or(0);
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_vec_free(id: i64) -> i64 {
+    i64::from(
+        vec_table()
+            .lock()
+            .ok()
+            .is_some_and(|mut t| t.remove(&id).is_some()),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_map_new() -> i64 {
+    let id = alloc_handle();
+    if let Ok(mut t) = map_table().lock() {
+        t.insert(id, HashMap::new());
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_map_with_capacity(cap: i64) -> i64 {
+    let id = alloc_handle();
+    let c = (cap.max(0) as usize).min(1 << 26);
+    if let Ok(mut t) = map_table().lock() {
+        t.insert(id, HashMap::with_capacity(c));
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_map_set(id: i64, k: i64, v: i64) -> i64 {
+    if let Ok(mut t) = map_table().lock()
+        && let Some(m) = t.get_mut(&id)
+    {
+        m.insert(k, v);
+        return m.len() as i64;
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_map_get(id: i64, k: i64, default_val: i64) -> i64 {
+    map_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&id).and_then(|m| m.get(&k).copied()))
+        .unwrap_or(default_val)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_map_has(id: i64, k: i64) -> i64 {
+    i64::from(
+        map_table()
+            .lock()
+            .ok()
+            .is_some_and(|t| t.get(&id).is_some_and(|m| m.contains_key(&k))),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_map_del(id: i64, k: i64) -> i64 {
+    i64::from(
+        map_table()
+            .lock()
+            .ok()
+            .is_some_and(|mut t| t.get_mut(&id).is_some_and(|m| m.remove(&k).is_some())),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_map_len(id: i64) -> i64 {
+    map_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&id).map(|m| m.len() as i64))
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_map_free(id: i64) -> i64 {
+    i64::from(
+        map_table()
+            .lock()
+            .ok()
+            .is_some_and(|mut t| t.remove(&id).is_some()),
+    )
+}
+
+/// Allocate a `Str` handle from raw UTF-8 bytes (used by fused C11 f-string formatting).
+///
+/// # Safety
+/// `ptr` must be valid for `len` bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_str_new_raw(ptr: *const u8, len: i64) -> i64 {
+    if ptr.is_null() || len <= 0 {
+        let id = alloc_handle();
+        if let Ok(mut t) = str_table().lock() {
+            t.insert(id, String::new());
+        }
+        return id;
+    }
+    // SAFETY: Caller guarantees `ptr` is valid for `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    let s = String::from_utf8_lossy(bytes).into_owned();
+    let id = alloc_handle();
+    if let Ok(mut t) = str_table().lock() {
+        t.insert(id, s);
+    }
+    id
+}
+
+/// Fast-path `Str` allocation for compiler-emitted f-strings whose segments are proven valid UTF-8.
+///
+/// # Safety
+/// `ptr` must point to `len` bytes of valid UTF-8 when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_str_new_utf8(ptr: *const u8, len: i64) -> i64 {
+    // SAFETY: Caller guarantees `ptr` is valid for `len` bytes.
+    unsafe { tk_rt_str_new_raw(ptr, len) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_from_i64(n: i64) -> i64 {
+    let id = alloc_handle();
+    if let Ok(mut t) = str_table().lock() {
+        t.insert(id, n.to_string());
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_len(id: i64) -> i64 {
+    str_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&id).map(|s| s.len() as i64))
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_concat(a: i64, b: i64) -> i64 {
+    let combined = str_table().lock().ok().map(|t| {
+        let sa = t.get(&a).map_or("", String::as_str);
+        let sb = t.get(&b).map_or("", String::as_str);
+        format!("{sa}{sb}")
+    });
+    let id = alloc_handle();
+    if let Some(s) = combined
+        && let Ok(mut t) = str_table().lock()
+    {
+        t.insert(id, s);
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_eq(a: i64, b: i64) -> i64 {
+    if a == b && a != 0 {
+        return 1;
+    }
+    i64::from(
+        str_table()
+            .lock()
+            .ok()
+            .is_some_and(|t| t.get(&a).zip(t.get(&b)).is_some_and(|(sa, sb)| sa == sb)),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_blake3_i64(id: i64) -> i64 {
+    let digest = str_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&id).map(|s| blake3_hash(s.as_bytes())))
+        .unwrap_or([0u8; 32]);
+    i64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8]))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_free(id: i64) -> i64 {
+    i64::from(
+        str_table()
+            .lock()
+            .ok()
+            .is_some_and(|mut t| t.remove(&id).is_some()),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pipe_new(cap: i64) -> i64 {
+    let id = alloc_handle();
+    if let Ok(mut t) = pipe_table().lock() {
+        t.insert(id, RingPipe::with_capacity(cap.clamp(64, 1 << 22) as usize));
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pipe_write_i64(id: i64, val: i64) -> i64 {
+    if let Ok(mut t) = pipe_table().lock()
+        && let Some(p) = t.get_mut(&id)
+    {
+        return p.write(&val.to_le_bytes()).map_or(-1, |n| n as i64);
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pipe_read_i64(id: i64) -> i64 {
+    if let Ok(mut t) = pipe_table().lock()
+        && let Some(p) = t.get_mut(&id)
+    {
+        let mut buf = [0u8; 8];
+        if p.read(&mut buf) == 8 {
+            return i64::from_le_bytes(buf);
+        }
+    }
+    0
+}
+
+/// Monotone `rfork` capability attenuation check callable directly from `.tek`:
+/// returns `child_mask` if `child_mask ⊆ parent_mask`, or `-1` on rejected escalation.
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_rfork_attenuate(parent_bits: i64, child_bits: i64) -> i64 {
+    let p = parent_bits.max(0) as u32;
+    let c = child_bits.max(0) as u32;
+    if (c & !p) != 0 {
+        -1
+    } else {
+        let _ = CapMask::SAFE_ALL;
+        i64::from(c)
+    }
+}
+
+// ---------- First-Class String Literals + Native Fs / SQLite / NS / JSON / HTTP / CLI ----------
+
+use crate::simd_json::JsonTape;
+
+static DB_TABLE: OnceLock<Mutex<HashMap<i64, rusqlite::Connection>>> = OnceLock::new();
+
+fn db_table() -> &'static Mutex<HashMap<i64, rusqlite::Connection>> {
+    DB_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn get_str_cloned(id: i64) -> Option<String> {
+    str_table().lock().ok()?.get(&id).cloned()
+}
+
+thread_local! {
+    /// Per-thread log of `Str` handles allocated after `str_arena_mark()` on THIS thread.
+    /// Ensures `str_arena_reset(mark)` ONLY reclaims strings allocated by the calling thread
+    /// and never invalidates live strings owned by concurrent worker threads!
+    static TL_STR_ARENA: std::cell::RefCell<(bool, Vec<i64>)> =
+        const { std::cell::RefCell::new((false, Vec::new())) };
+}
+
+pub(crate) fn insert_str(s: String) -> i64 {
+    let id = alloc_handle();
+    if let Ok(mut t) = str_table().lock() {
+        t.insert(id, s);
+    }
+    TL_STR_ARENA.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.0 {
+            st.1.push(id);
+        }
+    });
+    id
+}
+
+/// Intern a static UTF-8 string literal from compiled Tektite code into a native `Str` handle.
+///
+/// # Safety
+/// `ptr` must be valid readable UTF-8 for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_str_intern(ptr: *const u8, len: usize) -> i64 {
+    if ptr.is_null() {
+        return insert_str(String::new());
+    }
+    // SAFETY: Compiled Tektite string literals are static valid UTF-8 buffers of length `len`.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let s = String::from_utf8_lossy(bytes).into_owned();
+    insert_str(s)
+}
+
+/// # Safety
+/// If `dst` is non-null, it must be writable for at least `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_str_copy_to_buf(id: i64, dst: *mut u8, cap: i64) -> i64 {
+    let Some(s) = get_str_cloned(id) else {
+        return 0;
+    };
+    let bytes = s.as_bytes();
+    if !dst.is_null() && cap > 0 {
+        let n = bytes.len().min(cap as usize);
+        // SAFETY: Caller guarantees `dst` is writable for `cap` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
+        }
+    }
+    bytes.len() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_print(id: i64) -> i64 {
+    if let Some(s) = get_str_cloned(id) {
+        if !crate::test_harness::capture_print_line(&s) {
+            println!("{s}");
+        }
+        return s.len() as i64;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_contains(hay: i64, needle: i64) -> i64 {
+    let Some(h) = get_str_cloned(hay) else {
+        return 0;
+    };
+    let Some(n) = get_str_cloned(needle) else {
+        return 0;
+    };
+    i64::from(memchr::memmem::find(h.as_bytes(), n.as_bytes()).is_some())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_slice(id: i64, start: i64, end: i64) -> i64 {
+    let Some(s) = get_str_cloned(id) else {
+        return insert_str(String::new());
+    };
+    let mut a = (start.max(0) as usize).min(s.len());
+    while a > 0 && !s.is_char_boundary(a) {
+        a -= 1;
+    }
+    let mut b = (end.max(0) as usize).min(s.len()).max(a);
+    while b > a && !s.is_char_boundary(b) {
+        b -= 1;
+    }
+    insert_str(s[a..b].to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_write_str(path_id: i64, content_id: i64) -> i64 {
+    let (Some(p), Some(c)) = (get_str_cloned(path_id), get_str_cloned(content_id)) else {
+        return -1;
+    };
+    let path = Path::new(&p);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::write(path, c.as_bytes()) {
+        Ok(()) => c.len() as i64,
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_append_str(path_id: i64, content_id: i64) -> i64 {
+    use std::io::Write as _;
+    let (Some(p), Some(c)) = (get_str_cloned(path_id), get_str_cloned(content_id)) else {
+        return -1;
+    };
+    let path = Path::new(&p);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        && f.write_all(c.as_bytes()).is_ok()
+    {
+        c.len() as i64
+    } else {
+        -1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_read_str(path_id: i64) -> i64 {
+    let Some(p) = get_str_cloned(path_id) else {
+        return -1;
+    };
+    if let Some(mocked) = crate::test_harness::lookup_fs_mock(&p) {
+        return insert_str(mocked);
+    }
+    match std::fs::read_to_string(&p) {
+        Ok(s) => insert_str(s),
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_exists_str(path_id: i64) -> i64 {
+    let Some(p) = get_str_cloned(path_id) else {
+        return 0;
+    };
+    if crate::test_harness::lookup_fs_mock(&p).is_some() {
+        return 1;
+    }
+    i64::from(Path::new(&p).exists())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_open_str(path_id: i64) -> i64 {
+    let Some(p) = get_str_cloned(path_id) else {
+        return -1;
+    };
+    let conn = if p == ":memory:" {
+        rusqlite::Connection::open_in_memory()
+    } else {
+        rusqlite::Connection::open(&p)
+    };
+    let Ok(c) = conn else {
+        return -1;
+    };
+    let _ = c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+    let id = alloc_handle();
+    if let Ok(mut t) = db_table().lock() {
+        t.insert(id, c);
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_exec_str(db_id: i64, sql_id: i64) -> i64 {
+    let Some(sql) = get_str_cloned(sql_id) else {
+        return -1;
+    };
+    let Ok(t) = db_table().lock() else {
+        return -1;
+    };
+    let Some(conn) = t.get(&db_id) else {
+        return -2;
+    };
+    if conn.execute_batch(&sql).is_ok() {
+        0
+    } else {
+        -3
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_query_i64_str(db_id: i64, sql_id: i64) -> i64 {
+    let Some(sql) = get_str_cloned(sql_id) else {
+        return -1;
+    };
+    let Ok(t) = db_table().lock() else {
+        return -1;
+    };
+    let Some(conn) = t.get(&db_id) else {
+        return -2;
+    };
+    conn.query_row(&sql, [], |row| row.get::<_, i64>(0))
+        .unwrap_or(-3)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_close(db_id: i64) -> i64 {
+    i64::from(
+        db_table()
+            .lock()
+            .ok()
+            .is_some_and(|mut t| t.remove(&db_id).is_some()),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ns_write_str(ns_id: i64, path_id: i64, val_id: i64) -> i64 {
+    let (Some(p), Some(v)) = (get_str_cloned(path_id), get_str_cloned(val_id)) else {
+        return -1;
+    };
+    let Ok(tbl) = ns_table().lock() else {
+        return -1;
+    };
+    let Some(ns) = tbl.get(&ns_id) else {
+        return -2;
+    };
+    ns.write(&p, v.as_bytes()).map_or(-3, i64::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ns_read_str(ns_id: i64, path_id: i64) -> i64 {
+    let Some(p) = get_str_cloned(path_id) else {
+        return -1;
+    };
+    let Ok(tbl) = ns_table().lock() else {
+        return -1;
+    };
+    let Some(ns) = tbl.get(&ns_id) else {
+        return -2;
+    };
+    match ns.read(&p) {
+        Ok(bytes) => insert_str(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(_) => -3,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_get_str(json_id: i64, key_id: i64) -> i64 {
+    let (Some(j), Some(k)) = (get_str_cloned(json_id), get_str_cloned(key_id)) else {
+        return -1;
+    };
+    let Ok(tape) = JsonTape::scan_object(j.as_bytes()) else {
+        return -2;
+    };
+    match tape.get_str(&k) {
+        Some(v) => insert_str(v.to_string()),
+        None => -3,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_get_i64(json_id: i64, key_id: i64) -> i64 {
+    let (Some(j), Some(k)) = (get_str_cloned(json_id), get_str_cloned(key_id)) else {
+        return -1;
+    };
+    let Ok(tape) = JsonTape::scan_object(j.as_bytes()) else {
+        return -2;
+    };
+    tape.get_i64(&k).unwrap_or(-3)
+}
+
+/// Serialize a key-value integer pair into compact JSON `{"<key>":<val>}` (`derive(Json)` helper).
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_kv_i64(key_id: i64, val: i64) -> i64 {
+    let key = get_str_cloned(key_id).unwrap_or_else(|| "value".to_string());
+    let key_json = serde_json::to_string(&key).unwrap_or_else(|_| "\"value\"".to_string());
+    insert_str(format!("{{{key_json}:{val}}}"))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_get_status(url_id: i64) -> i64 {
+    let Some(url) = get_str_cloned(url_id) else {
+        return -1;
+    };
+    if let Some((status, _)) = crate::test_harness::lookup_http_mock(&url) {
+        return status;
+    }
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    else {
+        return -2;
+    };
+    match client.get(&url).send() {
+        Ok(resp) => i64::from(resp.status().as_u16()),
+        Err(_) => -3,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_get_body(url_id: i64) -> i64 {
+    let Some(url) = get_str_cloned(url_id) else {
+        return -1;
+    };
+    if let Some((_, body)) = crate::test_harness::lookup_http_mock(&url) {
+        return insert_str(body);
+    }
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    else {
+        return -2;
+    };
+    match client.get(&url).send().and_then(|r| r.text()) {
+        Ok(body) => insert_str(body),
+        Err(_) => -3,
+    }
+}
+
+static CLI_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+static CLI_ARGV0: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Initialize CLI arguments passed from the generated C `main(argc, argv)`.
+///
+/// # Safety
+/// `argv` must be null or point to at least `argc` valid NUL-terminated C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_init_args(argc: i32, argv: *const *const std::ffi::c_char) {
+    if argc <= 0 || argv.is_null() {
+        let _ = CLI_ARGV0.set(String::new());
+        let _ = CLI_ARGS.set(Vec::new());
+        return;
+    }
+    // SAFETY: `argc > 0` and caller passes valid `argv` from `main`.
+    let p0 = unsafe { *argv };
+    if !p0.is_null() {
+        // SAFETY: `p0` is a NUL-terminated C string from `argv[0]`.
+        let s0 = unsafe { std::ffi::CStr::from_ptr(p0) }
+            .to_string_lossy()
+            .into_owned();
+        let _ = CLI_ARGV0.set(s0);
+    }
+    if argc <= 1 {
+        let _ = CLI_ARGS.set(Vec::new());
+        return;
+    }
+    let mut out = Vec::with_capacity((argc - 1) as usize);
+    for i in 1..argc {
+        // SAFETY: `i < argc` and caller passes valid `argv` from `main`.
+        let ptr = unsafe { *argv.offset(i as isize) };
+        if !ptr.is_null() {
+            // SAFETY: `ptr` is a NUL-terminated C string from `argv`.
+            let s = unsafe { std::ffi::CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned();
+            out.push(s);
+        }
+    }
+    let _ = CLI_ARGS.set(out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_argv0() -> i64 {
+    let raw = CLI_ARGV0
+        .get()
+        .cloned()
+        .or_else(|| std::env::args().next())
+        .unwrap_or_default();
+    insert_str(tektite_runtime_core::coreutils_core::path_basename(&raw))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_arg_count() -> i64 {
+    if let Some(args) = CLI_ARGS.get() {
+        return args.len() as i64;
+    }
+    std::env::args().len().saturating_sub(1) as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_arg(idx: i64) -> i64 {
+    if idx < 0 {
+        return -1;
+    }
+    if let Some(args) = CLI_ARGS.get() {
+        return match args.get(idx as usize) {
+            Some(a) => insert_str(a.clone()),
+            None => -1,
+        };
+    }
+    match std::env::args().nth((idx as usize) + 1) {
+        Some(a) => insert_str(a),
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_from_bool(b: i64) -> i64 {
+    insert_str(if b != 0 { "true" } else { "false" }.to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_trim(id: i64) -> i64 {
+    let s = get_str_cloned(id).unwrap_or_default();
+    insert_str(s.trim().to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_starts_with(id: i64, pat_id: i64) -> i64 {
+    let (Some(s), Some(p)) = (get_str_cloned(id), get_str_cloned(pat_id)) else {
+        return 0;
+    };
+    i64::from(s.starts_with(&p))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_ends_with(id: i64, pat_id: i64) -> i64 {
+    let (Some(s), Some(p)) = (get_str_cloned(id), get_str_cloned(pat_id)) else {
+        return 0;
+    };
+    i64::from(s.ends_with(&p))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_split_count(id: i64, sep_id: i64) -> i64 {
+    let (Some(s), Some(sep)) = (get_str_cloned(id), get_str_cloned(sep_id)) else {
+        return 0;
+    };
+    if s.is_empty() {
+        return 0;
+    }
+    if sep.is_empty() {
+        return 1;
+    }
+    s.split(&sep).count() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_split_get(id: i64, sep_id: i64, idx: i64) -> i64 {
+    if idx < 0 {
+        return insert_str(String::new());
+    }
+    let (Some(s), Some(sep)) = (get_str_cloned(id), get_str_cloned(sep_id)) else {
+        return insert_str(String::new());
+    };
+    let part = if sep.is_empty() {
+        if idx == 0 { s.as_str() } else { "" }
+    } else {
+        s.split(&sep).nth(idx as usize).unwrap_or("")
+    };
+    insert_str(part.to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_to_i64(id: i64, default_val: i64) -> i64 {
+    get_str_cloned(id)
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(default_val)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_replace(id: i64, from_id: i64, to_id: i64) -> i64 {
+    let (Some(s), Some(from), Some(to)) = (
+        get_str_cloned(id),
+        get_str_cloned(from_id),
+        get_str_cloned(to_id),
+    ) else {
+        return insert_str(String::new());
+    };
+    insert_str(s.replace(&from, &to))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_eprint_str(id: i64) -> i64 {
+    let s = get_str_cloned(id).unwrap_or_default();
+    eprintln!("{s}");
+    s.len() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_env_get(name_id: i64) -> i64 {
+    let name = get_str_cloned(name_id).unwrap_or_default();
+    insert_str(std::env::var(&name).unwrap_or_default())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_env_has(name_id: i64) -> i64 {
+    let name = get_str_cloned(name_id).unwrap_or_default();
+    i64::from(std::env::var_os(&name).is_some())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cwd_str() -> i64 {
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| ".".to_string());
+    insert_str(cwd)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_stdin_read_line() -> i64 {
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    insert_str(line.trim_end_matches(&['\r', '\n'][..]).to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_remove(path_id: i64) -> i64 {
+    let Some(p) = get_str_cloned(path_id) else {
+        return 0;
+    };
+    i64::from(std::fs::remove_file(p).is_ok())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_mkdir_all(path_id: i64) -> i64 {
+    let Some(p) = get_str_cloned(path_id) else {
+        return 0;
+    };
+    i64::from(std::fs::create_dir_all(p).is_ok())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_query_str(db_id: i64, sql_id: i64) -> i64 {
+    let Some(sql) = get_str_cloned(sql_id) else {
+        return insert_str(String::new());
+    };
+    let Ok(tbl) = db_table().lock() else {
+        return insert_str(String::new());
+    };
+    let Some(conn) = tbl.get(&db_id) else {
+        return insert_str(String::new());
+    };
+    let val: String = conn
+        .query_row(&sql, [], |row| row.get::<_, String>(0))
+        .unwrap_or_default();
+    insert_str(val)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_query_rows_str(db_id: i64, sql_id: i64) -> i64 {
+    let Some(sql) = get_str_cloned(sql_id) else {
+        return insert_str(String::new());
+    };
+    let Ok(tbl) = db_table().lock() else {
+        return insert_str(String::new());
+    };
+    let Some(conn) = tbl.get(&db_id) else {
+        return insert_str(String::new());
+    };
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return insert_str(String::new());
+    };
+    let col_count = stmt.column_count();
+    let mut lines = Vec::new();
+    if let Ok(mut rows) = stmt.query([]) {
+        while let Ok(Some(row)) = rows.next() {
+            let mut cols = Vec::with_capacity(col_count);
+            for c in 0..col_count {
+                let cell = row
+                    .get_ref(c)
+                    .map(|v| match v {
+                        rusqlite::types::ValueRef::Null => "null".to_string(),
+                        rusqlite::types::ValueRef::Integer(i) => i.to_string(),
+                        rusqlite::types::ValueRef::Real(f) => format!("{f}"),
+                        rusqlite::types::ValueRef::Text(t) => {
+                            String::from_utf8_lossy(t).into_owned()
+                        }
+                        rusqlite::types::ValueRef::Blob(b) => format!("<{}B>", b.len()),
+                    })
+                    .unwrap_or_default();
+                cols.push(cell);
+            }
+            lines.push(cols.join("|"));
+        }
+    }
+    insert_str(lines.join("\n"))
+}
+
+/// Runtime panic with exact `.tek` line number for readable dev/test diagnostics.
+///
+/// # Safety
+/// `msg_ptr` must be valid readable UTF-8 for `msg_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_panic_at(msg_ptr: *const u8, msg_len: usize, line: i64) {
+    let msg = if msg_ptr.is_null() {
+        "runtime panic"
+    } else {
+        // SAFETY: Static UTF-8 panic message from compiler codegen.
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(msg_ptr, msg_len) })
+            .unwrap_or("runtime panic")
+    };
+    eprintln!("tektite runtime panic at line {line}: {msg}");
+    std::process::exit(101);
+}
+
+// ---------- Clap-Grade First-Class CLI Engine (`std::cli`) ----------
+
+fn current_argv() -> Vec<String> {
+    if let Some(args) = CLI_ARGS.get() {
+        return args.clone();
+    }
+    std::env::args().skip(1).collect()
+}
+
+fn parse_short_char(s: &str) -> Option<char> {
+    s.trim().trim_start_matches('-').chars().next()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_new(name: i64, version: i64, about: i64) -> i64 {
+    tektite_runtime_core::cli_core::store_new(
+        get_str_cloned(name).unwrap_or_default(),
+        get_str_cloned(version).unwrap_or_default(),
+        get_str_cloned(about).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_subcmd(app: i64, name: i64, about: i64) -> i64 {
+    tektite_runtime_core::cli_core::store_subcmd(
+        app,
+        get_str_cloned(name).unwrap_or_default(),
+        get_str_cloned(about).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_opt(
+    cmd: i64,
+    name: i64,
+    short: i64,
+    help: i64,
+    default_val: i64,
+) -> i64 {
+    let def_str = get_str_cloned(default_val).unwrap_or_default();
+    tektite_runtime_core::cli_core::store_add_arg(
+        cmd,
+        tektite_runtime_core::cli_core::ArgDef {
+            name: get_str_cloned(name).unwrap_or_default(),
+            short: parse_short_char(&get_str_cloned(short).unwrap_or_default()),
+            kind: tektite_runtime_core::cli_core::ArgKind::Str,
+            help: get_str_cloned(help).unwrap_or_default(),
+            default: if def_str.is_empty() {
+                None
+            } else {
+                Some(def_str)
+            },
+            required: false,
+            multiple: false,
+            env: None,
+            choices: Vec::new(),
+            positional: false,
+        },
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_int_opt(
+    cmd: i64,
+    name: i64,
+    short: i64,
+    help: i64,
+    default_val: i64,
+) -> i64 {
+    tektite_runtime_core::cli_core::store_add_arg(
+        cmd,
+        tektite_runtime_core::cli_core::ArgDef {
+            name: get_str_cloned(name).unwrap_or_default(),
+            short: parse_short_char(&get_str_cloned(short).unwrap_or_default()),
+            kind: tektite_runtime_core::cli_core::ArgKind::Int,
+            help: get_str_cloned(help).unwrap_or_default(),
+            default: Some(default_val.to_string()),
+            required: false,
+            multiple: false,
+            env: None,
+            choices: Vec::new(),
+            positional: false,
+        },
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_path_opt(
+    cmd: i64,
+    name: i64,
+    short: i64,
+    help: i64,
+    default_val: i64,
+) -> i64 {
+    let def_str = get_str_cloned(default_val).unwrap_or_default();
+    tektite_runtime_core::cli_core::store_add_arg(
+        cmd,
+        tektite_runtime_core::cli_core::ArgDef {
+            name: get_str_cloned(name).unwrap_or_default(),
+            short: parse_short_char(&get_str_cloned(short).unwrap_or_default()),
+            kind: tektite_runtime_core::cli_core::ArgKind::Path,
+            help: get_str_cloned(help).unwrap_or_default(),
+            default: if def_str.is_empty() {
+                None
+            } else {
+                Some(def_str)
+            },
+            required: false,
+            multiple: false,
+            env: None,
+            choices: Vec::new(),
+            positional: false,
+        },
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_flag(cmd: i64, name: i64, short: i64, help: i64) -> i64 {
+    tektite_runtime_core::cli_core::store_add_arg(
+        cmd,
+        tektite_runtime_core::cli_core::ArgDef {
+            name: get_str_cloned(name).unwrap_or_default(),
+            short: parse_short_char(&get_str_cloned(short).unwrap_or_default()),
+            kind: tektite_runtime_core::cli_core::ArgKind::Flag,
+            help: get_str_cloned(help).unwrap_or_default(),
+            default: None,
+            required: false,
+            multiple: false,
+            env: None,
+            choices: Vec::new(),
+            positional: false,
+        },
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_count_flag(cmd: i64, name: i64, short: i64, help: i64) -> i64 {
+    tektite_runtime_core::cli_core::store_add_arg(
+        cmd,
+        tektite_runtime_core::cli_core::ArgDef {
+            name: get_str_cloned(name).unwrap_or_default(),
+            short: parse_short_char(&get_str_cloned(short).unwrap_or_default()),
+            kind: tektite_runtime_core::cli_core::ArgKind::Count,
+            help: get_str_cloned(help).unwrap_or_default(),
+            default: None,
+            required: false,
+            multiple: true,
+            env: None,
+            choices: Vec::new(),
+            positional: false,
+        },
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_pos(cmd: i64, name: i64, help: i64, required: i64) -> i64 {
+    tektite_runtime_core::cli_core::store_add_arg(
+        cmd,
+        tektite_runtime_core::cli_core::ArgDef {
+            name: get_str_cloned(name).unwrap_or_default(),
+            short: None,
+            kind: tektite_runtime_core::cli_core::ArgKind::Str,
+            help: get_str_cloned(help).unwrap_or_default(),
+            default: None,
+            required: required != 0,
+            multiple: false,
+            env: None,
+            choices: Vec::new(),
+            positional: true,
+        },
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_pos_multi(cmd: i64, name: i64, help: i64, required: i64) -> i64 {
+    tektite_runtime_core::cli_core::store_add_arg(
+        cmd,
+        tektite_runtime_core::cli_core::ArgDef {
+            name: get_str_cloned(name).unwrap_or_default(),
+            short: None,
+            kind: tektite_runtime_core::cli_core::ArgKind::Str,
+            help: get_str_cloned(help).unwrap_or_default(),
+            default: None,
+            required: required != 0,
+            multiple: true,
+            env: None,
+            choices: Vec::new(),
+            positional: true,
+        },
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_env(cmd: i64, arg_name: i64, env_var: i64) -> i64 {
+    tektite_runtime_core::cli_core::store_set_env(
+        cmd,
+        &get_str_cloned(arg_name).unwrap_or_default(),
+        get_str_cloned(env_var).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_choices(cmd: i64, arg_name: i64, csv: i64) -> i64 {
+    tektite_runtime_core::cli_core::store_set_choices(
+        cmd,
+        &get_str_cloned(arg_name).unwrap_or_default(),
+        &get_str_cloned(csv).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_required(cmd: i64, arg_name: i64) -> i64 {
+    tektite_runtime_core::cli_core::store_set_required(
+        cmd,
+        &get_str_cloned(arg_name).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_multi(cmd: i64, arg_name: i64) -> i64 {
+    tektite_runtime_core::cli_core::store_set_multi(
+        cmd,
+        &get_str_cloned(arg_name).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_allow_passthrough(cmd: i64, help: i64) -> i64 {
+    tektite_runtime_core::cli_core::store_allow_passthrough(
+        cmd,
+        get_str_cloned(help).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_parse(app: i64) -> i64 {
+    let argv = current_argv();
+    tektite_runtime_core::cli_core::store_parse(app, &argv, true)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_parse_or_exit(app: i64) -> i64 {
+    let argv = current_argv();
+    let mid = tektite_runtime_core::cli_core::store_parse(app, &argv, true);
+    let (handled, code) = tektite_runtime_core::cli_core::store_match_get(mid, (false, 0), |m| {
+        (m.handled, m.exit_code)
+    });
+    if handled {
+        std::process::exit(code as i32);
+    }
+    mid
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_parse_argv(app: i64, argv_joined: i64) -> i64 {
+    let s = get_str_cloned(argv_joined).unwrap_or_default();
+    let argv: Vec<String> = s.split_whitespace().map(String::from).collect();
+    tektite_runtime_core::cli_core::store_parse(app, &argv, false)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_handled(mid: i64) -> i64 {
+    tektite_runtime_core::cli_core::store_match_get(mid, 0, |m| i64::from(m.handled))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_exit_code(mid: i64) -> i64 {
+    tektite_runtime_core::cli_core::store_match_get(mid, 0, |m| m.exit_code)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_subcommand(mid: i64) -> i64 {
+    insert_str(tektite_runtime_core::cli_core::store_match_get(
+        mid,
+        String::new(),
+        |m| m.subcommand.clone(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_get(mid: i64, name: i64) -> i64 {
+    let key =
+        tektite_runtime_core::cli_core::store_norm_key(&get_str_cloned(name).unwrap_or_default());
+    let val = tektite_runtime_core::cli_core::store_match_get(mid, String::new(), |m| {
+        m.values.get(&key).cloned().unwrap_or_default()
+    });
+    insert_str(val)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_get_int(mid: i64, name: i64) -> i64 {
+    let key =
+        tektite_runtime_core::cli_core::store_norm_key(&get_str_cloned(name).unwrap_or_default());
+    tektite_runtime_core::cli_core::store_match_get(mid, 0, |m| {
+        m.values
+            .get(&key)
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_has(mid: i64, name: i64) -> i64 {
+    let key =
+        tektite_runtime_core::cli_core::store_norm_key(&get_str_cloned(name).unwrap_or_default());
+    tektite_runtime_core::cli_core::store_match_get(mid, 0, |m| {
+        let cnt = m.counts.get(&key).copied().unwrap_or(0);
+        let has_val = m.values.get(&key).is_some_and(|v| !v.is_empty());
+        i64::from(cnt > 0 || has_val)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_count(mid: i64, name: i64) -> i64 {
+    let key =
+        tektite_runtime_core::cli_core::store_norm_key(&get_str_cloned(name).unwrap_or_default());
+    tektite_runtime_core::cli_core::store_match_get(mid, 0, |m| {
+        m.counts.get(&key).copied().unwrap_or(0)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_passthrough_cmd(mid: i64) -> i64 {
+    let val = tektite_runtime_core::cli_core::store_match_get(mid, String::new(), |m| {
+        m.passthrough.first().cloned().unwrap_or_default()
+    });
+    insert_str(val)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_passthrough_args(mid: i64) -> i64 {
+    let val = tektite_runtime_core::cli_core::store_match_get(mid, String::new(), |m| {
+        if m.passthrough.len() > 1 {
+            m.passthrough[1..].join(" ")
+        } else {
+            String::new()
+        }
+    });
+    insert_str(val)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_passthrough_count(mid: i64) -> i64 {
+    tektite_runtime_core::cli_core::store_match_get(mid, 0, |m| m.passthrough.len() as i64)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_passthrough_get(mid: i64, idx: i64) -> i64 {
+    let val = if idx < 0 {
+        String::new()
+    } else {
+        tektite_runtime_core::cli_core::store_match_get(mid, String::new(), |m| {
+            m.passthrough.get(idx as usize).cloned().unwrap_or_default()
+        })
+    };
+    insert_str(val)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cli_output(mid: i64) -> i64 {
+    let val = tektite_runtime_core::cli_core::store_match_get(mid, String::new(), |m| {
+        if !m.output.is_empty() {
+            m.output.clone()
+        } else {
+            m.error.clone()
+        }
+    });
+    insert_str(val)
+}
+
+// ---------- Zero-Dep HTTP/1.1 Server, UTC Clock, JSON Escape, Data Flattener ----------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_listen(addr: i64, port: i64) -> i64 {
+    let a = get_str_cloned(addr).unwrap_or_else(|| "127.0.0.1".to_string());
+    tektite_runtime_core::http_data_core::http_listen(&a, port.clamp(0, 65535) as u16).unwrap_or(-1)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_port(srv: i64) -> i64 {
+    tektite_runtime_core::http_data_core::http_port(srv)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_accept(srv: i64) -> i64 {
+    match tektite_runtime_core::http_data_core::http_accept(srv) {
+        Ok(rid) => rid,
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => -2,
+        Err(_) => -1,
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_req_method(req: i64) -> i64 {
+    insert_str(tektite_runtime_core::http_data_core::http_req_field(
+        req, "method",
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_req_uri(req: i64) -> i64 {
+    insert_str(tektite_runtime_core::http_data_core::http_req_field(
+        req, "uri",
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_req_headers_json(req: i64) -> i64 {
+    insert_str(tektite_runtime_core::http_data_core::http_req_field(
+        req, "headers",
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_req_body(req: i64) -> i64 {
+    insert_str(tektite_runtime_core::http_data_core::http_req_field(
+        req, "body",
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_respond(
+    req: i64,
+    status: i64,
+    content_type: i64,
+    extra_headers: i64,
+    body: i64,
+) -> i64 {
+    let ct = get_str_cloned(content_type).unwrap_or_else(|| "text/plain".to_string());
+    let eh = get_str_cloned(extra_headers).unwrap_or_default();
+    let b = get_str_cloned(body).unwrap_or_default();
+    i64::from(
+        tektite_runtime_core::http_data_core::http_respond(
+            req,
+            status.clamp(100, 599) as u16,
+            &ct,
+            &eh,
+            &b,
+        )
+        .is_ok(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_close(srv: i64) -> i64 {
+    i64::from(tektite_runtime_core::http_data_core::http_close(srv))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_fetch_body(url: i64) -> i64 {
+    let u = get_str_cloned(url).unwrap_or_default();
+    insert_str(
+        tektite_runtime_core::http_data_core::http_fetch_plain(&u)
+            .map(|(_, b)| b)
+            .unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_client_request(method: i64, url: i64, headers: i64, body: i64) -> i64 {
+    let m = get_str_cloned(method).unwrap_or_else(|| "GET".to_string());
+    let u = get_str_cloned(url).unwrap_or_default();
+    let h = get_str_cloned(headers).unwrap_or_default();
+    let b = get_str_cloned(body).unwrap_or_default();
+    let out = match tektite_runtime_core::http_data_core::http_request(&m, &u, &h, &b) {
+        Ok((st, _, resp)) => format!("{st}\n{resp}"),
+        Err(e) => format!("0\n{e}"),
+    };
+    insert_str(out)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_client_post(url: i64, content_type: i64, body: i64) -> i64 {
+    let u = get_str_cloned(url).unwrap_or_default();
+    let ct = get_str_cloned(content_type).unwrap_or_else(|| "application/json".to_string());
+    let b = get_str_cloned(body).unwrap_or_default();
+    let hdr = format!("Content-Type: {ct}\r\n");
+    let out = match tektite_runtime_core::http_data_core::http_request("POST", &u, &hdr, &b) {
+        Ok((st, _, resp)) => format!("{st}\n{resp}"),
+        Err(e) => format!("0\n{e}"),
+    };
+    insert_str(out)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_time_utc_rfc3339() -> i64 {
+    insert_str(tektite_runtime_core::http_data_core::utc_rfc3339_now())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_time_sleep_ms(ms: i64) -> i64 {
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_escape(s: i64) -> i64 {
+    insert_str(tektite_runtime_core::http_data_core::json_escape(
+        &get_str_cloned(s).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_data_flatten_metrics(fmt: i64, content: i64, sep: i64) -> i64 {
+    let f = get_str_cloned(fmt).unwrap_or_else(|| "auto".to_string());
+    let c = get_str_cloned(content).unwrap_or_default();
+    let s = get_str_cloned(sep).unwrap_or_else(|| "__".to_string());
+    insert_str(tektite_runtime_core::http_data_core::flatten_metrics(
+        &f, &c, &s,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_shutdown_requested() -> i64 {
+    i64::from(tektite_runtime_core::linux_sys::shutdown_requested())
+}
+pub use tektite_runtime_core::{
+    CB_SIG_I64_3, CB_SIG_I64_4, CB_SIG_I64_I64, CB_SIG_I64_I64_I64, CB_SIG_VOID_I64,
+    is_registered_callback, register_callback, unregister_callback,
+};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_register_callback(ptr: i64, sig_tag: i64) -> i64 {
+    register_callback(ptr as usize, sig_tag);
+    1
+}
+
+/// # Safety
+/// `handler_fn_ptr` must be a valid compiled Tektite `fn(i64) -> i64` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_http_serve_fn(
+    srv: i64,
+    workers: i64,
+    max_reqs: i64,
+    handler_fn_ptr: i64,
+) -> i64 {
+    // SAFETY: Caller passes compiled Tektite function address from codegen.
+    unsafe {
+        tektite_runtime_core::http_data_core::http_serve_concurrent(
+            srv,
+            workers.max(1) as usize,
+            max_reqs.max(0),
+            handler_fn_ptr as usize,
+        )
+        .unwrap_or(-1)
+    }
+}
+/// # Safety
+/// `cb_fn_ptr` must be a valid compiled Tektite `fn() -> i64` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_bg_interval_start(interval_ms: i64, cb_fn_ptr: i64) -> i64 {
+    // SAFETY: Caller passes compiled Tektite function address from codegen.
+    unsafe {
+        tektite_runtime_core::http_data_core::bg_interval_start(interval_ms, cb_fn_ptr as usize)
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_bg_interval_stop(id: i64) -> i64 {
+    tektite_runtime_core::http_data_core::bg_interval_stop(id)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_smap_new() -> i64 {
+    tektite_runtime_core::http_data_core::smap_new()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_smap_named(name: i64) -> i64 {
+    tektite_runtime_core::http_data_core::smap_named(get_str_cloned(name).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_smap_set(id: i64, k: i64, v: i64) -> i64 {
+    tektite_runtime_core::http_data_core::smap_set(
+        id,
+        get_str_cloned(k).unwrap_or_default(),
+        get_str_cloned(v).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_smap_set_i64(id: i64, k: i64, v: i64) -> i64 {
+    tektite_runtime_core::http_data_core::smap_set(
+        id,
+        get_str_cloned(k).unwrap_or_default(),
+        v.to_string(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_smap_inc(id: i64, k: i64, delta: i64) -> i64 {
+    tektite_runtime_core::http_data_core::smap_inc(id, get_str_cloned(k).unwrap_or_default(), delta)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_smap_get(id: i64, k: i64) -> i64 {
+    insert_str(tektite_runtime_core::http_data_core::smap_get(
+        id,
+        &get_str_cloned(k).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_smap_get_i64(id: i64, k: i64) -> i64 {
+    tektite_runtime_core::http_data_core::smap_get_i64(id, &get_str_cloned(k).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_smap_has(id: i64, k: i64) -> i64 {
+    tektite_runtime_core::http_data_core::smap_has(id, &get_str_cloned(k).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_smap_del(id: i64, k: i64) -> i64 {
+    tektite_runtime_core::http_data_core::smap_del(id, &get_str_cloned(k).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_smap_len(id: i64) -> i64 {
+    tektite_runtime_core::http_data_core::smap_len(id)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_smap_key_at(id: i64, idx: i64) -> i64 {
+    insert_str(tektite_runtime_core::http_data_core::smap_key_at(id, idx))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_smap_val_at(id: i64, idx: i64) -> i64 {
+    insert_str(tektite_runtime_core::http_data_core::smap_val_at(id, idx))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_smap_val_i64_at(id: i64, idx: i64) -> i64 {
+    tektite_runtime_core::http_data_core::smap_val_i64_at(id, idx)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_smap_free(id: i64) -> i64 {
+    tektite_runtime_core::http_data_core::smap_free(id)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_shared_str_new(init: i64) -> i64 {
+    tektite_runtime_core::http_data_core::shared_str_new(get_str_cloned(init).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_shared_str_set(id: i64, val: i64) -> i64 {
+    tektite_runtime_core::http_data_core::shared_str_set(
+        id,
+        get_str_cloned(val).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_shared_str_get(id: i64) -> i64 {
+    insert_str(tektite_runtime_core::http_data_core::shared_str_get(id))
+}
+
+// ---------- Signal Hooks & Coreutils QoL Primitives ----------
+
+/// # Safety
+/// `cb_fn_ptr` must be a valid compiled Tektite `fn(i64) -> i64` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_sys_on_signal(sig_name: i64, cb_fn_ptr: i64) -> i64 {
+    let name = get_str_cloned(sig_name).unwrap_or_default();
+    // SAFETY: Caller passes compiled Tektite function address from codegen.
+    unsafe { tektite_runtime_core::linux_sys::on_signal(&name, cb_fn_ptr as usize) }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_ignore_signal(sig_name: i64) -> i64 {
+    tektite_runtime_core::linux_sys::ignore_signal(&get_str_cloned(sig_name).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_kill(pid: i64, sig_name: i64) -> i64 {
+    tektite_runtime_core::linux_sys::send_kill(pid, &get_str_cloned(sig_name).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_signal_name(sig: i64) -> i64 {
+    insert_str(tektite_runtime_core::linux_sys::signal_name(sig).to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svec_new() -> i64 {
+    tektite_runtime_core::coreutils_core::svec_new()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svec_push(id: i64, val: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::svec_push(id, get_str_cloned(val).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svec_get(id: i64, idx: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::svec_get(id, idx))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svec_set(id: i64, idx: i64, val: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::svec_set(id, idx, get_str_cloned(val).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svec_len(id: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::svec_len(id)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svec_sort(id: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::svec_sort(id)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svec_sort_numeric(id: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::svec_sort_numeric(id)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svec_reverse(id: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::svec_reverse(id)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svec_dedup(id: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::svec_dedup(id)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svec_join(id: i64, sep: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::svec_join(
+        id,
+        &get_str_cloned(sep).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svec_write_stdout(id: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::svec_write_stdout(id)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svec_free(id: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::svec_free(id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_stdout_write(s: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::stdout_write(&get_str_cloned(s).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_stderr_write(s: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::stderr_write(&get_str_cloned(s).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_stdout_flush() -> i64 {
+    tektite_runtime_core::coreutils_core::stdout_flush()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_isatty(fd: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::io_isatty(fd)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_open_read(path: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::io_open_read(&get_str_cloned(path).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_open_stdin() -> i64 {
+    tektite_runtime_core::coreutils_core::io_open_stdin()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_open_write(path: i64, append: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::io_open_write(
+        &get_str_cloned(path).unwrap_or_default(),
+        append != 0,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_read_line(id: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::io_read_line(id))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_read_lines(path: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::io_read_lines(&get_str_cloned(path).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_eof(id: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::io_eof(id)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_read_chunk(id: i64, max_bytes: i64) -> i64 {
+    crate::composite::insert_bytes(tektite_runtime_core::coreutils_core::io_read_chunk(
+        id,
+        max_bytes.max(1) as usize,
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_write_str(id: i64, s: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::io_write_str(id, &get_str_cloned(s).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_write_bytes(id: i64, b: i64) -> i64 {
+    let data = crate::composite::get_bytes_cloned(b).unwrap_or_default();
+    tektite_runtime_core::coreutils_core::io_write_bytes(id, &data)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_write_stdout_bytes(b: i64) -> i64 {
+    let data = crate::composite::get_bytes_cloned(b).unwrap_or_default();
+    tektite_runtime_core::coreutils_core::io_write_stdout_bytes(&data)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_copy_to_stdout(id: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::io_copy_to_stdout(id)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_wc_stream(id: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::io_wc_stream(id))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_grep_stream(id: i64, pat: i64, flags: i64, prefix: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::io_grep_stream(
+        id,
+        &get_str_cloned(pat).unwrap_or_default(),
+        flags,
+        &get_str_cloned(prefix).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_close(id: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::io_close(id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_readdir(dir: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_readdir(&get_str_cloned(dir).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_walk(root: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_walk(&get_str_cloned(root).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_stat_size(path: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_stat_field(
+        &get_str_cloned(path).unwrap_or_default(),
+        "size",
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_stat_mode(path: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_stat_field(
+        &get_str_cloned(path).unwrap_or_default(),
+        "mode",
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_stat_mtime(path: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_stat_field(
+        &get_str_cloned(path).unwrap_or_default(),
+        "mtime",
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_stat_is_dir(path: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_stat_field(
+        &get_str_cloned(path).unwrap_or_default(),
+        "is_dir",
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_stat_is_file(path: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_stat_field(
+        &get_str_cloned(path).unwrap_or_default(),
+        "is_file",
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_stat_is_symlink(path: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_stat_field(
+        &get_str_cloned(path).unwrap_or_default(),
+        "is_symlink",
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_stat_uid(path: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_stat_field(
+        &get_str_cloned(path).unwrap_or_default(),
+        "uid",
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_stat_gid(path: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_stat_field(
+        &get_str_cloned(path).unwrap_or_default(),
+        "gid",
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_stat_nlink(path: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_stat_field(
+        &get_str_cloned(path).unwrap_or_default(),
+        "nlink",
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_mode_str(mode: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::fs_mode_str(mode))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_mtime_str(epoch: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::fs_mtime_str(epoch))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_copy(src: i64, dst: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_copy(
+        &get_str_cloned(src).unwrap_or_default(),
+        &get_str_cloned(dst).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_rename(src: i64, dst: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_rename(
+        &get_str_cloned(src).unwrap_or_default(),
+        &get_str_cloned(dst).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_remove_dir_all(path: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_remove_dir_all(
+        &get_str_cloned(path).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_chmod(path: i64, mode: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_chmod(&get_str_cloned(path).unwrap_or_default(), mode)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_symlink(target: i64, link: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::fs_symlink(
+        &get_str_cloned(target).unwrap_or_default(),
+        &get_str_cloned(link).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_readlink(path: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::fs_readlink(
+        &get_str_cloned(path).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_realpath(path: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::fs_realpath(
+        &get_str_cloned(path).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_username(uid: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::sys_username(uid))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_groupname(gid: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::sys_groupname(gid))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_env_list() -> i64 {
+    tektite_runtime_core::coreutils_core::env_list()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_to_lower(s: i64) -> i64 {
+    insert_str(get_str_cloned(s).unwrap_or_default().to_ascii_lowercase())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_to_upper(s: i64) -> i64 {
+    insert_str(get_str_cloned(s).unwrap_or_default().to_ascii_uppercase())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_index_of(hay: i64, pat: i64) -> i64 {
+    let h = get_str_cloned(hay).unwrap_or_default();
+    let p = get_str_cloned(pat).unwrap_or_default();
+    h.find(&p).map_or(-1, |i| i as i64)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_byte_at(s: i64, idx: i64) -> i64 {
+    if idx < 0 {
+        return -1;
+    }
+    get_str_cloned(s)
+        .and_then(|st| st.as_bytes().get(idx as usize).copied())
+        .map_or(-1, i64::from)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_pad_left(s: i64, width: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::str_pad_left(
+        &get_str_cloned(s).unwrap_or_default(),
+        width.max(0) as usize,
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_pad_right(s: i64, width: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::str_pad_right(
+        &get_str_cloned(s).unwrap_or_default(),
+        width.max(0) as usize,
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_path_basename(p: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::path_basename(
+        &get_str_cloned(p).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_path_dirname(p: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::path_dirname(
+        &get_str_cloned(p).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_path_ext(p: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::path_ext(
+        &get_str_cloned(p).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_path_join(a: i64, b: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::path_join(
+        &get_str_cloned(a).unwrap_or_default(),
+        &get_str_cloned(b).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_glob_match(pat: i64, text: i64) -> i64 {
+    i64::from(tektite_runtime_core::coreutils_core::glob_match(
+        &get_str_cloned(pat).unwrap_or_default(),
+        &get_str_cloned(text).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sha256_str(s: i64) -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::sha256_bytes_hex(
+        get_str_cloned(s).unwrap_or_default().as_bytes(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sha256_file(path: i64) -> i64 {
+    insert_str(
+        tektite_runtime_core::coreutils_core::sha256_file_hex(
+            &get_str_cloned(path).unwrap_or_default(),
+        )
+        .unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sha256_files(paths: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::sha256_files(paths)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sbuf_begin() -> i64 {
+    tektite_runtime_core::coreutils_core::sbuf_begin()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sbuf_push_str(s: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::sbuf_push_str_slice(
+        &get_str_cloned(s).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sbuf_push_i64(n: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::sbuf_push_i64(n)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sbuf_push_bool(b: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::sbuf_push_bool(b)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sbuf_finish() -> i64 {
+    insert_str(tektite_runtime_core::coreutils_core::sbuf_finish_string())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sbuf_write_stdout() -> i64 {
+    tektite_runtime_core::coreutils_core::sbuf_write_stdout()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sbuf_push_html_escape(s: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::sbuf_push_html_escape_slice(
+        &get_str_cloned(s).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sbuf_push_svec(vec_id: i64, idx: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::sbuf_push_svec(vec_id, idx)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sbuf_push_svec_html(vec_id: i64, idx: i64) -> i64 {
+    tektite_runtime_core::coreutils_core::sbuf_push_svec_html(vec_id, idx)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_sponge(path: i64, append: i64) -> i64 {
+    tektite_runtime_core::moreutils_core::io_sponge(
+        &get_str_cloned(path).unwrap_or_default(),
+        append != 0,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_ts(mode: i64, fmt: i64) -> i64 {
+    tektite_runtime_core::moreutils_core::io_ts(mode, &get_str_cloned(fmt).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_combine(f1: i64, op: i64, f2: i64) -> i64 {
+    tektite_runtime_core::moreutils_core::io_combine(
+        &get_str_cloned(f1).unwrap_or_default(),
+        &get_str_cloned(op).unwrap_or_default(),
+        &get_str_cloned(f2).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_io_isutf8(path: i64) -> i64 {
+    tektite_runtime_core::moreutils_core::io_isutf8(&get_str_cloned(path).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_chronic(cmd_svec: i64, check_stderr: i64, verbose: i64) -> i64 {
+    tektite_runtime_core::moreutils_core::proc_chronic(cmd_svec, check_stderr != 0, verbose != 0)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_ifne(cmd_svec: i64, invert: i64) -> i64 {
+    tektite_runtime_core::moreutils_core::proc_ifne(cmd_svec, invert != 0)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_pee(cmds_svec: i64) -> i64 {
+    tektite_runtime_core::moreutils_core::proc_pee(cmds_svec)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_mispipe(cmd1: i64, cmd2: i64) -> i64 {
+    tektite_runtime_core::moreutils_core::proc_mispipe(
+        &get_str_cloned(cmd1).unwrap_or_default(),
+        &get_str_cloned(cmd2).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_errno_lookup(query: i64, mode: i64) -> i64 {
+    insert_str(tektite_runtime_core::moreutils_core::sys_errno_lookup(
+        &get_str_cloned(query).unwrap_or_default(),
+        mode,
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_proc_parallel(cmd_svec: i64, args_svec: i64, max_jobs: i64) -> i64 {
+    tektite_runtime_core::moreutils_core::proc_parallel(cmd_svec, args_svec, max_jobs)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_which(args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_which(args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_kill(args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_kill(args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_xxd(args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_xxd(args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_file(args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_file(args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_ps(args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_ps(args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_base_codec(kind: i64, args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_base_codec(kind, args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_dig(args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_dig(args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_tr(args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_tr(args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_tac(args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_tac(args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_xargs(args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_xargs(args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_du(args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_du(args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_sleep(args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_sleep(args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_touch(args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_touch(args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_ln(args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_ln(args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_realpath(args: i64) -> i64 {
+    tektite_runtime_core::swiss_core::swiss_realpath(args)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_dispatch(name: i64, args: i64) -> i64 {
+    tektite_runtime_core::toolbox_core::swiss_dispatch(
+        &get_str_cloned(name).unwrap_or_default(),
+        args,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_applet_help(name: i64) -> i64 {
+    insert_str(tektite_runtime_core::toolbox_help::applet_help(
+        &get_str_cloned(name).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_swiss_install_symlinks(dir: i64, applets_csv: i64) -> i64 {
+    tektite_runtime_core::toolbox_help::install_symlinks(
+        &get_str_cloned(dir).unwrap_or_default(),
+        &get_str_cloned(applets_csv).unwrap_or_default(),
+    )
+}
+
+// App-Platform, Pure-Wire DB, & TUI exports for JIT / full runtime
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_router_new() -> i64 {
+    tektite_runtime_core::app_platform_core::web_router_new()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_route(r: i64, method: i64, pattern: i64, tag: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_route(
+        r,
+        &get_str_cloned(method).unwrap_or_default(),
+        &get_str_cloned(pattern).unwrap_or_default(),
+        &get_str_cloned(tag).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_match(r: i64, method: i64, path: i64) -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::web_match(
+        r,
+        &get_str_cloned(method).unwrap_or_default(),
+        &get_str_cloned(path).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_param(key: i64) -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::web_param(
+        &get_str_cloned(key).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_query(url: i64, key: i64) -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::web_query(
+        &get_str_cloned(url).unwrap_or_default(),
+        &get_str_cloned(key).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_header(raw: i64, key: i64) -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::web_header(
+        &get_str_cloned(raw).unwrap_or_default(),
+        &get_str_cloned(key).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_cors_headers(origin: i64) -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::web_cors_headers(
+        &get_str_cloned(origin).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_proxy_forward(upstream: i64, method: i64, path: i64, body: i64) -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::web_proxy_forward(
+        &get_str_cloned(upstream).unwrap_or_default(),
+        &get_str_cloned(method).unwrap_or_default(),
+        &get_str_cloned(path).unwrap_or_default(),
+        &get_str_cloned(body).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_listen(addr: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_listen(&get_str_cloned(addr).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_listen_tls(addr: i64, cert: i64, key: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_listen_tls(
+        &get_str_cloned(addr).unwrap_or_default(),
+        &get_str_cloned(cert).unwrap_or_default(),
+        &get_str_cloned(key).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_accept(listener: i64, timeout_ms: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_accept(listener, timeout_ms)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_req_read(conn: i64) -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::web_req_read(conn))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_req_field(conn: i64, which: i64, key: i64) -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::web_req_field(
+        conn,
+        &get_str_cloned(which).unwrap_or_default(),
+        &get_str_cloned(key).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_resp_send(
+    conn: i64,
+    status: i64,
+    ct: i64,
+    extra: i64,
+    body: i64,
+) -> i64 {
+    tektite_runtime_core::app_platform_core::web_resp_send(
+        conn,
+        status,
+        &get_str_cloned(ct).unwrap_or_default(),
+        &get_str_cloned(extra).unwrap_or_default(),
+        &get_str_cloned(body).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_resp_send_sbuf(conn: i64, status: i64, ct: i64, extra: i64) -> i64 {
+    let c = get_str_cloned(ct).unwrap_or_default();
+    let e = get_str_cloned(extra).unwrap_or_default();
+    tektite_runtime_core::coreutils_core::sbuf_take_and_recycle(|b| {
+        tektite_runtime_core::app_platform_core::web_resp_send(conn, status, &c, &e, b)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_sse_begin(conn: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_sse_begin(conn)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_sse_send(conn: i64, event: i64, data: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_sse_send(
+        conn,
+        &get_str_cloned(event).unwrap_or_default(),
+        &get_str_cloned(data).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_ws_accept(conn: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_ws_accept(conn)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_ws_recv(conn: i64) -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::web_ws_recv(conn))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_ws_send(conn: i64, msg: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_ws_send(
+        conn,
+        &get_str_cloned(msg).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_conn_close(conn: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_conn_close(conn)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_listener_close(listener: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_listener_close(listener)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_log_init(level: i64, fmt: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::log_init(
+        &get_str_cloned(level).unwrap_or_default(),
+        &get_str_cloned(fmt).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_log_emit(level: i64, msg: i64, fields: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::log_emit(
+        &get_str_cloned(level).unwrap_or_default(),
+        &get_str_cloned(msg).unwrap_or_default(),
+        &get_str_cloned(fields).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cfg_load(dotenv: i64, cfg_path: i64, env_prefix: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::cfg_load(
+        &get_str_cloned(dotenv).unwrap_or_default(),
+        &get_str_cloned(cfg_path).unwrap_or_default(),
+        &get_str_cloned(env_prefix).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cfg_get(h: i64, key: i64, def: i64) -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::cfg_get(
+        h,
+        &get_str_cloned(key).unwrap_or_default(),
+        &get_str_cloned(def).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cfg_get_i64(h: i64, key: i64, def: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::cfg_get_i64(
+        h,
+        &get_str_cloned(key).unwrap_or_default(),
+        def,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_rate_limiter_new(rate: i64, burst: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::rate_limiter_new(rate, burst)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_rate_limiter_allow(h: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::rate_limiter_allow(h)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_rate_limiter_allow_key(h: i64, key: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::rate_limiter_allow_key(
+        h,
+        &get_str_cloned(key).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_retry_backoff_ms(attempt: i64, base_ms: i64, max_ms: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::retry_backoff_ms(attempt, base_ms, max_ms)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cron_matches(expr: i64, epoch_secs: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::cron_matches(
+        &get_str_cloned(expr).unwrap_or_default(),
+        epoch_secs,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_watch_poll(path: i64, timeout_ms: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::fs_watch_poll(
+        &get_str_cloned(path).unwrap_or_default(),
+        timeout_ms,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_redis_connect(addr: i64) -> i64 {
+    tektite_runtime_core::wire_db_core::redis_connect(&get_str_cloned(addr).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_redis_cmd(h: i64, cmd: i64) -> i64 {
+    insert_str(tektite_runtime_core::wire_db_core::redis_cmd(
+        h,
+        &get_str_cloned(cmd).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_redis_close(h: i64) -> i64 {
+    tektite_runtime_core::wire_db_core::redis_close(h)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pg_connect(addr: i64, user: i64, db: i64, pw: i64) -> i64 {
+    tektite_runtime_core::wire_db_core::pg_connect(
+        &get_str_cloned(addr).unwrap_or_default(),
+        &get_str_cloned(user).unwrap_or_default(),
+        &get_str_cloned(db).unwrap_or_default(),
+        &get_str_cloned(pw).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pg_query(h: i64, sql: i64) -> i64 {
+    insert_str(tektite_runtime_core::wire_db_core::pg_query(
+        h,
+        &get_str_cloned(sql).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pg_close(h: i64) -> i64 {
+    tektite_runtime_core::wire_db_core::pg_close(h)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tui_enter() -> i64 {
+    tektite_runtime_core::tui_core::tui_enter()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tui_leave() -> i64 {
+    tektite_runtime_core::tui_core::tui_leave()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tui_cols() -> i64 {
+    tektite_runtime_core::tui_core::tui_cols()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tui_rows() -> i64 {
+    tektite_runtime_core::tui_core::tui_rows()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tui_read_key(timeout_ms: i64) -> i64 {
+    insert_str(tektite_runtime_core::tui_core::tui_read_key(timeout_ms))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tui_poll_event(timeout_ms: i64) -> i64 {
+    insert_str(tektite_runtime_core::tui_core::tui_poll_event(timeout_ms))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tui_enable_mouse(enable: i64) -> i64 {
+    tektite_runtime_core::tui_core::tui_enable_mouse(enable)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tui_set_title(title: i64) -> i64 {
+    tektite_runtime_core::tui_core::tui_set_title(&get_str_cloned(title).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tui_render(frame: i64) -> i64 {
+    tektite_runtime_core::tui_core::tui_render(&get_str_cloned(frame).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tui_render_diff(frame: i64) -> i64 {
+    tektite_runtime_core::tui_core::tui_render_diff(&get_str_cloned(frame).unwrap_or_default())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tui_box(title: i64, body: i64, width: i64) -> i64 {
+    insert_str(tektite_runtime_core::tui_core::tui_box(
+        &get_str_cloned(title).unwrap_or_default(),
+        &get_str_cloned(body).unwrap_or_default(),
+        width,
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tui_sparkline(csv: i64) -> i64 {
+    insert_str(tektite_runtime_core::tui_core::tui_sparkline(
+        &get_str_cloned(csv).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tui_bar(pct: i64, width: i64) -> i64 {
+    insert_str(tektite_runtime_core::tui_core::tui_bar(pct, width))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tui_sys_telemetry() -> i64 {
+    insert_str(tektite_runtime_core::tui_core::tui_sys_telemetry())
+}
+
+// Web AuthN/AuthZ + Form/Cookie/HTML-escape/ETag/JSON helpers
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_const_eq(a: i64, b: i64) -> i64 {
+    tektite_runtime_core::web_auth_core::auth_const_eq(
+        &get_str_cloned(a).unwrap_or_default(),
+        &get_str_cloned(b).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_hash_password(pw: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::auth_hash_password(
+        &get_str_cloned(pw).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_verify_password(pw: i64, encoded: i64) -> i64 {
+    tektite_runtime_core::web_auth_core::auth_verify_password(
+        &get_str_cloned(pw).unwrap_or_default(),
+        &get_str_cloned(encoded).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_jwt_sign(claims: i64, secret: i64, ttl_secs: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::auth_jwt_sign(
+        &get_str_cloned(claims).unwrap_or_default(),
+        &get_str_cloned(secret).unwrap_or_default(),
+        ttl_secs,
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_jwt_verify(tok: i64, secret: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::auth_jwt_verify(
+        &get_str_cloned(tok).unwrap_or_default(),
+        &get_str_cloned(secret).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_sign_cookie(val: i64, secret: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::auth_sign_cookie(
+        &get_str_cloned(val).unwrap_or_default(),
+        &get_str_cloned(secret).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_verify_cookie(signed: i64, secret: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::auth_verify_cookie(
+        &get_str_cloned(signed).unwrap_or_default(),
+        &get_str_cloned(secret).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_bearer(hdrs: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::auth_bearer(
+        &get_str_cloned(hdrs).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_basic_user(hdrs: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::auth_basic_user(
+        &get_str_cloned(hdrs).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_basic_pass(hdrs: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::auth_basic_pass(
+        &get_str_cloned(hdrs).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_has_role(claims: i64, role: i64) -> i64 {
+    tektite_runtime_core::web_auth_core::auth_has_role(
+        &get_str_cloned(claims).unwrap_or_default(),
+        &get_str_cloned(role).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_has_scope(claims: i64, scope: i64) -> i64 {
+    tektite_runtime_core::web_auth_core::auth_has_scope(
+        &get_str_cloned(claims).unwrap_or_default(),
+        &get_str_cloned(scope).unwrap_or_default(),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_form_get(body: i64, key: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::web_form_get(
+        &get_str_cloned(body).unwrap_or_default(),
+        &get_str_cloned(key).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_cookie_get(hdrs: i64, name: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::web_cookie_get(
+        &get_str_cloned(hdrs).unwrap_or_default(),
+        &get_str_cloned(name).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_cookie_set(name: i64, val: i64, max_age: i64, flags: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::web_cookie_set(
+        &get_str_cloned(name).unwrap_or_default(),
+        &get_str_cloned(val).unwrap_or_default(),
+        max_age,
+        &get_str_cloned(flags).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_html_escape(s: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::web_html_escape(
+        &get_str_cloned(s).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_etag(body: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::web_etag(
+        &get_str_cloned(body).unwrap_or_default(),
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_json_get(raw: i64, key: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::web_json_get(
+        &get_str_cloned(raw).unwrap_or_default(),
+        &get_str_cloned(key).unwrap_or_default(),
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_arena_mark() -> i64 {
+    TL_STR_ARENA.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.0 = true;
+        (st.1.len() as i64) + 1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_arena_reset(mark: i64) -> i64 {
+    if mark <= 0 {
+        return 0;
+    }
+    let idx = (mark - 1) as usize;
+    let to_remove: Vec<i64> = TL_STR_ARENA.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if idx >= st.1.len() {
+            return Vec::new();
+        }
+        st.1.drain(idx..).collect()
+    });
+    if to_remove.is_empty() {
+        return 0;
+    }
+    if let Ok(mut t) = str_table().lock() {
+        let mut removed = 0i64;
+        for id in to_remove {
+            if t.remove(&id).is_some() {
+                removed += 1;
+            }
+        }
+        return removed;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_asset_register(
+    mime_ptr: *const u8,
+    mime_len: i64,
+    etag_ptr: *const u8,
+    etag_len: i64,
+    raw_ptr: *const u8,
+    raw_len: i64,
+    gz_ptr: *const u8,
+    gz_len: i64,
+    br_ptr: *const u8,
+    br_len: i64,
+) -> i64 {
+    let slice = |p: *const u8, n: i64| -> &[u8] {
+        if p.is_null() || n <= 0 {
+            &[]
+        } else {
+            // SAFETY: caller passes valid byte slice from compiled asset metadata.
+            unsafe { std::slice::from_raw_parts(p, n as usize) }
+        }
+    };
+    let mime = std::str::from_utf8(slice(mime_ptr, mime_len)).unwrap_or("application/octet-stream");
+    let etag = std::str::from_utf8(slice(etag_ptr, etag_len)).unwrap_or("");
+    let raw = slice(raw_ptr, raw_len);
+    let gz = slice(gz_ptr, gz_len);
+    let br = slice(br_ptr, br_len);
+    tektite_runtime_core::app_platform_core::web_asset_register(mime, etag, raw, gz, br)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_resp_asset(conn_id: i64, req_headers: i64, asset_id: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_resp_asset(
+        conn_id,
+        &get_str_cloned(req_headers).unwrap_or_default(),
+        asset_id,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_resp_asset_extra(
+    conn_id: i64,
+    req_headers: i64,
+    extra_headers: i64,
+    asset_id: i64,
+) -> i64 {
+    tektite_runtime_core::app_platform_core::web_resp_asset_extra(
+        conn_id,
+        &get_str_cloned(req_headers).unwrap_or_default(),
+        &get_str_cloned(extra_headers).unwrap_or_default(),
+        asset_id,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_asset_etag(asset_id: i64) -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::web_asset_etag(
+        asset_id,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_asset_mime(asset_id: i64) -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::web_asset_mime(
+        asset_id,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_asset_size(asset_id: i64, encoding: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_asset_size(
+        asset_id,
+        &get_str_cloned(encoding).unwrap_or_default(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_log_init_color(level: i64, format: i64, color: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::log_init_color(
+        &get_str_cloned(level).unwrap_or_default(),
+        &get_str_cloned(format).unwrap_or_default(),
+        &get_str_cloned(color).unwrap_or_default(),
+    )
+}
+
+/// # Safety
+/// `fn_ptr` must be a valid compiled Tektite `fn(worker_id: i64, ctx: i64) -> i64` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_web_spawn_workers(num_workers: i64, ctx: i64, fn_ptr: i64) -> i64 {
+    // SAFETY: Caller passes compiled Tektite worker function address.
+    unsafe {
+        tektite_runtime_core::app_platform_core::web_spawn_workers(
+            num_workers,
+            ctx,
+            fn_ptr as usize,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_budget_init(max_reqs: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_budget_init(max_reqs)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_budget_take() -> i64 {
+    tektite_runtime_core::app_platform_core::web_budget_take()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_served_count() -> i64 {
+    tektite_runtime_core::app_platform_core::web_served_count()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_route_static(
+    router_id: i64,
+    method: i64,
+    pattern: i64,
+    status: i64,
+    content_type: i64,
+    extra_headers: i64,
+    body: i64,
+) -> i64 {
+    tektite_runtime_core::app_platform_core::web_route_static(
+        router_id,
+        &get_str_cloned(method).unwrap_or_default(),
+        &get_str_cloned(pattern).unwrap_or_default(),
+        status,
+        &get_str_cloned(content_type).unwrap_or_default(),
+        &get_str_cloned(extra_headers).unwrap_or_default(),
+        &get_str_cloned(body).unwrap_or_default(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_route_asset_unauth(
+    router_id: i64,
+    method: i64,
+    pattern: i64,
+    tag: i64,
+    cookie_name: i64,
+    asset_id: i64,
+) -> i64 {
+    tektite_runtime_core::app_platform_core::web_route_asset_unauth(
+        router_id,
+        &get_str_cloned(method).unwrap_or_default(),
+        &get_str_cloned(pattern).unwrap_or_default(),
+        &get_str_cloned(tag).unwrap_or_default(),
+        &get_str_cloned(cookie_name).unwrap_or_default(),
+        asset_id,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_accept_dispatch(
+    listener_id: i64,
+    router_id: i64,
+    timeout_ms: i64,
+) -> i64 {
+    tektite_runtime_core::app_platform_core::web_accept_dispatch(listener_id, router_id, timeout_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_req_tag(conn_id: i64) -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::web_req_tag(
+        conn_id,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_resp_asset_conn(conn_id: i64, asset_id: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_resp_asset_conn(conn_id, asset_id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_req_header(conn_id: i64, name: i64) -> i64 {
+    let mut out = String::new();
+    tektite_runtime_core::app_platform_core::web_req_header_into(
+        conn_id,
+        &get_str_cloned(name).unwrap_or_default(),
+        &mut out,
+    );
+    insert_str(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_req_cookie(conn_id: i64, name: i64) -> i64 {
+    let mut out = String::new();
+    tektite_runtime_core::app_platform_core::web_req_cookie_into(
+        conn_id,
+        &get_str_cloned(name).unwrap_or_default(),
+        &mut out,
+    );
+    insert_str(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_client_ip(conn_id: i64, trusted_proxies: i64) -> i64 {
+    let mut out = String::new();
+    tektite_runtime_core::app_platform_core::web_client_ip_into(
+        conn_id,
+        &get_str_cloned(trusted_proxies).unwrap_or_default(),
+        &mut out,
+    );
+    insert_str(out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_resp_header(conn_id: i64, name: i64, value: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_resp_header(
+        conn_id,
+        &get_str_cloned(name).unwrap_or_default(),
+        &get_str_cloned(value).unwrap_or_default(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_resp_cookie(
+    conn_id: i64,
+    name: i64,
+    value: i64,
+    max_age: i64,
+    flags: i64,
+) -> i64 {
+    tektite_runtime_core::app_platform_core::web_resp_cookie(
+        conn_id,
+        &get_str_cloned(name).unwrap_or_default(),
+        &get_str_cloned(value).unwrap_or_default(),
+        max_age,
+        &get_str_cloned(flags).unwrap_or_default(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_resp_clear_cookie(conn_id: i64, name: i64, flags: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_resp_clear_cookie(
+        conn_id,
+        &get_str_cloned(name).unwrap_or_default(),
+        &get_str_cloned(flags).unwrap_or_default(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_multipart_get(headers: i64, body: i64, name: i64) -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::web_multipart_get(
+        &get_str_cloned(headers).unwrap_or_default(),
+        &get_str_cloned(body).unwrap_or_default(),
+        &get_str_cloned(name).unwrap_or_default(),
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_multipart_filename(headers: i64, body: i64, name: i64) -> i64 {
+    insert_str(
+        tektite_runtime_core::app_platform_core::web_multipart_filename(
+            &get_str_cloned(headers).unwrap_or_default(),
+            &get_str_cloned(body).unwrap_or_default(),
+            &get_str_cloned(name).unwrap_or_default(),
+        ),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_multipart_bytes(conn_id: i64, name: i64) -> i64 {
+    crate::composite::insert_bytes(
+        tektite_runtime_core::app_platform_core::web_multipart_bytes_vec(
+            conn_id,
+            &get_str_cloned(name).unwrap_or_default(),
+        ),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_hash_password_argon2(password: i64) -> i64 {
+    insert_str(
+        tektite_runtime_core::web_auth_core::auth_hash_password_argon2(
+            &get_str_cloned(password).unwrap_or_default(),
+        ),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_ed25519_keypair() -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::auth_ed25519_keypair())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_jwt_sign_ed25519(claims: i64, seed_b64: i64, ttl_secs: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::auth_jwt_sign_ed25519(
+        &get_str_cloned(claims).unwrap_or_default(),
+        &get_str_cloned(seed_b64).unwrap_or_default(),
+        ttl_secs,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_jwt_verify_ed25519(token: i64, pubkey_b64: i64) -> i64 {
+    insert_str(
+        tektite_runtime_core::web_auth_core::auth_jwt_verify_ed25519(
+            &get_str_cloned(token).unwrap_or_default(),
+            &get_str_cloned(pubkey_b64).unwrap_or_default(),
+        ),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_csrf_token(session_id: i64, secret: i64) -> i64 {
+    insert_str(tektite_runtime_core::web_auth_core::auth_csrf_token(
+        &get_str_cloned(session_id).unwrap_or_default(),
+        &get_str_cloned(secret).unwrap_or_default(),
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_csrf_verify(token: i64, session_id: i64, secret: i64) -> i64 {
+    tektite_runtime_core::web_auth_core::auth_csrf_verify(
+        &get_str_cloned(token).unwrap_or_default(),
+        &get_str_cloned(session_id).unwrap_or_default(),
+        &get_str_cloned(secret).unwrap_or_default(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_redis_pool_new(addr: i64, max_conns: i64) -> i64 {
+    tektite_runtime_core::wire_db_core::redis_pool_new(
+        &get_str_cloned(addr).unwrap_or_default(),
+        max_conns,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_redis_pool_cmd(pool_id: i64, cmd: i64) -> i64 {
+    insert_str(tektite_runtime_core::wire_db_core::redis_pool_cmd(
+        pool_id,
+        &get_str_cloned(cmd).unwrap_or_default(),
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pg_pool_new(
+    addr: i64,
+    user: i64,
+    db: i64,
+    password: i64,
+    max_conns: i64,
+) -> i64 {
+    tektite_runtime_core::wire_db_core::pg_pool_new(
+        &get_str_cloned(addr).unwrap_or_default(),
+        &get_str_cloned(user).unwrap_or_default(),
+        &get_str_cloned(db).unwrap_or_default(),
+        &get_str_cloned(password).unwrap_or_default(),
+        max_conns,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pg_pool_query(pool_id: i64, sql: i64) -> i64 {
+    insert_str(tektite_runtime_core::wire_db_core::pg_pool_query(
+        pool_id,
+        &get_str_cloned(sql).unwrap_or_default(),
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_proxy_forward_safe(
+    upstream: i64,
+    method: i64,
+    path: i64,
+    body: i64,
+) -> i64 {
+    insert_str(
+        tektite_runtime_core::app_platform_core::web_proxy_forward_safe(
+            &get_str_cloned(upstream).unwrap_or_default(),
+            &get_str_cloned(method).unwrap_or_default(),
+            &get_str_cloned(path).unwrap_or_default(),
+            &get_str_cloned(body).unwrap_or_default(),
+        ),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_hash_password_argon2_params(
+    password: i64,
+    m_kib: i64,
+    t_cost: i64,
+) -> i64 {
+    insert_str(
+        tektite_runtime_core::web_auth_core::auth_hash_password_argon2_params(
+            &get_str_cloned(password).unwrap_or_default(),
+            m_kib,
+            t_cost,
+        ),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_redis_cmd_args(handle: i64, args_svec: i64) -> i64 {
+    insert_str(tektite_runtime_core::wire_db_core::redis_cmd_args(
+        handle, args_svec,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_redis_pool_cmd_args(pool_id: i64, args_svec: i64) -> i64 {
+    insert_str(tektite_runtime_core::wire_db_core::redis_pool_cmd_args(
+        pool_id, args_svec,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pg_query_params(handle: i64, sql: i64, params_svec: i64) -> i64 {
+    insert_str(tektite_runtime_core::wire_db_core::pg_query_params(
+        handle,
+        &get_str_cloned(sql).unwrap_or_default(),
+        params_svec,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pg_pool_query_params(pool_id: i64, sql: i64, params_svec: i64) -> i64 {
+    insert_str(tektite_runtime_core::wire_db_core::pg_pool_query_params(
+        pool_id,
+        &get_str_cloned(sql).unwrap_or_default(),
+        params_svec,
+    ))
+}
+
+// ============================================================================
+// Native Unboxed `Buf` / `Arr` / Bitwise JIT Parity Runtime Exports
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ushr(x: i64, n: i64) -> i64 {
+    ((x as u64) >> ((n as u64) & 63)) as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_rotl32(x: i64, n: i64) -> i64 {
+    i64::from((x as u32).rotate_left((n as u32) & 31))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_rotr32(x: i64, n: i64) -> i64 {
+    i64::from((x as u32).rotate_right((n as u32) & 31))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ctz64(x: i64) -> i64 {
+    i64::from((x as u64).trailing_zeros())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_clz64(x: i64) -> i64 {
+    i64::from((x as u64).leading_zeros())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_unix_time_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_urandom_i64() -> i64 {
+    csprng_u64().map_or_else(
+        |_| tk_rt_unix_time_ms().wrapping_mul(6_364_136_223_846_793_005),
+        |v| v as i64,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_rmdir(path_id: i64) -> i64 {
+    let p = get_str_cloned(path_id).unwrap_or_default();
+    i64::from(std::fs::remove_dir(p).is_ok())
+}
+
+static BUF_TABLE: OnceLock<Mutex<BTreeMap<i64, Vec<u8>>>> = OnceLock::new();
+static ARR_TABLE: OnceLock<Mutex<BTreeMap<i64, Vec<i64>>>> = OnceLock::new();
+
+fn buf_table() -> &'static Mutex<BTreeMap<i64, Vec<u8>>> {
+    BUF_TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn arr_table() -> &'static Mutex<BTreeMap<i64, Vec<i64>>> {
+    ARR_TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub(crate) fn buf_live_count() -> usize {
+    buf_table().lock().map_or(0, |t| t.len())
+}
+
+pub(crate) fn arr_live_count() -> usize {
+    arr_table().lock().map_or(0, |t| t.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_new(cap: i64) -> i64 {
+    let id = alloc_handle();
+    if let Ok(mut t) = buf_table().lock() {
+        t.insert(id, Vec::with_capacity(cap.clamp(16, 1 << 28) as usize));
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_free(h: i64) -> i64 {
+    i64::from(
+        buf_table()
+            .lock()
+            .ok()
+            .is_some_and(|mut t| t.remove(&h).is_some()),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_len(h: i64) -> i64 {
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&h).map(|v| v.len() as i64))
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_ptr(h: i64) -> i64 {
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&h).map(|v| v.as_ptr() as i64))
+        .unwrap_or(0)
+}
+
+fn crc32_ieee(data: &[u8]) -> i64 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    i64::from(crc ^ 0xFFFF_FFFF)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_crc32(h: i64) -> i64 {
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&h).map(|v| crc32_ieee(v)))
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_crc32_range(h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return 0;
+    }
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let v = t.get(&h)?;
+            let o = (off as usize).min(v.len());
+            let end = o.saturating_add(len as usize).min(v.len());
+            Some(crc32_ieee(&v[o..end]))
+        })
+        .unwrap_or(0)
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_slice_find_byte(ptr: i64, len: i64, needle: i64) -> i64 {
+    if ptr == 0 || len <= 0 {
+        return -1;
+    }
+    // SAFETY: Caller passes a valid slice pointer and byte length.
+    let s = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    let b = (needle & 0xFF) as u8;
+    s.iter().position(|&x| x == b).map_or(-1, |i| i as i64)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_find_any3(h: i64, b0: i64, b1: i64, b2: i64, start: i64) -> i64 {
+    let table = buf_table().lock().ok();
+    if let Some(t) = table
+        && let Some(buf) = t.get(&h)
+    {
+        let st = start.max(0) as usize;
+        if st >= buf.len() {
+            return -1;
+        }
+        let (x0, x1, x2) = ((b0 & 0xFF) as u8, (b1 & 0xFF) as u8, (b2 & 0xFF) as u8);
+        return buf[st..]
+            .iter()
+            .position(|&c| c == x0 || c == x1 || c == x2)
+            .map_or(-1, |i| (st + i) as i64);
+    }
+    -1
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_slice_find_any3(
+    ptr: i64,
+    len: i64,
+    b0: i64,
+    b1: i64,
+    b2: i64,
+) -> i64 {
+    if ptr == 0 || len <= 0 {
+        return -1;
+    }
+    // SAFETY: Caller passes a valid slice pointer and byte length.
+    let s = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    let (x0, x1, x2) = ((b0 & 0xFF) as u8, (b1 & 0xFF) as u8, (b2 & 0xFF) as u8);
+    s.iter()
+        .position(|&c| c == x0 || c == x1 || c == x2)
+        .map_or(-1, |i| i as i64)
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_slice_parse_i64(ptr: i64, len: i64) -> i64 {
+    if ptr == 0 || len <= 0 {
+        return 0;
+    }
+    // SAFETY: Caller passes a valid slice pointer and byte length.
+    let s = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    let mut i = 0usize;
+    while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < s.len() && matches!(s[i], b'-' | b'+') {
+        neg = s[i] == b'-';
+        i += 1;
+    }
+    let mut acc: u64 = 0;
+    while i < s.len() && s[i].is_ascii_digit() {
+        acc = acc.wrapping_mul(10).wrapping_add(u64::from(s[i] - b'0'));
+        i += 1;
+    }
+    if neg {
+        0u64.wrapping_sub(acc) as i64
+    } else {
+        acc as i64
+    }
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_slice_crc32(ptr: i64, len: i64) -> i64 {
+    if ptr == 0 || len <= 0 {
+        return 0;
+    }
+    // SAFETY: Caller passes a valid slice pointer and byte length.
+    let s = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    crc32_ieee(s)
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_slice_eq_str(ptr: i64, len: i64, str_id: i64) -> i64 {
+    let slice = if ptr == 0 || len <= 0 {
+        &[]
+    } else {
+        // SAFETY: Caller passes a valid slice pointer and byte length.
+        unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) }
+    };
+    str_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&str_id).map(|s| i64::from(s.as_bytes() == slice)))
+        .unwrap_or(0)
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_slice_starts_with_str(ptr: i64, len: i64, str_id: i64) -> i64 {
+    let slice = if ptr == 0 || len <= 0 {
+        &[]
+    } else {
+        // SAFETY: Caller passes a valid slice pointer and byte length.
+        unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) }
+    };
+    str_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            t.get(&str_id)
+                .map(|s| i64::from(slice.starts_with(s.as_bytes())))
+        })
+        .unwrap_or(0)
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_slice_to_str(ptr: i64, len: i64) -> i64 {
+    // SAFETY: Caller passes a valid slice pointer and byte length.
+    unsafe { tk_rt_str_new_raw(ptr as *const u8, len) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_get(h: i64, idx: i64) -> i64 {
+    if idx < 0 {
+        return -1;
+    }
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&h)?.get(idx as usize).copied().map(i64::from))
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_set(h: i64, idx: i64, val: i64) -> i64 {
+    if idx >= 0
+        && let Ok(mut t) = buf_table().lock()
+        && let Some(v) = t.get_mut(&h)
+        && let Some(slot) = v.get_mut(idx as usize)
+    {
+        *slot = val as u8;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_push(h: i64, val: i64) -> i64 {
+    if let Ok(mut t) = buf_table().lock()
+        && let Some(v) = t.get_mut(&h)
+    {
+        v.push(val as u8);
+        return v.len() as i64;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_clear(h: i64) -> i64 {
+    if let Ok(mut t) = buf_table().lock()
+        && let Some(v) = t.get_mut(&h)
+    {
+        v.clear();
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_resize(h: i64, new_len: i64) -> i64 {
+    if let Ok(mut t) = buf_table().lock()
+        && let Some(v) = t.get_mut(&h)
+    {
+        v.resize(new_len.clamp(0, 1 << 30) as usize, 0);
+        return v.len() as i64;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_fill(h: i64, off: i64, len: i64, val: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return 0;
+    }
+    if let Ok(mut t) = buf_table().lock()
+        && let Some(v) = t.get_mut(&h)
+    {
+        let start = off as usize;
+        if start >= v.len() {
+            return 0;
+        }
+        let end = start.saturating_add(len as usize).min(v.len());
+        v[start..end].fill(val as u8);
+        return (end - start) as i64;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_push_buf(dst_h: i64, src_h: i64, off: i64, len: i64) -> i64 {
+    if let Ok(mut t) = buf_table().lock() {
+        let slice = if off >= 0 && len > 0 {
+            t.get(&src_h).and_then(|src| {
+                let start = off as usize;
+                if start < src.len() {
+                    let end = start.saturating_add(len as usize).min(src.len());
+                    Some(src[start..end].to_vec())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(dst) = t.get_mut(&dst_h) {
+            if let Some(bytes) = slice {
+                dst.extend_from_slice(&bytes);
+            }
+            return dst.len() as i64;
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_push_str(dst_h: i64, str_id: i64) -> i64 {
+    let s = get_str_cloned(str_id);
+    if let Ok(mut t) = buf_table().lock()
+        && let Some(dst) = t.get_mut(&dst_h)
+    {
+        if let Some(s) = s {
+            dst.extend_from_slice(s.as_bytes());
+        }
+        return dst.len() as i64;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_push_i64(dst_h: i64, val: i64) -> i64 {
+    if let Ok(mut t) = buf_table().lock()
+        && let Some(dst) = t.get_mut(&dst_h)
+    {
+        dst.extend_from_slice(val.to_string().as_bytes());
+        return dst.len() as i64;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_push_hex_u8(dst_h: i64, val: i64) -> i64 {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if let Ok(mut t) = buf_table().lock()
+        && let Some(dst) = t.get_mut(&dst_h)
+    {
+        let b = val as u8;
+        dst.push(HEX[(b >> 4) as usize]);
+        dst.push(HEX[(b & 0x0f) as usize]);
+        return dst.len() as i64;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_read_u32_le(h: i64, off: i64) -> i64 {
+    if off < 0 {
+        return 0;
+    }
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let v = t.get(&h)?;
+            let s = off as usize;
+            let end = s.checked_add(4)?;
+            (end <= v.len())
+                .then(|| i64::from(u32::from_le_bytes([v[s], v[s + 1], v[s + 2], v[s + 3]])))
+        })
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_read_u32_be(h: i64, off: i64) -> i64 {
+    if off < 0 {
+        return 0;
+    }
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let v = t.get(&h)?;
+            let s = off as usize;
+            let end = s.checked_add(4)?;
+            (end <= v.len())
+                .then(|| i64::from(u32::from_be_bytes([v[s], v[s + 1], v[s + 2], v[s + 3]])))
+        })
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_read_u64_le(h: i64, off: i64) -> i64 {
+    if off < 0 {
+        return 0;
+    }
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let v = t.get(&h)?;
+            let s = off as usize;
+            let end = s.checked_add(8)?;
+            if end <= v.len() {
+                let arr: [u8; 8] = v[s..end].try_into().ok()?;
+                Some(u64::from_le_bytes(arr) as i64)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_write_u32_le(h: i64, off: i64, val: i64) -> i64 {
+    if off >= 0
+        && let Ok(mut t) = buf_table().lock()
+        && let Some(v) = t.get_mut(&h)
+        && let Some(end) = (off as usize).checked_add(4)
+        && end <= v.len()
+    {
+        v[off as usize..end].copy_from_slice(&(val as u32).to_le_bytes());
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_write_u32_be(h: i64, off: i64, val: i64) -> i64 {
+    if off >= 0
+        && let Ok(mut t) = buf_table().lock()
+        && let Some(v) = t.get_mut(&h)
+        && let Some(end) = (off as usize).checked_add(4)
+        && end <= v.len()
+    {
+        v[off as usize..end].copy_from_slice(&(val as u32).to_be_bytes());
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_write_u64_le(h: i64, off: i64, val: i64) -> i64 {
+    if off >= 0
+        && let Ok(mut t) = buf_table().lock()
+        && let Some(v) = t.get_mut(&h)
+        && let Some(end) = (off as usize).checked_add(8)
+        && end <= v.len()
+    {
+        v[off as usize..end].copy_from_slice(&(val as u64).to_le_bytes());
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_find_byte(h: i64, needle: i64, start: i64) -> i64 {
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let v = t.get(&h)?;
+            let st = start.max(0) as usize;
+            if st >= v.len() {
+                return Some(-1);
+            }
+            Some(memchr::memchr(needle as u8, &v[st..]).map_or(-1, |p| (st + p) as i64))
+        })
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_rfind_byte(h: i64, needle: i64, end_excl: i64) -> i64 {
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let v = t.get(&h)?;
+            let end = (end_excl.max(0) as usize).min(v.len());
+            Some(memchr::memrchr(needle as u8, &v[..end]).map_or(-1, |p| p as i64))
+        })
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_count_byte(h: i64, needle: i64) -> i64 {
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let v = t.get(&h)?;
+            Some(memchr::memchr_iter(needle as u8, v).count() as i64)
+        })
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_cmp(ah: i64, aoff: i64, bh: i64, boff: i64, len: i64) -> i64 {
+    if len <= 0 {
+        return 0;
+    }
+    if aoff < 0 || boff < 0 {
+        return -1;
+    }
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let a = t.get(&ah)?;
+            let b = t.get(&bh)?;
+            let (as_, bs, l) = (aoff as usize, boff as usize, len as usize);
+            let ae = as_.checked_add(l)?;
+            let be = bs.checked_add(l)?;
+            if ae > a.len() || be > b.len() {
+                return Some(-1);
+            }
+            Some(match a[as_..ae].cmp(&b[bs..be]) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            })
+        })
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_find_sub(
+    hh: i64,
+    hstart: i64,
+    hend: i64,
+    nh: i64,
+    nstart: i64,
+    nlen: i64,
+) -> i64 {
+    if nlen <= 0 {
+        return hstart;
+    }
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let h = t.get(&hh)?;
+            let n = t.get(&nh)?;
+            let hs = hstart.max(0) as usize;
+            let he = (hend.max(0) as usize).min(h.len());
+            let ns = nstart.max(0) as usize;
+            let ne = ns.checked_add(nlen as usize)?;
+            if hs >= he || ne > n.len() {
+                return Some(-1);
+            }
+            Some(memchr::memmem::find(&h[hs..he], &n[ns..ne]).map_or(-1, |p| (hs + p) as i64))
+        })
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_from_str(str_id: i64) -> i64 {
+    let s = get_str_cloned(str_id).unwrap_or_default();
+    let id = alloc_handle();
+    if let Ok(mut t) = buf_table().lock() {
+        t.insert(id, s.into_bytes());
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_to_str(h: i64, off: i64, len: i64) -> i64 {
+    let text = buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let v = t.get(&h)?;
+            if off < 0 || len <= 0 || (off as usize) >= v.len() {
+                return None;
+            }
+            let st = off as usize;
+            let end = st.saturating_add(len as usize).min(v.len());
+            Some(String::from_utf8_lossy(&v[st..end]).into_owned())
+        })
+        .unwrap_or_default();
+    insert_str(text)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_read_file(path_id: i64) -> i64 {
+    use std::io::Read as _;
+    let p = get_str_cloned(path_id).unwrap_or_default();
+    let res = if p.is_empty() || p == "-" {
+        let mut buf = Vec::new();
+        std::io::stdin().read_to_end(&mut buf).map(|_| buf)
+    } else {
+        std::fs::read(&p)
+    };
+    match res {
+        Ok(data) => {
+            let id = alloc_handle();
+            if let Ok(mut t) = buf_table().lock() {
+                t.insert(id, data);
+            }
+            id
+        }
+        Err(_) => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_write_file(path_id: i64, h: i64) -> i64 {
+    let p = get_str_cloned(path_id).unwrap_or_default();
+    let data = buf_table().lock().ok().and_then(|t| t.get(&h).cloned());
+    match data {
+        Some(v) => i64::from(std::fs::write(&p, &v).is_ok()),
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_readdir_typed(path_buf_h: i64, out_buf_h: i64) -> i64 {
+    let path_bytes = buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&path_buf_h).cloned())
+        .unwrap_or_default();
+    let Ok(path_s) = std::str::from_utf8(&path_bytes) else {
+        return -1;
+    };
+    let Ok(rd) = std::fs::read_dir(path_s) else {
+        return -1;
+    };
+    let mut chunk = Vec::with_capacity(4096);
+    let mut count: i64 = 0;
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let nb = name.as_encoded_bytes();
+        let kind = match ent.file_type() {
+            Ok(ft) if ft.is_symlink() => b'l',
+            Ok(ft) if ft.is_dir() => b'd',
+            Ok(ft) if ft.is_file() => b'f',
+            _ => b'o',
+        };
+        chunk.push(kind);
+        chunk.extend_from_slice(nb);
+        chunk.push(0);
+        count += 1;
+    }
+    if let Ok(mut t) = buf_table().lock()
+        && let Some(out) = t.get_mut(&out_buf_h)
+    {
+        out.extend_from_slice(&chunk);
+        return count;
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_write_stdout(h: i64) -> i64 {
+    use std::io::Write as _;
+    let _ = tektite_runtime_core::coreutils_core::stdout_flush();
+    let Some(v) = buf_table().lock().ok().and_then(|t| t.get(&h).cloned()) else {
+        return 0;
+    };
+    let mut out = std::io::stdout().lock();
+    if out.write_all(&v).is_ok() {
+        let _ = out.flush();
+        v.len() as i64
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_reverse_range(h: i64, start: i64, end_excl: i64) -> i64 {
+    if let Ok(mut t) = buf_table().lock()
+        && let Some(v) = t.get_mut(&h)
+    {
+        let st = start.max(0) as usize;
+        let en = (end_excl.max(0) as usize).min(v.len());
+        if st < en {
+            v[st..en].reverse();
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_new(cap: i64) -> i64 {
+    let id = alloc_handle();
+    if let Ok(mut t) = arr_table().lock() {
+        t.insert(id, Vec::with_capacity(cap.clamp(16, 1 << 26) as usize));
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_free(h: i64) -> i64 {
+    i64::from(
+        arr_table()
+            .lock()
+            .ok()
+            .is_some_and(|mut t| t.remove(&h).is_some()),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_len(h: i64) -> i64 {
+    arr_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&h).map(|v| v.len() as i64))
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_get(h: i64, idx: i64) -> i64 {
+    if idx < 0 {
+        return 0;
+    }
+    arr_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&h)?.get(idx as usize).copied())
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_set(h: i64, idx: i64, val: i64) -> i64 {
+    if idx >= 0
+        && let Ok(mut t) = arr_table().lock()
+        && let Some(v) = t.get_mut(&h)
+        && let Some(slot) = v.get_mut(idx as usize)
+    {
+        *slot = val;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_push(h: i64, val: i64) -> i64 {
+    if let Ok(mut t) = arr_table().lock()
+        && let Some(v) = t.get_mut(&h)
+    {
+        v.push(val);
+        return v.len() as i64;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_resize(h: i64, new_len: i64) -> i64 {
+    if let Ok(mut t) = arr_table().lock()
+        && let Some(v) = t.get_mut(&h)
+    {
+        v.resize(new_len.clamp(0, 1 << 28) as usize, 0);
+        return v.len() as i64;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_clear(h: i64) -> i64 {
+    if let Ok(mut t) = arr_table().lock()
+        && let Some(v) = t.get_mut(&h)
+    {
+        v.clear();
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_sort(h: i64) -> i64 {
+    if let Ok(mut t) = arr_table().lock()
+        && let Some(v) = t.get_mut(&h)
+    {
+        v.sort_unstable();
+    }
+    0
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct TkPollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn poll(fds: *mut TkPollFd, nfds: usize, timeout: i32) -> i32;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_create_excl(path_id: i64, mode: i64) -> i64 {
+    let p = get_str_cloned(path_id).unwrap_or_default();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode((mode & 0o7777) as u32);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+    }
+    i64::from(opts.open(p).is_ok())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_mkdir_mode(path_id: i64, mode: i64) -> i64 {
+    let p = get_str_cloned(path_id).unwrap_or_default();
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut db = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        db.mode((mode & 0o7777) as u32);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+    }
+    i64::from(db.create(p).is_ok())
+}
+
+enum NetSock {
+    Tcp(std::net::TcpStream),
+    Listener(std::net::TcpListener),
+    Udp(std::net::UdpSocket),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+static NET_SOCK_TABLE: OnceLock<Mutex<HashMap<i64, NetSock>>> = OnceLock::new();
+static NEXT_NET_SOCK_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1000);
+
+fn net_sock_table() -> &'static Mutex<HashMap<i64, NetSock>> {
+    NET_SOCK_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn insert_net_sock(sock: NetSock) -> i64 {
+    let id = NEXT_NET_SOCK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut tbl) = net_sock_table().lock() {
+        tbl.insert(id, sock);
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_fs_is_tty_fd(fd: i64) -> i64 {
+    use std::io::IsTerminal as _;
+    let is_tty = match fd {
+        0 => std::io::stdin().is_terminal(),
+        1 => std::io::stdout().is_terminal(),
+        2 => std::io::stderr().is_terminal(),
+        _ => false,
+    };
+    i64::from(is_tty)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_tcp_set_timeout(fd: i64, timeout_ms: i64) -> i64 {
+    let dur = if timeout_ms > 0 {
+        Some(std::time::Duration::from_millis(timeout_ms as u64))
+    } else {
+        None
+    };
+    if let Ok(tbl) = net_sock_table().lock() {
+        match tbl.get(&fd) {
+            Some(NetSock::Tcp(s)) => {
+                let _ = s.set_read_timeout(dur);
+                let _ = s.set_write_timeout(dur);
+                return 1;
+            }
+            #[cfg(unix)]
+            Some(NetSock::Unix(s)) => {
+                let _ = s.set_read_timeout(dur);
+                let _ = s.set_write_timeout(dur);
+                return 1;
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_unix_connect(path_id: i64, timeout_ms: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        let p = get_str_cloned(path_id).unwrap_or_default();
+        if p.is_empty() || p.contains('\0') {
+            return -1;
+        }
+        let Ok(s) = std::os::unix::net::UnixStream::connect(&p) else {
+            return -1;
+        };
+        if timeout_ms > 0 {
+            let dur = Some(std::time::Duration::from_millis(timeout_ms as u64));
+            let _ = s.set_read_timeout(dur);
+            let _ = s.set_write_timeout(dur);
+        }
+        insert_net_sock(NetSock::Unix(s))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path_id, timeout_ms);
+        -1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_tcp_connect(host_id: i64, port: i64, timeout_ms: i64) -> i64 {
+    use std::net::{TcpStream, ToSocketAddrs};
+    if !(1..=65535).contains(&port) {
+        return -1;
+    }
+    let host = get_str_cloned(host_id).unwrap_or_default();
+    if host.contains('\0') {
+        return -1;
+    }
+    let Ok(addrs) = (host.as_str(), port as u16).to_socket_addrs() else {
+        return -1;
+    };
+    let dur = std::time::Duration::from_millis(if timeout_ms > 0 {
+        timeout_ms as u64
+    } else {
+        5000
+    });
+    for addr in addrs {
+        if let Ok(s) = TcpStream::connect_timeout(&addr, dur) {
+            if timeout_ms > 0 {
+                let _ = s.set_read_timeout(Some(dur));
+                let _ = s.set_write_timeout(Some(dur));
+            }
+            return insert_net_sock(NetSock::Tcp(s));
+        }
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_tcp_listen(host_id: i64, port: i64, _backlog: i64) -> i64 {
+    use std::net::TcpListener;
+    if !(0..=65535).contains(&port) {
+        return -1;
+    }
+    let host = get_str_cloned(host_id).unwrap_or_default();
+    if host.contains('\0') {
+        return -1;
+    }
+    let bind_host = if host.is_empty() { "0.0.0.0" } else { &host };
+    TcpListener::bind((bind_host, port as u16))
+        .map(|l| insert_net_sock(NetSock::Listener(l)))
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_tcp_accept(listen_fd: i64, timeout_ms: i64) -> i64 {
+    let cloned = net_sock_table()
+        .lock()
+        .ok()
+        .and_then(|tbl| match tbl.get(&listen_fd) {
+            Some(NetSock::Listener(l)) => l.try_clone().ok(),
+            _ => None,
+        });
+    let Some(l) = cloned else {
+        return -1;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        if timeout_ms > 0 {
+            let tms = timeout_ms.min(i64::from(i32::MAX)) as i32;
+            let mut pfd = TkPollFd {
+                fd: l.as_raw_fd(),
+                events: 1,
+                revents: 0,
+            };
+            if unsafe { poll(&mut pfd, 1, tms) } <= 0 {
+                return -1;
+            }
+        }
+        l.accept()
+            .map(|(s, _)| insert_net_sock(NetSock::Tcp(s)))
+            .unwrap_or(-1)
+    }
+    #[cfg(not(unix))]
+    {
+        if timeout_ms > 0 {
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+            let _ = l.set_nonblocking(true);
+            loop {
+                match l.accept() {
+                    Ok((s, _)) => {
+                        let _ = l.set_nonblocking(false);
+                        let _ = s.set_nonblocking(false);
+                        return insert_net_sock(NetSock::Tcp(s));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            let _ = l.set_nonblocking(false);
+                            return -1;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(_) => {
+                        let _ = l.set_nonblocking(false);
+                        return -1;
+                    }
+                }
+            }
+        }
+        l.accept()
+            .map(|(s, _)| insert_net_sock(NetSock::Tcp(s)))
+            .unwrap_or(-1)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_read_buf(fd: i64, buf_h: i64, max_bytes: i64) -> i64 {
+    use std::io::Read as _;
+    if buf_h == 0 || max_bytes <= 0 || max_bytes > (64 << 20) {
+        return -1;
+    }
+    let mut tmp = vec![0u8; max_bytes as usize];
+    let n = if fd == 0 {
+        match std::io::stdin().read(&mut tmp) {
+            Ok(n) => n as isize,
+            Err(_) => -1,
+        }
+    } else {
+        enum ClonedStream {
+            Tcp(std::net::TcpStream),
+            #[cfg(unix)]
+            Unix(std::os::unix::net::UnixStream),
+        }
+        let cloned = net_sock_table()
+            .lock()
+            .ok()
+            .and_then(|tbl| match tbl.get(&fd) {
+                Some(NetSock::Tcp(s)) => s.try_clone().ok().map(ClonedStream::Tcp),
+                #[cfg(unix)]
+                Some(NetSock::Unix(s)) => s.try_clone().ok().map(ClonedStream::Unix),
+                _ => None,
+            });
+        let Some(s) = cloned else {
+            return -1;
+        };
+        match s {
+            ClonedStream::Tcp(mut s) => match s.read(&mut tmp) {
+                Ok(n) => n as isize,
+                Err(_) => -1,
+            },
+            #[cfg(unix)]
+            ClonedStream::Unix(mut s) => match s.read(&mut tmp) {
+                Ok(n) => n as isize,
+                Err(_) => -1,
+            },
+        }
+    };
+    if n < 0 {
+        return -1;
+    }
+    if let Ok(mut t) = buf_table().lock()
+        && let Some(v) = t.get_mut(&buf_h)
+    {
+        v.extend_from_slice(&tmp[..n as usize]);
+        return n as i64;
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_write_buf(fd: i64, buf_h: i64, off: i64, len: i64) -> i64 {
+    use std::io::Write as _;
+    if buf_h == 0 {
+        return -1;
+    }
+    let Some(chunk) = buf_table().lock().ok().and_then(|t| {
+        let v = t.get(&buf_h)?;
+        if off < 0 || len <= 0 || off as usize >= v.len() {
+            return Some(Vec::new());
+        }
+        let rem = (len as usize).min(v.len() - off as usize);
+        Some(v[off as usize..off as usize + rem].to_vec())
+    }) else {
+        return -1;
+    };
+    if chunk.is_empty() {
+        return 0;
+    }
+    enum ClonedW {
+        Tcp(std::net::TcpStream),
+        #[cfg(unix)]
+        Unix(std::os::unix::net::UnixStream),
+    }
+    let cloned = net_sock_table()
+        .lock()
+        .ok()
+        .and_then(|tbl| match tbl.get(&fd) {
+            Some(NetSock::Tcp(s)) => s.try_clone().ok().map(ClonedW::Tcp),
+            #[cfg(unix)]
+            Some(NetSock::Unix(s)) => s.try_clone().ok().map(ClonedW::Unix),
+            _ => None,
+        });
+    let Some(s) = cloned else {
+        return -1;
+    };
+    let res = match s {
+        ClonedW::Tcp(mut s) => s.write_all(&chunk),
+        #[cfg(unix)]
+        ClonedW::Unix(mut s) => s.write_all(&chunk),
+    };
+    match res {
+        Ok(()) => chunk.len() as i64,
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_close(fd: i64) -> i64 {
+    if let Ok(mut tbl) = net_sock_table().lock() {
+        tbl.remove(&fd);
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_shutdown_write(fd: i64) -> i64 {
+    if let Ok(tbl) = net_sock_table().lock() {
+        match tbl.get(&fd) {
+            Some(NetSock::Tcp(s)) => {
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+            #[cfg(unix)]
+            Some(NetSock::Unix(s)) => {
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_udp_socket(ipv6: i64) -> i64 {
+    let addr = if ipv6 != 0 { "[::]:0" } else { "0.0.0.0:0" };
+    std::net::UdpSocket::bind(addr)
+        .map(|s| insert_net_sock(NetSock::Udp(s)))
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_udp_bind(host_id: i64, port: i64) -> i64 {
+    if !(0..=65535).contains(&port) {
+        return -1;
+    }
+    let host = get_str_cloned(host_id).unwrap_or_default();
+    if host.contains('\0') {
+        return -1;
+    }
+    let bind_host = if host.is_empty() { "0.0.0.0" } else { &host };
+    std::net::UdpSocket::bind((bind_host, port as u16))
+        .map(|s| insert_net_sock(NetSock::Udp(s)))
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_udp_send_to(
+    fd: i64,
+    host_id: i64,
+    port: i64,
+    buf_h: i64,
+    off: i64,
+    len: i64,
+) -> i64 {
+    if !(1..=65535).contains(&port) || buf_h == 0 || off < 0 || len < 0 {
+        return -1;
+    }
+    let host = get_str_cloned(host_id).unwrap_or_default();
+    if host.contains('\0') {
+        return -1;
+    }
+    let Some(chunk) = buf_table().lock().ok().and_then(|t| {
+        let v = t.get(&buf_h)?;
+        let end = (off as usize).checked_add(len as usize)?;
+        (end <= v.len()).then(|| v[off as usize..end].to_vec())
+    }) else {
+        return -1;
+    };
+    let cloned = net_sock_table()
+        .lock()
+        .ok()
+        .and_then(|tbl| match tbl.get(&fd) {
+            Some(NetSock::Udp(s)) => s.try_clone().ok(),
+            _ => None,
+        });
+    let Some(s) = cloned else {
+        return -1;
+    };
+    s.send_to(&chunk, (host.as_str(), port as u16))
+        .map(|n| n as i64)
+        .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_udp_recv(fd: i64, buf_h: i64, max_bytes: i64, timeout_ms: i64) -> i64 {
+    if buf_h == 0 || max_bytes <= 0 || max_bytes > (64 << 20) {
+        return -1;
+    }
+    let cloned = net_sock_table()
+        .lock()
+        .ok()
+        .and_then(|tbl| match tbl.get(&fd) {
+            Some(NetSock::Udp(s)) => s.try_clone().ok(),
+            _ => None,
+        });
+    let Some(s) = cloned else {
+        return -1;
+    };
+    #[cfg(unix)]
+    if timeout_ms >= 0 {
+        use std::os::unix::io::AsRawFd as _;
+        let tms = timeout_ms.min(i64::from(i32::MAX)) as i32;
+        let mut pfd = TkPollFd {
+            fd: s.as_raw_fd(),
+            events: 1,
+            revents: 0,
+        };
+        if unsafe { poll(&mut pfd, 1, tms) } <= 0 {
+            return -1;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if timeout_ms == 0 {
+            let _ = s.set_nonblocking(true);
+        } else if timeout_ms > 0 {
+            let _ = s.set_nonblocking(false);
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(timeout_ms as u64)));
+        } else {
+            let _ = s.set_nonblocking(false);
+            let _ = s.set_read_timeout(None);
+        }
+    }
+    let mut tmp = vec![0u8; max_bytes as usize];
+    match s.recv_from(&mut tmp) {
+        Ok((n, _)) => {
+            if let Ok(mut t) = buf_table().lock()
+                && let Some(v) = t.get_mut(&buf_h)
+            {
+                v.extend_from_slice(&tmp[..n]);
+                n as i64
+            } else {
+                -1
+            }
+        }
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_poll2(fd1: i64, fd2: i64, timeout_ms: i64) -> i64 {
+    #[cfg(not(unix))]
+    {
+        let _ = (fd1, fd2, timeout_ms);
+        return -1;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        let resolve_fd = |h: i64| -> (i32, Option<NetSock>) {
+            if h == 0 {
+                return (0, None);
+            }
+            if h < 0 {
+                return (-1, None);
+            }
+            let cloned = net_sock_table()
+                .lock()
+                .ok()
+                .and_then(|tbl| match tbl.get(&h) {
+                    Some(NetSock::Tcp(s)) => s.try_clone().ok().map(NetSock::Tcp),
+                    Some(NetSock::Listener(l)) => l.try_clone().ok().map(NetSock::Listener),
+                    Some(NetSock::Udp(u)) => u.try_clone().ok().map(NetSock::Udp),
+                    Some(NetSock::Unix(u)) => u.try_clone().ok().map(NetSock::Unix),
+                    None => None,
+                });
+            match cloned {
+                Some(NetSock::Tcp(s)) => (s.as_raw_fd(), Some(NetSock::Tcp(s))),
+                Some(NetSock::Listener(l)) => (l.as_raw_fd(), Some(NetSock::Listener(l))),
+                Some(NetSock::Udp(u)) => (u.as_raw_fd(), Some(NetSock::Udp(u))),
+                Some(NetSock::Unix(u)) => (u.as_raw_fd(), Some(NetSock::Unix(u))),
+                None => (-1, None),
+            }
+        };
+        let (raw1, _guard1) = resolve_fd(fd1);
+        let (raw2, _guard2) = resolve_fd(fd2);
+        let mut pfds = [
+            TkPollFd {
+                fd: raw1,
+                events: if raw1 >= 0 { 1 } else { 0 },
+                revents: 0,
+            },
+            TkPollFd {
+                fd: raw2,
+                events: if raw2 >= 0 { 1 } else { 0 },
+                revents: 0,
+            },
+        ];
+        let tms = if timeout_ms < 0 {
+            -1
+        } else {
+            timeout_ms.min(i64::from(i32::MAX)) as i32
+        };
+        let r = unsafe { poll(pfds.as_mut_ptr(), 2, tms) };
+        if r < 0 {
+            return -1;
+        }
+        if r == 0 {
+            return 0;
+        }
+        let mut mask = 0i64;
+        if (pfds[0].revents & (1 | 8 | 16)) != 0 {
+            mask |= 1;
+        }
+        if (pfds[1].revents & (1 | 8 | 16)) != 0 {
+            mask |= 2;
+        }
+        mask
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_peer_ip(fd: i64) -> i64 {
+    let ip = net_sock_table()
+        .lock()
+        .ok()
+        .and_then(|tbl| match tbl.get(&fd) {
+            Some(NetSock::Tcp(s)) => s.peer_addr().ok().map(|a| a.ip().to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "-".to_string());
+    insert_str(ip)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_time_mono_us() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let base = START.get_or_init(std::time::Instant::now);
+    base.elapsed().as_micros() as i64
+}
+
+// ============================================================================
+// Post-Quantum / SSH Crypto & Streaming mTLS JIT Parity Wrappers
+// ============================================================================
+
+fn jit_buf_clone(h: i64) -> Option<Vec<u8>> {
+    buf_table().lock().ok()?.get(&h).cloned()
+}
+
+fn jit_buf_append(h: i64, bytes: &[u8]) -> bool {
+    let Ok(mut tbl) = buf_table().lock() else {
+        return false;
+    };
+    let Some(v) = tbl.get_mut(&h) else {
+        return false;
+    };
+    v.extend_from_slice(bytes);
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_random_buf(out_h: i64, nbytes: i64) -> i64 {
+    if !(0..=(64 << 20)).contains(&nbytes) {
+        return 0;
+    }
+    let mut tmp = vec![0u8; nbytes as usize];
+    if !tektite_runtime_core::crypto_pq_ssh::fill_os_random(&mut tmp) {
+        return 0;
+    }
+    i64::from(jit_buf_append(out_h, &tmp))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_ct_eq_buf(a_h: i64, b_h: i64) -> i64 {
+    let (Some(a), Some(b)) = (jit_buf_clone(a_h), jit_buf_clone(b_h)) else {
+        return 0;
+    };
+    i64::from(tektite_runtime_core::crypto_pq_ssh::ct_eq(&a, &b))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_sha256_buf(in_h: i64, out_h: i64) -> i64 {
+    let Some(inp) = jit_buf_clone(in_h) else {
+        return 0;
+    };
+    let d = tektite_runtime_core::coreutils_core::sha256_bytes_raw(&inp);
+    if jit_buf_append(out_h, &d) { 32 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_sha512_buf(in_h: i64, out_h: i64) -> i64 {
+    let Some(inp) = jit_buf_clone(in_h) else {
+        return 0;
+    };
+    let d = tektite_runtime_core::crypto_kdf_ed25519::sha512_bytes(&inp);
+    if jit_buf_append(out_h, &d) { 64 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_sha3_256_buf(in_h: i64, out_h: i64) -> i64 {
+    let Some(inp) = jit_buf_clone(in_h) else {
+        return 0;
+    };
+    let d = tektite_runtime_core::crypto_pq_ssh::sha3_256(&inp);
+    if jit_buf_append(out_h, &d) { 32 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_hmac_sha256_buf(key_h: i64, msg_h: i64, out_h: i64) -> i64 {
+    let (Some(k), Some(m)) = (jit_buf_clone(key_h), jit_buf_clone(msg_h)) else {
+        return 0;
+    };
+    let mac = tektite_runtime_core::crypto_pq_ssh::hmac_sha256_raw(&k, &m);
+    if jit_buf_append(out_h, &mac) { 32 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_x25519_keygen(sk_h: i64, pk_h: i64) -> i64 {
+    let Some((mut sk, pk)) = tektite_runtime_core::crypto_pq_ssh::x25519_keygen() else {
+        return 0;
+    };
+    let ok = jit_buf_append(sk_h, &sk) && jit_buf_append(pk_h, &pk);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut sk);
+    i64::from(ok)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_x25519_public(sk_h: i64, pk_h: i64) -> i64 {
+    let Some(mut sk_v) = jit_buf_clone(sk_h) else {
+        return 0;
+    };
+    if sk_v.len() != 32 {
+        tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut sk_v);
+        return 0;
+    }
+    let mut sk = [0u8; 32];
+    sk.copy_from_slice(&sk_v);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut sk_v);
+    let pk = tektite_runtime_core::crypto_pq_ssh::x25519_public_key(&sk);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut sk);
+    i64::from(jit_buf_append(pk_h, &pk))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_x25519_dh(sk_h: i64, peer_pk_h: i64, ss_h: i64) -> i64 {
+    let (Some(mut sk_v), Some(pk_v)) = (jit_buf_clone(sk_h), jit_buf_clone(peer_pk_h)) else {
+        return 0;
+    };
+    if sk_v.len() != 32 || pk_v.len() != 32 {
+        tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut sk_v);
+        return 0;
+    }
+    let mut sk = [0u8; 32];
+    sk.copy_from_slice(&sk_v);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut sk_v);
+    let Ok(pk): Result<[u8; 32], _> = pk_v.try_into() else {
+        tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut sk);
+        return 0;
+    };
+    let ss_opt = tektite_runtime_core::crypto_pq_ssh::x25519_dh(&sk, &pk);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut sk);
+    let Some(mut ss) = ss_opt else {
+        return 0;
+    };
+    let ok = jit_buf_append(ss_h, &ss);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut ss);
+    i64::from(ok)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_mlkem768_keygen(dk_h: i64, ek_h: i64) -> i64 {
+    let Some((mut dk, ek)) = tektite_runtime_core::crypto_pq_ssh::mlkem768_keygen() else {
+        return 0;
+    };
+    let ok = jit_buf_append(dk_h, &dk) && jit_buf_append(ek_h, &ek);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut dk);
+    i64::from(ok)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_mlkem768_encaps(ek_h: i64, ct_h: i64, ss_h: i64) -> i64 {
+    let Some(ek_v) = jit_buf_clone(ek_h) else {
+        return 0;
+    };
+    let Ok(ek): Result<[u8; tektite_runtime_core::crypto_pq_ssh::MLKEM768_EK_LEN], _> =
+        ek_v.try_into()
+    else {
+        return 0;
+    };
+    let Some((ct, mut ss)) = tektite_runtime_core::crypto_pq_ssh::mlkem768_encaps(&ek) else {
+        return 0;
+    };
+    let ok = jit_buf_append(ct_h, &ct) && jit_buf_append(ss_h, &ss);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut ss);
+    i64::from(ok)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_mlkem768_decaps(dk_h: i64, ct_h: i64, ss_h: i64) -> i64 {
+    let (Some(mut dk_v), Some(ct_v)) = (jit_buf_clone(dk_h), jit_buf_clone(ct_h)) else {
+        return 0;
+    };
+    if dk_v.len() != tektite_runtime_core::crypto_pq_ssh::MLKEM768_DK_LEN
+        || ct_v.len() != tektite_runtime_core::crypto_pq_ssh::MLKEM768_CT_LEN
+    {
+        tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut dk_v);
+        return 0;
+    }
+    let mut dk = [0u8; tektite_runtime_core::crypto_pq_ssh::MLKEM768_DK_LEN];
+    dk.copy_from_slice(&dk_v);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut dk_v);
+    let Ok(ct): Result<[u8; tektite_runtime_core::crypto_pq_ssh::MLKEM768_CT_LEN], _> =
+        ct_v.try_into()
+    else {
+        tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut dk);
+        return 0;
+    };
+    let ss_opt = tektite_runtime_core::crypto_pq_ssh::mlkem768_decaps_internal(&dk, &ct);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut dk);
+    let Some(mut ss) = ss_opt else {
+        return 0;
+    };
+    let ok = jit_buf_append(ss_h, &ss);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut ss);
+    i64::from(ok)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_ed25519_keygen(seed_h: i64, pk_h: i64) -> i64 {
+    let mut seed = [0u8; 32];
+    if !tektite_runtime_core::crypto_pq_ssh::fill_os_random(&mut seed) {
+        return 0;
+    }
+    let pk = tektite_runtime_core::crypto_kdf_ed25519::ed25519_public_key(&seed);
+    let ok = jit_buf_append(seed_h, &seed) && jit_buf_append(pk_h, &pk);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut seed);
+    i64::from(ok)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_ed25519_public(seed_h: i64, pk_h: i64) -> i64 {
+    let Some(sv) = jit_buf_clone(seed_h) else {
+        return 0;
+    };
+    let Ok(seed): Result<[u8; 32], _> = sv.try_into() else {
+        return 0;
+    };
+    let pk = tektite_runtime_core::crypto_kdf_ed25519::ed25519_public_key(&seed);
+    i64::from(jit_buf_append(pk_h, &pk))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_ed25519_sign(seed_h: i64, msg_h: i64, sig_h: i64) -> i64 {
+    let (Some(sv), Some(m)) = (jit_buf_clone(seed_h), jit_buf_clone(msg_h)) else {
+        return 0;
+    };
+    let Ok(seed): Result<[u8; 32], _> = sv.try_into() else {
+        return 0;
+    };
+    let sig = tektite_runtime_core::crypto_kdf_ed25519::ed25519_sign(&seed, &m);
+    i64::from(jit_buf_append(sig_h, &sig))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_ed25519_verify(pk_h: i64, msg_h: i64, sig_h: i64) -> i64 {
+    let (Some(pv), Some(m), Some(sgv)) = (
+        jit_buf_clone(pk_h),
+        jit_buf_clone(msg_h),
+        jit_buf_clone(sig_h),
+    ) else {
+        return 0;
+    };
+    let (Ok(pk), Ok(sig)): (Result<[u8; 32], _>, Result<[u8; 64], _>) =
+        (pv.try_into(), sgv.try_into())
+    else {
+        return 0;
+    };
+    i64::from(tektite_runtime_core::crypto_kdf_ed25519::ed25519_verify(
+        &pk, &m, &sig,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_aead_seal(
+    alg: i64,
+    key_h: i64,
+    nonce_h: i64,
+    aad_h: i64,
+    pt_h: i64,
+    ct_h: i64,
+) -> i64 {
+    let (Some(kv), Some(nv), Some(aad), Some(pt)) = (
+        jit_buf_clone(key_h),
+        jit_buf_clone(nonce_h),
+        jit_buf_clone(aad_h),
+        jit_buf_clone(pt_h),
+    ) else {
+        return 0;
+    };
+    let (Ok(key), Ok(nonce)): (Result<[u8; 32], _>, Result<[u8; 12], _>) =
+        (kv.try_into(), nv.try_into())
+    else {
+        return 0;
+    };
+    let sealed = match alg {
+        0 => tektite_runtime_core::crypto_pq_ssh::chacha20_poly1305_seal(&key, &nonce, &aad, &pt),
+        1 => tektite_runtime_core::crypto_pq_ssh::aes256_gcm_seal(&key, &nonce, &aad, &pt),
+        _ => return 0,
+    };
+    i64::from(jit_buf_append(ct_h, &sealed))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_aead_open(
+    alg: i64,
+    key_h: i64,
+    nonce_h: i64,
+    aad_h: i64,
+    ct_h: i64,
+    pt_h: i64,
+) -> i64 {
+    let (Some(kv), Some(nv), Some(aad), Some(ct)) = (
+        jit_buf_clone(key_h),
+        jit_buf_clone(nonce_h),
+        jit_buf_clone(aad_h),
+        jit_buf_clone(ct_h),
+    ) else {
+        return 0;
+    };
+    let (Ok(key), Ok(nonce)): (Result<[u8; 32], _>, Result<[u8; 12], _>) =
+        (kv.try_into(), nv.try_into())
+    else {
+        return 0;
+    };
+    let opened = match alg {
+        0 => tektite_runtime_core::crypto_pq_ssh::chacha20_poly1305_open(&key, &nonce, &aad, &ct),
+        1 => tektite_runtime_core::crypto_pq_ssh::aes256_gcm_open(&key, &nonce, &aad, &ct),
+        _ => return 0,
+    };
+    let Some(pt) = opened else {
+        return 0;
+    };
+    i64::from(jit_buf_append(pt_h, &pt))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_chacha20_xor(
+    key_h: i64,
+    nonce_h: i64,
+    counter: i64,
+    in_h: i64,
+    out_h: i64,
+) -> i64 {
+    let (Some(kv), Some(nv), Some(inp)) = (
+        jit_buf_clone(key_h),
+        jit_buf_clone(nonce_h),
+        jit_buf_clone(in_h),
+    ) else {
+        return 0;
+    };
+    let (Ok(key), Ok(nonce)): (Result<[u8; 32], _>, Result<[u8; 12], _>) =
+        (kv.try_into(), nv.try_into())
+    else {
+        return 0;
+    };
+    let res = tektite_runtime_core::crypto_pq_ssh::chacha20_xor(&key, &nonce, counter as u32, &inp);
+    i64::from(jit_buf_append(out_h, &res))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_poly1305_mac(key_h: i64, msg_h: i64, tag_h: i64) -> i64 {
+    let (Some(kv), Some(m)) = (jit_buf_clone(key_h), jit_buf_clone(msg_h)) else {
+        return 0;
+    };
+    let Ok(key): Result<[u8; 32], _> = kv.try_into() else {
+        return 0;
+    };
+    let tag = tektite_runtime_core::crypto_pq_ssh::poly1305_mac(&key, &m);
+    i64::from(jit_buf_append(tag_h, &tag))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_connect_jit(
+    host_id: i64,
+    port: i64,
+    ca_id: i64,
+    cert_id: i64,
+    key_id: i64,
+    timeout_ms: i64,
+) -> i64 {
+    let h = get_str_cloned(host_id).unwrap_or_default();
+    let ca = get_str_cloned(ca_id).unwrap_or_default();
+    let cc = get_str_cloned(cert_id).unwrap_or_default();
+    let ck = get_str_cloned(key_id).unwrap_or_default();
+    tektite_runtime_core::tls_client::tls_connect(&h, port, &ca, &cc, &ck, timeout_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_set_timeout_jit(handle: i64, timeout_ms: i64) -> i64 {
+    tektite_runtime_core::tls_client::tls_set_timeout(handle, timeout_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_write_buf_jit(handle: i64, buf_h: i64, off: i64, len: i64) -> i64 {
+    let Some(v) = jit_buf_clone(buf_h) else {
+        return -1;
+    };
+    if off < 0 || len < 0 || (off as usize) > v.len() || (len as usize) > v.len() - (off as usize) {
+        return -1;
+    }
+    if len == 0 {
+        return 0;
+    }
+    tektite_runtime_core::tls_client::tls_write_raw(
+        handle,
+        &v[off as usize..(off as usize + len as usize)],
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_read_buf_jit(handle: i64, buf_h: i64, max_bytes: i64) -> i64 {
+    if max_bytes <= 0 {
+        return -1;
+    }
+    let cap = (max_bytes as usize).min(16 << 20);
+    let mut tmp = vec![0u8; cap];
+    let n = tektite_runtime_core::tls_client::tls_read_raw(handle, &mut tmp);
+    if n > 0 && !jit_buf_append(buf_h, &tmp[..n as usize]) {
+        return -1;
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_kx_group_jit(handle: i64) -> i64 {
+    insert_str(tektite_runtime_core::tls_client::tls_kx_group_name(handle))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_close_jit(handle: i64) -> i64 {
+    tektite_runtime_core::tls_client::tls_close(handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_last_error_jit() -> i64 {
+    insert_str(tektite_runtime_core::tls_client::tls_last_error())
+}
+
+// ============================================================================
+// Native Concurrency (`AtomicI64`, `Mutex`, `SyncChan`, `thread_spawn/join`)
+// & First-Class Capturing Closures (`__closure_*`) for Cranelift JIT parity
+// ============================================================================
+
+struct JitClosure {
+    fn_ptr: usize,
+    arity: i64,
+    caps: Vec<i64>,
+}
+
+fn jit_closures() -> &'static Mutex<HashMap<i64, JitClosure>> {
+    static MAP: OnceLock<Mutex<HashMap<i64, JitClosure>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn jit_atomics() -> &'static Mutex<HashMap<i64, std::sync::Arc<std::sync::atomic::AtomicI64>>> {
+    static MAP: OnceLock<Mutex<HashMap<i64, std::sync::Arc<std::sync::atomic::AtomicI64>>>> =
+        OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct JitMutexSlot {
+    mu: std::sync::Mutex<()>,
+    cv: std::sync::Condvar,
+    locked: std::sync::atomic::AtomicBool,
+}
+
+fn jit_mutexes() -> &'static Mutex<HashMap<i64, std::sync::Arc<JitMutexSlot>>> {
+    static MAP: OnceLock<Mutex<HashMap<i64, std::sync::Arc<JitMutexSlot>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct JitSyncChanState {
+    ring: std::collections::VecDeque<i64>,
+    cap: usize,
+    closed: bool,
+}
+
+struct JitSyncChan {
+    st: std::sync::Mutex<JitSyncChanState>,
+    not_empty: std::sync::Condvar,
+    not_full: std::sync::Condvar,
+}
+
+fn jit_sync_chans() -> &'static Mutex<HashMap<i64, std::sync::Arc<JitSyncChan>>> {
+    static MAP: OnceLock<Mutex<HashMap<i64, std::sync::Arc<JitSyncChan>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn jit_threads() -> &'static Mutex<HashMap<i64, std::thread::JoinHandle<i64>>> {
+    static MAP: OnceLock<Mutex<HashMap<i64, std::thread::JoinHandle<i64>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static NEXT_SYNC_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
+fn closure_sig_tag_for_arity(arity: i64) -> i64 {
+    match arity {
+        0 => CB_SIG_I64_I64,
+        1 => CB_SIG_I64_I64_I64,
+        2 => CB_SIG_I64_3,
+        3 => CB_SIG_I64_4,
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_closure_new(fn_ptr: i64, arity: i64, ncaps: i64) -> i64 {
+    let fp = fn_ptr as usize;
+    let sig_tag = closure_sig_tag_for_arity(arity);
+    if fp == 0 || sig_tag == 0 || !is_registered_callback(fp, sig_tag) {
+        return 0;
+    }
+    let id = NEXT_SYNC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let n = ncaps.clamp(0, 1024) as usize;
+    if let Ok(mut m) = jit_closures().lock() {
+        m.insert(
+            id,
+            JitClosure {
+                fn_ptr: fp,
+                arity,
+                caps: vec![0; n],
+            },
+        );
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_closure_env_set(h: i64, idx: i64, val: i64) -> i64 {
+    if let Ok(mut m) = jit_closures().lock()
+        && let Some(cl) = m.get_mut(&h)
+        && idx >= 0
+        && (idx as usize) < cl.caps.len()
+    {
+        cl.caps[idx as usize] = val;
+        return 1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_closure_env_get(h: i64, idx: i64) -> i64 {
+    if let Ok(m) = jit_closures().lock()
+        && let Some(cl) = m.get(&h)
+        && idx >= 0
+        && (idx as usize) < cl.caps.len()
+    {
+        return cl.caps[idx as usize];
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_closure_call0(h: i64) -> i64 {
+    let fp = jit_closures()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&h).filter(|c| c.arity == 0).map(|c| c.fn_ptr))
+        .unwrap_or(0);
+    if fp == 0 || !is_registered_callback(fp, CB_SIG_I64_I64) {
+        return 0;
+    }
+    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(fp) };
+    f(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_closure_call1(h: i64, a0: i64) -> i64 {
+    let fp = jit_closures()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&h).filter(|c| c.arity == 1).map(|c| c.fn_ptr))
+        .unwrap_or(0);
+    if fp == 0 || !is_registered_callback(fp, CB_SIG_I64_I64_I64) {
+        return 0;
+    }
+    let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(fp) };
+    f(h, a0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_closure_call2(h: i64, a0: i64, a1: i64) -> i64 {
+    let fp = jit_closures()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&h).filter(|c| c.arity == 2).map(|c| c.fn_ptr))
+        .unwrap_or(0);
+    if fp == 0 || !is_registered_callback(fp, CB_SIG_I64_3) {
+        return 0;
+    }
+    let f: extern "C" fn(i64, i64, i64) -> i64 = unsafe { std::mem::transmute(fp) };
+    f(h, a0, a1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_closure_call3(h: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    let fp = jit_closures()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&h).filter(|c| c.arity == 3).map(|c| c.fn_ptr))
+        .unwrap_or(0);
+    if fp == 0 || !is_registered_callback(fp, CB_SIG_I64_4) {
+        return 0;
+    }
+    let f: extern "C" fn(i64, i64, i64, i64) -> i64 = unsafe { std::mem::transmute(fp) };
+    f(h, a0, a1, a2)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_closure_free(h: i64) -> i64 {
+    i64::from(
+        jit_closures()
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&h))
+            .is_some(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_atomic_new(init: i64) -> i64 {
+    let id = NEXT_SYNC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut m) = jit_atomics().lock() {
+        m.insert(
+            id,
+            std::sync::Arc::new(std::sync::atomic::AtomicI64::new(init)),
+        );
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_atomic_load(h: i64) -> i64 {
+    let a = jit_atomics().lock().ok().and_then(|m| m.get(&h).cloned());
+    a.map_or(0, |v| v.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_atomic_store(h: i64, val: i64) -> i64 {
+    let a = jit_atomics().lock().ok().and_then(|m| m.get(&h).cloned());
+    if let Some(v) = a {
+        v.store(val, std::sync::atomic::Ordering::SeqCst);
+    }
+    val
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_atomic_add(h: i64, delta: i64) -> i64 {
+    let a = jit_atomics().lock().ok().and_then(|m| m.get(&h).cloned());
+    a.map_or(0, |v| {
+        v.fetch_add(delta, std::sync::atomic::Ordering::SeqCst)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_atomic_cas(h: i64, expected: i64, desired: i64) -> i64 {
+    let a = jit_atomics().lock().ok().and_then(|m| m.get(&h).cloned());
+    a.map_or(0, |v| {
+        i64::from(
+            v.compare_exchange(
+                expected,
+                desired,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok(),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_atomic_free(h: i64) -> i64 {
+    i64::from(
+        jit_atomics()
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&h))
+            .is_some(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_mutex_new() -> i64 {
+    let id = NEXT_SYNC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut m) = jit_mutexes().lock() {
+        m.insert(
+            id,
+            std::sync::Arc::new(JitMutexSlot {
+                mu: std::sync::Mutex::new(()),
+                cv: std::sync::Condvar::new(),
+                locked: std::sync::atomic::AtomicBool::new(false),
+            }),
+        );
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_mutex_lock(h: i64) -> i64 {
+    let Some(slot) = jit_mutexes().lock().ok().and_then(|m| m.get(&h).cloned()) else {
+        return 0;
+    };
+    let mut g = slot.mu.lock().unwrap_or_else(|e| e.into_inner());
+    while slot.locked.load(std::sync::atomic::Ordering::Acquire) {
+        g = slot.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    slot.locked
+        .store(true, std::sync::atomic::Ordering::Release);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_mutex_unlock(h: i64) -> i64 {
+    let Some(slot) = jit_mutexes().lock().ok().and_then(|m| m.get(&h).cloned()) else {
+        return 0;
+    };
+    let _g = slot.mu.lock().unwrap_or_else(|e| e.into_inner());
+    slot.locked
+        .store(false, std::sync::atomic::Ordering::Release);
+    slot.cv.notify_one();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_mutex_free(h: i64) -> i64 {
+    i64::from(
+        jit_mutexes()
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&h))
+            .is_some(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sync_chan_new(cap: i64) -> i64 {
+    let id = NEXT_SYNC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let c = cap.clamp(1, 1 << 24) as usize;
+    if let Ok(mut m) = jit_sync_chans().lock() {
+        m.insert(
+            id,
+            std::sync::Arc::new(JitSyncChan {
+                st: std::sync::Mutex::new(JitSyncChanState {
+                    ring: std::collections::VecDeque::with_capacity(c.min(1024)),
+                    cap: c,
+                    closed: false,
+                }),
+                not_empty: std::sync::Condvar::new(),
+                not_full: std::sync::Condvar::new(),
+            }),
+        );
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sync_chan_send(h: i64, val: i64) -> i64 {
+    let Some(ch) = jit_sync_chans()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&h).cloned())
+    else {
+        return 0;
+    };
+    let mut g = ch.st.lock().unwrap_or_else(|e| e.into_inner());
+    while g.ring.len() >= g.cap && !g.closed {
+        g = ch.not_full.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    if g.closed {
+        return 0;
+    }
+    g.ring.push_back(val);
+    ch.not_empty.notify_one();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sync_chan_recv(h: i64) -> i64 {
+    let Some(ch) = jit_sync_chans()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&h).cloned())
+    else {
+        return 0;
+    };
+    let mut g = ch.st.lock().unwrap_or_else(|e| e.into_inner());
+    while g.ring.is_empty() && !g.closed {
+        g = ch.not_empty.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    let Some(v) = g.ring.pop_front() else {
+        return 0;
+    };
+    ch.not_full.notify_one();
+    v
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sync_chan_try_recv(h: i64, def: i64) -> i64 {
+    let Some(ch) = jit_sync_chans()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&h).cloned())
+    else {
+        return def;
+    };
+    let mut g = ch.st.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(v) = g.ring.pop_front() else {
+        return def;
+    };
+    ch.not_full.notify_one();
+    v
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sync_chan_close(h: i64) -> i64 {
+    let Some(ch) = jit_sync_chans()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&h).cloned())
+    else {
+        return 0;
+    };
+    let mut g = ch.st.lock().unwrap_or_else(|e| e.into_inner());
+    g.closed = true;
+    ch.not_empty.notify_all();
+    ch.not_full.notify_all();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sync_chan_free(h: i64) -> i64 {
+    i64::from(
+        jit_sync_chans()
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&h))
+            .is_some(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_thread_spawn_closure(cl_h: i64, own_cl: i64) -> i64 {
+    let id = NEXT_SYNC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let jh = std::thread::spawn(move || {
+        let res = tk_rt_closure_call0(cl_h);
+        if own_cl != 0 {
+            tk_rt_closure_free(cl_h);
+        }
+        res
+    });
+    if let Ok(mut m) = jit_threads().lock() {
+        m.insert(id, jh);
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_thread_spawn_fn(fn_ptr: i64, arg: i64) -> i64 {
+    let fp = fn_ptr as usize;
+    if fp == 0 || !is_registered_callback(fp, CB_SIG_I64_I64) {
+        return 0;
+    }
+    let id = NEXT_SYNC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let jh = std::thread::spawn(move || {
+        let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(fp) };
+        f(arg)
+    });
+    if let Ok(mut m) = jit_threads().lock() {
+        m.insert(id, jh);
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_thread_join(h: i64) -> i64 {
+    let jh = jit_threads().lock().ok().and_then(|mut m| m.remove(&h));
+    jh.and_then(|t| t.join().ok()).unwrap_or(0)
+}

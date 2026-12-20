@@ -1,0 +1,771 @@
+
+// ============================================================================
+// Native Cross-Platform C11 Concurrency & First-Class Capturing Closures
+// (POSIX pthreads on Linux/macOS, Win32 threads/SRW/CV on Windows — ZERO Rust runtime!)
+// All handles are backed by a lock-protected generational kind-tagged handle table
+// (no raw pointer casts, no double-free/UAF, refcounted SyncChan/Mutex/Atomic).
+// ============================================================================
+#define TK_USES_THREADS 1
+#include <stdatomic.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+
+// --- Unified Generational Kind-Tagged Handle Table for Sync & Closure Objects ---
+enum {
+    TK_SKIND_NONE = 0,
+    TK_SKIND_CLOSURE = 1,
+    TK_SKIND_ATOMIC = 2,
+    TK_SKIND_MUTEX = 3,
+    TK_SKIND_CHAN = 4,
+    TK_SKIND_THREAD = 5
+};
+
+#define TK_SYNC_MAX_SLOTS 16384U
+
+typedef struct {
+    void* ptr;
+    uint32_t gen;
+    uint8_t kind;
+    uint8_t alive;
+    uint16_t _pad;
+} TkSyncSlot;
+
+static TkSyncSlot tk_sync_slots[TK_SYNC_MAX_SLOTS];
+static uint32_t tk_sync_slot_used = 1;
+static uint32_t tk_sync_free_list[TK_SYNC_MAX_SLOTS];
+static uint32_t tk_sync_free_len = 0;
+
+#ifdef _WIN32
+static SRWLOCK tk_sync_reg_mu = SRWLOCK_INIT;
+static inline void tk_sync_reg_lock(void) { AcquireSRWLockExclusive(&tk_sync_reg_mu); }
+static inline void tk_sync_reg_unlock(void) { ReleaseSRWLockExclusive(&tk_sync_reg_mu); }
+#else
+static pthread_mutex_t tk_sync_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+static inline void tk_sync_reg_lock(void) { pthread_mutex_lock(&tk_sync_reg_mu); }
+static inline void tk_sync_reg_unlock(void) { pthread_mutex_unlock(&tk_sync_reg_mu); }
+#endif
+
+static inline int64_t tk_sync_pack_handle(uint8_t kind, uint32_t gen, uint32_t idx) {
+    uint64_t tag = (((uint64_t)(kind & 0xFU)) << 60) | (((uint64_t)(gen & 0x0FFFFFFFU)) << 32) | (uint64_t)idx;
+    return (int64_t)tag;
+}
+
+static TK_NOINLINE int64_t tk_sync_reg_alloc(uint8_t kind, void* ptr) {
+    tk_sync_reg_lock();
+    uint32_t idx = 0;
+    uint32_t gen = 1;
+    if (tk_sync_free_len > 0) {
+        idx = tk_sync_free_list[--tk_sync_free_len];
+        gen = tk_sync_slots[idx].gen;
+        if (gen == 0) gen = 1;
+    } else if (tk_sync_slot_used < TK_SYNC_MAX_SLOTS) {
+        idx = tk_sync_slot_used++;
+        gen = 1;
+    } else {
+        tk_sync_reg_unlock();
+        fprintf(stderr, "tektite: sync/closure handle table exhausted\n");
+        exit(1);
+    }
+    tk_sync_slots[idx].ptr = ptr;
+    tk_sync_slots[idx].gen = gen;
+    tk_sync_slots[idx].kind = kind;
+    tk_sync_slots[idx].alive = 1;
+    tk_sync_reg_unlock();
+    return tk_sync_pack_handle(kind, gen, idx);
+}
+
+static inline void* tk_sync_reg_peek_locked(int64_t h, uint8_t expected_kind, uint32_t* out_idx) {
+    uint64_t uh = (uint64_t)h;
+    uint32_t idx = (uint32_t)(uh & 0xFFFFFFFFULL);
+    uint32_t gen = (uint32_t)((uh >> 32) & 0x0FFFFFFFULL);
+    uint8_t kind = (uint8_t)((uh >> 60) & 0xFU);
+    if (kind != expected_kind || idx == 0 || idx >= tk_sync_slot_used) return NULL;
+    TkSyncSlot* s = &tk_sync_slots[idx];
+    if (!s->alive || s->kind != expected_kind || s->gen != gen) return NULL;
+    if (out_idx) *out_idx = idx;
+    return s->ptr;
+}
+
+static TK_NOINLINE void* tk_sync_reg_take(int64_t h, uint8_t expected_kind) {
+    tk_sync_reg_lock();
+    uint32_t idx = 0;
+    void* p = tk_sync_reg_peek_locked(h, expected_kind, &idx);
+    if (p) {
+        TkSyncSlot* s = &tk_sync_slots[idx];
+        s->alive = 0;
+        s->ptr = NULL;
+        s->kind = TK_SKIND_NONE;
+        uint32_t ngen = (s->gen + 1U) & 0x0FFFFFFFU;
+        s->gen = ngen ? ngen : 1U;
+        if (tk_sync_free_len < TK_SYNC_MAX_SLOTS) {
+            tk_sync_free_list[tk_sync_free_len++] = idx;
+        }
+    }
+    tk_sync_reg_unlock();
+    return p;
+}
+
+// --- First-Class Capturing Closures (`TkClosure`, refcounted) ---
+typedef struct {
+    uintptr_t fn_ptr;
+    int64_t arity;
+    int64_t ncaps;
+    int64_t caps[16];
+    int64_t* ext_caps;
+    _Atomic int64_t refs;
+} TkClosure;
+
+static inline void tk_closure_release(TkClosure* cl) {
+    if (atomic_fetch_sub_explicit(&cl->refs, 1, memory_order_acq_rel) == 1) {
+        if (cl->ext_caps) free(cl->ext_caps);
+        free(cl);
+    }
+}
+
+static inline TkClosure* tk_closure_borrow(int64_t h) {
+    tk_sync_reg_lock();
+    TkClosure* cl = (TkClosure*)tk_sync_reg_peek_locked(h, TK_SKIND_CLOSURE, NULL);
+    if (cl) atomic_fetch_add_explicit(&cl->refs, 1, memory_order_relaxed);
+    tk_sync_reg_unlock();
+    return cl;
+}
+
+static TK_NOINLINE int64_t tk_closure_new(int64_t fn_ptr, int64_t arity, int64_t ncaps) {
+    if (fn_ptr == 0 || arity < 0 || arity > 3 || ncaps < 0 || ncaps > 1024) return 0;
+    TkClosure* cl = (TkClosure*)calloc(1, sizeof(TkClosure));
+    if (!cl) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    cl->fn_ptr = (uintptr_t)fn_ptr;
+    cl->arity = arity;
+    cl->ncaps = ncaps;
+    atomic_init(&cl->refs, 1);
+    if (cl->ncaps > 16) {
+        cl->ext_caps = (int64_t*)calloc((size_t)cl->ncaps, sizeof(int64_t));
+        if (!cl->ext_caps) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    }
+    return tk_sync_reg_alloc(TK_SKIND_CLOSURE, cl);
+}
+
+static inline int64_t tk_closure_env_set(int64_t h, int64_t idx, int64_t val) {
+    TkClosure* cl = tk_closure_borrow(h);
+    if (!cl) return 0;
+    int64_t ok = 0;
+    if (idx >= 0 && idx < cl->ncaps) {
+        if (cl->ext_caps) cl->ext_caps[idx] = val; else cl->caps[idx] = val;
+        ok = 1;
+    }
+    tk_closure_release(cl);
+    return ok;
+}
+
+static inline int64_t tk_closure_env_get(int64_t h, int64_t idx) {
+    TkClosure* cl = tk_closure_borrow(h);
+    if (!cl) return 0;
+    int64_t res = 0;
+    if (idx >= 0 && idx < cl->ncaps) {
+        res = cl->ext_caps ? cl->ext_caps[idx] : cl->caps[idx];
+    }
+    tk_closure_release(cl);
+    return res;
+}
+
+static inline int64_t tk_closure_call0(int64_t h) {
+    TkClosure* cl = tk_closure_borrow(h);
+    if (!cl || !cl->fn_ptr || cl->arity != 0) {
+        if (cl) tk_closure_release(cl);
+        return 0;
+    }
+    typedef int64_t (*TkClFn0)(int64_t);
+    int64_t res = ((TkClFn0)cl->fn_ptr)(h);
+    tk_closure_release(cl);
+    return res;
+}
+
+static inline int64_t tk_closure_call1(int64_t h, int64_t a0) {
+    TkClosure* cl = tk_closure_borrow(h);
+    if (!cl || !cl->fn_ptr || cl->arity != 1) {
+        if (cl) tk_closure_release(cl);
+        return 0;
+    }
+    typedef int64_t (*TkClFn1)(int64_t, int64_t);
+    int64_t res = ((TkClFn1)cl->fn_ptr)(h, a0);
+    tk_closure_release(cl);
+    return res;
+}
+
+static inline int64_t tk_closure_call2(int64_t h, int64_t a0, int64_t a1) {
+    TkClosure* cl = tk_closure_borrow(h);
+    if (!cl || !cl->fn_ptr || cl->arity != 2) {
+        if (cl) tk_closure_release(cl);
+        return 0;
+    }
+    typedef int64_t (*TkClFn2)(int64_t, int64_t, int64_t);
+    int64_t res = ((TkClFn2)cl->fn_ptr)(h, a0, a1);
+    tk_closure_release(cl);
+    return res;
+}
+
+static inline int64_t tk_closure_call3(int64_t h, int64_t a0, int64_t a1, int64_t a2) {
+    TkClosure* cl = tk_closure_borrow(h);
+    if (!cl || !cl->fn_ptr || cl->arity != 3) {
+        if (cl) tk_closure_release(cl);
+        return 0;
+    }
+    typedef int64_t (*TkClFn3)(int64_t, int64_t, int64_t, int64_t);
+    int64_t res = ((TkClFn3)cl->fn_ptr)(h, a0, a1, a2);
+    tk_closure_release(cl);
+    return res;
+}
+
+static TK_NOINLINE int64_t tk_closure_free(int64_t h) {
+    TkClosure* cl = (TkClosure*)tk_sync_reg_take(h, TK_SKIND_CLOSURE);
+    if (!cl) return 0;
+    tk_closure_release(cl);
+    return 1;
+}
+
+// --- Native Lock-Free `AtomicI64` (refcounted + generational handle) ---
+typedef struct {
+    _Atomic int64_t val;
+    _Atomic int64_t refs;
+} TkAtomic;
+
+static inline void tk_atomic_release(TkAtomic* a) {
+    if (atomic_fetch_sub_explicit(&a->refs, 1, memory_order_acq_rel) == 1) {
+        free(a);
+    }
+}
+
+static inline TkAtomic* tk_atomic_borrow(int64_t h) {
+    tk_sync_reg_lock();
+    TkAtomic* a = (TkAtomic*)tk_sync_reg_peek_locked(h, TK_SKIND_ATOMIC, NULL);
+    if (a) atomic_fetch_add_explicit(&a->refs, 1, memory_order_relaxed);
+    tk_sync_reg_unlock();
+    return a;
+}
+
+static TK_NOINLINE int64_t tk_atomic_new(int64_t init) {
+    TkAtomic* a = (TkAtomic*)malloc(sizeof(TkAtomic));
+    if (!a) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    atomic_init(&a->val, init);
+    atomic_init(&a->refs, 1);
+    return tk_sync_reg_alloc(TK_SKIND_ATOMIC, a);
+}
+
+static inline int64_t tk_atomic_load(int64_t h) {
+    TkAtomic* a = tk_atomic_borrow(h);
+    if (!a) return 0;
+    int64_t v = atomic_load_explicit(&a->val, memory_order_seq_cst);
+    tk_atomic_release(a);
+    return v;
+}
+
+static inline int64_t tk_atomic_store(int64_t h, int64_t v) {
+    TkAtomic* a = tk_atomic_borrow(h);
+    if (!a) return 0;
+    atomic_store_explicit(&a->val, v, memory_order_seq_cst);
+    tk_atomic_release(a);
+    return v;
+}
+
+static inline int64_t tk_atomic_add(int64_t h, int64_t delta) {
+    TkAtomic* a = tk_atomic_borrow(h);
+    if (!a) return 0;
+    int64_t prev = atomic_fetch_add_explicit(&a->val, delta, memory_order_seq_cst);
+    tk_atomic_release(a);
+    return prev;
+}
+
+static inline int64_t tk_atomic_cas(int64_t h, int64_t expected, int64_t desired) {
+    TkAtomic* a = tk_atomic_borrow(h);
+    if (!a) return 0;
+    int64_t exp = expected;
+    int64_t ok = atomic_compare_exchange_strong_explicit(&a->val, &exp, desired, memory_order_seq_cst, memory_order_seq_cst) ? 1 : 0;
+    tk_atomic_release(a);
+    return ok;
+}
+
+static TK_NOINLINE int64_t tk_atomic_free(int64_t h) {
+    TkAtomic* a = (TkAtomic*)tk_sync_reg_take(h, TK_SKIND_ATOMIC);
+    if (!a) return 0;
+    tk_atomic_release(a);
+    return 1;
+}
+
+// --- Native OS `Mutex` + Bounded Thread-Safe `SyncChan` + `thread_spawn` / `thread_join` ---
+#ifdef _WIN32
+typedef struct {
+    CRITICAL_SECTION cs;
+    _Atomic int64_t refs;
+} TkMutex;
+
+static inline void tk_mutex_release(TkMutex* m) {
+    if (atomic_fetch_sub_explicit(&m->refs, 1, memory_order_acq_rel) == 1) {
+        DeleteCriticalSection(&m->cs);
+        free(m);
+    }
+}
+
+static inline TkMutex* tk_mutex_borrow(int64_t h) {
+    tk_sync_reg_lock();
+    TkMutex* m = (TkMutex*)tk_sync_reg_peek_locked(h, TK_SKIND_MUTEX, NULL);
+    if (m) atomic_fetch_add_explicit(&m->refs, 1, memory_order_relaxed);
+    tk_sync_reg_unlock();
+    return m;
+}
+
+static TK_NOINLINE int64_t tk_mutex_new(void) {
+    TkMutex* m = (TkMutex*)malloc(sizeof(TkMutex));
+    if (!m) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    InitializeCriticalSection(&m->cs);
+    atomic_init(&m->refs, 1);
+    return tk_sync_reg_alloc(TK_SKIND_MUTEX, m);
+}
+static inline int64_t tk_mutex_lock(int64_t h) {
+    TkMutex* m = tk_mutex_borrow(h);
+    if (!m) return 0;
+    EnterCriticalSection(&m->cs);
+    tk_mutex_release(m);
+    return 1;
+}
+static inline int64_t tk_mutex_unlock(int64_t h) {
+    TkMutex* m = tk_mutex_borrow(h);
+    if (!m) return 0;
+    LeaveCriticalSection(&m->cs);
+    tk_mutex_release(m);
+    return 1;
+}
+static TK_NOINLINE int64_t tk_mutex_free(int64_t h) {
+    TkMutex* m = (TkMutex*)tk_sync_reg_take(h, TK_SKIND_MUTEX);
+    if (!m) return 0;
+    tk_mutex_release(m);
+    return 1;
+}
+
+typedef struct {
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE not_empty;
+    CONDITION_VARIABLE not_full;
+    int64_t* ring;
+    int64_t cap;
+    int64_t head;
+    int64_t len;
+    int closed;
+    _Atomic int64_t refs;
+} TkSyncChan;
+
+static inline void tk_sync_chan_release(TkSyncChan* ch) {
+    if (atomic_fetch_sub_explicit(&ch->refs, 1, memory_order_acq_rel) == 1) {
+        DeleteCriticalSection(&ch->cs);
+        free(ch->ring);
+        free(ch);
+    }
+}
+
+static inline TkSyncChan* tk_sync_chan_borrow(int64_t h) {
+    tk_sync_reg_lock();
+    TkSyncChan* ch = (TkSyncChan*)tk_sync_reg_peek_locked(h, TK_SKIND_CHAN, NULL);
+    if (ch) atomic_fetch_add_explicit(&ch->refs, 1, memory_order_relaxed);
+    tk_sync_reg_unlock();
+    return ch;
+}
+
+static TK_NOINLINE int64_t tk_sync_chan_new(int64_t cap) {
+    int64_t c = cap > 0 ? cap : 16;
+    if (c > (1LL << 24)) c = (1LL << 24);
+    TkSyncChan* ch = (TkSyncChan*)calloc(1, sizeof(TkSyncChan));
+    if (!ch) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    ch->ring = (int64_t*)calloc((size_t)c, sizeof(int64_t));
+    if (!ch->ring) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    ch->cap = c;
+    atomic_init(&ch->refs, 1);
+    InitializeCriticalSection(&ch->cs);
+    InitializeConditionVariable(&ch->not_empty);
+    InitializeConditionVariable(&ch->not_full);
+    return tk_sync_reg_alloc(TK_SKIND_CHAN, ch);
+}
+
+static TK_NOINLINE int64_t tk_sync_chan_send(int64_t h, int64_t val) {
+    TkSyncChan* ch = tk_sync_chan_borrow(h);
+    if (!ch) return 0;
+    EnterCriticalSection(&ch->cs);
+    while (ch->len >= ch->cap && !ch->closed) {
+        SleepConditionVariableCS(&ch->not_full, &ch->cs, INFINITE);
+    }
+    int64_t ok = 0;
+    if (!ch->closed) {
+        int64_t tail = (ch->head + ch->len) % ch->cap;
+        ch->ring[tail] = val;
+        ch->len++;
+        WakeConditionVariable(&ch->not_empty);
+        ok = 1;
+    }
+    LeaveCriticalSection(&ch->cs);
+    tk_sync_chan_release(ch);
+    return ok;
+}
+
+static TK_NOINLINE int64_t tk_sync_chan_recv(int64_t h) {
+    TkSyncChan* ch = tk_sync_chan_borrow(h);
+    if (!ch) return 0;
+    EnterCriticalSection(&ch->cs);
+    while (ch->len == 0 && !ch->closed) {
+        SleepConditionVariableCS(&ch->not_empty, &ch->cs, INFINITE);
+    }
+    int64_t val = 0;
+    if (ch->len > 0) {
+        val = ch->ring[ch->head];
+        ch->head = (ch->head + 1) % ch->cap;
+        ch->len--;
+        WakeConditionVariable(&ch->not_full);
+    }
+    LeaveCriticalSection(&ch->cs);
+    tk_sync_chan_release(ch);
+    return val;
+}
+
+static TK_NOINLINE int64_t tk_sync_chan_try_recv(int64_t h, int64_t def) {
+    TkSyncChan* ch = tk_sync_chan_borrow(h);
+    if (!ch) return def;
+    EnterCriticalSection(&ch->cs);
+    int64_t val = def;
+    if (ch->len > 0) {
+        val = ch->ring[ch->head];
+        ch->head = (ch->head + 1) % ch->cap;
+        ch->len--;
+        WakeConditionVariable(&ch->not_full);
+    }
+    LeaveCriticalSection(&ch->cs);
+    tk_sync_chan_release(ch);
+    return val;
+}
+
+static TK_NOINLINE int64_t tk_sync_chan_close(int64_t h) {
+    TkSyncChan* ch = tk_sync_chan_borrow(h);
+    if (!ch) return 0;
+    EnterCriticalSection(&ch->cs);
+    ch->closed = 1;
+    WakeAllConditionVariable(&ch->not_empty);
+    WakeAllConditionVariable(&ch->not_full);
+    LeaveCriticalSection(&ch->cs);
+    tk_sync_chan_release(ch);
+    return 1;
+}
+
+static TK_NOINLINE int64_t tk_sync_chan_free(int64_t h) {
+    TkSyncChan* ch = (TkSyncChan*)tk_sync_reg_take(h, TK_SKIND_CHAN);
+    if (!ch) return 0;
+    EnterCriticalSection(&ch->cs);
+    ch->closed = 1;
+    WakeAllConditionVariable(&ch->not_empty);
+    WakeAllConditionVariable(&ch->not_full);
+    LeaveCriticalSection(&ch->cs);
+    tk_sync_chan_release(ch);
+    return 1;
+}
+
+typedef struct {
+    HANDLE th;
+    int is_closure;
+    int own_closure;
+    int64_t fn_or_cl;
+    int64_t arg;
+    int64_t result;
+} TkThread;
+
+static DWORD WINAPI tk_win_thread_trampoline(LPVOID p) {
+    TkThread* t = (TkThread*)p;
+    if (t->is_closure) {
+        t->result = tk_closure_call0(t->fn_or_cl);
+    } else {
+        typedef int64_t (*TkFn1)(int64_t);
+        t->result = ((TkFn1)(uintptr_t)t->fn_or_cl)(t->arg);
+    }
+#ifdef TK_HAS_COMPOSITE
+    tk_composite_tls_cleanup();
+#endif
+#ifdef TK_HAS_BUF_ARR
+    tk_buf_arr_tls_cleanup();
+#endif
+    return 0;
+}
+
+static TK_NOINLINE int64_t tk_thread_spawn_closure(int64_t cl_h, int64_t own_cl) {
+    TkThread* t = (TkThread*)calloc(1, sizeof(TkThread));
+    if (!t) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    t->is_closure = 1;
+    t->own_closure = own_cl ? 1 : 0;
+    t->fn_or_cl = cl_h;
+    t->th = CreateThread(NULL, 0, tk_win_thread_trampoline, t, 0, NULL);
+    if (!t->th) {
+        if (t->own_closure) tk_closure_free(cl_h);
+        free(t);
+        return 0;
+    }
+    return tk_sync_reg_alloc(TK_SKIND_THREAD, t);
+}
+
+static TK_NOINLINE int64_t tk_thread_spawn_fn(int64_t fn_ptr, int64_t arg) {
+    if (fn_ptr == 0) return 0;
+    TkThread* t = (TkThread*)calloc(1, sizeof(TkThread));
+    if (!t) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    t->is_closure = 0;
+    t->own_closure = 0;
+    t->fn_or_cl = fn_ptr;
+    t->arg = arg;
+    t->th = CreateThread(NULL, 0, tk_win_thread_trampoline, t, 0, NULL);
+    if (!t->th) {
+        free(t);
+        return 0;
+    }
+    return tk_sync_reg_alloc(TK_SKIND_THREAD, t);
+}
+
+static TK_NOINLINE int64_t tk_thread_join(int64_t h) {
+    TkThread* t = (TkThread*)tk_sync_reg_take(h, TK_SKIND_THREAD);
+    if (!t) return 0;
+    WaitForSingleObject(t->th, INFINITE);
+    CloseHandle(t->th);
+    if (t->is_closure && t->own_closure) tk_closure_free(t->fn_or_cl);
+    int64_t res = t->result;
+    free(t);
+    return res;
+}
+#else
+typedef struct {
+    pthread_mutex_t mu;
+    _Atomic int64_t refs;
+} TkMutex;
+
+static inline void tk_mutex_release(TkMutex* m) {
+    if (atomic_fetch_sub_explicit(&m->refs, 1, memory_order_acq_rel) == 1) {
+        pthread_mutex_destroy(&m->mu);
+        free(m);
+    }
+}
+
+static inline TkMutex* tk_mutex_borrow(int64_t h) {
+    tk_sync_reg_lock();
+    TkMutex* m = (TkMutex*)tk_sync_reg_peek_locked(h, TK_SKIND_MUTEX, NULL);
+    if (m) atomic_fetch_add_explicit(&m->refs, 1, memory_order_relaxed);
+    tk_sync_reg_unlock();
+    return m;
+}
+
+static TK_NOINLINE int64_t tk_mutex_new(void) {
+    TkMutex* m = (TkMutex*)malloc(sizeof(TkMutex));
+    if (!m) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    pthread_mutex_init(&m->mu, NULL);
+    atomic_init(&m->refs, 1);
+    return tk_sync_reg_alloc(TK_SKIND_MUTEX, m);
+}
+static inline int64_t tk_mutex_lock(int64_t h) {
+    TkMutex* m = tk_mutex_borrow(h);
+    if (!m) return 0;
+    pthread_mutex_lock(&m->mu);
+    tk_mutex_release(m);
+    return 1;
+}
+static inline int64_t tk_mutex_unlock(int64_t h) {
+    TkMutex* m = tk_mutex_borrow(h);
+    if (!m) return 0;
+    pthread_mutex_unlock(&m->mu);
+    tk_mutex_release(m);
+    return 1;
+}
+static TK_NOINLINE int64_t tk_mutex_free(int64_t h) {
+    TkMutex* m = (TkMutex*)tk_sync_reg_take(h, TK_SKIND_MUTEX);
+    if (!m) return 0;
+    tk_mutex_release(m);
+    return 1;
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t not_empty;
+    pthread_cond_t not_full;
+    int64_t* ring;
+    int64_t cap;
+    int64_t head;
+    int64_t len;
+    int closed;
+    _Atomic int64_t refs;
+} TkSyncChan;
+
+static inline void tk_sync_chan_release(TkSyncChan* ch) {
+    if (atomic_fetch_sub_explicit(&ch->refs, 1, memory_order_acq_rel) == 1) {
+        pthread_cond_destroy(&ch->not_empty);
+        pthread_cond_destroy(&ch->not_full);
+        pthread_mutex_destroy(&ch->mu);
+        free(ch->ring);
+        free(ch);
+    }
+}
+
+static inline TkSyncChan* tk_sync_chan_borrow(int64_t h) {
+    tk_sync_reg_lock();
+    TkSyncChan* ch = (TkSyncChan*)tk_sync_reg_peek_locked(h, TK_SKIND_CHAN, NULL);
+    if (ch) atomic_fetch_add_explicit(&ch->refs, 1, memory_order_relaxed);
+    tk_sync_reg_unlock();
+    return ch;
+}
+
+static TK_NOINLINE int64_t tk_sync_chan_new(int64_t cap) {
+    int64_t c = cap > 0 ? cap : 16;
+    if (c > (1LL << 24)) c = (1LL << 24);
+    TkSyncChan* ch = (TkSyncChan*)calloc(1, sizeof(TkSyncChan));
+    if (!ch) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    ch->ring = (int64_t*)calloc((size_t)c, sizeof(int64_t));
+    if (!ch->ring) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    ch->cap = c;
+    atomic_init(&ch->refs, 1);
+    pthread_mutex_init(&ch->mu, NULL);
+    pthread_cond_init(&ch->not_empty, NULL);
+    pthread_cond_init(&ch->not_full, NULL);
+    return tk_sync_reg_alloc(TK_SKIND_CHAN, ch);
+}
+
+static TK_NOINLINE int64_t tk_sync_chan_send(int64_t h, int64_t val) {
+    TkSyncChan* ch = tk_sync_chan_borrow(h);
+    if (!ch) return 0;
+    pthread_mutex_lock(&ch->mu);
+    while (ch->len >= ch->cap && !ch->closed) {
+        pthread_cond_wait(&ch->not_full, &ch->mu);
+    }
+    int64_t ok = 0;
+    if (!ch->closed) {
+        int64_t tail = (ch->head + ch->len) % ch->cap;
+        ch->ring[tail] = val;
+        ch->len++;
+        pthread_cond_signal(&ch->not_empty);
+        ok = 1;
+    }
+    pthread_mutex_unlock(&ch->mu);
+    tk_sync_chan_release(ch);
+    return ok;
+}
+
+static TK_NOINLINE int64_t tk_sync_chan_recv(int64_t h) {
+    TkSyncChan* ch = tk_sync_chan_borrow(h);
+    if (!ch) return 0;
+    pthread_mutex_lock(&ch->mu);
+    while (ch->len == 0 && !ch->closed) {
+        pthread_cond_wait(&ch->not_empty, &ch->mu);
+    }
+    int64_t val = 0;
+    if (ch->len > 0) {
+        val = ch->ring[ch->head];
+        ch->head = (ch->head + 1) % ch->cap;
+        ch->len--;
+        pthread_cond_signal(&ch->not_full);
+    }
+    pthread_mutex_unlock(&ch->mu);
+    tk_sync_chan_release(ch);
+    return val;
+}
+
+static TK_NOINLINE int64_t tk_sync_chan_try_recv(int64_t h, int64_t def) {
+    TkSyncChan* ch = tk_sync_chan_borrow(h);
+    if (!ch) return def;
+    pthread_mutex_lock(&ch->mu);
+    int64_t val = def;
+    if (ch->len > 0) {
+        val = ch->ring[ch->head];
+        ch->head = (ch->head + 1) % ch->cap;
+        ch->len--;
+        pthread_cond_signal(&ch->not_full);
+    }
+    pthread_mutex_unlock(&ch->mu);
+    tk_sync_chan_release(ch);
+    return val;
+}
+
+static TK_NOINLINE int64_t tk_sync_chan_close(int64_t h) {
+    TkSyncChan* ch = tk_sync_chan_borrow(h);
+    if (!ch) return 0;
+    pthread_mutex_lock(&ch->mu);
+    ch->closed = 1;
+    pthread_cond_broadcast(&ch->not_empty);
+    pthread_cond_broadcast(&ch->not_full);
+    pthread_mutex_unlock(&ch->mu);
+    tk_sync_chan_release(ch);
+    return 1;
+}
+
+static TK_NOINLINE int64_t tk_sync_chan_free(int64_t h) {
+    TkSyncChan* ch = (TkSyncChan*)tk_sync_reg_take(h, TK_SKIND_CHAN);
+    if (!ch) return 0;
+    pthread_mutex_lock(&ch->mu);
+    ch->closed = 1;
+    pthread_cond_broadcast(&ch->not_empty);
+    pthread_cond_broadcast(&ch->not_full);
+    pthread_mutex_unlock(&ch->mu);
+    tk_sync_chan_release(ch);
+    return 1;
+}
+
+typedef struct {
+    pthread_t th;
+    int is_closure;
+    int own_closure;
+    int64_t fn_or_cl;
+    int64_t arg;
+    int64_t result;
+} TkThread;
+
+static void* tk_posix_thread_trampoline(void* p) {
+    TkThread* t = (TkThread*)p;
+    if (t->is_closure) {
+        t->result = tk_closure_call0(t->fn_or_cl);
+    } else {
+        typedef int64_t (*TkFn1)(int64_t);
+        t->result = ((TkFn1)(uintptr_t)t->fn_or_cl)(t->arg);
+    }
+#ifdef TK_HAS_COMPOSITE
+    tk_composite_tls_cleanup();
+#endif
+#ifdef TK_HAS_BUF_ARR
+    tk_buf_arr_tls_cleanup();
+#endif
+    return NULL;
+}
+
+static TK_NOINLINE int64_t tk_thread_spawn_closure(int64_t cl_h, int64_t own_cl) {
+    TkThread* t = (TkThread*)calloc(1, sizeof(TkThread));
+    if (!t) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    t->is_closure = 1;
+    t->own_closure = own_cl ? 1 : 0;
+    t->fn_or_cl = cl_h;
+    if (pthread_create(&t->th, NULL, tk_posix_thread_trampoline, t) != 0) {
+        if (t->own_closure) tk_closure_free(cl_h);
+        free(t);
+        return 0;
+    }
+    return tk_sync_reg_alloc(TK_SKIND_THREAD, t);
+}
+
+static TK_NOINLINE int64_t tk_thread_spawn_fn(int64_t fn_ptr, int64_t arg) {
+    if (fn_ptr == 0) return 0;
+    TkThread* t = (TkThread*)calloc(1, sizeof(TkThread));
+    if (!t) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    t->is_closure = 0;
+    t->own_closure = 0;
+    t->fn_or_cl = fn_ptr;
+    t->arg = arg;
+    if (pthread_create(&t->th, NULL, tk_posix_thread_trampoline, t) != 0) {
+        free(t);
+        return 0;
+    }
+    return tk_sync_reg_alloc(TK_SKIND_THREAD, t);
+}
+
+static TK_NOINLINE int64_t tk_thread_join(int64_t h) {
+    TkThread* t = (TkThread*)tk_sync_reg_take(h, TK_SKIND_THREAD);
+    if (!t) return 0;
+    pthread_join(t->th, NULL);
+    if (t->is_closure && t->own_closure) tk_closure_free(t->fn_or_cl);
+    int64_t res = t->result;
+    free(t);
+    return res;
+}
+#endif

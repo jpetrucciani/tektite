@@ -1,0 +1,51 @@
+//! mux-server — Companion workspace binary serving binary mux frames over stdin/stdout
+//! (`--stdio`) or verifying loopback TCP mux + L3 packet framing (`--mode tcp|stdio|net`).
+
+import mux_proto
+import sys_net
+
+pub fn main() -> i64 needs { SysRaw } {
+    let app = cli_new("mux-server", "0.1.0", "Companion multiplexed framing server")
+    let _ = cli_opt(app, "mode", "m", "Operating mode", "tcp")
+    let _ = cli_choices(app, "mode", "tcp,stdio,net")
+    let _ = cli_env(app, "mode", "MUX_MODE")
+    let _ = cli_path_opt(app, "root", "r", "Root directory to serve", cwd_str())
+    let _ = cli_flag(app, "stdio", "s", "Serve binary mux frames directly on stdin/stdout")
+
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+
+    let mode = cli_get(m, "mode")
+    let root_dir = cli_get(m, "root")
+    if cli_has(m, "stdio") == 1 {
+        let frames = mux_serve_stdio()
+        if frames >= 0 {
+            return 0
+        }
+        return 1
+    }
+
+    let _ = sys_install_signals()
+    let pid = sys_getpid()
+    let mux_srv = mux_serve_tcp(0)
+    let mux_port = mux_tcp_port(mux_srv)
+    let ping = bytes_from_str(f"server:{mode}:pid={pid}")
+    let pong = mux_tcp_roundtrip(mux_port, 0, 0, ping)
+    let _ = mux_tcp_stop(mux_srv)
+
+    if mode == "net" {
+        let pkt = build_verified_udp(41000, 53, "health-check")
+        let echoed = l3_udp_echo_roundtrip("net-ok")
+        if l3_verify_ipv4(pkt) != 1 || echoed != "echo:net-ok" {
+            return 1
+        }
+    }
+
+    if pid > 0 && pong.to_str().contains(f"server:{mode}") == 1 {
+        let _ = str_print(f"mux-server: ready (mode={mode}, pid={pid}, root={root_dir})")
+        return 0
+    }
+    return 1
+}

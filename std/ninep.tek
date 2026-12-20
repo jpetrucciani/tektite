@@ -1,0 +1,24 @@
+// Tektite Standard Library: std::ninep
+// Plan 9 9P2000 / 9P2000.L wire framing & synthetic ctl/status/trace filesystems.
+
+pub struct NinePError {
+    pub message: Str,
+}
+
+endian(little)
+pub bitstruct NinePHeader {
+    size: u32,
+    msg_type: u8,
+    tag: u16,
+}
+
+pub fn ninep_header_valid(buf: Slice<u8>) -> bool
+    where buf.len >= NinePHeader.SIZE
+{
+    let hdr = NinePHeader.view(buf)
+    return hdr.size >= 7
+}
+
+pub effect NineP {
+    fn serve_namespace(addr: Str) -> () ! NinePError
+}

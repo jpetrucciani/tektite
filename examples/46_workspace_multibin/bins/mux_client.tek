@@ -1,0 +1,90 @@
+//! mux-client — CLI client demonstrating `cli_*` flags/env/completions, POSIX signals,
+//! TTY geometry, confined 9P2000.L LocalFS, and live TCP or two-process stdio mux framing.
+
+import mux_proto
+import sys_net
+
+pub fn run_local_session(mount_dir: Str, cmd: Str, cmd_args: Str) -> Result<i64, Str> needs { SysRaw } {
+    let _ = sys_install_signals()
+    let cols = sys_tty_cols()
+    let rows = sys_tty_rows()
+
+    let ninep_srv = start_local_fs(mount_dir)
+    let ninep_port = ninep_l_port(ninep_srv)
+    if ninep_port <= 0 {
+        return Err("failed to start 9P2000.L server")
+    }
+
+    let mux_srv = mux_serve_tcp(0)
+    let mux_port = mux_tcp_port(mux_srv)
+    if mux_port <= 0 {
+        let _ = ninep_l_stop(ninep_srv)
+        return Err("failed to start mux TCP listener")
+    }
+
+    let hello = bytes_from_str(f"client:mount={mount_dir}:tty={cols}x{rows}:9p={ninep_port}")
+    let ack = mux_tcp_roundtrip(mux_port, 1, 1, hello)
+    let ack_str = ack.to_str()
+    let mount_cmd = v9fs_mount_cmd("127.0.0.1", ninep_port, "/mnt/workspace")
+
+    let _ = str_print(f"mux-client: 9P2000.L + TCP mux ready (9p={ninep_port}, mux={mux_port}, tty={cols}x{rows})")
+    if ack_str.contains("client:mount=") == 0 || mount_cmd.contains("9p2000.L") == 0 {
+        let _ = mux_tcp_stop(mux_srv)
+        let _ = ninep_l_stop(ninep_srv)
+        return Err("mux handshake verification failed")
+    }
+
+    var exit_code = 0
+    if cmd.len() > 0 {
+        var out = ""
+        trusted {
+            out = proc_exec_stdout(cmd, cmd_args)
+        }
+        if out.len() > 0 {
+            let _ = str_print(out.trim())
+        }
+    }
+
+    let _ = mux_tcp_stop(mux_srv)
+    let _ = ninep_l_stop(ninep_srv)
+    return Ok(exit_code)
+}
+
+pub fn main() -> i64 needs { SysRaw } {
+    let app = cli_new("mux-client", "0.1.0", "Multi-package workspace mux + 9P2000.L CLI client")
+    let _ = cli_path_opt(app, "mount", "m", "Local directory exposed over 9P2000.L", cwd_str())
+    let _ = cli_env(app, "mount", "MUX_MOUNT")
+    let _ = cli_path_opt(app, "server", "s", "Path to mux-server binary for live stdio mux", "")
+    let _ = cli_env(app, "server", "MUX_SERVER")
+    let _ = cli_flag(app, "local", "l", "Run in local loopback verification mode")
+    let _ = cli_allow_passthrough(app, "Command and arguments to execute after `--`")
+
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+
+    let mount_dir = cli_get(m, "mount")
+    let server_path = cli_get(m, "server")
+    let cmd = cli_passthrough_cmd(m)
+    let cmd_args = cli_passthrough_args(m)
+
+    if server_path.len() > 0 {
+        let hello = bytes_from_str(f"client:stdio:mount={mount_dir}")
+        let ack = mux_stdio_roundtrip(server_path, "--stdio", 1, hello)
+        let ack_str = ack.to_str()
+        if ack_str.contains("client:stdio:mount=") == 1 {
+            let _ = str_print(f"mux-client: live stdio mux verified ({ack_str})")
+            return 0
+        }
+        let _ = eprint_str("mux-client error: stdio mux handshake failed")
+        return 1
+    }
+
+    let res = run_local_session(mount_dir, cmd, cmd_args)
+    if res.is_ok() {
+        return res.unwrap()
+    }
+    let _ = eprint_str(f"mux-client error: {res.unwrap_err()}")
+    return 1
+}

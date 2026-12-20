@@ -1,0 +1,194 @@
+#!/usr/bin/env -S tektite run
+//! 44_pure_tek_web_server — 100% Pure `.tek` Native HTTP/1.1 Web Framework & Server!
+//!
+//! Zero Rust HTTP parser, router, multipart, chunked, cookie, or response code:
+//! imports `std::web_http` and `std::web_router`, compiling directly to zero-lock
+//! inline C11 `-O3` native machine code (cross-platform Linux / macOS / Windows).
+//!
+//! Build standalone static musl binary:
+//!   tektite build --release --static examples/44_pure_tek_web_server.tek -o ./pure-tek-web
+
+import std::web_http
+import std::web_router
+
+pub fn run_microbench(iters: i64) -> i64 {
+    let raw = buf_from_str("GET /users/42?q=tektite HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nX-Forwarded-For: 203.0.113.9, 10.42.0.5\r\nCookie: sid=abc123\r\n\r\n")
+    let head_end = buf_len(raw) - 4
+    let meta = arr_new(8)
+    let _ = arr_resize(meta, 8)
+    let out = buf_new(512)
+    let body = buf_from_str("{\"status\":\"ok\"}")
+    let r = tek_router_new()
+    let _ = tek_router_add(r, "GET", "/healthz", "healthz")
+    let _ = tek_router_add(r, "GET", "/users/:id", "user")
+    let params = smap_new()
+
+    let t0 = unix_time_ms()
+    var i = 0
+    var ok = 0
+    while i < iters {
+        let rc = http11_validate_head(raw, head_end, meta)
+        if rc == 0 {
+            let wlen = http11_write_response(out, 200, "application/json", "", body, 1)
+            if wlen > 0 {
+                ok = ok + 1
+            }
+        }
+        i = i + 1
+    }
+    var dt_ms = unix_time_ms() - t0
+    if dt_ms <= 0 {
+        dt_ms = 1
+    }
+    let ns_per_req = (dt_ms * 1000000) / iters
+    let rps = (iters * 1000) / dt_ms
+    let _ = stdout_write(f"pure_tek_http11_parse_and_serialize: {ok} iters | {rps} ops/sec | {ns_per_req} ns/req ({dt_ms} ms)\n")
+
+    // Exact O(1) router + parse + serialize benchmark
+    let raw_h = buf_from_str("GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+    let he_h = buf_len(raw_h) - 4
+    let t1 = unix_time_ms()
+    i = 0
+    ok = 0
+    while i < iters {
+        let rc = http11_validate_head(raw_h, he_h, meta)
+        if rc == 0 {
+            let m = buf_to_str(raw_h, arr_get(meta, 0), arr_get(meta, 1))
+            let p = buf_to_str(raw_h, arr_get(meta, 2), arr_get(meta, 3))
+            let tag = tek_router_match(r, m, p, params)
+            if tag.eq("healthz") == 1 {
+                let _ = http11_write_response(out, 200, "application/json", "", body, 1)
+                ok = ok + 1
+            }
+        }
+        i = i + 1
+    }
+    var dt2 = unix_time_ms() - t1
+    if dt2 <= 0 {
+        dt2 = 1
+    }
+    let ns2 = (dt2 * 1000000) / iters
+    let rps2 = (iters * 1000) / dt2
+    let _ = stdout_write(f"pure_tek_full_parse_route_serialize: {ok} iters | {rps2} ops/sec | {ns2} ns/req ({dt2} ms)\n")
+    let _ = stdout_flush()
+
+    let _ = buf_free(raw_h)
+    let _ = buf_free(raw)
+    let _ = buf_free(out)
+    let _ = buf_free(body)
+    let _ = arr_free(meta)
+    return 0
+}
+
+pub fn send_text(fd: i64, out: i64, status: i64, extra: Str, text: Str) -> i64 {
+    let b = buf_from_str(text)
+    let n = http11_write_response(out, status, "text/plain; charset=utf-8", extra, b, 0)
+    let _ = net_write_buf(fd, out, 0, n)
+    let _ = buf_free(b)
+    return 0
+}
+
+pub fn main() -> i64 {
+    let app = cli_new("pure-tek-web", "0.1.0", "100% Pure .tek Native HTTP/1.1 Web Framework Server")
+    let _ = cli_opt(app, "listen", "l", "Listen host", "127.0.0.1")
+    let _ = cli_int_opt(app, "port", "p", "Listen port", 8088)
+    let _ = cli_int_opt(app, "max-requests", "n", "Stop after N handled requests (0 = unlimited)", 0)
+    let _ = cli_flag(app, "bench", "b", "Run pure-.tek HTTP/1.1 parser & router microbenchmark")
+    let _ = cli_int_opt(app, "iters", "i", "Benchmark iterations", 200000)
+
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+    if cli_has(m, "bench") == 1 {
+        return run_microbench(cli_get_int(m, "iters"))
+    }
+
+    let host = cli_get(m, "listen")
+    let port = cli_get_int(m, "port")
+    let max_reqs = cli_get_int(m, "max-requests")
+
+    let r = tek_router_new()
+    let _ = tek_router_add(r, "GET", "/healthz", "healthz")
+    let _ = tek_router_add(r, "GET", "/users/:id", "user")
+    let _ = tek_router_add(r, "POST", "/chunked", "chunked")
+    let _ = tek_router_add(r, "POST", "/upload", "upload")
+    let _ = tek_router_add(r, "GET", "/ip", "ip")
+    let _ = tek_router_add(r, "GET", "/sec", "sec")
+
+    let lfd = net_tcp_listen(host, port, 128)
+    if lfd < 0 {
+        let _ = eprint_str(f"pure-tek-web: failed to bind {host}:{port}")
+        return 1
+    }
+
+    let rbuf = buf_new(8192)
+    let body = buf_new(4096)
+    let out = buf_new(8192)
+    let bin_part = buf_new(1024)
+    let meta = arr_new(8)
+    let _ = arr_resize(meta, 8)
+    let params = smap_new()
+    let sec = tek_sec_headers(0)
+
+    var handled = 0
+    while max_reqs == 0 || handled < max_reqs {
+        let fd = net_tcp_accept(lfd, 5000)
+        if fd < 0 {
+            continue
+        }
+        let _ = net_tcp_set_timeout(fd, 5000)
+        let _ = buf_clear(rbuf)
+        let _ = buf_clear(body)
+        let head_end = http11_read_request(fd, rbuf, meta, body)
+        if head_end > 0 {
+            let method = buf_to_str(rbuf, arr_get(meta, 0), arr_get(meta, 1))
+            let path = buf_to_str(rbuf, arr_get(meta, 2), arr_get(meta, 3))
+            let tag = tek_router_match(r, method, path, params)
+
+            if tag.eq("healthz") == 1 {
+                let _ = send_text(fd, out, 200, sec, "{\"status\":\"ok\",\"engine\":\"pure-tek\"}")
+            } else if tag.eq("user") == 1 {
+                let uid = smap_get(params, "id")
+                let q = http11_query_get(path, "q")
+                let _ = send_text(fd, out, 200, sec, f"uid={uid}|q={q}")
+            } else if tag.eq("chunked") == 1 {
+                let bs = buf_to_str(body, 0, buf_len(body))
+                let _ = send_text(fd, out, 200, sec, f"chunked={bs}")
+            } else if tag.eq("upload") == 1 {
+                let ct = http11_header_get(rbuf, head_end, "Content-Type")
+                let fname = http11_multipart_part(ct, body, "bin", bin_part)
+                let blen = buf_len(bin_part)
+                var b0 = -1
+                var b5 = -1
+                if blen > 5 {
+                    b0 = buf_get(bin_part, 0)
+                    b5 = buf_get(bin_part, 5)
+                }
+                let _ = send_text(fd, out, 200, sec, f"file={fname}|bin={blen}:{b0}:{b5}")
+            } else if tag.eq("ip") == 1 {
+                let ip_t = http11_client_ip(rbuf, head_end, "127.0.0.1", "127.0.0.0/8,10.0.0.0/8")
+                let ip_u = http11_client_ip(rbuf, head_end, "127.0.0.1", "10.9.9.0/24")
+                let _ = send_text(fd, out, 200, sec, f"trusted={ip_t}|untrusted={ip_u}")
+            } else if tag.eq("sec") == 1 {
+                let ck_in = http11_cookie_get(rbuf, head_end, "pref")
+                let ck_out = http11_cookie_set("sid\r\nX-Evil: 1", "tok123", 3600, "SameSite=Strict; Secure")
+                let esc_h = http11_html_escape("<script>x</script>")
+                let esc_j = http11_json_escape("a\"b\\c")
+                let _ = send_text(fd, out, 200, f"{sec}{ck_out}", f"pref={ck_in}|html={esc_h}|json={esc_j}")
+            } else {
+                let _ = send_text(fd, out, 404, sec, "not found")
+            }
+            handled = handled + 1
+        }
+        let _ = net_close(fd)
+    }
+
+    let _ = net_close(lfd)
+    let _ = buf_free(rbuf)
+    let _ = buf_free(body)
+    let _ = buf_free(out)
+    let _ = buf_free(bin_part)
+    let _ = arr_free(meta)
+    return 0
+}

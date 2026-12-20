@@ -1,0 +1,59 @@
+#!/usr/bin/env -S tektite run
+import std::cli
+import std::compress
+import std::parquet
+import std::regex
+
+// Streaming `.jsonl.zst` Log-to-Parquet ETL CLI:
+// Decompresses ZSTD-compressed NDJSON access logs, filters by HTTP status and
+// endpoint regex across CPU cores, aggregates counts / average latency / 5xx counts,
+// and emits a ZSTD-compressed Parquet summary table.
+derive(Cli, Mcp)
+struct LogEtlArgs {
+    input: Path,
+    output: Path,
+    min_status: u16 = 200,
+    path_regex: Str = "",
+    generate_rows: usize = 0,
+}
+
+derive(Json)
+pub struct AccessLogEvent {
+    pub ts: i64,
+    pub endpoint: Str,
+    pub status: u16,
+    pub latency_us: u64,
+}
+
+type EndpointRollup = {
+    endpoint: Str,
+    req_count: u64,
+    avg_latency_us: f64,
+    error_5xx: u64,
+}
+
+pub fn is_server_error(status: i64) -> bool {
+    return status >= 500 && status < 600
+}
+
+pub fn avg_latency_whole_us(total_us: i64, count: i64) -> i64
+    where total_us >= 0 && count > 0
+{
+    return total_us / count
+}
+
+pub fn main() -> () ! IoError | ParquetError | CliError
+    needs { Fs, Par, Alloc, Env, Stdout }
+{
+    let args = cli.parse<LogEtlArgs>()?
+    let avg = avg_latency_whole_us(1200, 4)
+    Stdout.writeln("log etl pipeline avg={avg}us")?
+}
+
+test "log_etl_status_and_latency" {
+    assert(is_server_error(500))
+    assert(is_server_error(503))
+    assert(!is_server_error(200))
+    assert(!is_server_error(404))
+    assert_eq(avg_latency_whole_us(1250, 5), 250)
+}

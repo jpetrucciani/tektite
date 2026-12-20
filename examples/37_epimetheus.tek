@@ -1,0 +1,240 @@
+#!/usr/bin/env -S tektite run
+//! epimetheus — Expose local or HTTP/HTTPS JSON / YAML / CSV files as Prometheus metrics!
+//! Concise Tektite recreation of https://github.com/jpetrucciani/epimetheus:
+//!   • Declarative `cmd(...)` + `derive(Cli)` + `arg(...)` with 5-shell completions & manpages
+//!   • `StrMap` + `for (k, v) in metrics` deduplicating metric keys in deterministic sorted order
+//!   • Real background `--interval` scraper thread (`bg_interval_start`) + concurrent `http_serve_fn`
+//!   • Native `http://` AND pure-Rust `https://` (`rustls`+`ring`) + graceful `SIGINT`/`SIGTERM`
+
+cmd(name = "epimetheus", version = "0.1.0", about = "Expose JSON / YAML / CSV files (local or HTTP/HTTPS) as Prometheus metrics!")
+derive(Cli)
+struct EpiArgs {
+    arg(short = "l", env = "EPI_IP", help = "Address to bind")
+    listen_addr: Str = "0.0.0.0",
+
+    arg(short = "p", env = "EPI_PORT", help = "Port to listen on (0 for ephemeral)")
+    port: i64 = 8080,
+
+    arg(short = "f", env = "EPI_FILES", required = true, help = "Comma-separated local paths or http(s):// URLs")
+    files: Str,
+
+    arg(short = "i", env = "EPI_IGNORE_KEYS", help = "Comma-separated flattened keys to ignore")
+    ignore_keys: Str = "",
+
+    arg(short = "t", env = "EPI_INTERVAL", help = "Background scrape interval in seconds")
+    interval: i64 = 60,
+
+    arg(short = "P", env = "EPI_METRIC_PREFIX", help = "Prefix prepended to every metric name")
+    metric_prefix: Str = "",
+
+    arg(short = "F", env = "EPI_LOG_FORMAT", choices = "json,term", help = "Log output format")
+    log_format: Str = "json",
+
+    arg(short = "L", env = "EPI_LOG_LEVEL", choices = "debug,info,warn,error", help = "Log verbosity")
+    log_level: Str = "info",
+
+    arg(short = "1", help = "Scrape once and print Prometheus exposition to stdout")
+    once: bool = false,
+
+    arg(short = "w", env = "EPI_WORKERS", help = "Concurrent HTTP worker threads")
+    workers: i64 = 4,
+
+    arg(short = "n", help = "Exit cleanly after N requests (0 = run until SIGINT/SIGTERM)")
+    max_requests: i64 = 0,
+}
+
+pub fn is_ignored(ignore_csv: Str, key: Str) -> i64 {
+    if ignore_csv.len() == 0 {
+        return 0
+    }
+    let n = ignore_csv.split_count(",")
+    var i = 0
+    while i < n {
+        if ignore_csv.split_get(",", i).trim().eq(key) == 1 {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+pub fn format_from_path(path: Str) -> Str {
+    if path.ends_with(".json") == 1 {
+        return "json"
+    }
+    if path.ends_with(".yaml") == 1 || path.ends_with(".yml") == 1 {
+        return "yaml"
+    }
+    if path.ends_with(".csv") == 1 {
+        return "csv"
+    }
+    return "auto"
+}
+
+/// Scrape all comma-separated local/HTTP/HTTPS sources, deduplicate via sorted `StrMap`,
+/// and render Prometheus text exposition with internal `epimetheus_*` metrics.
+pub fn scrape_sources_to_prometheus(
+    files_csv: Str,
+    ignore_csv: Str,
+    prefix: Str,
+    stats: StrMap,
+) -> Str {
+    let n_files = files_csv.split_count(",")
+    let dedup = smap_new()
+    var sources = 0
+
+    var i = 0
+    while i < n_files {
+        let src = files_csv.split_get(",", i).trim()
+        i = i + 1
+        if src.len() == 0 {
+            continue
+        }
+        sources = sources + 1
+        let _ = stats.inc("reads", 1)
+
+        var content = ""
+        var fmt = format_from_path(src)
+        if src.starts_with("http://") == 1 || src.starts_with("https://") == 1 {
+            content = http_fetch_body(src)
+            fmt = "auto"
+        } else if fs_exists_str(src) == 1 {
+            content = fs_read_str(src)
+        }
+
+        if content.len() == 0 {
+            let _ = stats.inc("failures", 1)
+            continue
+        }
+
+        let flat = data_flatten_metrics(fmt, content, "__")
+        let n_lines = flat.split_count("\n")
+        var j = 0
+        while j < n_lines {
+            let line = flat.split_get("\n", j).trim()
+            j = j + 1
+            if line.len() == 0 || line.contains("=") == 0 {
+                continue
+            }
+            let k = line.split_get("=", 0)
+            let v = line.split_get("=", 1)
+            if is_ignored(ignore_csv, k) == 0 {
+                let mname = f"{prefix}{k}"
+                let _ = dedup.set(mname, v)
+            }
+        }
+    }
+
+    let reads = stats.get_i64("reads")
+    let failures = stats.get_i64("failures")
+    let metric_count = dedup.len()
+
+    var out = "# HELP epimetheus_sources_total Total number of file/url sources\n"
+    out = f"{out}# TYPE epimetheus_sources_total gauge\nepimetheus_sources_total {sources}\n"
+    out = f"{out}# HELP epimetheus_source_reads_total Total number of source read attempts\n"
+    out = f"{out}# TYPE epimetheus_source_reads_total counter\nepimetheus_source_reads_total {reads}\n"
+    out = f"{out}# HELP epimetheus_source_read_failures_total Total number of source read failures\n"
+    out = f"{out}# TYPE epimetheus_source_read_failures_total counter\nepimetheus_source_read_failures_total {failures}\n"
+    out = f"{out}# HELP epimetheus_metrics_total Total number of metrics being tracked\n"
+    out = f"{out}# TYPE epimetheus_metrics_total gauge\nepimetheus_metrics_total {metric_count}\n"
+
+    for (mname, mval) in dedup {
+        out = f"{out}# HELP {mname} {mname}\n# TYPE {mname} gauge\n{mname} {mval}\n"
+    }
+    return out
+}
+
+pub fn epi_scrape_tick() -> i64 {
+    let cfg = smap_named("epi_cfg")
+    let stats = smap_named("epi_stats")
+    let prom = scrape_sources_to_prometheus(
+        cfg.get("files"),
+        cfg.get("ignore_keys"),
+        cfg.get("metric_prefix"),
+        stats,
+    )
+    let cache_id = cfg.get_i64("cache_id")
+    let _ = shared_str_set(cache_id, prom)
+    return 0
+}
+
+pub fn handle_epi_request(req: i64) -> i64 {
+    let cfg = smap_named("epi_cfg")
+    let uri = http_req_uri(req)
+    if uri.eq("/metrics") == 1 {
+        let prom = shared_str_get(cfg.get_i64("cache_id"))
+        let _ = http_respond(req, 200, "text/plain; version=0.0.4", "", prom)
+    } else {
+        let _ = http_respond(req, 404, "text/plain", "", "not found\n")
+    }
+    return 0
+}
+
+pub fn main() -> i64 {
+    let args = EpiArgs::parse()
+
+    if args.once == 1 {
+        let stats = smap_new()
+        let prom = scrape_sources_to_prometheus(args.files, args.ignore_keys, args.metric_prefix, stats)
+        let _ = prom.print()
+        return 0
+    }
+
+    let cache_id = shared_str_new("")
+    let cfg = smap_named("epi_cfg")
+    let _ = cfg.set("files", args.files)
+    let _ = cfg.set("ignore_keys", args.ignore_keys)
+    let _ = cfg.set("metric_prefix", args.metric_prefix)
+    let _ = cfg.set_i64("cache_id", cache_id)
+
+    // Populate initial metrics synchronously, then keep refreshing on a real background timer thread!
+    let _ = epi_scrape_tick()
+    let period_ms = args.interval * 1000
+    let ticker = bg_interval_start(period_ms, epi_scrape_tick)
+
+    let srv = http_listen(args.listen_addr, args.port)
+    if srv < 0 {
+        let _ = bg_interval_stop(ticker)
+        let _ = eprint_str(f"epimetheus: failed to bind {args.listen_addr}:{args.port}")
+        return 1
+    }
+    let bound_port = http_port(srv)
+    let _ = eprint_str(
+        f"epimetheus listening on http://{args.listen_addr}:{bound_port}/metrics (workers={args.workers}, interval={args.interval}s)",
+    )
+
+    let _ = http_serve_fn(srv, args.workers, args.max_requests, handle_epi_request)
+    let _ = bg_interval_stop(ticker)
+    let _ = http_close(srv)
+    return 0
+}
+
+test "epimetheus_deduplicates_across_files_and_supports_derive_cli" {
+    let parsed = EpiArgs::parse_argv("-f a.json,b.yml -t 15 -P epi_ -F term -L debug")
+    assert_str_eq(parsed.files, "a.json,b.yml")
+    assert_eq(parsed.interval, 15)
+    assert_str_eq(parsed.metric_prefix, "epi_")
+    assert_str_eq(parsed.log_format, "term")
+    assert_str_eq(parsed.log_level, "debug")
+
+    let dir = test_tempdir()
+    let jpath = test_path_join(dir, "weather.json")
+    let ypath = test_path_join(dir, "weather.yml")
+    let cpath = test_path_join(dir, "vals.csv")
+
+    // Both weather.json and weather.yml define `weather__aqi`; StrMap deduplicates them!
+    let _ = fs_write_str(jpath, "{\"weather\":{\"temperature\":80.5,\"aqi\":69}}")
+    let _ = fs_write_str(ypath, "weather:\n  category: 'cloudy'\n  temperature: 81.5\n  aqi: 70\n")
+    let _ = fs_write_str(cpath, "value_csv_0,value_csv_1,value_csv_2,value_csv_3\n69,420,0.1234,\"value!\"\n")
+
+    let stats = smap_new()
+    let prom = scrape_sources_to_prometheus(f"{jpath},{ypath},{cpath}", "value_csv_1", "epi_", stats)
+    assert_contains(prom, "epimetheus_sources_total 3")
+    assert_contains(prom, "epimetheus_metrics_total 4")
+    assert_contains(prom, "epi_weather__temperature 81.5")
+    assert_contains(prom, "epi_weather__aqi 70")
+    assert_contains(prom, "epi_value_csv_0 69")
+    assert_contains(prom, "epi_value_csv_2 0.1234")
+    assert_eq(prom.contains("epi_value_csv_1"), 0)
+    assert_eq(prom.contains("category"), 0)
+}

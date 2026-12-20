@@ -1,0 +1,84 @@
+[workspace]
+resolver = "3"
+exclude = [
+    "fuzz",
+    "benches/compare/rust",
+]
+members = [
+    "crates/tektite-span",
+    "crates/tektite-diag",
+    "crates/tektite-syntax",
+    "crates/tektite-hir",
+    "crates/tektite-types",
+    "crates/tektite-mir",
+    "crates/tektite-codegen-clif",
+    "crates/tektite-codegen-llvm",
+    "crates/tektite-ffi",
+    "crates/tektite-pkg",
+    "crates/tektite-runtime-core",
+    "crates/tektite-runtime",
+    "crates/tektite-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "The Tektite programming language compiler, runtime, and toolchain"
+repository = "https://github.com/jpetrucciani/tektite"
+homepage = "https://tektite.gemologic.dev"
+readme = "README.md"
+
+[workspace.dependencies]
+tektite-span = { path = "crates/tektite-span" }
+tektite-diag = { path = "crates/tektite-diag" }
+tektite-syntax = { path = "crates/tektite-syntax" }
+tektite-hir = { path = "crates/tektite-hir" }
+tektite-types = { path = "crates/tektite-types" }
+tektite-mir = { path = "crates/tektite-mir" }
+tektite-codegen-clif = { path = "crates/tektite-codegen-clif" }
+tektite-codegen-llvm = { path = "crates/tektite-codegen-llvm" }
+tektite-ffi = { path = "crates/tektite-ffi" }
+tektite-pkg = { path = "crates/tektite-pkg" }
+tektite-runtime-core = { path = "crates/tektite-runtime-core", default-features = false }
+tektite-runtime = { path = "crates/tektite-runtime" }
+
+aho-corasick = "1.1"
+blake3 = "1.8"
+brotli = "9"
+clap = { version = "4.6", features = ["derive"] }
+clap_complete = "4.6"
+cranelift-codegen = { version = "0.116", features = ["all-arch"] }
+cranelift-frontend = "0.116"
+cranelift-jit = "0.116"
+cranelift-module = "0.116"
+cranelift-native = "0.116"
+flate2 = "1.1"
+jsonschema = "0.60"
+lz4_flex = "0.14"
+memchr = "2.8"
+memmap2 = "0.9"
+object = { version = "0.37", features = ["write", "elf", "macho", "coff", "read"] }
+arrow-array = "60.2"
+arrow-buffer = "60.2"
+arrow-schema = "60.2"
+parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd", "flate2-zlib-rs", "lz4"] }
+rayon = "1.11"
+regex = "1.12"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "json"] }
+ring = "0.17"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+target-lexicon = "0.13"
+tempfile = "3.26"
+thiserror = "2.0"
+toml = "0.8"
+walkdir = "2.5"
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+zstd = "0.14"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

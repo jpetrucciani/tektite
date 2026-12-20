@@ -1,0 +1,698 @@
+#!/usr/bin/env -S tektite run
+//! 42_htmx_todo_webapp — Full Single-Binary Responsive HTMX WebApp + Authenticated JSON REST API!
+//!
+//! Compile to ONE standalone static musl binary (~1.4 MB, ~1 MB flat RSS, zero external CDN/runtime deps):
+//!   tektite build --release --static examples/42_htmx_todo_webapp.tek -o ./todo-webapp
+//!
+//! Demonstrates:
+//!   - Compile-time pre-compressed Brotli-11 / Gzip-9 assets (`embed_asset()` + `web_resp_asset()`)
+//!   - Multi-core `SO_REUSEPORT` worker pool (`--workers N` / `TODO_WORKERS`) + HTTP/1.1 Keep-Alive + O(1) thread-local scratch arena
+//!   - Structured leveled logging (`--log-format=auto|pretty|logfmt|json`, `--log-color=auto|always|never`)
+//!   - Strict CLI precedence: `CLI flag > Env Var > Default` (shown automatically in `--help`)
+//!   - Browser AuthN: Argon2id v1.3 (RFC 9106) passwords + exp/jti-revokable HS256 JWT HttpOnly session cookies
+//!   - Ergonomic Headers/Cookies: `web_req_header`, `web_req_cookie`, `web_resp_header`, `web_resp_cookie`, `web_resp_clear_cookie`
+//!   - CSRF Defense: 1-line `auth_csrf_token` / `auth_csrf_verify` enforced on all browser state mutations & logout
+//!   - REST API AuthN: HS256 JWT Bearer (`POST /api/v1/auth/login`), HTTP Basic Auth, AND `X-API-Key`
+//!   - RBAC & Ownership AuthZ: `user` vs `admin` roles + owner-or-admin checks on BOTH REST & HTMX toggle/delete
+//!   - Per-IP Login Rate Limiting (`rate_limiter_allow_key` + trusted-proxy `web_client_ip`) & hardened security headers
+
+pub fn json_esc(s: Str) -> Str {
+    return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+pub fn sanitize_prio(raw: Str) -> Str {
+    if raw.eq("high") == 1 {
+        return "high"
+    }
+    if raw.eq("low") == 1 {
+        return "low"
+    }
+    return "normal"
+}
+
+pub fn render_todos_into_sbuf(ids: i64, titles: i64, prios: i64, dones: i64, filter: Str, q: Str) -> i64 {
+    var count = 0
+    var i = 0
+    let n = svec_len(ids)
+    let has_filter = filter.eq("all") == 0
+    let has_q = q.len() > 0
+    while i < n {
+        let id = svec_get(ids, i)
+        if id.len() > 0 {
+            let done = svec_get(dones, i)
+            var show = 1
+            if has_filter {
+                if filter.eq("active") == 1 && done.eq("1") == 1 {
+                    show = 0
+                }
+                if filter.eq("done") == 1 && done.eq("0") == 1 {
+                    show = 0
+                }
+            }
+            if has_q && svec_get(titles, i).to_lower().contains(q.to_lower()) == 0 {
+                show = 0
+            }
+            if show == 1 {
+                if done.eq("1") == 1 {
+                    let _ = sbuf_push_str("<div class=\"todo-item done\"><div class=\"todo-left\"><button class=\"btn-ghost\" type=\"button\" hx-patch=\"/partials/todos/")
+                    let _ = sbuf_push_str(id)
+                    let _ = sbuf_push_str("/toggle\" hx-target=\"#todo-list\">☑</button><span class=\"todo-title\">")
+                } else {
+                    let _ = sbuf_push_str("<div class=\"todo-item\"><div class=\"todo-left\"><button class=\"btn-ghost\" type=\"button\" hx-patch=\"/partials/todos/")
+                    let _ = sbuf_push_str(id)
+                    let _ = sbuf_push_str("/toggle\" hx-target=\"#todo-list\">☐</button><span class=\"todo-title\">")
+                }
+                let _ = sbuf_push_svec_html(titles, i)
+                let _ = sbuf_push_str("</span><span class=\"prio ")
+                let _ = sbuf_push_svec_html(prios, i)
+                let _ = sbuf_push_str("\">")
+                let _ = sbuf_push_svec_html(prios, i)
+                let _ = sbuf_push_str("</span></div><button class=\"btn-ghost\" type=\"button\" hx-delete=\"/partials/todos/")
+                let _ = sbuf_push_str(id)
+                let _ = sbuf_push_str("\" hx-target=\"#todo-list\">✕</button></div>")
+                count = count + 1
+            }
+        }
+        i = i + 1
+    }
+    if count == 0 {
+        let _ = sbuf_push_str("<div class=\"empty\">No matching todos yet. Add one above!</div>")
+    }
+    return count
+}
+
+pub fn render_todos_html(ids: i64, titles: i64, prios: i64, dones: i64, filter: Str, q: Str) -> Str {
+    let _ = sbuf_begin()
+    let _ = render_todos_into_sbuf(ids, titles, prios, dones, filter, q)
+    return sbuf_finish()
+}
+
+pub fn render_todos_json(ids: i64, titles: i64, prios: i64, dones: i64, owners: i64) -> Str {
+    let _ = sbuf_begin()
+    let _ = sbuf_push_str("[")
+    var first = 1
+    var i = 0
+    let n = svec_len(ids)
+    while i < n {
+        let id = svec_get(ids, i)
+        if id.len() > 0 {
+            if first == 0 {
+                let _ = sbuf_push_str(",")
+            }
+            first = 0
+            let _ = sbuf_push_str("{\"id\":")
+            let _ = sbuf_push_str(id)
+            let _ = sbuf_push_str(",\"title\":\"")
+            let _ = sbuf_push_str(json_esc(svec_get(titles, i)))
+            let _ = sbuf_push_str("\",\"priority\":\"")
+            let _ = sbuf_push_str(json_esc(svec_get(prios, i)))
+            if svec_get(dones, i).eq("1") == 1 {
+                let _ = sbuf_push_str("\",\"done\":true,\"owner\":\"")
+            } else {
+                let _ = sbuf_push_str("\",\"done\":false,\"owner\":\"")
+            }
+            let _ = sbuf_push_str(json_esc(svec_get(owners, i)))
+            let _ = sbuf_push_str("\"}")
+        }
+        i = i + 1
+    }
+    let _ = sbuf_push_str("]")
+    return sbuf_finish()
+}
+
+pub fn authenticate_api(conn: i64, jwt_secret: Str, api_key: Str, alice_hash: Str, admin_hash: Str) -> Str {
+    let headers = web_req_field(conn, "headers", "")
+    // 1. HS256 JWT Bearer (reject browser session cookies that carry `jti`)
+    let bearer = auth_bearer(headers)
+    if bearer.len() > 0 {
+        let verified = auth_jwt_verify(bearer, jwt_secret)
+        if verified.len() > 0 && web_json_get(verified, "jti").len() > 0 {
+            return ""
+        }
+        return verified
+    }
+    // 2. X-API-Key (constant-time comparison)
+    let xkey = web_req_header(conn, "X-API-Key")
+    if xkey.len() > 0 && auth_const_eq(xkey, api_key) == 1 {
+        return "{\"sub\":\"service-key\",\"role\":\"user\",\"scope\":\"todos:read todos:write\"}"
+    }
+    // 3. HTTP Basic Auth (Argon2id / PBKDF2 constant-time)
+    let bu = auth_basic_user(headers)
+    let bp = auth_basic_pass(headers)
+    if bu.eq("alice") == 1 && auth_verify_password(bp, alice_hash) == 1 {
+        return "{\"sub\":\"alice\",\"role\":\"user\",\"scope\":\"todos:read todos:write\"}"
+    }
+    if bu.eq("admin") == 1 && auth_verify_password(bp, admin_hash) == 1 {
+        return "{\"sub\":\"admin\",\"role\":\"admin\",\"scope\":\"todos:read todos:write admin:stats\"}"
+    }
+    return ""
+}
+
+pub fn verify_browser_session(conn: i64, secret: Str, sess_revoked: i64) -> Str {
+    let raw_sess = web_req_cookie(conn, "tk_session")
+    if raw_sess.len() == 0 {
+        return ""
+    }
+    let claims = auth_jwt_verify(raw_sess, secret)
+    if claims.len() == 0 {
+        return ""
+    }
+    let jti = web_json_get(claims, "jti")
+    if jti.len() == 0 || smap_has(sess_revoked, jti) == 1 {
+        return ""
+    }
+    return claims
+}
+
+pub fn check_csrf(conn: i64, body: Str, sess_jti: Str, secret: Str) -> i64 {
+    var tok = web_req_header(conn, "X-CSRF-Token")
+    if tok.len() == 0 && body.len() > 0 {
+        tok = web_form_get(body, "_csrf")
+    }
+    return auth_csrf_verify(tok, sess_jti, secret)
+}
+
+pub fn todo_worker(wid: i64, ctx: i64) -> i64 {
+    // Activate zero-mutex thread-local string arena for this worker thread
+    let _setup_mark = str_arena_mark()
+
+    let addr = smap_get(ctx, "addr")
+    let secret = smap_get(ctx, "secret")
+    let api_key = smap_get(ctx, "api_key")
+    let alice_hash = smap_get(ctx, "alice_hash")
+    let admin_hash = smap_get(ctx, "admin_hash")
+    let sec_cookie = smap_get(ctx, "sec_cookie")
+    let trusted_proxies = smap_get(ctx, "trusted_proxies")
+    let router = smap_get_i64(ctx, "router")
+    let login_asset = smap_get_i64(ctx, "login_asset")
+    let login_rl = smap_get_i64(ctx, "login_rl")
+    let sess_revoked = smap_get_i64(ctx, "sess_revoked")
+    let login_tpl = embed_str("examples/assets/todo_login.html")
+    let app_tpl = embed_str("examples/assets/todo_app.html")
+    // Pre-split template ONCE at worker startup so every request renders in ONE single linear copy!
+    let app_p0 = app_tpl.split_get("__CSRF_META__", 0)
+    let app_r1 = app_tpl.split_get("__CSRF_META__", 1)
+    let app_p1 = app_r1.split_get("__USER__", 0)
+    let app_r2 = app_r1.split_get("__USER__", 1)
+    let app_p2 = app_r2.split_get("__ROLE__", 0)
+    let app_r3 = app_r2.split_get("__ROLE__", 1)
+    let app_p3 = app_r3.split_get("__CSRF_LOGOUT__", 0)
+    let app_r4 = app_r3.split_get("__CSRF_LOGOUT__", 1)
+    let app_p4 = app_r4.split_get("__INITIAL_TODOS__", 0)
+    let app_p5 = app_r4.split_get("__INITIAL_TODOS__", 1)
+    let ids = smap_get_i64(ctx, "ids")
+    let titles = smap_get_i64(ctx, "titles")
+    let prios = smap_get_i64(ctx, "prios")
+    let dones = smap_get_i64(ctx, "dones")
+    let owners = smap_get_i64(ctx, "owners")
+    let max_reqs = smap_get_i64(ctx, "max_reqs")
+    let cors = web_cors_headers("*")
+    let html_sec_hdrs = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'\r\n"
+    let api_sec_hdrs = f"{cors}X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
+
+    let listener = web_listen(addr)
+    if listener < 0 {
+        let _ = log_emit("error", "worker failed to bind socket", f"worker={wid};addr={addr}")
+        return 1
+    }
+    let _ = log_emit("debug", "worker listening", f"worker={wid};addr={addr}")
+
+    // Everything allocated after `req_mark` is reclaimed in O(1) at the end of each request!
+    let req_mark = str_arena_mark()
+
+    while true {
+        if sys_poll_signal() != 0 {
+            break
+        }
+        if max_reqs > 0 && web_served_count() >= max_reqs {
+            break
+        }
+        // Fast-path epoll dispatcher: serves `/healthz`, `/readyz`, and unauthenticated `GET /`
+        // (Brotli-11 / Gzip-9 / BLAKE3 ETag 304) directly in the epoll loop with zero FFI crossings!
+        let conn = web_accept_dispatch(listener, router, 100)
+        if conn <= 0 {
+            continue
+        }
+        let tag = web_req_tag(conn)
+
+        if tag.eq("metrics") == 1 {
+            let total_n = svec_len(ids)
+            let served_n = web_served_count()
+            let _ = web_resp_send(conn, 200, "text/plain", "", f"todo_webapp_requests_total {served_n}\ntodo_webapp_items_total {total_n}\n")
+        } else if tag.eq("home") == 1 {
+            let sess_claims = verify_browser_session(conn, secret, sess_revoked)
+            if sess_claims.len() == 0 {
+                let _ = web_resp_asset_conn(conn, login_asset)
+            } else {
+                let sess_user = web_json_get(sess_claims, "sub")
+                let sess_role = web_json_get(sess_claims, "role")
+                let sess_jti = web_json_get(sess_claims, "jti")
+                let csrf = auth_csrf_token(sess_jti, secret)
+                let _ = sbuf_begin()
+                let _ = sbuf_push_str(app_p0)
+                let _ = sbuf_push_str(csrf)
+                let _ = sbuf_push_str(app_p1)
+                let _ = sbuf_push_html_escape(sess_user)
+                let _ = sbuf_push_str(app_p2)
+                let _ = sbuf_push_html_escape(sess_role)
+                let _ = sbuf_push_str(app_p3)
+                let _ = sbuf_push_str(csrf)
+                let _ = sbuf_push_str(app_p4)
+                let _ = render_todos_into_sbuf(ids, titles, prios, dones, "all", "")
+                let _ = sbuf_push_str(app_p5)
+                let _ = web_resp_send_sbuf(conn, 200, "text/html; charset=utf-8", html_sec_hdrs)
+            }
+        } else if tag.eq("api_list") == 1 {
+            let claims = authenticate_api(conn, secret, api_key, alice_hash, admin_hash)
+            if claims.len() == 0 {
+                let _ = web_resp_send(conn, 401, "application/json", api_sec_hdrs, "{\"error\":\"unauthorized\"}")
+            } else {
+                let jbody = render_todos_json(ids, titles, prios, dones, owners)
+                let etag = web_etag(jbody)
+                let inm = web_req_header(conn, "If-None-Match")
+                let _ = web_resp_header(conn, "ETag", etag)
+                if inm.eq(etag) == 1 {
+                    let _ = web_resp_send(conn, 304, "application/json", api_sec_hdrs, "")
+                } else {
+                    let _ = web_resp_send(conn, 200, "application/json", api_sec_hdrs, jbody)
+                }
+            }
+        } else if tag.eq("api_add") == 1 {
+            let claims = authenticate_api(conn, secret, api_key, alice_hash, admin_hash)
+            if claims.len() == 0 {
+                let _ = web_resp_send(conn, 401, "application/json", api_sec_hdrs, "{\"error\":\"unauthorized\"}")
+            } else if auth_has_scope(claims, "todos:write") == 0 && auth_has_role(claims, "admin") == 0 {
+                let _ = web_resp_send(conn, 403, "application/json", api_sec_hdrs, "{\"error\":\"missing todos:write scope\"}")
+            } else {
+                let body = web_req_field(conn, "body", "")
+                let title = web_json_get(body, "title").trim()
+                if title.len() == 0 || title.len() > 200 {
+                    let _ = web_resp_send(conn, 400, "application/json", api_sec_hdrs, "{\"error\":\"title must be 1..200 chars\"}")
+                } else {
+                    let prio = sanitize_prio(web_json_get(body, "priority"))
+                    let sub = web_json_get(claims, "sub")
+                    let new_id = smap_inc(ctx, "next_id", 1)
+                    let _ = svec_push(ids, f"{new_id}")
+                    let _ = svec_push(titles, title)
+                    let _ = svec_push(prios, prio)
+                    let _ = svec_push(dones, "0")
+                    let _ = svec_push(owners, sub)
+                    let esc_t = json_esc(title)
+                    let esc_s = json_esc(sub)
+                    let _ = web_resp_send(conn, 201, "application/json", api_sec_hdrs, f"{{\"id\":{new_id},\"title\":\"{esc_t}\",\"priority\":\"{prio}\",\"owner\":\"{esc_s}\"}}")
+                }
+            }
+        } else if tag.eq("api_delete") == 1 {
+            let claims = authenticate_api(conn, secret, api_key, alice_hash, admin_hash)
+            if claims.len() == 0 {
+                let _ = web_resp_send(conn, 401, "application/json", api_sec_hdrs, "{\"error\":\"unauthorized\"}")
+            } else {
+                let want_id = web_param("id")
+                let sub = web_json_get(claims, "sub")
+                let is_admin = auth_has_role(claims, "admin")
+                var found = 0
+                var allowed = 0
+                var deleted_id = ""
+                var k = 0
+                let n = svec_len(ids)
+                while k < n {
+                    if want_id.len() > 0 && svec_get(ids, k).eq(want_id) == 1 {
+                        found = 1
+                        if is_admin == 1 || svec_get(owners, k).eq(sub) == 1 {
+                            deleted_id = svec_get(ids, k)
+                            let _ = svec_set(ids, k, "")
+                            allowed = 1
+                        }
+                    }
+                    k = k + 1
+                }
+                if found == 0 {
+                    let _ = web_resp_send(conn, 404, "application/json", api_sec_hdrs, "{\"error\":\"not found\"}")
+                } else if allowed == 0 {
+                    let _ = web_resp_send(conn, 403, "application/json", api_sec_hdrs, "{\"error\":\"forbidden: not owner or admin\"}")
+                } else {
+                    let _ = web_resp_send(conn, 200, "application/json", api_sec_hdrs, f"{{\"deleted\":{deleted_id}}}")
+                }
+            }
+        } else if tag.eq("api_admin_stats") == 1 {
+            let claims = authenticate_api(conn, secret, api_key, alice_hash, admin_hash)
+            if claims.len() == 0 {
+                let _ = web_resp_send(conn, 401, "application/json", api_sec_hdrs, "{\"error\":\"unauthorized\"}")
+            } else if auth_has_role(claims, "admin") == 0 {
+                let _ = web_resp_send(conn, 403, "application/json", api_sec_hdrs, "{\"error\":\"forbidden: admin role required\"}")
+            } else {
+                var active_cnt = 0
+                var k = 0
+                let n = svec_len(ids)
+                while k < n {
+                    if svec_get(ids, k).len() > 0 {
+                        active_cnt = active_cnt + 1
+                    }
+                    k = k + 1
+                }
+                let served_n = web_served_count()
+                let _ = web_resp_send(conn, 200, "application/json", api_sec_hdrs, f"{{\"todos\":{active_cnt},\"served\":{served_n},\"role\":\"admin\"}}")
+            }
+        } else if tag.eq("api_login") == 1 {
+            let client_ip = web_client_ip(conn, trusted_proxies)
+            if rate_limiter_allow_key(login_rl, client_ip) == 0 {
+                let _ = web_resp_send(conn, 429, "application/json", api_sec_hdrs, "{\"error\":\"too many login attempts\"}")
+            } else {
+                let headers = web_req_field(conn, "headers", "")
+                let body = web_req_field(conn, "body", "")
+                var u = web_json_get(body, "username")
+                var p = web_json_get(body, "password")
+                if u.len() == 0 {
+                    u = auth_basic_user(headers)
+                    p = auth_basic_pass(headers)
+                }
+                var claims = ""
+                var role = ""
+                if u.eq("alice") == 1 && auth_verify_password(p, alice_hash) == 1 {
+                    role = "user"
+                    claims = "{\"sub\":\"alice\",\"role\":\"user\",\"scope\":\"todos:read todos:write\"}"
+                } else if u.eq("admin") == 1 && auth_verify_password(p, admin_hash) == 1 {
+                    role = "admin"
+                    claims = "{\"sub\":\"admin\",\"role\":\"admin\",\"scope\":\"todos:read todos:write admin:stats\"}"
+                }
+                if claims.len() == 0 {
+                    let _ = web_resp_send(conn, 401, "application/json", api_sec_hdrs, "{\"error\":\"invalid credentials\"}")
+                } else {
+                    let tok = auth_jwt_sign(claims, secret, 3600)
+                    let _ = web_resp_send(conn, 200, "application/json", api_sec_hdrs, f"{{\"token\":\"{tok}\",\"role\":\"{role}\",\"expires_in\":3600}}")
+                }
+            }
+        } else if tag.eq("ui_login") == 1 {
+            let client_ip = web_client_ip(conn, trusted_proxies)
+            if rate_limiter_allow_key(login_rl, client_ip) == 0 {
+                let _ = web_resp_send(conn, 429, "text/plain", html_sec_hdrs, "Too many login attempts")
+            } else {
+                let body = web_req_field(conn, "body", "")
+                let u = web_form_get(body, "username")
+                let p = web_form_get(body, "password")
+                var role = ""
+                if u.eq("alice") == 1 && auth_verify_password(p, alice_hash) == 1 {
+                    role = "user"
+                } else if u.eq("admin") == 1 && auth_verify_password(p, admin_hash) == 1 {
+                    role = "admin"
+                }
+                if role.len() == 0 {
+                    let page = login_tpl.replace("<!--ERR-->", "<div class=\"err\">Invalid username or password.</div>")
+                    let _ = web_resp_send(conn, 401, "text/html; charset=utf-8", html_sec_hdrs, page)
+                } else {
+                    let sid_num = smap_inc(ctx, "next_sid", 1)
+                    let jti = f"tks-{sid_num}"
+                    let sess_tok = auth_jwt_sign(f"{{\"sub\":\"{u}\",\"role\":\"{role}\",\"jti\":\"{jti}\"}}", secret, 3600)
+                    let _ = web_resp_cookie(conn, "tk_session", sess_tok, 3600, sec_cookie)
+                    let _ = web_resp_header(conn, "Location", "/")
+                    let _ = web_resp_send(conn, 302, "text/plain", html_sec_hdrs, "Redirecting...")
+                }
+            }
+        } else if tag.eq("ui_logout") == 1 {
+            let sess_claims = verify_browser_session(conn, secret, sess_revoked)
+            let body = web_req_field(conn, "body", "")
+            if sess_claims.len() > 0 {
+                let sess_jti = web_json_get(sess_claims, "jti")
+                if check_csrf(conn, body, sess_jti, secret) == 0 {
+                    let _ = web_resp_send(conn, 403, "text/plain", html_sec_hdrs, "Forbidden: invalid CSRF token")
+                } else {
+                    let _ = smap_set(sess_revoked, sess_jti, "1")
+                    let _ = web_resp_clear_cookie(conn, "tk_session", sec_cookie)
+                    let _ = web_resp_header(conn, "Location", "/")
+                    let _ = web_resp_send(conn, 302, "text/plain", html_sec_hdrs, "Logged out")
+                }
+            } else {
+                let _ = web_resp_clear_cookie(conn, "tk_session", sec_cookie)
+                let _ = web_resp_header(conn, "Location", "/")
+                let _ = web_resp_send(conn, 302, "text/plain", html_sec_hdrs, "Logged out")
+            }
+        } else if tag.eq("partial_list") == 1 || tag.eq("partial_add") == 1 || tag.eq("partial_toggle") == 1 || tag.eq("partial_delete") == 1 {
+            let sess_claims = verify_browser_session(conn, secret, sess_revoked)
+            if sess_claims.len() == 0 {
+                let _ = web_resp_send(conn, 401, "text/plain", html_sec_hdrs, "Unauthorized")
+            } else if tag.eq("partial_list") == 1 {
+                let path = web_req_field(conn, "path", "")
+                let flt = web_query(path, "filter")
+                let q = web_query(path, "q")
+                let html = render_todos_html(ids, titles, prios, dones, flt, q)
+                let _ = web_resp_send(conn, 200, "text/html; charset=utf-8", html_sec_hdrs, html)
+            } else {
+                let sess_user = web_json_get(sess_claims, "sub")
+                let sess_role = web_json_get(sess_claims, "role")
+                let sess_jti = web_json_get(sess_claims, "jti")
+                let body = web_req_field(conn, "body", "")
+                if check_csrf(conn, body, sess_jti, secret) == 0 {
+                    let _ = web_resp_send(conn, 403, "text/plain", html_sec_hdrs, "Forbidden: invalid CSRF token")
+                } else if tag.eq("partial_add") == 1 {
+                    let title = web_form_get(body, "title").trim()
+                    let prio = sanitize_prio(web_form_get(body, "priority"))
+                    if title.len() > 0 && title.len() <= 200 {
+                        let new_id = smap_inc(ctx, "next_id", 1)
+                        let _ = svec_push(ids, f"{new_id}")
+                        let _ = svec_push(titles, title)
+                        let _ = svec_push(prios, prio)
+                        let _ = svec_push(dones, "0")
+                        let _ = svec_push(owners, sess_user)
+                    }
+                    let html = render_todos_html(ids, titles, prios, dones, "all", "")
+                    let _ = web_resp_send(conn, 200, "text/html; charset=utf-8", html_sec_hdrs, html)
+                } else if tag.eq("partial_toggle") == 1 {
+                    let want_id = web_param("id")
+                    let is_admin = sess_role.eq("admin")
+                    var found = 0
+                    var allowed = 0
+                    var k = 0
+                    let n = svec_len(ids)
+                    while k < n {
+                        if want_id.len() > 0 && svec_get(ids, k).eq(want_id) == 1 {
+                            found = 1
+                            if is_admin == 1 || svec_get(owners, k).eq(sess_user) == 1 {
+                                allowed = 1
+                                if svec_get(dones, k).eq("1") == 1 {
+                                    let _ = svec_set(dones, k, "0")
+                                } else {
+                                    let _ = svec_set(dones, k, "1")
+                                }
+                            }
+                        }
+                        k = k + 1
+                    }
+                    if found == 0 {
+                        let _ = web_resp_send(conn, 404, "text/plain", html_sec_hdrs, "Not found")
+                    } else if allowed == 0 {
+                        let _ = web_resp_send(conn, 403, "text/plain", html_sec_hdrs, "Forbidden: not owner or admin")
+                    } else {
+                        let html = render_todos_html(ids, titles, prios, dones, "all", "")
+                        let _ = web_resp_send(conn, 200, "text/html; charset=utf-8", html_sec_hdrs, html)
+                    }
+                } else {
+                    let want_id = web_param("id")
+                    let is_admin = sess_role.eq("admin")
+                    var found = 0
+                    var allowed = 0
+                    var k = 0
+                    let n = svec_len(ids)
+                    while k < n {
+                        if want_id.len() > 0 && svec_get(ids, k).eq(want_id) == 1 {
+                            found = 1
+                            if is_admin == 1 || svec_get(owners, k).eq(sess_user) == 1 {
+                                allowed = 1
+                                let _ = svec_set(ids, k, "")
+                            }
+                        }
+                        k = k + 1
+                    }
+                    if found == 0 {
+                        let _ = web_resp_send(conn, 404, "text/plain", html_sec_hdrs, "Not found")
+                    } else if allowed == 0 {
+                        let _ = web_resp_send(conn, 403, "text/plain", html_sec_hdrs, "Forbidden: not owner or admin")
+                    } else {
+                        let html = render_todos_html(ids, titles, prios, dones, "all", "")
+                        let _ = web_resp_send(conn, 200, "text/html; charset=utf-8", html_sec_hdrs, html)
+                    }
+                }
+            }
+        } else {
+            let _ = web_resp_send(conn, 404, "application/json", api_sec_hdrs, "{\"error\":\"not found\"}")
+        }
+
+        let _ = web_conn_close(conn)
+        let _ = str_arena_reset(req_mark)
+        if web_budget_take() == 0 {
+            break
+        }
+    }
+    let _ = web_listener_close(listener)
+    return 0
+}
+
+pub fn main() -> i64 {
+    let app = cli_new("todo-webapp", "0.1.0", "Full Tektite embedded HTMX + REST Web API Todo server")
+
+    // Global flags (CLI flag > Env Var > Default; work before OR after any subcommand!)
+    let _ = cli_opt(app, "listen", "l", "Listen host", "127.0.0.1")
+    let _ = cli_env(app, "listen", "TODO_LISTEN")
+
+    let _ = cli_int_opt(app, "port", "p", "Listen port", 8080)
+    let _ = cli_env(app, "port", "TODO_PORT")
+
+    let _ = cli_int_opt(app, "workers", "w", "SO_REUSEPORT worker threads", 1)
+    let _ = cli_env(app, "workers", "TODO_WORKERS")
+
+    let _ = cli_opt(app, "secret", "s", "HMAC signing secret for JWT & session cookies", "tektite-dev-secret-key")
+    let _ = cli_env(app, "secret", "TODO_SECRET")
+
+    let _ = cli_opt(app, "api-key", "k", "Static API key for X-API-Key clients", "tk_live_demo_key_123")
+    let _ = cli_env(app, "api-key", "TODO_API_KEY")
+
+    let _ = cli_flag(app, "secure-cookies", "", "Set Secure attribute on session cookies (HTTPS)")
+    let _ = cli_opt(app, "trusted-proxies", "", "Comma-separated trusted reverse proxy IPs for X-Forwarded-For", "")
+    let _ = cli_env(app, "trusted-proxies", "TODO_TRUSTED_PROXIES")
+
+    let _ = cli_int_opt(app, "max-requests", "n", "Stop after N total requests (0 = unlimited)", 0)
+    let _ = cli_env(app, "max-requests", "TODO_MAX_REQUESTS")
+
+    let _ = cli_opt(app, "log-level", "", "Log verbosity level", "info")
+    let _ = cli_env(app, "log-level", "LOG_LEVEL")
+    let _ = cli_choices(app, "log-level", "debug,info,warn,error")
+
+    let _ = cli_opt(app, "log-format", "", "Structured log output format", "auto")
+    let _ = cli_env(app, "log-format", "LOG_FORMAT")
+    let _ = cli_choices(app, "log-format", "auto,pretty,logfmt,json")
+
+    let _ = cli_opt(app, "log-color", "", "ANSI color output mode", "auto")
+    let _ = cli_env(app, "log-color", "LOG_COLOR")
+    let _ = cli_choices(app, "log-color", "auto,always,never")
+
+    // Native subcommands inheriting all global flags + adding their own flags/positionals:
+    let serve_cmd = cli_subcmd(app, "serve", "Run the embedded HTMX + REST API HTTP server (default)")
+    let _ = cli_opt(serve_cmd, "listen", "l", "Listen host", "127.0.0.1")
+    let _ = cli_env(serve_cmd, "listen", "TODO_LISTEN")
+    let _ = cli_int_opt(serve_cmd, "port", "p", "Listen port", 8080)
+    let _ = cli_env(serve_cmd, "port", "TODO_PORT")
+    let _ = cli_int_opt(serve_cmd, "workers", "w", "SO_REUSEPORT worker threads", 1)
+    let _ = cli_env(serve_cmd, "workers", "TODO_WORKERS")
+
+    let hash_cmd = cli_subcmd(app, "hash-password", "Generate a salted Argon2id v1.3 (RFC 9106) password hash")
+    let _ = cli_pos(hash_cmd, "password", "Plaintext password to hash", 1)
+
+    let jwt_cmd = cli_subcmd(app, "gen-jwt", "Mint a signed HS256 JWT token using --secret / TODO_SECRET")
+    let _ = cli_opt(jwt_cmd, "sub", "u", "Subject username claim", "alice")
+    let _ = cli_opt(jwt_cmd, "role", "r", "RBAC role claim", "user")
+    let _ = cli_choices(jwt_cmd, "role", "user,admin")
+    let _ = cli_int_opt(jwt_cmd, "ttl", "t", "Token lifetime in seconds", 3600)
+
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+
+    let log_level = cli_get(m, "log-level")
+    let log_format = cli_get(m, "log-format")
+    let log_color = cli_get(m, "log-color")
+    let _ = log_init_color(log_level, log_format, log_color)
+
+    let sub = cli_subcommand(m)
+    let secret = cli_get(m, "secret")
+    if sub.eq("hash-password") == 1 {
+        let pw = cli_get(m, "password")
+        let h = auth_hash_password_argon2(pw)
+        let _ = stdout_write(f"{h}\n")
+        let _ = stdout_flush()
+        return 0
+    }
+    if sub.eq("gen-jwt") == 1 {
+        let user_sub = json_esc(cli_get(m, "sub"))
+        let role = cli_get(m, "role")
+        let ttl = cli_get_int(m, "ttl")
+        var scope = "todos:read todos:write"
+        if role.eq("admin") == 1 {
+            scope = "todos:read todos:write admin:stats"
+        }
+        let tok = auth_jwt_sign(f"{{\"sub\":\"{user_sub}\",\"role\":\"{role}\",\"scope\":\"{scope}\"}}", secret, ttl)
+        let _ = stdout_write(f"{tok}\n")
+        let _ = stdout_flush()
+        return 0
+    }
+
+    let _ = sys_install_signals()
+
+    let host = cli_get(m, "listen")
+    let port = cli_get_int(m, "port")
+    let workers = cli_get_int(m, "workers")
+    let api_key = cli_get(m, "api-key")
+    let max_reqs = cli_get_int(m, "max-requests")
+    let trusted_proxies = cli_get(m, "trusted-proxies")
+    var sec_cookie = ""
+    if cli_has(m, "secure-cookies") == 1 {
+        sec_cookie = "Secure"
+    }
+
+    let login_asset = embed_asset("examples/assets/todo_login.html")
+    let alice_hash = auth_hash_password_argon2("alice123")
+    let admin_hash = auth_hash_password_argon2("admin123")
+    let cors = web_cors_headers("*")
+
+    let router = web_router_new()
+    // Zero-FFI fast-path routes handled directly inside the Linux epoll(7) loop:
+    let _ = web_route_asset_unauth(router, "GET", "/", "home", "tk_session", login_asset)
+    let _ = web_route_static(router, "GET", "/healthz", 200, "application/json", cors, "{\"status\":\"ok\"}")
+    let _ = web_route_static(router, "GET", "/readyz", 200, "application/json", cors, "{\"status\":\"ok\"}")
+    let _ = web_route(router, "GET", "/metrics", "metrics")
+    let _ = web_route(router, "GET", "/api/v1/todos", "api_list")
+    let _ = web_route(router, "POST", "/api/v1/todos", "api_add")
+    let _ = web_route(router, "DELETE", "/api/v1/todos/:id", "api_delete")
+    let _ = web_route(router, "GET", "/api/v1/admin/stats", "api_admin_stats")
+    let _ = web_route(router, "POST", "/api/v1/auth/login", "api_login")
+    let _ = web_route(router, "POST", "/login", "ui_login")
+    let _ = web_route(router, "POST", "/logout", "ui_logout")
+    let _ = web_route(router, "GET", "/partials/todos", "partial_list")
+    let _ = web_route(router, "POST", "/partials/todos", "partial_add")
+    let _ = web_route(router, "PATCH", "/partials/todos/:id/toggle", "partial_toggle")
+    let _ = web_route(router, "DELETE", "/partials/todos/:id", "partial_delete")
+
+    let ids = svec_new()
+    let titles = svec_new()
+    let prios = svec_new()
+    let dones = svec_new()
+    let owners = svec_new()
+    let sess_revoked = smap_new()
+    let login_rl = rate_limiter_new(20, 60)
+
+    // Seed starter task #1
+    let _ = ids.push("1")
+    let _ = titles.push("Ship static musl HTMX + REST WebApp in Tektite")
+    let _ = prios.push("high")
+    let _ = dones.push("0")
+    let _ = owners.push("admin")
+
+    let ctx = smap_new()
+    let _ = smap_set(ctx, "addr", f"{host}:{port}")
+    let _ = smap_set(ctx, "secret", secret)
+    let _ = smap_set(ctx, "api_key", api_key)
+    let _ = smap_set(ctx, "alice_hash", alice_hash)
+    let _ = smap_set(ctx, "admin_hash", admin_hash)
+    let _ = smap_set(ctx, "sec_cookie", sec_cookie)
+    let _ = smap_set(ctx, "trusted_proxies", trusted_proxies)
+    let _ = smap_set_i64(ctx, "router", router)
+    let _ = smap_set_i64(ctx, "login_asset", login_asset)
+    let _ = smap_set_i64(ctx, "login_rl", login_rl)
+    let _ = smap_set_i64(ctx, "sess_revoked", sess_revoked)
+    let _ = smap_set_i64(ctx, "ids", ids)
+    let _ = smap_set_i64(ctx, "titles", titles)
+    let _ = smap_set_i64(ctx, "prios", prios)
+    let _ = smap_set_i64(ctx, "dones", dones)
+    let _ = smap_set_i64(ctx, "owners", owners)
+    let _ = smap_set_i64(ctx, "max_reqs", max_reqs)
+    let _ = smap_set_i64(ctx, "next_id", 1)
+    let _ = smap_set_i64(ctx, "next_sid", 0)
+
+    let _ = web_budget_init(max_reqs)
+    let _ = log_emit(
+        "info",
+        "todo-webapp ready",
+        f"url=http://{host}:{port};workers={workers};log_format={log_format};log_color={log_color}"
+    )
+
+    return web_spawn_workers(workers, ctx, todo_worker)
+}

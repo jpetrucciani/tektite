@@ -1,0 +1,50 @@
+#!/usr/bin/env -S tektite run
+import std::ns
+import std::ninep
+import std::trace
+// Plan 9 & Unix-philosophy native showcase:
+// - Zero-copy little-endian 9P2000 header (`NinePHeader`, 7 bytes) with static bounds-check elision
+// - Per-process capability union Namespace (`MREPL`, `MBEFORE`, `MAFTER`) — zero root required
+// - Live synthetic `/ctl`, `/status`, `/trace`, `/config`, and `/kv` files served over 9P2000.L
+
+derive(Cli, Mcp, Json)
+pub struct Plan9NsArgs {
+    /// Service name reported by `/status`
+    pub service: Str,
+    /// Plain-text Plan 9 control command written to `/ctl` (e.g. `trace on`, `level debug`)
+    pub ctl: Str,
+}
+
+endian(little)
+pub bitstruct NinePHeader {
+    size: u32,
+    msg_type: u8,
+    tag: u16,
+}
+
+pub fn ninep_msg_type(buf: Slice<u8>) -> u64
+    where buf.len >= NinePHeader.SIZE
+{
+    let hdr = NinePHeader.view(buf)
+    return hdr.msg_type
+}
+
+pub fn is_ninep_request(msg_type: i64) -> bool {
+    // Plan 9 9P2000 convention: even message types are T-messages (requests), odd are R-messages (replies).
+    return msg_type >= 100 && (msg_type % 2) == 0
+}
+
+pub fn main() -> i64 {
+    if is_ninep_request(116) {
+        return 7
+    }
+    return 0
+}
+
+test "ninep_wire_parity_and_framing" {
+    assert(is_ninep_request(100)) // Tversion
+    assert(!is_ninep_request(101)) // Rversion
+    assert(is_ninep_request(116)) // Tread
+    assert(!is_ninep_request(117)) // Rread
+    assert(is_ninep_request(118)) // Twrite
+}

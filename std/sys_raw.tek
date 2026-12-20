@@ -1,0 +1,21 @@
+//! std::sys_raw — Capability-gated OS & Linux systems primitives (`needs [SysRaw]` + `trusted`).
+
+pub fn pid() -> i64 {
+    return sys_getpid()
+}
+
+pub fn uid() -> i64 {
+    return sys_getuid()
+}
+
+pub fn resolve_beneath(root: Str, rel: Str) -> i64 {
+    return sys_resolve_beneath(root, rel)
+}
+
+pub fn userns_available() -> i64 {
+    return sys_userns_available()
+}
+
+pub fn tun_available() -> i64 {
+    return sys_tun_available()
+}

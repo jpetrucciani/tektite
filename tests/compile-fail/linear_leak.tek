@@ -1,0 +1,8 @@
+// Compile-fail: unconsumed linear resource (E0401)
+linear struct Socket {
+    fd: i32,
+}
+
+fn leak_socket(sink s: Socket) {
+    let x = 1
+}

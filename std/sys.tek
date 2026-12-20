@@ -1,0 +1,9 @@
+// Tektite Standard Library: std::sys (Capability-Gated SysRaw Primitives)
+
+pub struct OsError {
+    pub errno: i32,
+}
+
+pub linear struct NamespaceHandle {
+    fd: i32,
+}

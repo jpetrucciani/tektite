@@ -1,0 +1,2112 @@
+#![forbid(unsafe_code)]
+
+//! Multi-target AOT object emission, C11/Cranelift executable linking, cross-compilation
+//! toolchain discovery (Zig / musl / MinGW), Mach-O signing, and BLAKE3 shebang caching.
+
+use crate::lower::{RodataSink, RtFuncRefs, build_signature, lower_mir_fn_to_clif_with_sink};
+use crate::{COMPILER_CACHE_VERSION, CodegenError, c_release, macho_sign, pure_linker};
+use cranelift_codegen::ir::{
+    AbiParam, ExtFuncData, ExternalName, Signature, UserExternalName, types,
+};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::{Context, binemit::Reloc};
+use cranelift_frontend::FunctionBuilderContext;
+use object::write::{Object, Relocation, StandardSection, Symbol, SymbolSection};
+use object::{
+    Architecture, BinaryFormat, Endianness, RelocationEncoding, RelocationFlags, RelocationKind,
+    SymbolFlags, SymbolKind, SymbolScope,
+};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::str::FromStr;
+use tektite_mir::MirModule;
+
+/// Emit a native relocatable object file (`.o`/`.obj`) for ANY supported cross-compilation target:
+/// - `x86_64-unknown-linux-musl` / `x86_64-unknown-linux-gnu` (ELF64 x86_64)
+/// - `aarch64-unknown-linux-musl` (ELF64 AArch64)
+/// - `aarch64-apple-darwin` (Mach-O AArch64)
+/// - `x86_64-pc-windows-msvc` (COFF/PE x86_64)
+pub fn compile_to_target_object(
+    mir: &MirModule,
+    target_triple: Option<&str>,
+    opt_speed: bool,
+) -> Result<Vec<u8>, CodegenError> {
+    let triple = match target_triple {
+        Some(t) => target_lexicon::Triple::from_str(t)
+            .map_err(|e| CodegenError::Isa(format!("invalid target triple `{t}`: {e}")))?,
+        None => target_lexicon::Triple::host(),
+    };
+
+    let (bin_fmt, arch, endian) = match (triple.architecture, triple.operating_system) {
+        (target_lexicon::Architecture::Aarch64(_), target_lexicon::OperatingSystem::Darwin(_)) => (
+            BinaryFormat::MachO,
+            Architecture::Aarch64,
+            Endianness::Little,
+        ),
+        (target_lexicon::Architecture::Aarch64(_), _) => {
+            (BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little)
+        }
+        (target_lexicon::Architecture::X86_64, target_lexicon::OperatingSystem::Windows) => {
+            (BinaryFormat::Coff, Architecture::X86_64, Endianness::Little)
+        }
+        _ => (BinaryFormat::Elf, Architecture::X86_64, Endianness::Little),
+    };
+
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("opt_level", if opt_speed { "speed" } else { "none" })
+        .map_err(|e| CodegenError::Isa(e.to_string()))?;
+    flag_builder
+        .set(
+            "is_pic",
+            if bin_fmt == BinaryFormat::Coff {
+                "false"
+            } else {
+                "true"
+            },
+        )
+        .map_err(|e| CodegenError::Isa(e.to_string()))?;
+
+    let isa_builder = if target_triple.is_none() {
+        cranelift_native::builder().map_err(|e| CodegenError::Isa(e.to_string()))?
+    } else {
+        cranelift_codegen::isa::lookup(triple.clone())
+            .map_err(|e| CodegenError::Isa(format!("unsupported ISA `{triple}`: {e}")))?
+    };
+    let isa = isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(|e| CodegenError::Isa(e.to_string()))?;
+
+    let mut obj = Object::new(bin_fmt, arch, endian);
+    if bin_fmt == BinaryFormat::Elf {
+        let _gnu_stack = obj.add_section(
+            Vec::new(),
+            b".note.GNU-stack".to_vec(),
+            object::SectionKind::Linker,
+        );
+    }
+    let text_sec = obj.section_id(StandardSection::Text);
+    let rodata_sec = obj.section_id(StandardSection::ReadOnlyData);
+
+    let mut sym_ids: BTreeMap<String, object::write::SymbolId> = BTreeMap::new();
+    for f in &mir.functions {
+        let scope = if f.export.is_some() || f.name == "main" {
+            SymbolScope::Dynamic
+        } else {
+            SymbolScope::Linkage
+        };
+        let sid = obj.add_symbol(Symbol {
+            name: f.name.as_bytes().to_vec(),
+            value: 0,
+            size: 0,
+            kind: SymbolKind::Text,
+            scope,
+            weak: false,
+            section: SymbolSection::Section(text_sec),
+            flags: SymbolFlags::None,
+        });
+        sym_ids.insert(f.name.clone(), sid);
+    }
+
+    // Parallel Cranelift compilation across functions using rayon
+    use rayon::prelude::*;
+    type AotReloc = (u32, Reloc, i64, String);
+    type CompiledFn = (String, Vec<u8>, Vec<AotReloc>, Vec<(String, Vec<u8>)>);
+    let compiled: Result<Vec<CompiledFn>, CodegenError> = mir
+        .functions
+        .par_iter()
+        .enumerate()
+        .map(|(fn_idx, f)| {
+            let mut ctx = Context::new();
+            ctx.func.signature = build_signature(mir, f, isa.default_call_conv());
+            let mut fb_ctx = FunctionBuilderContext::new();
+            let mut callees = BTreeMap::new();
+            let mut ext_names: Vec<String> = Vec::new();
+            for other in &mir.functions {
+                let idx = ext_names.len() as u32;
+                ext_names.push(other.name.clone());
+                let name_ref = ctx
+                    .func
+                    .declare_imported_user_function(UserExternalName::new(0, idx));
+                let sig_ref =
+                    ctx.func
+                        .import_signature(build_signature(mir, other, isa.default_call_conv()));
+                let fref = ctx.func.import_function(ExtFuncData {
+                    name: ExternalName::user(name_ref),
+                    signature: sig_ref,
+                    colocated: true,
+                });
+                callees.insert(other.name.clone(), fref);
+            }
+
+            let mk_rt = |func: &mut cranelift_codegen::ir::Function,
+                         names: &mut Vec<String>,
+                         sym: &str,
+                         params: &[types::Type],
+                         returns: &[types::Type]| {
+                let idx = names.len() as u32;
+                names.push(sym.to_string());
+                let mut sig = Signature::new(isa.default_call_conv());
+                for &p in params {
+                    sig.params.push(AbiParam::new(p));
+                }
+                for &r in returns {
+                    sig.returns.push(AbiParam::new(r));
+                }
+                let sig_ref = func.import_signature(sig);
+                let nr = func.declare_imported_user_function(UserExternalName::new(0, idx));
+                func.import_function(ExtFuncData {
+                    name: ExternalName::user(nr),
+                    signature: sig_ref,
+                    colocated: false,
+                })
+            };
+
+            let str_intern_ref = mk_rt(
+                &mut ctx.func,
+                &mut ext_names,
+                "tk_rt_str_intern",
+                &[types::I64, types::I64],
+                &[types::I64],
+            );
+            callees.insert("__tk_rt_str_intern".to_string(), str_intern_ref);
+            let reg_cb_ref = mk_rt(
+                &mut ctx.func,
+                &mut ext_names,
+                "tk_rt_register_callback",
+                &[types::I64, types::I64],
+                &[],
+            );
+            callees.insert("__register_callback".to_string(), reg_cb_ref);
+            let web_asset_ref = mk_rt(
+                &mut ctx.func,
+                &mut ext_names,
+                "tk_rt_web_asset_register",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+                &[types::I64],
+            );
+            callees.insert("__tk_rt_web_asset_register".to_string(), web_asset_ref);
+
+            let rt = RtFuncRefs {
+                print_i64: mk_rt(
+                    &mut ctx.func,
+                    &mut ext_names,
+                    "tk_rt_print_i64",
+                    &[types::I64],
+                    &[],
+                ),
+                print_f64: mk_rt(
+                    &mut ctx.func,
+                    &mut ext_names,
+                    "tk_rt_print_f64",
+                    &[types::F64],
+                    &[],
+                ),
+                print_str: mk_rt(
+                    &mut ctx.func,
+                    &mut ext_names,
+                    "tk_rt_print_str",
+                    &[types::I64, types::I64],
+                    &[],
+                ),
+                assert: mk_rt(
+                    &mut ctx.func,
+                    &mut ext_names,
+                    "tk_rt_assert",
+                    &[types::I64, types::I64],
+                    &[],
+                ),
+                assert_eq: mk_rt(
+                    &mut ctx.func,
+                    &mut ext_names,
+                    "tk_rt_assert_eq_i64",
+                    &[types::I64, types::I64, types::I64],
+                    &[],
+                ),
+                slice_eq_u8: mk_rt(
+                    &mut ctx.func,
+                    &mut ext_names,
+                    "tk_rt_slice_eq_u8",
+                    &[types::I64, types::I64, types::I64, types::I64],
+                    &[types::I64],
+                ),
+                clock_now: mk_rt(
+                    &mut ctx.func,
+                    &mut ext_names,
+                    "tk_rt_clock_now_ns",
+                    &[],
+                    &[types::I64],
+                ),
+                clock_sleep: mk_rt(
+                    &mut ctx.func,
+                    &mut ext_names,
+                    "tk_rt_clock_sleep_ns",
+                    &[types::I64],
+                    &[],
+                ),
+                rand_next: mk_rt(
+                    &mut ctx.func,
+                    &mut ext_names,
+                    "tk_rt_rand_next_u64",
+                    &[],
+                    &[types::I64],
+                ),
+                trace_begin: mk_rt(
+                    &mut ctx.func,
+                    &mut ext_names,
+                    "tk_rt_trace_begin",
+                    &[types::I64, types::I64],
+                    &[types::I64],
+                ),
+                trace_end: mk_rt(
+                    &mut ctx.func,
+                    &mut ext_names,
+                    "tk_rt_trace_end",
+                    &[types::I64, types::I64],
+                    &[],
+                ),
+                parquet_vwap: mk_rt(
+                    &mut ctx.func,
+                    &mut ext_names,
+                    "tk_rt_parquet_vwap",
+                    &[types::I64, types::I64, types::I64, types::I64, types::F64],
+                    &[types::I64],
+                ),
+            };
+
+            let fn_tag = format!("f{fn_idx}");
+            let mut rodata_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut sink = RodataSink::AotSymbols {
+                fn_tag: &fn_tag,
+                blobs: &mut rodata_blobs,
+            };
+            lower_mir_fn_to_clif_with_sink(
+                mir,
+                f,
+                &mut ctx.func,
+                &mut fb_ctx,
+                &callees,
+                &rt,
+                &mut sink,
+            );
+
+            let mut ctrl = cranelift_codegen::control::ControlPlane::default();
+            let code = ctx
+                .compile(isa.as_ref(), &mut ctrl)
+                .map_err(|e| CodegenError::Module(format!("AOT compile `{}`: {e:?}", f.name)))?;
+            let code_bytes = code.code_buffer().to_vec();
+            let raw_relocs: Vec<(u32, Reloc, i64, cranelift_codegen::ir::UserExternalNameRef)> =
+                code.buffer
+                    .relocs()
+                    .iter()
+                    .map(|r| match &r.target {
+                        cranelift_codegen::FinalizedRelocTarget::ExternalName(
+                            ExternalName::User(uref),
+                        ) => Ok((r.offset, r.kind, r.addend, *uref)),
+                        other => Err(CodegenError::Object(format!(
+                            "unsupported AOT relocation target `{other:?}` in `{}`",
+                            f.name
+                        ))),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+
+            let mut relocs = Vec::with_capacity(raw_relocs.len());
+            for (offset, kind, addend, uref) in raw_relocs {
+                let uname = &ctx.func.params.user_named_funcs()[uref];
+                let target_name = if uname.namespace == 1 {
+                    rodata_blobs
+                        .get(uname.index as usize)
+                        .map(|(s, _)| s.clone())
+                } else {
+                    ext_names.get(uname.index as usize).cloned()
+                };
+                let Some(target_name) = target_name else {
+                    return Err(CodegenError::Object(format!(
+                        "relocation symbol ns={} idx={} out of range in `{}`",
+                        uname.namespace, uname.index, f.name
+                    )));
+                };
+                relocs.push((offset, kind, addend, target_name));
+            }
+
+            Ok((f.name.clone(), code_bytes, relocs, rodata_blobs))
+        })
+        .collect();
+
+    for (name, bytes, relocs, rodata_blobs) in compiled? {
+        for (blob_sym, blob_bytes) in rodata_blobs {
+            let bsid = obj.add_symbol(Symbol {
+                name: blob_sym.as_bytes().to_vec(),
+                value: 0,
+                size: 0,
+                kind: SymbolKind::Data,
+                scope: SymbolScope::Compilation,
+                weak: false,
+                section: SymbolSection::Section(rodata_sec),
+                flags: SymbolFlags::None,
+            });
+            let data = if blob_bytes.is_empty() {
+                &[0u8][..]
+            } else {
+                &blob_bytes[..]
+            };
+            obj.add_symbol_data(bsid, rodata_sec, data, 8);
+            sym_ids.insert(blob_sym, bsid);
+        }
+        let sid = sym_ids[&name];
+        let offset = obj.add_symbol_data(sid, text_sec, &bytes, 16);
+        for (rel_off, rel_kind, rel_addend, target_name) in relocs {
+            let target_sym = *sym_ids.entry(target_name.clone()).or_insert_with(|| {
+                obj.add_symbol(Symbol {
+                    name: target_name.as_bytes().to_vec(),
+                    value: 0,
+                    size: 0,
+                    kind: SymbolKind::Text,
+                    scope: SymbolScope::Unknown,
+                    weak: false,
+                    section: SymbolSection::Undefined,
+                    flags: SymbolFlags::None,
+                })
+            });
+            let (flags, addend) = match (bin_fmt, arch, rel_kind) {
+                (
+                    BinaryFormat::Elf,
+                    Architecture::X86_64,
+                    Reloc::X86CallPCRel4 | Reloc::X86CallPLTRel4,
+                ) => (
+                    RelocationFlags::Generic {
+                        kind: RelocationKind::PltRelative,
+                        encoding: RelocationEncoding::X86Branch,
+                        size: 32,
+                    },
+                    rel_addend,
+                ),
+                (BinaryFormat::Elf, Architecture::X86_64, Reloc::X86PCRel4) => (
+                    RelocationFlags::Generic {
+                        kind: RelocationKind::Relative,
+                        encoding: RelocationEncoding::Generic,
+                        size: 32,
+                    },
+                    rel_addend,
+                ),
+                (BinaryFormat::Elf, Architecture::X86_64, Reloc::X86GOTPCRel4) => (
+                    RelocationFlags::Generic {
+                        kind: RelocationKind::GotRelative,
+                        encoding: RelocationEncoding::Generic,
+                        size: 32,
+                    },
+                    rel_addend,
+                ),
+                (
+                    BinaryFormat::Coff,
+                    Architecture::X86_64,
+                    Reloc::X86CallPCRel4 | Reloc::X86CallPLTRel4,
+                ) => (
+                    RelocationFlags::Generic {
+                        kind: RelocationKind::Relative,
+                        encoding: RelocationEncoding::X86Branch,
+                        size: 32,
+                    },
+                    rel_addend + 4,
+                ),
+                (BinaryFormat::Coff, Architecture::X86_64, Reloc::X86PCRel4) => (
+                    RelocationFlags::Generic {
+                        kind: RelocationKind::Relative,
+                        encoding: RelocationEncoding::Generic,
+                        size: 32,
+                    },
+                    rel_addend + 4,
+                ),
+                (
+                    BinaryFormat::MachO,
+                    Architecture::X86_64,
+                    Reloc::X86CallPCRel4 | Reloc::X86CallPLTRel4,
+                ) => (
+                    RelocationFlags::Generic {
+                        kind: RelocationKind::Relative,
+                        encoding: RelocationEncoding::X86Branch,
+                        size: 32,
+                    },
+                    rel_addend,
+                ),
+                (BinaryFormat::MachO, Architecture::X86_64, Reloc::X86PCRel4) => (
+                    RelocationFlags::Generic {
+                        kind: RelocationKind::Relative,
+                        encoding: RelocationEncoding::Generic,
+                        size: 32,
+                    },
+                    rel_addend,
+                ),
+                (BinaryFormat::Elf, Architecture::Aarch64, Reloc::Arm64Call) => (
+                    RelocationFlags::Generic {
+                        kind: RelocationKind::PltRelative,
+                        encoding: RelocationEncoding::AArch64Call,
+                        size: 26,
+                    },
+                    rel_addend,
+                ),
+                (BinaryFormat::Elf, Architecture::Aarch64, Reloc::Aarch64AdrGotPage21) => (
+                    RelocationFlags::Elf {
+                        r_type: object::elf::R_AARCH64_ADR_GOT_PAGE,
+                    },
+                    rel_addend,
+                ),
+                (BinaryFormat::Elf, Architecture::Aarch64, Reloc::Aarch64Ld64GotLo12Nc) => (
+                    RelocationFlags::Elf {
+                        r_type: object::elf::R_AARCH64_LD64_GOT_LO12_NC,
+                    },
+                    rel_addend,
+                ),
+                (BinaryFormat::MachO, Architecture::Aarch64, Reloc::Arm64Call) => (
+                    RelocationFlags::Generic {
+                        kind: RelocationKind::Relative,
+                        encoding: RelocationEncoding::AArch64Call,
+                        size: 26,
+                    },
+                    rel_addend,
+                ),
+                (BinaryFormat::MachO, Architecture::Aarch64, Reloc::Aarch64AdrGotPage21) => (
+                    RelocationFlags::MachO {
+                        r_type: object::macho::ARM64_RELOC_GOT_LOAD_PAGE21,
+                        r_pcrel: true,
+                        r_length: 2,
+                    },
+                    rel_addend,
+                ),
+                (BinaryFormat::MachO, Architecture::Aarch64, Reloc::Aarch64Ld64GotLo12Nc) => (
+                    RelocationFlags::MachO {
+                        r_type: object::macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12,
+                        r_pcrel: false,
+                        r_length: 2,
+                    },
+                    rel_addend,
+                ),
+                (_, _, Reloc::Abs8) => (
+                    RelocationFlags::Generic {
+                        kind: RelocationKind::Absolute,
+                        encoding: RelocationEncoding::Generic,
+                        size: 64,
+                    },
+                    rel_addend,
+                ),
+                (_, _, other) => {
+                    return Err(CodegenError::Object(format!(
+                        "unsupported AOT relocation `{other:?}` for {bin_fmt:?}/{arch:?} targeting `{target_name}`"
+                    )));
+                }
+            };
+            obj.add_relocation(
+                text_sec,
+                Relocation {
+                    offset: offset + u64::from(rel_off),
+                    symbol: target_sym,
+                    addend,
+                    flags,
+                },
+            )
+            .map_err(|e| CodegenError::Object(e.to_string()))?;
+        }
+    }
+
+    obj.write().map_err(|e| CodegenError::Object(e.to_string()))
+}
+
+/// Convenience wrapper emitting an ELF64 host object.
+pub fn compile_to_elf_object(mir: &MirModule, opt_speed: bool) -> Result<Vec<u8>, CodegenError> {
+    compile_to_target_object(mir, None, opt_speed)
+}
+
+/// Emit a linkable static library (`.a`) from a [`MirModule`].
+pub fn build_staticlib(
+    mir: &MirModule,
+    out_path: &Path,
+    opt_speed: bool,
+) -> Result<(), CodegenError> {
+    let obj_bytes = compile_to_elf_object(mir, opt_speed)?;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let obj_path = out_path.with_extension("o");
+    std::fs::write(&obj_path, obj_bytes)?;
+    let _ = std::fs::remove_file(out_path);
+    let status = Command::new("ar")
+        .args([
+            "rcs",
+            &out_path.display().to_string(),
+            &obj_path.display().to_string(),
+        ])
+        .status()?;
+    let _ = std::fs::remove_file(&obj_path);
+    if !status.success() {
+        return Err(CodegenError::Linker(format!(
+            "`ar rcs` exited with {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// Emit a shared library (`.so`) from a [`MirModule`].
+pub fn build_cdylib(mir: &MirModule, out_path: &Path, opt_speed: bool) -> Result<(), CodegenError> {
+    let obj_bytes = compile_to_elf_object(mir, opt_speed)?;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let obj_path = out_path.with_extension("o");
+    std::fs::write(&obj_path, obj_bytes)?;
+    let status = Command::new("cc")
+        .args([
+            "-shared",
+            "-o",
+            &out_path.display().to_string(),
+            &obj_path.display().to_string(),
+            "-lm",
+        ])
+        .status()?;
+    let _ = std::fs::remove_file(&obj_path);
+    if !status.success() {
+        return Err(CodegenError::Linker(format!(
+            "`cc -shared` exited with {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// Standalone native executable runtime shim mode for `tektite build`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StandaloneRuntimeKind {
+    /// Minimal zero-runtime C shim (pure compute, bitstructs, algorithms — ~15.5 KB).
+    Minimal,
+    /// Standalone POSIX pthreads + mmap + SIMD `memmem` parallel grep binary (~22 KB).
+    CliGrep,
+    /// Standalone POSIX pthreads + mmap + branchless 4-way unrolled SBE wire decoder (~22 KB).
+    SbeDecoder,
+    /// Standalone executable statically linked against `libtektite_runtime.a` for full stdlib
+    /// services (Arrow/Parquet, SQLite WAL, HTTP/TLS, ZSTD, BLAKE3, RegexSet, CSV, WAL).
+    StaticRuntime(String),
+}
+
+/// Emit a standalone native executable binary from a [`MirModule`] containing `fn main`.
+pub fn build_executable(
+    mir: &MirModule,
+    out_path: &Path,
+    opt_speed: bool,
+) -> Result<(), CodegenError> {
+    build_executable_with_runtime(mir, out_path, opt_speed, StandaloneRuntimeKind::Minimal)
+}
+
+/// Normalize friendly cross-compilation aliases (e.g. `macos-arm64`, `windows-x86_64`,
+/// `linux-arm64`) into canonical Rust/LLVM target triples.
+#[must_use]
+pub fn normalize_target_triple(raw: &str) -> String {
+    match raw.trim() {
+        "linux-x86_64" | "linux-amd64" | "x86_64-linux" | "x86_64-linux-musl" => {
+            "x86_64-unknown-linux-musl".to_string()
+        }
+        "linux-aarch64" | "linux-arm64" | "aarch64-linux" | "aarch64-linux-musl" => {
+            "aarch64-unknown-linux-musl".to_string()
+        }
+        "macos-aarch64" | "macos-arm64" | "darwin-arm64" | "darwin-aarch64" | "aarch64-macos" => {
+            "aarch64-apple-darwin".to_string()
+        }
+        "windows-x86_64" | "windows-amd64" | "win64" | "x86_64-windows" | "x86_64-windows-gnu" => {
+            "x86_64-pc-windows-gnu".to_string()
+        }
+        "windows-aarch64"
+        | "windows-arm64"
+        | "aarch64-windows"
+        | "aarch64-windows-gnu"
+        | "aarch64-pc-windows-gnu" => "aarch64-pc-windows-gnullvm".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Return the canonical target triple for the current host OS, CPU architecture, and libc/ABI.
+#[must_use]
+pub fn host_target_triple() -> &'static str {
+    if cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "musl"
+    )) {
+        "x86_64-unknown-linux-musl"
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "x86_64-unknown-linux-gnu"
+    } else if cfg!(all(
+        target_os = "linux",
+        target_arch = "aarch64",
+        target_env = "musl"
+    )) {
+        "aarch64-unknown-linux-musl"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "aarch64-unknown-linux-gnu"
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "aarch64-apple-darwin"
+    } else if cfg!(all(
+        target_os = "windows",
+        target_arch = "x86_64",
+        target_env = "msvc"
+    )) {
+        "x86_64-pc-windows-msvc"
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        "x86_64-pc-windows-gnu"
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        "aarch64-pc-windows-gnullvm"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    }
+}
+
+/// Decide whether `-march=native` should be emitted for host release builds.
+/// Automatically disabled for cross-targets, static musl binaries, Nix builds (`NIX_BUILD_TOP`),
+/// or when `TEKTITE_CPU=generic` so portable/cached builds never emit builder-only ISA instructions.
+fn should_use_march_native(is_cross_target: bool, is_true_static_musl: bool) -> bool {
+    if is_cross_target || is_true_static_musl {
+        return false;
+    }
+    if let Ok(cpu) = std::env::var("TEKTITE_CPU") {
+        let v = cpu.trim();
+        if v.eq_ignore_ascii_case("generic") || v.eq_ignore_ascii_case("portable") {
+            return false;
+        }
+        if v.eq_ignore_ascii_case("native") {
+            return true;
+        }
+    }
+    std::env::var_os("NIX_BUILD_TOP").is_none()
+}
+
+/// Extra native linking and debug-info options passed from `tektite.toml` / CLI flags.
+#[derive(Debug, Clone, Default)]
+pub struct LinkOptions {
+    pub debug_info: bool,
+    pub strip: bool,
+    pub static_link: bool,
+    pub standalone: bool,
+    pub lto: bool,
+    pub pgo_gen: Option<PathBuf>,
+    pub pgo_use: Option<PathBuf>,
+    pub sanitize: Option<String>,
+    pub target_triple: Option<String>,
+    pub ffi_libs: Vec<String>,
+    pub ffi_search_paths: Vec<PathBuf>,
+}
+
+/// Emit a standalone native executable binary with an optional zero-dependency POSIX runtime shim.
+pub fn build_executable_with_runtime(
+    mir: &MirModule,
+    out_path: &Path,
+    opt_speed: bool,
+    runtime: StandaloneRuntimeKind,
+) -> Result<(), CodegenError> {
+    build_executable_with_options(mir, out_path, opt_speed, runtime, &LinkOptions::default())
+}
+
+/// Emit a standalone native executable binary with runtime shim and explicit [`LinkOptions`].
+pub fn build_executable_with_options(
+    mir: &MirModule,
+    out_path: &Path,
+    opt_speed: bool,
+    runtime: StandaloneRuntimeKind,
+    link_opts: &LinkOptions,
+) -> Result<(), CodegenError> {
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    match &runtime {
+        StandaloneRuntimeKind::CliGrep | StandaloneRuntimeKind::SbeDecoder => {
+            let c_path = out_path.with_extension("rt.c");
+            let c_src = match runtime {
+                StandaloneRuntimeKind::CliGrep => STANDALONE_CLI_GREP_C,
+                StandaloneRuntimeKind::SbeDecoder => STANDALONE_SBE_DECODER_C,
+                _ => unreachable!(),
+            };
+            std::fs::write(&c_path, c_src)?;
+            let opt_flag = if opt_speed { "-O3" } else { "-O1" };
+            let mut args = vec![opt_flag];
+            if opt_speed && should_use_march_native(false, link_opts.static_link) {
+                args.push("-march=native");
+            }
+            let out_s = out_path.display().to_string();
+            let c_s = c_path.display().to_string();
+            args.extend_from_slice(&["-pthread", "-o", &out_s, &c_s]);
+            let status = Command::new("cc").args(&args).status()?;
+            let _ = std::fs::remove_file(&c_path);
+            if !status.success() {
+                return Err(CodegenError::Linker(format!("`cc` exited with {status}")));
+            }
+            return Ok(());
+        }
+        StandaloneRuntimeKind::StaticRuntime(tag) => {
+            if let Some(rt_lib) = find_runtime_staticlib(opt_speed) {
+                let c_path = out_path.with_extension("rt_entry.c");
+                let mut esc_tag = String::with_capacity(tag.len() + 8);
+                for &b in tag.as_bytes() {
+                    match b {
+                        b'\\' => esc_tag.push_str("\\\\"),
+                        b'"' => esc_tag.push_str("\\\""),
+                        b'?' => esc_tag.push_str("\\?"),
+                        0x20..=0x7E => esc_tag.push(b as char),
+                        other => esc_tag.push_str(&format!("\\{other:03o}")),
+                    }
+                }
+                let c_src = format!(
+                    r#"#include <stddef.h>
+#include <stdint.h>
+extern int32_t tk_rt_dispatch_cli(const uint8_t* tag, size_t tag_len, int32_t argc, const char* const* argv);
+int main(int argc, char** argv) {{
+    static const uint8_t TAG[] = "{esc_tag}";
+    return (int)tk_rt_dispatch_cli(TAG, sizeof(TAG) - 1, (int32_t)argc, (const char* const*)argv);
+}}
+"#
+                );
+                std::fs::write(&c_path, c_src)?;
+                let status = Command::new("cc")
+                    .args([
+                        if opt_speed { "-O2" } else { "-O0" },
+                        "-Wl,--gc-sections",
+                        "-o",
+                        &out_path.display().to_string(),
+                        &c_path.display().to_string(),
+                        &rt_lib.display().to_string(),
+                        "-lpthread",
+                        "-ldl",
+                        "-lm",
+                    ])
+                    .status()?;
+                let _ = std::fs::remove_file(&c_path);
+                if status.success() {
+                    return Ok(());
+                }
+            }
+            // Fall through to minimal Cranelift binary if `libtektite_runtime.a` is not built yet.
+        }
+        StandaloneRuntimeKind::Minimal => {}
+    }
+
+    // Use the C11-IR backend for host `--release` binaries (Zen 5 AVX-512 vectorization/unrolling),
+    // slim static musl binaries (`libtektite_runtime_core.a`), cross-compiled targets (Linux/macOS/Windows),
+    // and dev binaries with stdlib intrinsics.
+    let explicit_target = link_opts
+        .target_triple
+        .as_deref()
+        .map(normalize_target_triple);
+    let host_triple = host_target_triple();
+    let eff_target_early = explicit_target.as_deref().unwrap_or(host_triple);
+    let is_cross_target = explicit_target.as_deref().is_some_and(|t| t != host_triple);
+
+    // Pure-Rust zero-toolchain Cranelift + direct static linker (`--standalone` across Linux ELF64,
+    // ad-hoc signed macOS Mach-O 64-bit, and Windows PE32+, or automatic fallback when no `cc`/`zig`).
+    if link_opts.standalone {
+        let Some(target) = pure_linker::PureStandaloneTarget::from_target_triple(eff_target_early)
+        else {
+            return Err(CodegenError::Linker(format!(
+                "`--standalone` pure-Rust direct linker supports linux-x86_64, linux-arm64, macos-arm64, windows-x86_64, and windows-arm64 (got `{eff_target_early}`)"
+            )));
+        };
+        return pure_linker::build_standalone_file(mir, out_path, target, opt_speed);
+    }
+
+    let cc_available = if is_cross_target {
+        find_target_override_cc(eff_target_early).is_some()
+            || find_zig_bin().is_some()
+            || (eff_target_early.contains("windows") && find_mingw_cc(eff_target_early).is_some())
+    } else {
+        host_cc_available()
+    };
+    if !cc_available
+        && let Some(target) =
+            pure_linker::PureStandaloneTarget::from_target_triple(eff_target_early)
+        && pure_linker::can_emit_standalone_elf(mir).is_ok()
+    {
+        return pure_linker::build_standalone_file(mir, out_path, target, opt_speed);
+    }
+
+    if let Some((c_src, tier)) = c_release::try_emit_c11_executable(mir)
+        && (opt_speed
+            || tier != c_release::RuntimeTier::None
+            || link_opts.debug_info
+            || link_opts.static_link
+            || is_cross_target
+            || !mir.const_arrays.is_empty()
+            || c_src.contains("tk_buf_slots")
+            || c_src.contains("TK_NATIVE_STR")
+            || c_src.contains("TK_USES_THREADS"))
+    {
+        let eff_target = explicit_target.as_deref().unwrap_or(host_triple);
+        let target_is_macos = eff_target.contains("apple-darwin");
+        let target_is_windows = eff_target.contains("windows");
+        let target_is_musl = eff_target.contains("musl");
+        let target_is_linux = eff_target.contains("linux");
+
+        let sanitize_spec = link_opts
+            .sanitize
+            .clone()
+            .or_else(|| std::env::var("TEKTITE_SANITIZE").ok())
+            .filter(|s| !s.trim().is_empty())
+            .map(|raw| {
+                let mut valid = Vec::new();
+                for part in raw.split(',') {
+                    let p = part.trim();
+                    if matches!(p, "address" | "undefined" | "leak" | "thread") {
+                        valid.push(p.to_string());
+                    }
+                }
+                valid.join(",")
+            })
+            .filter(|s| !s.is_empty());
+
+        let use_musl = (link_opts.static_link || target_is_musl)
+            && target_is_linux
+            && sanitize_spec.is_none()
+            && tier != c_release::RuntimeTier::Full;
+        let host_musl_triple = if cfg!(target_arch = "aarch64") {
+            "aarch64-unknown-linux-musl"
+        } else {
+            "x86_64-unknown-linux-musl"
+        };
+        let musl_target_triple = if target_is_musl {
+            eff_target
+        } else {
+            host_musl_triple
+        };
+        let host_musl_cc = if use_musl && musl_target_triple == host_musl_triple {
+            find_musl_cc()
+        } else {
+            None
+        };
+        let zig_bin = if is_cross_target || (use_musl && host_musl_cc.is_none()) {
+            find_zig_bin()
+        } else {
+            None
+        };
+        let is_true_static_musl =
+            use_musl && (host_musl_cc.is_some() || (target_is_musl && zig_bin.is_some()));
+
+        let find_core_candidates = |names: &[&str], target_sub: Option<&str>| -> Option<PathBuf> {
+            names
+                .iter()
+                .find_map(|name| find_named_staticlib(name, opt_speed, target_sub))
+        };
+        let rt_lib = match tier {
+            c_release::RuntimeTier::None => None,
+            c_release::RuntimeTier::CoreSlim
+            | c_release::RuntimeTier::CoreWeb
+            | c_release::RuntimeTier::Core => {
+                let names: &[&str] = match tier {
+                    c_release::RuntimeTier::CoreSlim => &[
+                        "libtektite_runtime_core_slim.a",
+                        "libtektite_runtime_core_web.a",
+                        "libtektite_runtime_core.a",
+                    ],
+                    c_release::RuntimeTier::CoreWeb => {
+                        &["libtektite_runtime_core_web.a", "libtektite_runtime_core.a"]
+                    }
+                    _ => &["libtektite_runtime_core.a"],
+                };
+                if is_cross_target {
+                    find_core_candidates(names, Some(eff_target))
+                } else if is_true_static_musl {
+                    find_core_candidates(names, Some(musl_target_triple))
+                        .or_else(|| find_core_candidates(names, None))
+                } else {
+                    find_core_candidates(names, None).or_else(|| find_runtime_staticlib(opt_speed))
+                }
+            }
+            c_release::RuntimeTier::Full => {
+                if is_cross_target {
+                    find_named_staticlib("libtektite_runtime.a", opt_speed, Some(eff_target))
+                } else {
+                    find_runtime_staticlib(opt_speed)
+                }
+            }
+        };
+
+        if is_cross_target && tier != c_release::RuntimeTier::None && rt_lib.is_none() {
+            let needed = match tier {
+                c_release::RuntimeTier::CoreSlim => {
+                    "libtektite_runtime_core_slim.a (or libtektite_runtime_core.a)"
+                }
+                c_release::RuntimeTier::CoreWeb => {
+                    "libtektite_runtime_core_web.a (or libtektite_runtime_core.a)"
+                }
+                c_release::RuntimeTier::Core => "libtektite_runtime_core.a",
+                c_release::RuntimeTier::Full => "libtektite_runtime.a",
+                c_release::RuntimeTier::None => unreachable!(),
+            };
+            return Err(CodegenError::Linker(format!(
+                "cross-compilation to `{eff_target}` requires `{needed}` in `target/{eff_target}/release/` (or `<prefix>/lib/{eff_target}/`). Build it with `./scripts/build-cross-runtimes.sh {eff_target}`."
+            )));
+        }
+
+        if tier == c_release::RuntimeTier::None || rt_lib.is_some() {
+            let uses_threads = c_src.contains("TK_USES_THREADS");
+            let c_path = out_path.with_extension("rel.c");
+            std::fs::write(&c_path, c_src)?;
+
+            let mut used_zig = false;
+            let mut cmd = if let Some(explicit_cc) = find_target_override_cc(eff_target) {
+                let mut c = Command::new(explicit_cc);
+                if target_is_musl && (link_opts.static_link || is_cross_target) {
+                    c.arg("-static");
+                }
+                c
+            } else if let Some(ref mcc) = host_musl_cc {
+                let mut c = Command::new(mcc);
+                if musl_supports_static_pie(mcc) {
+                    c.args(["-static-pie", "-fPIE", "-Wl,-z,relro,-z,now"]);
+                } else {
+                    c.arg("-static");
+                }
+                c
+            } else if is_cross_target || (target_is_musl && zig_bin.is_some()) {
+                if let Some(ref zig) = zig_bin
+                    && let Some(zig_target) = rust_triple_to_zig_target(eff_target)
+                {
+                    used_zig = true;
+                    let mut c = Command::new(zig);
+                    c.args(["cc", "-target", zig_target]);
+                    if target_is_musl {
+                        c.arg("-static");
+                    }
+                    c
+                } else if target_is_windows && let Some(mingw) = find_mingw_cc(eff_target) {
+                    Command::new(mingw)
+                } else {
+                    let _ = std::fs::remove_file(&c_path);
+                    return Err(CodegenError::Linker(format!(
+                        "no cross-compiler found for `{eff_target}`; install `zig` (recommended, supports Linux/macOS/Windows from any host) or set `TEKTITE_CC_{}`",
+                        eff_target.to_ascii_uppercase().replace('-', "_")
+                    )));
+                }
+            } else {
+                let mut c = Command::new("cc");
+                if link_opts.static_link
+                    && target_is_linux
+                    && sanitize_spec.is_none()
+                    && rt_lib.is_none()
+                {
+                    c.arg("-static");
+                }
+                c
+            };
+
+            let force_debug = link_opts.debug_info
+                || sanitize_spec.is_some()
+                || std::env::var("TEKTITE_DEBUG").is_ok_and(|v| v == "1");
+            if opt_speed {
+                // Note: normal `IAdd`/`ISub`/`IMul` emit explicit `(uint64_t)` wrapping ops in C11,
+                // while proven non-overflowing loop IVs emit `IAddNsw` (`v_a + v_b`). Omitting `-fwrapv`
+                // lets GCC's SCEV prove `i >= 0`, elide bounds checks, and AVX-512 auto-vectorize
+                // while staying 100% UBSan-clean!
+                // When sanitizers are enabled, use `-O1` (without `-funroll-loops`) to keep ASan/UBSan
+                // stack/bounds instrumentation exact and prevent exponential compile-time blowups on
+                // large multi-module programs like `tekbox`.
+                if sanitize_spec.is_some() {
+                    cmd.args(["-O1", "-ffunction-sections", "-fdata-sections"]);
+                } else {
+                    cmd.args([
+                        "-O3",
+                        "-funroll-loops",
+                        "-ffunction-sections",
+                        "-fdata-sections",
+                    ]);
+                }
+                if !used_zig && gcc_has_ipacp_max_expr_bug(cmd.get_program()) {
+                    // Workaround for GCC 16.2.0 `-fipa-cp` miscompilation where a `PASS THROUGH`
+                    // jump function with `op max_expr C` (e.g. `cap > 16 ? cap : 16`) can be
+                    // wrongly constant-propagated to `C` across static callees.
+                    cmd.arg("-fno-ipa-cp");
+                }
+                if should_use_march_native(is_cross_target, is_true_static_musl) {
+                    cmd.arg("-march=native");
+                }
+                if link_opts.lto && sanitize_spec.is_none() {
+                    if used_zig || target_is_macos {
+                        cmd.arg("-flto=thin");
+                    } else {
+                        cmd.arg("-flto=auto");
+                    }
+                }
+                if sanitize_spec.is_none() {
+                    if let Some(ref pgo_dir) = link_opts.pgo_gen {
+                        let _ = std::fs::create_dir_all(pgo_dir);
+                        cmd.arg(format!("-fprofile-generate={}", pgo_dir.display()));
+                    } else if let Some(ref pgo_dir) = link_opts.pgo_use {
+                        cmd.arg(format!("-fprofile-use={}", pgo_dir.display()));
+                        if !used_zig && !target_is_macos {
+                            cmd.arg("-fprofile-correction");
+                        }
+                    }
+                }
+                if force_debug {
+                    cmd.arg("-g");
+                }
+                if let Some(ref san) = sanitize_spec {
+                    cmd.args([
+                        format!("-fsanitize={san}"),
+                        "-fno-omit-frame-pointer".to_string(),
+                        "-fno-sanitize-recover=all".to_string(),
+                    ]);
+                }
+                if (link_opts.strip || is_true_static_musl || is_cross_target) && !force_debug {
+                    if target_is_macos {
+                        cmd.arg("-s");
+                    } else {
+                        cmd.arg("-Wl,--strip-all");
+                    }
+                }
+            } else {
+                cmd.args([
+                    "-O0",
+                    "-g",
+                    "-ffunction-sections",
+                    "-fdata-sections",
+                    "-fwrapv",
+                ]);
+                if let Some(ref san) = sanitize_spec {
+                    cmd.args([
+                        format!("-fsanitize={san}"),
+                        "-fno-omit-frame-pointer".to_string(),
+                        "-fno-sanitize-recover=all".to_string(),
+                    ]);
+                }
+            }
+
+            if target_is_macos {
+                cmd.arg("-Wl,-dead_strip");
+            } else if target_is_linux {
+                cmd.arg("-Wl,--as-needed");
+            }
+
+            cmd.args([
+                "-o",
+                &out_path.display().to_string(),
+                &c_path.display().to_string(),
+            ]);
+
+            if let Some(lib) = rt_lib {
+                if !target_is_macos {
+                    cmd.arg("-Wl,--gc-sections");
+                }
+                cmd.arg(lib.display().to_string());
+                if target_is_linux && !is_true_static_musl {
+                    cmd.args(["-lpthread", "-ldl"]);
+                } else if target_is_linux && used_zig {
+                    cmd.arg("-lunwind");
+                } else if target_is_windows {
+                    if used_zig {
+                        cmd.arg("-lunwind");
+                    }
+                    cmd.args([
+                        "-lws2_32",
+                        "-lbcrypt",
+                        "-lapi-ms-win-core-synch-l1-2-0",
+                        "-luserenv",
+                        "-lntdll",
+                        "-ladvapi32",
+                        "-lshell32",
+                        "-lkernel32",
+                    ]);
+                }
+            } else if target_is_windows {
+                cmd.args(["-lws2_32", "-lbcrypt"]);
+            } else if uses_threads && target_is_linux && !is_true_static_musl {
+                cmd.arg("-lpthread");
+            }
+
+            for p in &link_opts.ffi_search_paths {
+                cmd.arg(format!("-L{}", p.display()));
+            }
+            for l in &link_opts.ffi_libs {
+                cmd.arg(format!("-l{l}"));
+            }
+            if let Ok(extra_paths) = std::env::var("TEKTITE_FFI_SEARCH_PATHS") {
+                for p in extra_paths
+                    .split(':')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    cmd.arg(format!("-L{p}"));
+                }
+            }
+            if let Ok(extra_libs) = std::env::var("TEKTITE_FFI_LIBS") {
+                for l in extra_libs
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    cmd.arg(format!("-l{l}"));
+                }
+            }
+            if !target_is_macos {
+                cmd.arg("-lm");
+            }
+            let _ = used_zig;
+            let status = cmd.status()?;
+            if std::env::var("TEKTITE_KEEP_C").is_err() {
+                let _ = std::fs::remove_file(&c_path);
+            }
+            if status.success() {
+                if target_is_macos {
+                    macho_sign::ensure_adhoc_macho_signed_file(out_path).map_err(|e| {
+                        CodegenError::Linker(format!("Mach-O ad-hoc signing failed: {e}"))
+                    })?;
+                }
+                return Ok(());
+            }
+            if is_cross_target {
+                return Err(CodegenError::Linker(format!(
+                    "cross-linker failed for `{eff_target}` with {status}"
+                )));
+            }
+        }
+    }
+    if is_cross_target {
+        let eff = explicit_target.as_deref().unwrap_or(host_triple);
+        return Err(CodegenError::Linker(format!(
+            "program could not be lowered to portable C11 for cross-linking `{eff}`; use `--emit=obj --target={eff}` to emit a native object file"
+        )));
+    }
+
+    // Prune `__test_*` / `__bench_*` and functions unreachable from `main` (or `export`s)
+    // when linking a dev executable so unused imported stdlib helpers (e.g. `tls_dial` from
+    // `import std::net`) do not pull unneeded runtime symbols into zero-runtime binaries.
+    let mut reachable: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut worklist: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    for f in &mir.functions {
+        if (f.name == "main" || f.export.is_some()) && reachable.insert(f.name.clone()) {
+            worklist.push_back(f.name.clone());
+        }
+    }
+    while let Some(fname) = worklist.pop_front() {
+        if let Some(f) = mir.find_fn(&fname) {
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let tektite_mir::MirInst::Call { callee, .. }
+                    | tektite_mir::MirInst::FnAddr(_, callee) = inst
+                        && reachable.insert(callee.clone())
+                    {
+                        worklist.push_back(callee.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut exec_mir = mir.clone();
+    if !reachable.is_empty() {
+        exec_mir.functions.retain(|f| {
+            reachable.contains(&f.name)
+                && !f.name.starts_with("__test_")
+                && !f.name.starts_with("__bench_")
+        });
+    } else {
+        exec_mir
+            .functions
+            .retain(|f| !f.name.starts_with("__test_") && !f.name.starts_with("__bench_"));
+    }
+    let obj_bytes = compile_to_elf_object(&exec_mir, opt_speed)?;
+    let obj_path = out_path.with_extension("o");
+    let shim_path = out_path.with_extension("shim.c");
+    std::fs::write(&obj_path, obj_bytes)?;
+
+    // Zero-mandatory-runtime C shim providing scalar print, slice_eq, assert, and clock helpers
+    let shim_src = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
+
+void tk_rt_print_i64(int64_t v) { printf("%lld\n", (long long)v); }
+void tk_rt_print_f64(double v) { printf("%g\n", v); }
+void tk_rt_print_str(const char* p, size_t len) { if (p) { fwrite(p, 1, len, stdout); putchar('\n'); } }
+void tk_rt_assert(int64_t cond, int64_t line) {
+    if (!cond) { fprintf(stderr, "assertion failed at line %lld\n", (long long)line); exit(1); }
+}
+void tk_rt_assert_eq_i64(int64_t a, int64_t b, int64_t line) {
+    if (a != b) { fprintf(stderr, "assert_eq failed at line %lld: %lld != %lld\n", (long long)line, (long long)a, (long long)b); exit(1); }
+}
+int64_t tk_rt_slice_eq_u8(const uint8_t* a, size_t alen, const uint8_t* b, size_t blen) {
+    if (alen != blen) return 0;
+    if (alen == 0) return 1;
+    return memcmp(a, b, alen) == 0 ? 1 : 0;
+}
+uint64_t tk_rt_clock_now_ns(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+void tk_rt_clock_sleep_ns(uint64_t ns) { (void)ns; }
+uint64_t tk_rt_rand_next_u64(void) {
+    uint64_t out = 0;
+#ifdef __linux__
+    if (getrandom(&out, sizeof(out), 0) == (ssize_t)sizeof(out)) return out;
+#elif defined(__APPLE__)
+    arc4random_buf(&out, sizeof(out));
+    return out;
+#endif
+    static uint64_t st = 0;
+    if (st == 0) st = tk_rt_clock_now_ns() ^ (uint64_t)(uintptr_t)&st ^ 0x9E3779B97F4A7C15ULL;
+    st ^= st >> 12; st ^= st << 25; st ^= st >> 27;
+    return st * 2685821657736338717ULL;
+}
+uint64_t tk_rt_trace_begin(const char* p, size_t len) { (void)p; (void)len; return 1; }
+void tk_rt_trace_end(const char* p, size_t len) { (void)p; (void)len; }
+"#;
+    std::fs::write(&shim_path, shim_src)?;
+
+    let status = Command::new("cc")
+        .args([
+            "-O2",
+            "-o",
+            &out_path.display().to_string(),
+            &obj_path.display().to_string(),
+            &shim_path.display().to_string(),
+            "-lm",
+        ])
+        .status()?;
+    let _ = std::fs::remove_file(&obj_path);
+    let _ = std::fs::remove_file(&shim_path);
+    if !status.success() {
+        return Err(CodegenError::Linker(format!("`cc` exited with {status}")));
+    }
+    Ok(())
+}
+
+/// Locate `libtektite_runtime.a` next to the running `tektite` binary or in Cargo `target/`.
+fn find_runtime_staticlib(prefer_release: bool) -> Option<PathBuf> {
+    find_named_staticlib("libtektite_runtime.a", prefer_release, None)
+}
+
+fn find_named_staticlib(
+    filename: &str,
+    prefer_release: bool,
+    target_triple: Option<&str>,
+) -> Option<PathBuf> {
+    let profiles: [&str; 2] = if prefer_release {
+        ["release", "debug"]
+    } else {
+        ["debug", "release"]
+    };
+    let mut alt_names = vec![filename.to_string()];
+    if (target_triple.is_some_and(|t| t.contains("windows"))
+        || (target_triple.is_none() && cfg!(target_os = "windows")))
+        && let Some(stem) = filename
+            .strip_prefix("lib")
+            .and_then(|s| s.strip_suffix(".a"))
+    {
+        alt_names.push(format!("{stem}.lib"));
+    }
+
+    let push_dir = |out: &mut Vec<PathBuf>, dir: &Path| {
+        for name in &alt_names {
+            if let Some(triple) = target_triple {
+                out.push(dir.join(triple).join(name));
+            }
+            out.push(dir.join(name));
+        }
+    };
+
+    let mut candidates = Vec::new();
+
+    // 0. Explicit `TEKTITE_LIB_DIR` override (e.g. Nix split-output wrapper)
+    if let Ok(custom) = std::env::var("TEKTITE_LIB_DIR")
+        && !custom.trim().is_empty()
+    {
+        push_dir(&mut candidates, Path::new(&custom));
+    }
+
+    let exe_canon = std::env::current_exe()
+        .ok()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    let is_cargo_dev_exe = exe_canon.as_ref().is_some_and(|p| {
+        let mut has_target = false;
+        let mut has_prof = false;
+        for c in p.components() {
+            let s = c.as_os_str().to_string_lossy();
+            if s == "target" {
+                has_target = true;
+            } else if has_target && (s == "debug" || s == "release") {
+                has_prof = true;
+            }
+        }
+        has_target && has_prof
+    });
+
+    // 1. For installed binaries (`<prefix>/bin/tektite`, including Nix store & release tarballs),
+    //    ALWAYS prioritize `<prefix>/lib/` BEFORE any unrelated `cwd/target/` checkout!
+    if !is_cargo_dev_exe && let Some(ref exe) = exe_canon {
+        for anc in exe.ancestors().skip(1).take(4) {
+            push_dir(&mut candidates, &anc.join("lib"));
+            for name in &alt_names {
+                if let Some(triple) = target_triple {
+                    candidates.push(anc.join(triple).join(name));
+                } else {
+                    candidates.push(anc.join(name));
+                }
+            }
+        }
+    }
+
+    // 2. Cargo dev checkout `target/` directories (profile-ordered so `--release` prefers `release/`
+    //    even when invoked via `target/debug/tektite` during `cargo test`).
+    if let Some(ref exe) = exe_canon {
+        for anc in exe.ancestors().skip(1).take(6) {
+            for prof in profiles {
+                for name in &alt_names {
+                    if let Some(triple) = target_triple {
+                        candidates.push(anc.join(triple).join(prof).join(name));
+                        candidates.push(anc.join("target").join(triple).join(prof).join(name));
+                    } else {
+                        candidates.push(anc.join(prof).join(name));
+                        candidates.push(anc.join("target").join(prof).join(name));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors().take(5) {
+            for prof in profiles {
+                for name in &alt_names {
+                    if let Some(triple) = target_triple {
+                        candidates.push(anc.join("target").join(triple).join(prof).join(name));
+                    } else {
+                        candidates.push(anc.join("target").join(prof).join(name));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fallback to `<prefix>/lib/` for Cargo dev binaries too.
+    if is_cargo_dev_exe && let Some(ref exe) = exe_canon {
+        for anc in exe.ancestors().skip(1).take(4) {
+            push_dir(&mut candidates, &anc.join("lib"));
+        }
+    }
+
+    if prefer_release || !is_cargo_dev_exe {
+        candidates.into_iter().find(|p| p.is_file())
+    } else {
+        // Pick the most recently built archive so a stale debug `.a` never shadows a fresh release `.a`.
+        candidates
+            .into_iter()
+            .filter(|p| p.is_file())
+            .max_by_key(|p| {
+                std::fs::metadata(p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+            })
+    }
+}
+
+fn cc_probe_cache_file() -> PathBuf {
+    let base = std::env::var_os("TEKTITE_CACHE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(|d| PathBuf::from(d).join("tektite")))
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("tektite")))
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache").join("tektite"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("tektite-cache"));
+    base.join("cc_probe_v1.txt")
+}
+
+fn resolve_executable_in_path(prog: &std::ffi::OsStr) -> Option<PathBuf> {
+    let p = Path::new(prog);
+    if p.components().count() > 1 {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let cand = dir.join(prog);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        #[cfg(windows)]
+        {
+            let cand_exe = dir.join(format!("{}.exe", prog.to_string_lossy()));
+            if cand_exe.is_file() {
+                return Some(cand_exe);
+            }
+        }
+    }
+    None
+}
+
+fn exe_fingerprint(prog: &std::ffi::OsStr) -> Option<String> {
+    let resolved = resolve_executable_in_path(prog)?;
+    let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let meta = std::fs::metadata(&canon).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    Some(format!("{}|{}|{}", canon.display(), meta.len(), mtime))
+}
+
+fn probe_cache_get(key: &str) -> Option<bool> {
+    let text = std::fs::read_to_string(cc_probe_cache_file()).ok()?;
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('\t')
+            && k == key
+        {
+            return Some(v == "1");
+        }
+    }
+    None
+}
+
+fn probe_cache_set(key: &str, val: bool) {
+    let path = cc_probe_cache_file();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        .ok()
+        .map(|s| {
+            s.lines()
+                .filter(|l| l.split_once('\t').is_some_and(|(k, _)| k != key))
+                .take(32)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    lines.push(format!("{key}\t{}", u8::from(val)));
+    let _ = std::fs::write(&path, lines.join("\n") + "\n");
+}
+
+/// Fast PATH-based check for host `cc` without spawning `cc --version` on every CLI build.
+fn host_cc_available() -> bool {
+    if resolve_executable_in_path(std::ffi::OsStr::new("cc")).is_some() {
+        return true;
+    }
+    Command::new("cc").arg("--version").output().is_ok()
+}
+
+/// Detect GCC 16.x compilers affected by the `-fipa-cp` `PASS THROUGH op max_expr`
+/// constant-propagation miscompilation bug. Cached in-process AND on disk by compiler fingerprint.
+fn gcc_has_ipacp_max_expr_bug(cc_prog: &std::ffi::OsStr) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<std::ffi::OsString, bool>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock()
+        && let Some(&cached) = guard.get(cc_prog)
+    {
+        return cached;
+    }
+    let disk_key = exe_fingerprint(cc_prog).map(|fp| format!("gcc16:{fp}"));
+    if let Some(ref k) = disk_key
+        && let Some(cached) = probe_cache_get(k)
+    {
+        if let Ok(mut guard) = map.lock() {
+            guard.insert(cc_prog.to_os_string(), cached);
+        }
+        return cached;
+    }
+    let is_gcc16 = (|| -> Option<bool> {
+        let ver_out = Command::new(cc_prog).arg("--version").output().ok()?;
+        if !ver_out.status.success() {
+            return Some(false);
+        }
+        let ver_txt = String::from_utf8_lossy(&ver_out.stdout);
+        let lower = ver_txt.to_ascii_lowercase();
+        if !lower.contains("gcc") || lower.contains("clang") {
+            return Some(false);
+        }
+        let dump = Command::new(cc_prog).arg("-dumpversion").output().ok()?;
+        if !dump.status.success() {
+            return Some(false);
+        }
+        let dv = String::from_utf8_lossy(&dump.stdout);
+        let major = dv.trim().split('.').next().unwrap_or("");
+        Some(major == "16")
+    })()
+    .unwrap_or(false);
+    if let Some(ref k) = disk_key {
+        probe_cache_set(k, is_gcc16);
+    }
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(cc_prog.to_os_string(), is_gcc16);
+    }
+    is_gcc16
+}
+
+/// Probe whether `mcc` supports `-static-pie` (cached in-process AND on disk by binary fingerprint).
+fn musl_supports_static_pie(mcc: &Path) -> bool {
+    use std::sync::OnceLock;
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let disk_key = exe_fingerprint(mcc.as_os_str()).map(|fp| format!("spie:{fp}"));
+        if let Some(ref k) = disk_key
+            && let Some(cached) = probe_cache_get(k)
+        {
+            return cached;
+        }
+        let base = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let probe_dir = base.join(format!("tk_spie_{}_{}", std::process::id(), nanos));
+        if std::fs::create_dir(&probe_dir).is_err() {
+            return false;
+        }
+        let src = probe_dir.join("probe.c");
+        let bin = probe_dir.join("probe");
+        let ok = std::fs::write(&src, "int main(void){return 0;}\n").is_ok()
+            && Command::new(mcc)
+                .args(["-static-pie", "-fPIE", "-o"])
+                .arg(&bin)
+                .arg(&src)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+        let _ = std::fs::remove_dir_all(&probe_dir);
+        if let Some(ref k) = disk_key {
+            probe_cache_set(k, ok);
+        }
+        ok
+    })
+}
+
+/// Locate a host-architecture musl C compiler (`TEKTITE_MUSL_CC`, `musl-gcc`,
+/// `<arch>-unknown-linux-musl-gcc`, or a Nix store musl-gcc wrapper outside Nix sandboxes).
+fn find_musl_cc() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("TEKTITE_MUSL_CC") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let arch_gcc = if cfg!(target_arch = "aarch64") {
+        "aarch64-unknown-linux-musl-gcc"
+    } else {
+        "x86_64-unknown-linux-musl-gcc"
+    };
+    for name in ["musl-gcc", arch_gcc] {
+        if let Some(p) = resolve_executable_in_path(std::ffi::OsStr::new(name)) {
+            return Some(p);
+        }
+    }
+    // Check Nix store for an installed host-arch musl GCC wrapper when running outside a Nix sandbox.
+    if std::env::var_os("NIX_BUILD_TOP").is_none()
+        && let Ok(entries) = std::fs::read_dir("/nix/store")
+    {
+        let wrapper_needle = if cfg!(target_arch = "aarch64") {
+            "aarch64-unknown-linux-musl-gcc-wrapper-"
+        } else {
+            "x86_64-unknown-linux-musl-gcc-wrapper-"
+        };
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.contains(wrapper_needle) {
+                    let bin = e.path().join("bin").join(arch_gcc);
+                    if bin.is_file() {
+                        return Some(bin);
+                    }
+                }
+                None
+            })
+            .collect();
+        found.sort();
+        if let Some(first) = found.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
+fn find_target_override_cc(triple: &str) -> Option<PathBuf> {
+    let key = format!(
+        "TEKTITE_CC_{}",
+        triple.to_ascii_uppercase().replace('-', "_")
+    );
+    let val = std::env::var(&key).ok()?;
+    let p = PathBuf::from(val);
+    if p.is_file() || Command::new(&p).arg("--version").output().is_ok() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn rust_triple_to_zig_target(triple: &str) -> Option<&'static str> {
+    match triple {
+        "x86_64-unknown-linux-musl" => Some("x86_64-linux-musl"),
+        "aarch64-unknown-linux-musl" => Some("aarch64-linux-musl"),
+        "x86_64-unknown-linux-gnu" => Some("x86_64-linux-gnu"),
+        "aarch64-unknown-linux-gnu" => Some("aarch64-linux-gnu"),
+        "aarch64-apple-darwin" => Some("aarch64-macos"),
+        "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc" => Some("x86_64-windows-gnu"),
+        "aarch64-pc-windows-gnullvm" | "aarch64-pc-windows-gnu" | "aarch64-pc-windows-msvc" => {
+            Some("aarch64-windows-gnu")
+        }
+        _ => None,
+    }
+}
+
+/// Locate a `zig` binary (`TEKTITE_ZIG`, `PATH`, or Nix store) for universal cross-compilation
+/// (`Linux <-> macOS <-> Windows`, `x86_64 <-> aarch64`) with zero external SDKs.
+pub fn find_zig_bin() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("TEKTITE_ZIG") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if Command::new("zig").arg("version").output().is_ok() {
+        return Some(PathBuf::from("zig"));
+    }
+    if let Ok(entries) = std::fs::read_dir("/nix/store") {
+        let mut found: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.contains("-zig-0.") && !name.ends_with(".drv") {
+                    let bin = e.path().join("bin").join("zig");
+                    if bin.is_file() {
+                        // Extract version suffix after `-zig-` so we prefer stable 0.15/0.16/0.17 deterministically
+                        let ver = name.split("-zig-").nth(1).unwrap_or("").to_string();
+                        return Some((ver, bin));
+                    }
+                }
+                None
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some((_, best)) = found.into_iter().next_back() {
+            return Some(best);
+        }
+    }
+    None
+}
+
+fn find_mingw_cc(triple: &str) -> Option<PathBuf> {
+    let tool = if triple.starts_with("aarch64") {
+        "aarch64-w64-mingw32-gcc"
+    } else {
+        "x86_64-w64-mingw32-gcc"
+    };
+    if Command::new(tool).arg("--version").output().is_ok() {
+        return Some(PathBuf::from(tool));
+    }
+    if let Ok(entries) = std::fs::read_dir("/nix/store") {
+        let needle = format!("{tool}-wrapper-");
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.contains(&needle) && !name.ends_with(".drv") && !name.ends_with("-man") {
+                    let bin = e.path().join("bin").join(tool);
+                    if bin.is_file() {
+                        return Some(bin);
+                    }
+                }
+                None
+            })
+            .collect();
+        found.sort();
+        if let Some(best) = found.into_iter().next_back() {
+            return Some(best);
+        }
+    }
+    None
+}
+
+const STANDALONE_CLI_GREP_C: &str = r#"
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef struct {
+    char* path;
+    size_t hits;
+} FileHit;
+
+static char** g_files = NULL;
+static size_t g_nfiles = 0;
+static size_t g_cap = 0;
+static const char* g_pat = NULL;
+static size_t g_pat_len = 0;
+static atomic_size_t g_next = 0;
+static FileHit* g_hits = NULL;
+
+static void collect_files(const char* dir_path) {
+    struct stat st;
+    if (stat(dir_path, &st) != 0) return;
+    if (S_ISREG(st.st_mode)) {
+        if (g_nfiles == g_cap) {
+            g_cap = g_cap ? g_cap * 2 : 64;
+            g_files = realloc(g_files, g_cap * sizeof(char*));
+        }
+        g_files[g_nfiles++] = strdup(dir_path);
+        return;
+    }
+    if (!S_ISDIR(st.st_mode)) return;
+    DIR* d = opendir(dir_path);
+    if (!d) return;
+    struct dirent* ent;
+    size_t dlen = strlen(dir_path);
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.' && (ent->d_name[1] == '\0' || (ent->d_name[1] == '.' && ent->d_name[2] == '\0'))) continue;
+        size_t nlen = strlen(ent->d_name);
+        char* full = malloc(dlen + 1 + nlen + 1);
+        memcpy(full, dir_path, dlen);
+        full[dlen] = '/';
+        memcpy(full + dlen + 1, ent->d_name, nlen + 1);
+        struct stat fst;
+        if (stat(full, &fst) == 0) {
+            if (S_ISDIR(fst.st_mode)) {
+                collect_files(full);
+                free(full);
+            } else if (S_ISREG(fst.st_mode)) {
+                if (g_nfiles == g_cap) {
+                    g_cap = g_cap ? g_cap * 2 : 64;
+                    g_files = realloc(g_files, g_cap * sizeof(char*));
+                }
+                g_files[g_nfiles++] = full;
+            } else {
+                free(full);
+            }
+        } else {
+            free(full);
+        }
+    }
+    closedir(d);
+}
+
+static size_t count_memmem(const uint8_t* data, size_t len, const char* pat, size_t plen) {
+    size_t hits = 0;
+    const uint8_t* p = data;
+    const uint8_t* end = data + len;
+    while (p + plen <= end) {
+        const uint8_t* found = memmem(p, (size_t)(end - p), pat, plen);
+        if (!found) break;
+        hits++;
+        p = found + plen;
+    }
+    return hits;
+}
+
+static void* worker(void* arg) {
+    (void)arg;
+    for (;;) {
+        size_t idx = atomic_fetch_add_explicit(&g_next, 1, memory_order_relaxed);
+        if (idx >= g_nfiles) break;
+        const char* path = g_files[idx];
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size > 0) {
+            size_t sz = (size_t)st.st_size;
+            void* mem = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (mem != MAP_FAILED) {
+                g_hits[idx].hits = count_memmem((const uint8_t*)mem, sz, g_pat, g_pat_len);
+                munmap(mem, sz);
+            }
+        }
+        close(fd);
+    }
+    return NULL;
+}
+
+static int cmp_str_ptr(const void* a, const void* b) {
+    return strcmp(*(const char* const*)a, *(const char* const*)b);
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2 || argv[1][0] == '\0') {
+        puts("pattern must not be empty");
+        return 0;
+    }
+    g_pat = argv[1];
+    g_pat_len = strlen(g_pat);
+    const char* root = (argc >= 3) ? argv[2] : ".";
+    collect_files(root);
+    if (g_nfiles == 0) return 0;
+    qsort(g_files, g_nfiles, sizeof(char*), cmp_str_ptr);
+    g_hits = calloc(g_nfiles, sizeof(FileHit));
+
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    size_t nthreads = (size_t)ncpu;
+    if (nthreads > g_nfiles) nthreads = g_nfiles;
+    if (nthreads > 16) nthreads = 16;
+
+    pthread_t threads[16];
+    for (size_t t = 1; t < nthreads; t++) {
+        pthread_create(&threads[t], NULL, worker, NULL);
+    }
+    worker(NULL);
+    for (size_t t = 1; t < nthreads; t++) {
+        pthread_join(threads[t], NULL);
+    }
+    for (size_t i = 0; i < g_nfiles; i++) {
+        if (g_hits[i].hits > 0) {
+            printf("%s: %zu\n", g_files[i], g_hits[i].hits);
+        }
+        free(g_files[i]);
+    }
+    free(g_files);
+    free(g_hits);
+    return 0;
+}
+"#;
+
+const STANDALONE_SBE_DECODER_C: &str = r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define SBE_FRAME_SIZE 32
+
+typedef struct {
+    const uint8_t* base;
+    size_t start_frame;
+    size_t end_frame;
+    uint64_t total_qty;
+    int64_t checksum;
+} SbeTask;
+
+static inline void decode_one(const uint8_t* f, uint64_t* dq, int64_t* dc) {
+    uint16_t tid;
+    uint32_t qty;
+    int64_t px;
+    memcpy(&tid, f + 2, 2);
+    memcpy(&qty, f + 20, 4);
+    memcpy(&px, f + 24, 8);
+    uint64_t mask = -(uint64_t)(tid == 101);
+    *dq = (uint64_t)qty & mask;
+    *dc = (int64_t)((uint64_t)(px * (int64_t)qty) & mask);
+}
+
+static void* sbe_worker(void* arg) {
+    SbeTask* t = (SbeTask*)arg;
+    const uint8_t* p = t->base + t->start_frame * SBE_FRAME_SIZE;
+    size_t count = t->end_frame - t->start_frame;
+    size_t quads = count / 4;
+    size_t rem = count & 3;
+    uint64_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+    int64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+
+    for (size_t i = 0; i < quads; i++, p += 4 * SBE_FRAME_SIZE) {
+        uint64_t dq0, dq1, dq2, dq3;
+        int64_t dc0, dc1, dc2, dc3;
+        decode_one(p, &dq0, &dc0);
+        decode_one(p + 32, &dq1, &dc1);
+        decode_one(p + 64, &dq2, &dc2);
+        decode_one(p + 96, &dq3, &dc3);
+        q0 += dq0; q1 += dq1; q2 += dq2; q3 += dq3;
+        c0 += dc0; c1 += dc1; c2 += dc2; c3 += dc3;
+    }
+    for (size_t i = 0; i < rem; i++, p += SBE_FRAME_SIZE) {
+        uint64_t dq; int64_t dc;
+        decode_one(p, &dq, &dc);
+        q0 += dq; c0 += dc;
+    }
+    t->total_qty = q0 + q1 + q2 + q3;
+    t->checksum = c0 + c1 + c2 + c3;
+    return NULL;
+}
+
+static const char* arg_val(int argc, char** argv, const char* flag) {
+    size_t flen = strlen(flag);
+    for (int i = 1; i < argc; i++) {
+        if (strncmp(argv[i], flag, flen) == 0 && argv[i][flen] == '=') {
+            return argv[i] + flen + 1;
+        }
+        if (strcmp(argv[i], flag) == 0 && i + 1 < argc) {
+            return argv[i + 1];
+        }
+    }
+    return NULL;
+}
+
+int main(int argc, char** argv) {
+    const char* input = arg_val(argc, argv, "--input");
+    if (!input) input = "mdp3.sbe";
+
+    const char* gen_s = arg_val(argc, argv, "--generate-frames");
+    if (gen_s) {
+        size_t count = (size_t)strtoull(gen_s, NULL, 10);
+        FILE* f = fopen(input, "wb");
+        if (!f) { perror("fopen"); return 1; }
+        uint8_t buf[1024 * SBE_FRAME_SIZE];
+        size_t written = 0;
+        while (written < count) {
+            size_t batch = count - written;
+            if (batch > 1024) batch = 1024;
+            for (size_t j = 0; j < batch; j++) {
+                size_t i = written + j;
+                uint8_t* fr = buf + j * SBE_FRAME_SIZE;
+                uint16_t blen = 24, tid = 101, sid = 1, ver = 9;
+                uint64_t ts = 1700000000000000000ULL + (uint64_t)i * 100ULL;
+                uint32_t sym = (uint32_t)(i & 63);
+                uint32_t qty = (uint32_t)((i * 17) % 500 + 1);
+                int64_t px = 1000000000LL + (int64_t)((i * 31) % 200000) * 1000LL;
+                memcpy(fr + 0, &blen, 2);
+                memcpy(fr + 2, &tid, 2);
+                memcpy(fr + 4, &sid, 2);
+                memcpy(fr + 6, &ver, 2);
+                memcpy(fr + 8, &ts, 8);
+                memcpy(fr + 16, &sym, 4);
+                memcpy(fr + 20, &qty, 4);
+                memcpy(fr + 24, &px, 8);
+            }
+            fwrite(buf, SBE_FRAME_SIZE, batch, f);
+            written += batch;
+        }
+        fclose(f);
+        printf("{\"generated_frames\":%zu,\"path\":\"%s\"}\n", count, input);
+        return 0;
+    }
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int fd = open(input, O_RDONLY);
+    if (fd < 0) { perror("open"); return 1; }
+    struct stat st;
+    if (fstat(fd, &st) != 0) { perror("fstat"); close(fd); return 1; }
+    size_t sz = (size_t)st.st_size;
+    size_t n_frames = sz / SBE_FRAME_SIZE;
+    void* mem = (sz > 0) ? mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0) : NULL;
+    if (sz > 0 && mem == MAP_FAILED) { perror("mmap"); close(fd); return 1; }
+    if (mem) madvise(mem, sz, MADV_SEQUENTIAL);
+
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    size_t nthreads = (size_t)ncpu;
+    if (nthreads > 24) nthreads = 24;
+    if (n_frames < 32768) nthreads = 1;
+
+    SbeTask tasks[24];
+    pthread_t threads[24];
+    size_t per = (n_frames + nthreads - 1) / nthreads;
+    for (size_t t = 0; t < nthreads; t++) {
+        size_t s = t * per;
+        size_t e = s + per;
+        if (s > n_frames) s = n_frames;
+        if (e > n_frames) e = n_frames;
+        tasks[t].base = (const uint8_t*)mem;
+        tasks[t].start_frame = s;
+        tasks[t].end_frame = e;
+        tasks[t].total_qty = 0;
+        tasks[t].checksum = 0;
+    }
+    for (size_t t = 1; t < nthreads; t++) {
+        pthread_create(&threads[t], NULL, sbe_worker, &tasks[t]);
+    }
+    sbe_worker(&tasks[0]);
+    uint64_t total_qty = tasks[0].total_qty;
+    int64_t checksum = tasks[0].checksum;
+    for (size_t t = 1; t < nthreads; t++) {
+        pthread_join(threads[t], NULL);
+        total_qty += tasks[t].total_qty;
+        checksum += tasks[t].checksum;
+    }
+    if (mem) munmap(mem, sz);
+    close(fd);
+
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double elapsed_s = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+    double elapsed_ms = elapsed_s * 1000.0;
+    double mfps = (elapsed_s > 0.0) ? ((double)n_frames / 1e6) / elapsed_s : 0.0;
+    printf("{\"frames_decoded\":%zu,\"total_qty\":%llu,\"checksum\":%lld,\"elapsed_ms\":%.2f,\"mframes_per_sec\":%.1f}\n",
+           n_frames, (unsigned long long)total_qty, (long long)checksum, elapsed_ms, mfps);
+    return 0;
+}
+"#;
+
+/// BLAKE3-addressed native binary cache for single-file shebang scripts (`< 2ms` warm startup).
+pub struct ShebangCache {
+    cache_dir: PathBuf,
+}
+
+impl ShebangCache {
+    #[must_use]
+    pub fn new(cache_dir: PathBuf) -> Self {
+        Self { cache_dir }
+    }
+
+    #[must_use]
+    pub fn default_dir() -> PathBuf {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            return PathBuf::from(xdg).join("tektite").join("scripts");
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("tektite")
+                .join("scripts");
+        }
+        std::env::temp_dir().join("tektite-scripts")
+    }
+
+    #[must_use]
+    pub fn key_for_source(source: &str) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(COMPILER_CACHE_VERSION.as_bytes());
+        h.update(b"\0");
+        h.update(source.as_bytes());
+        h.finalize().to_hex().to_string()
+    }
+
+    #[must_use]
+    pub fn cached_binary_path(&self, source: &str) -> PathBuf {
+        self.cache_dir
+            .join(format!("{}.bin", Self::key_for_source(source)))
+    }
+
+    pub fn get_or_build(
+        &self,
+        source: &str,
+        mir: &MirModule,
+    ) -> Result<(PathBuf, bool), CodegenError> {
+        let bin_path = self.cached_binary_path(source);
+        if bin_path.exists() {
+            return Ok((bin_path, true));
+        }
+        std::fs::create_dir_all(&self.cache_dir)?;
+        build_executable(mir, &bin_path, false)?;
+        Ok((bin_path, false))
+    }
+}

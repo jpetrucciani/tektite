@@ -1,0 +1,42 @@
+import std::parquet
+import std::table
+
+type Trade = {
+    ts: i64,
+    symbol: Str,
+    px: f64,
+    qty: u32,
+}
+
+type Summary = {
+    symbol: Str,
+    vwap: f64,
+    total_qty: u64,
+    trade_count: u64,
+}
+
+pub fn compute_vwap(input_path: Path, output_path: Path, min_px: f64) -> () ! IoError | ParquetError
+    needs { Fs, Par, Alloc }
+{
+    let summary: Table<Summary> = parquet.scan<Trade>(input_path)?
+        .filter(.px >= min_px && .qty > 0)
+        .group_by(.symbol)
+        .agg({
+            vwap:        sum(.px * f64(.qty)) / sum(f64(.qty)),
+            total_qty:   sum(u64(.qty)),
+            trade_count: count(),
+        })
+        .sort_by(.total_qty, desc)
+        .collect()?
+
+    parquet.write(output_path, summary, compression: "zstd")?
+}
+
+bench "vwap_pipeline_1m" {
+    let df = generate_synthetic_trades(1_000_000)
+    b.iter(|| {
+        df.filter(.px >= 100.0 && .qty > 0)
+          .group_by(.symbol)
+          .agg({ vwap: sum(.px * f64(.qty)) / sum(f64(.qty)) })
+    })
+}

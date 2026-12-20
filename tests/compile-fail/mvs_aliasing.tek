@@ -1,0 +1,11 @@
+// Compile-fail: MVS inout aliasing (E0301)
+fn swap(inout a: i64, inout b: i64) {
+    let tmp = a
+    a = b
+    b = tmp
+}
+
+fn bad_alias() {
+    var x = 10
+    swap(inout x, inout x)
+}

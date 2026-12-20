@@ -1,0 +1,42 @@
+// Compile-pass: pure compute, refinement bounds elision, bitstruct, and tests
+endian(little)
+bitstruct SbeMessageHeader {
+    block_length: u16,
+    template_id: u16,
+    schema_id: u16,
+    version: u16,
+}
+
+fn dot_product(a: Slice<f64>, b: Slice<f64>) -> f64
+    where a.len == b.len
+{
+    var acc = 0.0
+    for i in 0..a.len {
+        acc += a[i] * b[i]
+    }
+    return acc
+}
+
+fn parse_header(buf: Slice<u8>) -> SbeMessageHeader
+    where buf.len >= SbeMessageHeader.SIZE
+{
+    return SbeMessageHeader.view(buf)
+}
+
+fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+test "fibonacci_basic" {
+    let x = fib(10)
+    if x != 55 {
+        return
+    }
+}
+
+pub fn main() -> i64 {
+    return fib(10)
+}

@@ -1,0 +1,25 @@
+// Tektite Standard Library: std::pipe
+// Plan 9 ctl/data stream pairs, zero-alloc power-of-2 RingPipe, and parallel SIMD UnixPipeline.
+
+pub struct PipeError {
+    pub message: Str,
+}
+
+pub enum StreamCodec {
+    None,
+    Lz4,
+    Zstd,
+}
+
+pub linear struct RingPipe {
+    handle: i64,
+    capacity: usize,
+}
+
+pub linear struct CtlDataPipe {
+    handle: i64,
+}
+
+pub struct UnixPipeline {
+    bytes_len: usize,
+}

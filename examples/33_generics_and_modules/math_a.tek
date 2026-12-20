@@ -1,0 +1,9 @@
+//! Module A with a private helper `secret_scale` that must never collide with `math_b`.
+
+fn secret_scale(x: i64) -> i64 {
+    return x * 2
+}
+
+pub fn double_score(x: i64) -> i64 {
+    return secret_scale(x) + 1
+}

@@ -1,0 +1,22 @@
+//! Workspace integration tests exercising both local library crates together.
+
+import mux_proto
+import sys_net
+
+test "workspace_mux_and_sys_net_e2e" {
+    let m = mux_new()
+    let ch = open_mux_channel(m, 2, 16)
+    assert_eq(ch.channel_kind(), 2)
+    assert_eq(send_framed_u32(ch, 7, 1337), 8)
+    assert_eq(ch.remaining_credit(), 8)
+
+    let ev = MuxEvent::Signal(15)
+    assert_eq(describe_mux_event(ev), 100015)
+
+    let pkt = build_verified_udp(50000, 53, "example.internal")
+    assert_eq(l3_verify_ipv4(pkt), 1)
+    assert_str_eq(l3_udp_payload_str(pkt), "example.internal")
+
+    let ws = ws_wrap_text("hello-workspace")
+    assert_str_eq(ws_decode_text(ws), "hello-workspace")
+}

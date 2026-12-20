@@ -1,0 +1,22 @@
+// Tektite Standard Library: std::plumber
+// Plan 9 typed message router backed by linear-time DFA RegexSet (ReDoS-immune).
+
+pub struct PlumbError {
+    pub message: Str,
+}
+
+pub struct PlumbMessage {
+    pub src: Str,
+    pub dst: Str,
+    pub kind: Str,
+    pub data: Str,
+}
+
+pub struct PlumbRule {
+    pub port: Str,
+    pub pattern: Str,
+}
+
+pub effect Plumber {
+    fn plumb(msg: PlumbMessage) -> Str ! PlumbError
+}

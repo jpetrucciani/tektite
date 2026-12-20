@@ -1,0 +1,90 @@
+#!/usr/bin/env -S tektite run
+//! Showcase of Tektite's first-class, clap-grade `std::cli`:
+//!   1. Zero-boilerplate `cmd(...)` + `derive(Cli)` + `arg(...)` structs (`AppArgs::parse()`)
+//!   2. Built-in `--help`, `--version`, `--completions <bash|zsh|fish|nushell|powershell>`,
+//!      `COMPLETE=<shell>`, `--manpage`, `--mcp-serve`, short-flag clustering (`-vvv`),
+//!      env fallbacks, choices, and Levenshtein "did you mean" typo suggestions.
+
+cmd(name = "clap-demo", version = "0.2.0", about = "Tektite clap-grade CLI demo")
+derive(Cli)
+struct AppArgs {
+    arg(short = "H", env = "DEMO_HOST", help = "Bind host address")
+    host: Str = "127.0.0.1",
+
+    arg(short = "p", env = "DEMO_PORT", help = "TCP listen port")
+    port: i64 = 8080,
+
+    arg(short = "r", help = "Document root directory")
+    root: Path = ".",
+
+    arg(short = "f", choices = "text,json,yaml", help = "Output format")
+    format: Str = "text",
+
+    arg(short = "v", help = "Enable verbose logging")
+    verbose: bool = false,
+}
+
+pub fn main() -> i64 {
+    let args = AppArgs::parse()
+    let _ = str_print(
+        f"serving {args.root} on {args.host}:{args.port} (format={args.format}, verbose={args.verbose})",
+    )
+    return 0
+}
+
+test "derive_cli_struct_attrs_short_choices_and_defaults" {
+    let d = AppArgs::parse_argv("")
+    assert_str_eq(d.host, "127.0.0.1")
+    assert_eq(d.port, 8080)
+    assert_str_eq(d.root, ".")
+    assert_str_eq(d.format, "text")
+    assert_eq(d.verbose, 0)
+
+    let custom = AppArgs::parse_argv("-H 0.0.0.0 -p 9090 -r /srv -f json -v")
+    assert_str_eq(custom.host, "0.0.0.0")
+    assert_eq(custom.port, 9090)
+    assert_str_eq(custom.root, "/srv")
+    assert_str_eq(custom.format, "json")
+    assert_eq(custom.verbose, 1)
+}
+
+test "cli_builder_subcommands_clustering_typos_and_all_shell_completions" {
+    let app = cli_new("demo", "1.2.3", "Clap-grade Tektite CLI demo")
+    let _ = cli_count_flag(app, "verbose", "v", "Increase verbosity")
+    let _ = cli_opt(app, "format", "f", "Output format", "text")
+    let _ = cli_choices(app, "format", "text,json,yaml")
+    let sub = cli_subcmd(app, "deploy", "Deploy a service")
+    let _ = cli_pos(sub, "env", "Target environment", 1)
+
+    let m = cli_parse_argv(app, "-vvv --format=json deploy prod")
+    assert_eq(cli_handled(m), 0)
+    assert_eq(cli_count(m, "verbose"), 3)
+    assert_str_eq(cli_get(m, "format"), "json")
+    assert_str_eq(cli_subcommand(m), "deploy")
+    assert_str_eq(cli_get(m, "env"), "prod")
+
+    let typo = cli_parse_argv(app, "--formta json")
+    assert_eq(cli_handled(typo), 1)
+    assert_eq(cli_exit_code(typo), 2)
+    assert_contains(cli_output(typo), "--format")
+
+    let bad = cli_parse_argv(app, "--format toml")
+    assert_eq(cli_handled(bad), 1)
+    assert_eq(cli_exit_code(bad), 2)
+    assert_contains(cli_output(bad), "possible values: text, json, yaml")
+
+    let zsh = cli_parse_argv(app, "--completions zsh")
+    assert_eq(cli_exit_code(zsh), 0)
+    assert_contains(cli_output(zsh), "#compdef demo")
+    assert_contains(cli_output(zsh), "deploy:Deploy a service")
+    assert_contains(cli_output(zsh), "(text json yaml)")
+
+    let fish = cli_parse_argv(app, "--completions fish")
+    assert_contains(cli_output(fish), "complete -c demo")
+
+    let nu = cli_parse_argv(app, "--completions nushell")
+    assert_contains(cli_output(nu), "export extern \"demo deploy\"")
+
+    let man = cli_parse_argv(app, "--manpage")
+    assert_contains(cli_output(man), ".TH DEMO 1")
+}

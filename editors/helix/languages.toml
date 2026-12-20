@@ -1,0 +1,17 @@
+# Helix editor configuration for Tektite (.tek)
+# Merge into ~/.config/helix/languages.toml
+
+[language-server.tektite-lsp]
+command = "tektite"
+args = ["lsp"]
+
+[[language]]
+name = "tektite"
+scope = "source.tektite"
+file-types = ["tek"]
+shebangs = ["tektite"]
+roots = ["tektite.toml", ".git"]
+comment-token = "//"
+indent = { tab-width = 4, unit = "    " }
+language-servers = ["tektite-lsp"]
+auto-format = true

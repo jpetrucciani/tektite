@@ -1,0 +1,15 @@
+// Tektite Standard Library: std::nursery
+// Structured concurrency with Plan 9 rfork capability attenuation & NoteGroup cancellation.
+
+pub struct NurseryError {
+    pub message: Str,
+}
+
+pub linear struct Nursery {
+    handle: i64,
+}
+
+pub effect Conc {
+    fn spawn_scoped(task_id: i64) -> i64 ! NurseryError
+    fn par_sum(n: i64) -> i64
+}

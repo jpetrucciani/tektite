@@ -1,0 +1,37 @@
+// Tektite Standard Library: std::auth
+//
+// Zero-dependency AuthN & AuthZ primitives for standalone static musl web apps & REST APIs:
+// - Constant-time compare: `auth_const_eq(a, b)`
+// - Password hashing:
+//     * Argon2id v1.3 (RFC 9106, OWASP 2024 default 19 MiB): `auth_hash_password_argon2(pw)`,
+//       `auth_hash_password_argon2_params(pw, m_kib, t_cost)`
+//     * PBKDF2-HMAC-SHA256 (legacy): `auth_hash_password(pw)`
+//     * Unified constant-time verifier: `auth_verify_password(pw, hash)` (auto-detects Argon2id PHC & PBKDF2)
+// - Symmetric HS256 JWTs: `auth_jwt_sign(claims_json, secret, ttl_secs)` / `auth_jwt_verify(tok, secret)`
+// - Asymmetric Ed25519 (RFC 8032 / RFC 8037 `EdDSA`) JWTs:
+//     * `auth_ed25519_keypair()` -> `"<b64url_seed>:<b64url_pubkey>"`
+//     * `auth_jwt_sign_ed25519(claims_json, seed_or_kp, ttl_secs)`
+//     * `auth_jwt_verify_ed25519(tok, pubkey_or_kp)` (strict `alg:EdDSA`, immune to HS256 confusion)
+// - 1-line Session-Bound CSRF Helpers:
+//     * `auth_csrf_token(session_id, secret)` / `auth_csrf_verify(token, session_id, secret)`
+// - Signed session cookies: `auth_sign_cookie(val, secret)` / `auth_verify_cookie(signed, secret)`
+// - Extractors: `auth_bearer(hdrs)`, `auth_basic_user(hdrs)`, `auth_basic_pass(hdrs)`
+// - RBAC & Scopes: `auth_has_role(claims_json, role)`, `auth_has_scope(claims_json, scope)`
+// - Web helpers: `web_form_get`, `web_cookie_get`, `web_cookie_set`, `web_html_escape`, `web_etag`, `web_json_get`
+
+pub struct Principal {
+    pub subject: Str,
+    pub role: Str,
+}
+
+pub fn check_admin(claims_json: Str) -> i64 {
+    return auth_has_role(claims_json, "admin")
+}
+
+pub fn csrf_for(session_id: Str, secret: Str) -> Str {
+    return auth_csrf_token(session_id, secret)
+}
+
+pub fn csrf_ok(token: Str, session_id: Str, secret: Str) -> i64 {
+    return auth_csrf_verify(token, session_id, secret)
+}

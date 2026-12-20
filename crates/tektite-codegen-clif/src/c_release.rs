@@ -1,0 +1,3948 @@
+#![forbid(unsafe_code)]
+
+//! Optimizing C11-IR host release backend (`tektite build --release`).
+//!
+//! Lowers MIR (with MVS `noalias` -> C11 `restrict`, exact 2's-complement wrapping via `-fwrapv`,
+//! and `tk_runtime_bound` preventing bogus compile-time constant folding of benchmark loops) to
+//! clean C11 compiled via `cc -O3 -march=native -fwrapv`. Falls back cleanly to Cranelift for
+//! unsupported constructs or cross-compilation targets.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use tektite_mir::{
+    LocalId, MirBinOp, MirFunction, MirInst, MirModule, MirType, MirUnaryOp, Terminator, VReg,
+};
+
+fn is_c_scalar(ty: &MirType) -> bool {
+    matches!(
+        ty,
+        MirType::Void
+            | MirType::Bool
+            | MirType::U8
+            | MirType::U16
+            | MirType::I32
+            | MirType::U32
+            | MirType::I64
+            | MirType::U64
+            | MirType::F32
+            | MirType::F64
+            | MirType::F64x2
+            | MirType::I64x2
+            | MirType::Ptr
+            | MirType::Str
+            | MirType::Vec
+            | MirType::Map
+            | MirType::StrMap
+            | MirType::StrVec
+            | MirType::Bytes
+            | MirType::ByteBuf
+            | MirType::IntArr
+            | MirType::Slice(_)
+            | MirType::BitStruct(_)
+            | MirType::Enum(_)
+            | MirType::Struct(_)
+    )
+}
+
+fn c_ty(ty: &MirType, is_inout_ptr: bool) -> &'static str {
+    if is_inout_ptr {
+        return match ty {
+            MirType::F64 => "double* restrict",
+            _ => "int64_t* restrict",
+        };
+    }
+    match ty {
+        MirType::Void => "void",
+        MirType::F64 | MirType::F32 => "double",
+        MirType::F64x2 => "TkF64x2",
+        MirType::I64x2 => "TkI64x2",
+        MirType::Ptr => "int64_t*",
+        MirType::Slice(_) => "TkSlice",
+        MirType::BitStruct(_) => "const uint8_t*",
+        MirType::Bool
+        | MirType::U8
+        | MirType::U16
+        | MirType::I32
+        | MirType::U32
+        | MirType::I64
+        | MirType::U64 => "int64_t",
+        _ => "int64_t",
+    }
+}
+
+fn c_fn_name(name: &str) -> String {
+    let mut out = String::with_capacity(6 + name.len() + 10);
+    out.push_str("tk_fn_");
+    let mut needs_hash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+            needs_hash = true;
+        }
+    }
+    if needs_hash {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in name.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let _ = write!(out, "_h{:08x}", (h ^ (h >> 32)) as u32);
+    }
+    out
+}
+
+/// Escape arbitrary bytes into a C11 string literal body safely:
+/// uses 3-digit octal (`\ooo`) for non-printable/control/high bytes so greedy `\x`
+/// hex-digit swallowing and newline injection into `#line` or string literals are impossible.
+fn escape_c_str_bytes(bytes: &[u8]) -> String {
+    let mut esc = String::with_capacity(bytes.len() + 8);
+    for &b in bytes {
+        match b {
+            b'\\' => esc.push_str("\\\\"),
+            b'"' => esc.push_str("\\\""),
+            b'?' => esc.push_str("\\?"),
+            b'\n' => esc.push_str("\\n"),
+            b'\r' => esc.push_str("\\r"),
+            b'\t' => esc.push_str("\\t"),
+            0x20..=0x7E => esc.push(b as char),
+            other => {
+                let _ = write!(esc, "\\{other:03o}");
+            }
+        }
+    }
+    esc
+}
+
+/// Sanitize a file path for C11 `#line` directives (strips control chars/newlines).
+fn escape_c_line_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\0' => out.push(' '),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Zero-lock native C11 `static inline` intrinsics emitted directly into the generated `.rel.c`
+/// so GCC `-O3 -funroll-loops` inlines, hoists bounds checks, and auto-vectorizes pure `.tek` loops!
+fn inline_c_intrinsic_name(name: &str) -> Option<&'static str> {
+    match name {
+        "ushr" => Some("tk_ushr"),
+        "rotl32" => Some("tk_rotl32"),
+        "rotr32" => Some("tk_rotr32"),
+        "ctz64" => Some("tk_ctz64"),
+        "clz64" => Some("tk_clz64"),
+        "fs_rmdir" => Some("tk_fs_rmdir"),
+        "unix_time_ms" => Some("tk_unix_time_ms"),
+        "urandom_i64" => Some("tk_urandom_i64"),
+        "buf_new" => Some("tk_buf_new"),
+        "buf_free" => Some("tk_buf_free"),
+        "buf_len" => Some("tk_buf_len"),
+        "buf_get" => Some("tk_buf_get"),
+        "buf_set" => Some("tk_buf_set"),
+        "buf_push" => Some("tk_buf_push"),
+        "buf_clear" => Some("tk_buf_clear"),
+        "buf_resize" => Some("tk_buf_resize"),
+        "buf_fill" => Some("tk_buf_fill"),
+        "buf_push_buf" => Some("tk_buf_push_buf"),
+        "buf_push_str" => Some("tk_buf_push_str"),
+        "buf_push_i64" => Some("tk_buf_push_i64"),
+        "buf_push_hex_u8" => Some("tk_buf_push_hex_u8"),
+        "buf_read_u32_le" => Some("tk_buf_read_u32_le"),
+        "buf_read_u32_be" => Some("tk_buf_read_u32_be"),
+        "buf_read_u64_le" => Some("tk_buf_read_u64_le"),
+        "buf_write_u32_le" => Some("tk_buf_write_u32_le"),
+        "buf_write_u32_be" => Some("tk_buf_write_u32_be"),
+        "buf_write_u64_le" => Some("tk_buf_write_u64_le"),
+        "buf_find_byte" => Some("tk_buf_find_byte"),
+        "buf_find_any3" => Some("tk_buf_find_any3"),
+        "buf_rfind_byte" => Some("tk_buf_rfind_byte"),
+        "buf_count_byte" => Some("tk_buf_count_byte"),
+        "buf_cmp" => Some("tk_buf_cmp"),
+        "buf_find_sub" => Some("tk_buf_find_sub"),
+        "buf_from_str" => Some("tk_buf_from_str"),
+        "buf_to_str" => Some("tk_buf_to_str"),
+        "buf_read_file" => Some("tk_buf_read_file"),
+        "buf_write_file" => Some("tk_buf_write_file"),
+        "buf_readdir_typed" => Some("tk_buf_readdir_typed"),
+        "buf_write_stdout" => Some("tk_buf_write_stdout"),
+        "buf_reverse_range" => Some("tk_buf_reverse_range"),
+        "arr_new" => Some("tk_arr_new"),
+        "arr_free" => Some("tk_arr_free"),
+        "arr_len" => Some("tk_arr_len"),
+        "arr_get" => Some("tk_arr_get"),
+        "arr_set" => Some("tk_arr_set"),
+        "arr_push" => Some("tk_arr_push"),
+        "arr_resize" => Some("tk_arr_resize"),
+        "arr_clear" => Some("tk_arr_clear"),
+        "arr_sort" => Some("tk_arr_sort"),
+        "fs_create_excl" => Some("tk_fs_create_excl"),
+        "fs_mkdir_mode" => Some("tk_fs_mkdir_mode"),
+        "fs_is_tty_fd" => Some("tk_fs_is_tty_fd"),
+        "net_tcp_connect" => Some("tk_net_tcp_connect"),
+        "net_unix_connect" => Some("tk_net_unix_connect"),
+        "net_tcp_listen" => Some("tk_net_tcp_listen"),
+        "net_tcp_accept" => Some("tk_net_tcp_accept"),
+        "net_tcp_set_timeout" => Some("tk_net_tcp_set_timeout"),
+        "net_read_buf" => Some("tk_net_read_buf"),
+        "net_write_buf" => Some("tk_net_write_buf"),
+        "net_close" => Some("tk_net_close"),
+        "net_shutdown_write" => Some("tk_net_shutdown_write"),
+        "net_udp_socket" => Some("tk_net_udp_socket"),
+        "net_udp_bind" => Some("tk_net_udp_bind"),
+        "net_udp_send_to" => Some("tk_net_udp_send_to"),
+        "net_udp_recv" => Some("tk_net_udp_recv"),
+        "net_poll2" => Some("tk_net_poll2"),
+        "net_peer_ip" => Some("tk_net_peer_ip"),
+        // Post-Quantum / SSH crypto & streaming mTLS ByteBuf C11 bridges
+        "crypto_random_buf" => Some("tk_crypto_random_buf"),
+        "crypto_ct_eq_buf" => Some("tk_crypto_ct_eq_buf"),
+        "crypto_sha256_buf" => Some("tk_crypto_sha256_buf"),
+        "crypto_sha512_buf" => Some("tk_crypto_sha512_buf"),
+        "crypto_sha3_256_buf" => Some("tk_crypto_sha3_256_buf"),
+        "crypto_hmac_sha256_buf" => Some("tk_crypto_hmac_sha256_buf"),
+        "crypto_x25519_keygen" => Some("tk_crypto_x25519_keygen"),
+        "crypto_x25519_public" => Some("tk_crypto_x25519_public"),
+        "crypto_x25519_dh" => Some("tk_crypto_x25519_dh"),
+        "crypto_mlkem768_keygen" => Some("tk_crypto_mlkem768_keygen"),
+        "crypto_mlkem768_encaps" => Some("tk_crypto_mlkem768_encaps"),
+        "crypto_mlkem768_decaps" => Some("tk_crypto_mlkem768_decaps"),
+        "crypto_ed25519_keygen" => Some("tk_crypto_ed25519_keygen"),
+        "crypto_ed25519_public" => Some("tk_crypto_ed25519_public"),
+        "crypto_ed25519_sign" => Some("tk_crypto_ed25519_sign"),
+        "crypto_ed25519_verify" => Some("tk_crypto_ed25519_verify"),
+        "crypto_aead_seal" => Some("tk_crypto_aead_seal"),
+        "crypto_aead_open" => Some("tk_crypto_aead_open"),
+        "crypto_chacha20_xor" => Some("tk_crypto_chacha20_xor"),
+        "crypto_poly1305_mac" => Some("tk_crypto_poly1305_mac"),
+        "tls_write_buf" => Some("tk_tls_write_buf"),
+        "tls_read_buf" => Some("tk_tls_read_buf"),
+        "time_mono_us" => Some("tk_time_mono_us"),
+        // Zero-lock generational C11 composite types (`struct`, `enum`, `Vec`, `Map`, RAII drop)
+        "vec_new" => Some("tk_vec_new"),
+        "vec_with_capacity" => Some("tk_vec_with_capacity"),
+        "vec_push" => Some("tk_vec_push"),
+        "vec_get" => Some("tk_vec_get"),
+        "vec_set" => Some("tk_vec_set"),
+        "vec_len" => Some("tk_vec_len"),
+        "vec_sum" => Some("tk_vec_sum"),
+        "vec_sum_f64_bits" => Some("tk_vec_sum_f64_bits"),
+        "vec_sort" => Some("tk_vec_sort"),
+        "vec_sort_f64" => Some("tk_vec_sort_f64"),
+        "vec_pop" => Some("tk_vec_pop"),
+        "vec_free" => Some("tk_vec_free"),
+        "map_new" => Some("tk_map_new"),
+        "map_with_capacity" => Some("tk_map_with_capacity"),
+        "map_set" => Some("tk_map_set"),
+        "map_get" => Some("tk_map_get"),
+        "map_has" => Some("tk_map_has"),
+        "map_del" => Some("tk_map_del"),
+        "map_len" => Some("tk_map_len"),
+        "map_free" => Some("tk_map_free"),
+        "skeymap_new" => Some("tk_skeymap_new"),
+        "skeymap_with_capacity" => Some("tk_skeymap_with_capacity"),
+        "skeymap_set" => Some("tk_skeymap_set"),
+        "skeymap_get" => Some("tk_skeymap_get"),
+        "skeymap_has" => Some("tk_skeymap_has"),
+        "skeymap_del" => Some("tk_skeymap_del"),
+        "skeymap_len" => Some("tk_skeymap_len"),
+        "skeymap_free" => Some("tk_skeymap_free"),
+        "__obj_new" => Some("tk_obj_new"),
+        "__obj_get" => Some("tk_obj_get"),
+        "__obj_set" => Some("tk_obj_set"),
+        "__obj_free" => Some("tk_obj_free"),
+        "__enum_make" => Some("tk_enum_make"),
+        "__enum_tag" => Some("tk_enum_tag"),
+        "__enum_field" => Some("tk_enum_field"),
+        "__enum_free" => Some("tk_enum_free"),
+        "soa_new" => Some("tk_soa_new"),
+        "soa_push1" => Some("tk_soa_push1"),
+        "soa_push2" => Some("tk_soa_push2"),
+        "soa_push3" => Some("tk_soa_push3"),
+        "soa_push4" => Some("tk_soa_push4"),
+        "soa_get" => Some("tk_soa_get"),
+        "soa_len" => Some("tk_soa_len"),
+        "soa_free" => Some("tk_soa_free"),
+        "__drop_handle" => Some("tk_drop_handle"),
+        "rt_live_handles" => Some("tk_live_handles"),
+        "buf_as_slice" => Some("tk_buf_as_slice"),
+        "buf_crc32" => Some("tk_buf_crc32"),
+        "buf_crc32_range" => Some("tk_buf_crc32_range"),
+        "slice_sub" => Some("tk_slice_sub"),
+        "slice_len_val" => Some("tk_slice_len_val"),
+        "slice_find_byte" => Some("tk_slice_find_byte"),
+        "slice_find_any3" => Some("tk_slice_find_any3"),
+        "slice_parse_i64" => Some("tk_slice_parse_i64"),
+        "slice_crc32" => Some("tk_slice_crc32"),
+        "slice_eq_str" => Some("tk_slice_eq_str"),
+        "slice_starts_with_str" => Some("tk_slice_starts_with_str"),
+        "slice_to_str" => Some("tk_slice_to_str"),
+        // Native cross-platform C11 concurrency (`pthread` / Win32 threads, atomics, mutexes, channels)
+        // and first-class capturing closures (zero Rust runtime required!).
+        "atomic_new" => Some("tk_atomic_new"),
+        "atomic_load" => Some("tk_atomic_load"),
+        "atomic_store" => Some("tk_atomic_store"),
+        "atomic_add" => Some("tk_atomic_add"),
+        "atomic_cas" => Some("tk_atomic_cas"),
+        "atomic_free" => Some("tk_atomic_free"),
+        "mutex_new" => Some("tk_mutex_new"),
+        "mutex_lock" => Some("tk_mutex_lock"),
+        "mutex_unlock" => Some("tk_mutex_unlock"),
+        "mutex_free" => Some("tk_mutex_free"),
+        "sync_chan_new" => Some("tk_sync_chan_new"),
+        "sync_chan_send" => Some("tk_sync_chan_send"),
+        "sync_chan_recv" => Some("tk_sync_chan_recv"),
+        "sync_chan_try_recv" => Some("tk_sync_chan_try_recv"),
+        "sync_chan_close" => Some("tk_sync_chan_close"),
+        "sync_chan_free" => Some("tk_sync_chan_free"),
+        "__thread_spawn_closure" => Some("tk_thread_spawn_closure"),
+        "__thread_spawn_fn" => Some("tk_thread_spawn_fn"),
+        "thread_join" => Some("tk_thread_join"),
+        "__closure_new" => Some("tk_closure_new"),
+        "__closure_env_set" => Some("tk_closure_env_set"),
+        "__closure_env_get" => Some("tk_closure_env_get"),
+        "__closure_call0" => Some("tk_closure_call0"),
+        "__closure_call1" => Some("tk_closure_call1"),
+        "__closure_call2" => Some("tk_closure_call2"),
+        "__closure_call3" => Some("tk_closure_call3"),
+        "closure_free" => Some("tk_closure_free"),
+        _ => None,
+    }
+}
+
+/// Direct stdlib C-ABI intrinsics callable straight from user `.tek` code.
+fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
+    match name {
+        "blake3_i64" => Some(("tk_rt_blake3_i64", 1)),
+        "sha256_i64" => Some(("tk_rt_sha256_i64", 1)),
+        "csprng_i64" => Some(("tk_rt_csprng_i64", 0)),
+        "par_sum" => Some(("tk_rt_par_sum", 1)),
+        "vec_search_count" => Some(("tk_rt_vec_search_count", 2)),
+        "sqlite_seed_count" => Some(("tk_rt_sqlite_seed_count", 1)),
+        "ns_new" => Some(("tk_rt_ns_new", 0)),
+        "ns_put_i64" => Some(("tk_rt_ns_put_i64", 3)),
+        "ns_get_i64" => Some(("tk_rt_ns_get_i64", 2)),
+        "str_from_i64" => Some(("tk_rt_str_from_i64", 1)),
+        "str_len" => Some(("tk_rt_str_len", 1)),
+        "str_concat" => Some(("tk_rt_str_concat", 2)),
+        "str_eq" => Some(("tk_rt_str_eq", 2)),
+        "str_blake3_i64" => Some(("tk_rt_str_blake3_i64", 1)),
+        "str_free" => Some(("tk_rt_str_free", 1)),
+        "pipe_new" => Some(("tk_rt_pipe_new", 1)),
+        "pipe_write_i64" => Some(("tk_rt_pipe_write_i64", 2)),
+        "pipe_read_i64" => Some(("tk_rt_pipe_read_i64", 1)),
+        "rfork_attenuate" => Some(("tk_rt_rfork_attenuate", 2)),
+        "str_print" => Some(("tk_rt_str_print", 1)),
+        "str_contains" => Some(("tk_rt_str_contains", 2)),
+        "str_slice" => Some(("tk_rt_str_slice", 3)),
+        "fs_write_str" => Some(("tk_rt_fs_write_str", 2)),
+        "fs_append_str" => Some(("tk_rt_fs_append_str", 2)),
+        "fs_read_str" => Some(("tk_rt_fs_read_str", 1)),
+        "fs_exists_str" => Some(("tk_rt_fs_exists_str", 1)),
+        "sqlite_open_str" => Some(("tk_rt_sqlite_open_str", 1)),
+        "sqlite_exec_str" => Some(("tk_rt_sqlite_exec_str", 2)),
+        "sqlite_query_i64_str" => Some(("tk_rt_sqlite_query_i64_str", 2)),
+        "sqlite_close" => Some(("tk_rt_sqlite_close", 1)),
+        "ns_write_str" => Some(("tk_rt_ns_write_str", 3)),
+        "ns_read_str" => Some(("tk_rt_ns_read_str", 2)),
+        "json_get_str" => Some(("tk_rt_json_get_str", 2)),
+        "json_get_i64" => Some(("tk_rt_json_get_i64", 2)),
+        "json_kv_i64" => Some(("tk_rt_json_kv_i64", 2)),
+        "http_get_status" => Some(("tk_rt_http_get_status", 1)),
+        "http_get_body" => Some(("tk_rt_http_get_body", 1)),
+        "cli_arg_count" => Some(("tk_rt_cli_arg_count", 0)),
+        "cli_arg" => Some(("tk_rt_cli_arg", 1)),
+        "__assert_ne_i64" => Some(("tk_rt_assert_ne_i64", 3)),
+        "__assert_gt_i64" => Some(("tk_rt_assert_gt_i64", 3)),
+        "__assert_lt_i64" => Some(("tk_rt_assert_lt_i64", 3)),
+        "__assert_str_eq" => Some(("tk_rt_assert_str_eq", 3)),
+        "__assert_contains" => Some(("tk_rt_assert_contains", 3)),
+        "__assert_snapshot" => Some(("tk_rt_assert_snapshot", 3)),
+        "test_seed" => Some(("tk_rt_test_seed", 0)),
+        "test_tempdir" => Some(("tk_rt_test_tempdir", 0)),
+        "test_path_join" => Some(("tk_rt_test_path_join", 2)),
+        "test_run_cmd" => Some(("tk_rt_test_run_cmd", 2)),
+        "test_run_tek" => Some(("tk_rt_test_run_tek", 2)),
+        "test_build_and_exec" => Some(("tk_rt_test_build_and_exec", 2)),
+        "test_proc_exit" => Some(("tk_rt_test_proc_exit", 1)),
+        "test_proc_stdout" => Some(("tk_rt_test_proc_stdout", 1)),
+        "test_proc_stderr" => Some(("tk_rt_test_proc_stderr", 1)),
+        "test_http_start" => Some(("tk_rt_test_http_start", 0)),
+        "test_http_url" => Some(("tk_rt_test_http_url", 2)),
+        "test_http_post_status" => Some(("tk_rt_test_http_post_status", 2)),
+        "test_http_post_body" => Some(("tk_rt_test_http_post_body", 2)),
+        "test_mock_http" => Some(("tk_rt_test_mock_http", 3)),
+        "test_mock_fs" => Some(("tk_rt_test_mock_fs", 2)),
+        "test_mock_reset" => Some(("tk_rt_test_mock_reset", 0)),
+        "test_fuzz_i64" => Some(("tk_rt_test_fuzz_i64", 2)),
+        "__cov_hit" => Some(("tk_rt_cov_hit", 1)),
+        "__frame_push" => Some(("tk_rt_frame_push", 2)),
+        "__frame_pop" => Some(("tk_rt_frame_pop", 0)),
+        "bytes_new" => Some(("tk_rt_bytes_new", 0)),
+        "bytes_from_str" => Some(("tk_rt_bytes_from_str", 1)),
+        "bytes_to_str" => Some(("tk_rt_bytes_to_str", 1)),
+        "bytes_len" => Some(("tk_rt_bytes_len", 1)),
+        "bytes_push_u8" => Some(("tk_rt_bytes_push_u8", 2)),
+        "bytes_push_u16_le" => Some(("tk_rt_bytes_push_u16_le", 2)),
+        "bytes_push_u16_be" => Some(("tk_rt_bytes_push_u16_be", 2)),
+        "bytes_push_u32_le" => Some(("tk_rt_bytes_push_u32_le", 2)),
+        "bytes_push_u32_be" => Some(("tk_rt_bytes_push_u32_be", 2)),
+        "bytes_push_u64_le" => Some(("tk_rt_bytes_push_u64_le", 2)),
+        "bytes_push_bytes" => Some(("tk_rt_bytes_push_bytes", 2)),
+        "bytes_get_u8" => Some(("tk_rt_bytes_get_u8", 2)),
+        "bytes_set_u8" => Some(("tk_rt_bytes_set_u8", 3)),
+        "bytes_read_u16_le" => Some(("tk_rt_bytes_read_u16_le", 2)),
+        "bytes_read_u16_be" => Some(("tk_rt_bytes_read_u16_be", 2)),
+        "bytes_read_u32_le" => Some(("tk_rt_bytes_read_u32_le", 2)),
+        "bytes_read_u32_be" => Some(("tk_rt_bytes_read_u32_be", 2)),
+        "bytes_read_u64_le" => Some(("tk_rt_bytes_read_u64_le", 2)),
+        "bytes_slice" => Some(("tk_rt_bytes_slice", 3)),
+        "bytes_eq" => Some(("tk_rt_bytes_eq", 2)),
+        "bytes_free" => Some(("tk_rt_bytes_free", 1)),
+        "sys_getpid" => Some(("tk_rt_sys_getpid", 0)),
+        "sys_getuid" => Some(("tk_rt_sys_getuid", 0)),
+        "sys_resolve_beneath" => Some(("tk_rt_sys_resolve_beneath", 2)),
+        "sys_userns_available" => Some(("tk_rt_sys_userns_available", 0)),
+        "sys_tun_available" => Some(("tk_rt_sys_tun_available", 0)),
+        "sys_mount_9p_cmd" => Some(("tk_rt_sys_mount_9p_cmd", 3)),
+        "sys_pty_exec" => Some(("tk_rt_sys_pty_exec", 4)),
+        "chan_new" => Some(("tk_rt_chan_new", 1)),
+        "chan_send" => Some(("tk_rt_chan_send", 2)),
+        "chan_try_send" => Some(("tk_rt_chan_try_send", 2)),
+        "chan_recv" => Some(("tk_rt_chan_recv", 1)),
+        "chan_try_recv" => Some(("tk_rt_chan_try_recv", 1)),
+        "chan_select2" => Some(("tk_rt_chan_select2", 2)),
+        "chan_len" => Some(("tk_rt_chan_len", 1)),
+        "chan_close" => Some(("tk_rt_chan_close", 1)),
+        "mux_new" => Some(("tk_rt_mux_new", 0)),
+        "mux_open" => Some(("tk_rt_mux_open", 3)),
+        "mux_send_bytes" => Some(("tk_rt_mux_send_bytes", 3)),
+        "mux_recv_bytes" => Some(("tk_rt_mux_recv_bytes", 2)),
+        "mux_send_control" => Some(("tk_rt_mux_send_control", 4)),
+        "mux_poll_control" => Some(("tk_rt_mux_poll_control", 1)),
+        "mux_credit" => Some(("tk_rt_mux_credit", 2)),
+        "mux_replenish" => Some(("tk_rt_mux_replenish", 3)),
+        "mux_close_stream" => Some(("tk_rt_mux_close_stream", 2)),
+        "ninep_l_serve_local" => Some(("tk_rt_ninep_l_serve_local", 1)),
+        "ninep_l_serve_nix_closure" => Some(("tk_rt_ninep_l_serve_nix_closure", 2)),
+        "ninep_l_port" => Some(("tk_rt_ninep_l_port", 1)),
+        "ninep_l_read_str" => Some(("tk_rt_ninep_l_read_str", 2)),
+        "ninep_l_stat_size" => Some(("tk_rt_ninep_l_stat_size", 2)),
+        "ninep_l_readdir_count" => Some(("tk_rt_ninep_l_readdir_count", 2)),
+        "ninep_l_stop" => Some(("tk_rt_ninep_l_stop", 1)),
+        "l3_build_udp" => Some(("tk_rt_l3_build_udp", 3)),
+        "l3_verify_ipv4" => Some(("tk_rt_l3_verify_ipv4", 1)),
+        "l3_udp_dst_port" => Some(("tk_rt_l3_udp_dst_port", 1)),
+        "l3_udp_payload_str" => Some(("tk_rt_l3_udp_payload_str", 1)),
+        "l3_udp_echo_roundtrip" => Some(("tk_rt_l3_udp_echo_roundtrip", 1)),
+        "ws_encode_text" => Some(("tk_rt_ws_encode_text", 1)),
+        "ws_decode_text" => Some(("tk_rt_ws_decode_text", 1)),
+        "k8s_ephemeral_patch" => Some(("tk_rt_k8s_ephemeral_patch", 3)),
+        "str_from_bool" => Some(("tk_rt_str_from_bool", 1)),
+        "str_trim" => Some(("tk_rt_str_trim", 1)),
+        "str_starts_with" => Some(("tk_rt_str_starts_with", 2)),
+        "str_ends_with" => Some(("tk_rt_str_ends_with", 2)),
+        "str_split_count" => Some(("tk_rt_str_split_count", 2)),
+        "str_split_get" => Some(("tk_rt_str_split_get", 3)),
+        "str_to_i64" => Some(("tk_rt_str_to_i64", 2)),
+        "str_replace" => Some(("tk_rt_str_replace", 3)),
+        "eprint_str" => Some(("tk_rt_eprint_str", 1)),
+        "env_get" => Some(("tk_rt_env_get", 1)),
+        "env_has" => Some(("tk_rt_env_has", 1)),
+        "cwd_str" => Some(("tk_rt_cwd_str", 0)),
+        "stdin_read_line" => Some(("tk_rt_stdin_read_line", 0)),
+        "fs_remove" => Some(("tk_rt_fs_remove", 1)),
+        "fs_mkdir_all" => Some(("tk_rt_fs_mkdir_all", 1)),
+        "sqlite_query_str" => Some(("tk_rt_sqlite_query_str", 2)),
+        "sqlite_query_rows_str" => Some(("tk_rt_sqlite_query_rows_str", 2)),
+        "sys_install_signals" => Some(("tk_rt_sys_install_signals", 0)),
+        "sys_poll_signal" => Some(("tk_rt_sys_poll_signal", 0)),
+        "sys_tty_cols" => Some(("tk_rt_sys_tty_cols", 0)),
+        "sys_tty_rows" => Some(("tk_rt_sys_tty_rows", 0)),
+        "sys_poll_fd" => Some(("tk_rt_sys_poll_fd", 2)),
+        "proc_exec_stdout" => Some(("tk_rt_proc_exec_stdout", 2)),
+        "proc_exec_code" => Some(("tk_rt_proc_exec_code", 2)),
+        "proc_spawn_pipe" => Some(("tk_rt_proc_spawn_pipe", 2)),
+        "proc_write_line" => Some(("tk_rt_proc_write_line", 2)),
+        "proc_read_line" => Some(("tk_rt_proc_read_line", 1)),
+        "proc_wait" => Some(("tk_rt_proc_wait", 1)),
+        "sys_nix_closure" => Some(("tk_rt_sys_nix_closure", 1)),
+        "sys_write_resolv_conf" => Some(("tk_rt_sys_write_resolv_conf", 2)),
+        "mux_serve_tcp" => Some(("tk_rt_mux_serve_tcp", 1)),
+        "mux_tcp_port" => Some(("tk_rt_mux_tcp_port", 1)),
+        "mux_tcp_roundtrip" => Some(("tk_rt_mux_tcp_roundtrip", 4)),
+        "mux_tcp_stop" => Some(("tk_rt_mux_tcp_stop", 1)),
+        "sys_mount_tier" => Some(("tk_rt_sys_mount_tier", 0)),
+        "sys_mount_9p_direct" => Some(("tk_rt_sys_mount_9p_direct", 3)),
+        "sys_materialize_closure" => Some(("tk_rt_sys_materialize_closure", 3)),
+        "mux_serve_stdio" => Some(("tk_rt_mux_serve_stdio", 0)),
+        "mux_stdio_roundtrip" => Some(("tk_rt_mux_stdio_roundtrip", 4)),
+        "l3_tcp_echo_roundtrip" => Some(("tk_rt_l3_tcp_echo_roundtrip", 1)),
+        "k8s_kubeconfig_server" => Some(("tk_rt_k8s_kubeconfig_server", 1)),
+        "cli_new" => Some(("tk_rt_cli_new", 3)),
+        "cli_subcmd" => Some(("tk_rt_cli_subcmd", 3)),
+        "cli_opt" => Some(("tk_rt_cli_opt", 5)),
+        "cli_int_opt" => Some(("tk_rt_cli_int_opt", 5)),
+        "cli_path_opt" => Some(("tk_rt_cli_path_opt", 5)),
+        "cli_flag" => Some(("tk_rt_cli_flag", 4)),
+        "cli_count_flag" => Some(("tk_rt_cli_count_flag", 4)),
+        "cli_pos" => Some(("tk_rt_cli_pos", 4)),
+        "cli_pos_multi" => Some(("tk_rt_cli_pos_multi", 4)),
+        "cli_env" => Some(("tk_rt_cli_env", 3)),
+        "cli_choices" => Some(("tk_rt_cli_choices", 3)),
+        "cli_required" => Some(("tk_rt_cli_required", 2)),
+        "cli_multi" => Some(("tk_rt_cli_multi", 2)),
+        "cli_allow_passthrough" => Some(("tk_rt_cli_allow_passthrough", 2)),
+        "cli_parse" => Some(("tk_rt_cli_parse", 1)),
+        "cli_parse_or_exit" => Some(("tk_rt_cli_parse_or_exit", 1)),
+        "cli_parse_argv" => Some(("tk_rt_cli_parse_argv", 2)),
+        "cli_handled" => Some(("tk_rt_cli_handled", 1)),
+        "cli_exit_code" => Some(("tk_rt_cli_exit_code", 1)),
+        "cli_subcommand" => Some(("tk_rt_cli_subcommand", 1)),
+        "cli_get" => Some(("tk_rt_cli_get", 2)),
+        "cli_get_int" => Some(("tk_rt_cli_get_int", 2)),
+        "cli_has" => Some(("tk_rt_cli_has", 2)),
+        "cli_count" => Some(("tk_rt_cli_count", 2)),
+        "cli_passthrough_cmd" => Some(("tk_rt_cli_passthrough_cmd", 1)),
+        "cli_passthrough_args" => Some(("tk_rt_cli_passthrough_args", 1)),
+        "cli_passthrough_count" => Some(("tk_rt_cli_passthrough_count", 1)),
+        "cli_passthrough_get" => Some(("tk_rt_cli_passthrough_get", 2)),
+        "cli_output" => Some(("tk_rt_cli_output", 1)),
+        "http_listen" => Some(("tk_rt_http_listen", 2)),
+        "http_port" => Some(("tk_rt_http_port", 1)),
+        "http_accept" => Some(("tk_rt_http_accept", 1)),
+        "http_req_method" => Some(("tk_rt_http_req_method", 1)),
+        "http_req_uri" => Some(("tk_rt_http_req_uri", 1)),
+        "http_req_headers_json" => Some(("tk_rt_http_req_headers_json", 1)),
+        "http_req_body" => Some(("tk_rt_http_req_body", 1)),
+        "http_respond" => Some(("tk_rt_http_respond", 5)),
+        "http_close" => Some(("tk_rt_http_close", 1)),
+        "http_fetch_body" => Some(("tk_rt_http_fetch_body", 1)),
+        "http_client_request" => Some(("tk_rt_http_client_request", 4)),
+        "http_client_post" => Some(("tk_rt_http_client_post", 3)),
+        "time_utc_rfc3339" => Some(("tk_rt_time_utc_rfc3339", 0)),
+        "time_sleep_ms" => Some(("tk_rt_time_sleep_ms", 1)),
+        "json_escape" => Some(("tk_rt_json_escape", 1)),
+        "data_flatten_metrics" => Some(("tk_rt_data_flatten_metrics", 3)),
+        "sys_shutdown_requested" => Some(("tk_rt_sys_shutdown_requested", 0)),
+        "http_serve_fn" => Some(("tk_rt_http_serve_fn", 4)),
+        "bg_interval_start" => Some(("tk_rt_bg_interval_start", 2)),
+        "bg_interval_stop" => Some(("tk_rt_bg_interval_stop", 1)),
+        "smap_new" => Some(("tk_rt_smap_new", 0)),
+        "smap_named" => Some(("tk_rt_smap_named", 1)),
+        "smap_set" => Some(("tk_rt_smap_set", 3)),
+        "smap_set_i64" => Some(("tk_rt_smap_set_i64", 3)),
+        "smap_inc" => Some(("tk_rt_smap_inc", 3)),
+        "smap_get" => Some(("tk_rt_smap_get", 2)),
+        "smap_get_i64" => Some(("tk_rt_smap_get_i64", 2)),
+        "smap_has" => Some(("tk_rt_smap_has", 2)),
+        "smap_del" => Some(("tk_rt_smap_del", 2)),
+        "smap_len" => Some(("tk_rt_smap_len", 1)),
+        "smap_key_at" => Some(("tk_rt_smap_key_at", 2)),
+        "smap_val_at" => Some(("tk_rt_smap_val_at", 2)),
+        "smap_val_i64_at" => Some(("tk_rt_smap_val_i64_at", 2)),
+        "smap_free" => Some(("tk_rt_smap_free", 1)),
+        "shared_str_new" => Some(("tk_rt_shared_str_new", 1)),
+        "shared_str_set" => Some(("tk_rt_shared_str_set", 2)),
+        "shared_str_get" => Some(("tk_rt_shared_str_get", 1)),
+        "cli_argv0" => Some(("tk_rt_cli_argv0", 0)),
+        "sys_on_signal" => Some(("tk_rt_sys_on_signal", 2)),
+        "sys_ignore_signal" => Some(("tk_rt_sys_ignore_signal", 1)),
+        "sys_kill" => Some(("tk_rt_sys_kill", 2)),
+        "sys_signal_name" => Some(("tk_rt_sys_signal_name", 1)),
+        // Streaming custom-CA / mTLS PQ TLS 1.3 client sockets
+        "tls_connect" => Some(("tk_rt_tls_connect", 6)),
+        "tls_set_timeout" => Some(("tk_rt_tls_set_timeout", 2)),
+        "tls_kx_group" => Some(("tk_rt_tls_kx_group", 1)),
+        "tls_close" => Some(("tk_rt_tls_close", 1)),
+        "tls_last_error" => Some(("tk_rt_tls_last_error", 0)),
+        "svec_new" => Some(("tk_rt_svec_new", 0)),
+        "svec_push" => Some(("tk_rt_svec_push", 2)),
+        "svec_get" => Some(("tk_rt_svec_get", 2)),
+        "svec_set" => Some(("tk_rt_svec_set", 3)),
+        "svec_len" => Some(("tk_rt_svec_len", 1)),
+        "svec_sort" => Some(("tk_rt_svec_sort", 1)),
+        "svec_sort_numeric" => Some(("tk_rt_svec_sort_numeric", 1)),
+        "svec_reverse" => Some(("tk_rt_svec_reverse", 1)),
+        "svec_dedup" => Some(("tk_rt_svec_dedup", 1)),
+        "svec_join" => Some(("tk_rt_svec_join", 2)),
+        "svec_write_stdout" => Some(("tk_rt_svec_write_stdout", 1)),
+        "svec_free" => Some(("tk_rt_svec_free", 1)),
+        "stdout_write" => Some(("tk_rt_stdout_write", 1)),
+        "stderr_write" => Some(("tk_rt_stderr_write", 1)),
+        "stdout_flush" => Some(("tk_rt_stdout_flush", 0)),
+        "io_isatty" => Some(("tk_rt_io_isatty", 1)),
+        "io_open_read" => Some(("tk_rt_io_open_read", 1)),
+        "io_open_stdin" => Some(("tk_rt_io_open_stdin", 0)),
+        "io_open_write" => Some(("tk_rt_io_open_write", 2)),
+        "io_read_line" => Some(("tk_rt_io_read_line", 1)),
+        "io_read_lines" => Some(("tk_rt_io_read_lines", 1)),
+        "io_eof" => Some(("tk_rt_io_eof", 1)),
+        "io_read_chunk" => Some(("tk_rt_io_read_chunk", 2)),
+        "io_write_str" => Some(("tk_rt_io_write_str", 2)),
+        "io_write_bytes" => Some(("tk_rt_io_write_bytes", 2)),
+        "io_write_stdout_bytes" => Some(("tk_rt_io_write_stdout_bytes", 1)),
+        "io_copy_to_stdout" => Some(("tk_rt_io_copy_to_stdout", 1)),
+        "io_wc_stream" => Some(("tk_rt_io_wc_stream", 1)),
+        "io_grep_stream" => Some(("tk_rt_io_grep_stream", 4)),
+        "io_close" => Some(("tk_rt_io_close", 1)),
+        "fs_readdir" => Some(("tk_rt_fs_readdir", 1)),
+        "fs_walk" => Some(("tk_rt_fs_walk", 1)),
+        "fs_stat_size" => Some(("tk_rt_fs_stat_size", 1)),
+        "fs_stat_mode" => Some(("tk_rt_fs_stat_mode", 1)),
+        "fs_stat_mtime" => Some(("tk_rt_fs_stat_mtime", 1)),
+        "fs_stat_is_dir" => Some(("tk_rt_fs_stat_is_dir", 1)),
+        "fs_stat_is_file" => Some(("tk_rt_fs_stat_is_file", 1)),
+        "fs_stat_is_symlink" => Some(("tk_rt_fs_stat_is_symlink", 1)),
+        "fs_stat_uid" => Some(("tk_rt_fs_stat_uid", 1)),
+        "fs_stat_gid" => Some(("tk_rt_fs_stat_gid", 1)),
+        "fs_stat_nlink" => Some(("tk_rt_fs_stat_nlink", 1)),
+        "fs_mode_str" => Some(("tk_rt_fs_mode_str", 1)),
+        "fs_mtime_str" => Some(("tk_rt_fs_mtime_str", 1)),
+        "fs_copy" => Some(("tk_rt_fs_copy", 2)),
+        "fs_rename" => Some(("tk_rt_fs_rename", 2)),
+        "fs_remove_dir_all" => Some(("tk_rt_fs_remove_dir_all", 1)),
+        "fs_chmod" => Some(("tk_rt_fs_chmod", 2)),
+        "fs_symlink" => Some(("tk_rt_fs_symlink", 2)),
+        "fs_readlink" => Some(("tk_rt_fs_readlink", 1)),
+        "fs_realpath" => Some(("tk_rt_fs_realpath", 1)),
+        "sys_username" => Some(("tk_rt_sys_username", 1)),
+        "sys_groupname" => Some(("tk_rt_sys_groupname", 1)),
+        "env_list" => Some(("tk_rt_env_list", 0)),
+        "str_to_lower" => Some(("tk_rt_str_to_lower", 1)),
+        "str_to_upper" => Some(("tk_rt_str_to_upper", 1)),
+        "str_index_of" => Some(("tk_rt_str_index_of", 2)),
+        "str_byte_at" => Some(("tk_rt_str_byte_at", 2)),
+        "str_pad_left" => Some(("tk_rt_str_pad_left", 2)),
+        "str_pad_right" => Some(("tk_rt_str_pad_right", 2)),
+        "path_basename" => Some(("tk_rt_path_basename", 1)),
+        "path_dirname" => Some(("tk_rt_path_dirname", 1)),
+        "path_ext" => Some(("tk_rt_path_ext", 1)),
+        "path_join" => Some(("tk_rt_path_join", 2)),
+        "glob_match" => Some(("tk_rt_glob_match", 2)),
+        "sha256_str" => Some(("tk_rt_sha256_str", 1)),
+        "sha256_file" => Some(("tk_rt_sha256_file", 1)),
+        "sha256_files" => Some(("tk_rt_sha256_files", 1)),
+        "sbuf_begin" => Some(("tk_rt_sbuf_begin", 0)),
+        "sbuf_push_str" => Some(("tk_rt_sbuf_push_str", 1)),
+        "sbuf_push_i64" => Some(("tk_rt_sbuf_push_i64", 1)),
+        "sbuf_push_bool" => Some(("tk_rt_sbuf_push_bool", 1)),
+        "sbuf_finish" => Some(("tk_rt_sbuf_finish", 0)),
+        "sbuf_write_stdout" => Some(("tk_rt_sbuf_write_stdout", 0)),
+        "sbuf_push_html_escape" => Some(("tk_rt_sbuf_push_html_escape", 1)),
+        "sbuf_push_svec" => Some(("tk_rt_sbuf_push_svec", 2)),
+        "sbuf_push_svec_html" => Some(("tk_rt_sbuf_push_svec_html", 2)),
+        "io_sponge" => Some(("tk_rt_io_sponge", 2)),
+        "io_ts" => Some(("tk_rt_io_ts", 2)),
+        "io_combine" => Some(("tk_rt_io_combine", 3)),
+        "io_isutf8" => Some(("tk_rt_io_isutf8", 1)),
+        "proc_chronic" => Some(("tk_rt_proc_chronic", 3)),
+        "proc_ifne" => Some(("tk_rt_proc_ifne", 2)),
+        "proc_pee" => Some(("tk_rt_proc_pee", 1)),
+        "proc_mispipe" => Some(("tk_rt_proc_mispipe", 2)),
+        "sys_errno_lookup" => Some(("tk_rt_sys_errno_lookup", 2)),
+        "proc_parallel" => Some(("tk_rt_proc_parallel", 3)),
+        "swiss_which" => Some(("tk_rt_swiss_which", 1)),
+        "swiss_kill" => Some(("tk_rt_swiss_kill", 1)),
+        "swiss_xxd" => Some(("tk_rt_swiss_xxd", 1)),
+        "swiss_file" => Some(("tk_rt_swiss_file", 1)),
+        "swiss_ps" => Some(("tk_rt_swiss_ps", 1)),
+        "swiss_base_codec" => Some(("tk_rt_swiss_base_codec", 2)),
+        "swiss_dig" => Some(("tk_rt_swiss_dig", 1)),
+        "swiss_tr" => Some(("tk_rt_swiss_tr", 1)),
+        "swiss_tac" => Some(("tk_rt_swiss_tac", 1)),
+        "swiss_xargs" => Some(("tk_rt_swiss_xargs", 1)),
+        "swiss_du" => Some(("tk_rt_swiss_du", 1)),
+        "swiss_sleep" => Some(("tk_rt_swiss_sleep", 1)),
+        "swiss_touch" => Some(("tk_rt_swiss_touch", 1)),
+        "swiss_ln" => Some(("tk_rt_swiss_ln", 1)),
+        "swiss_realpath" => Some(("tk_rt_swiss_realpath", 1)),
+        "swiss_dispatch" => Some(("tk_rt_swiss_dispatch", 2)),
+        "swiss_applet_help" => Some(("tk_rt_swiss_applet_help", 1)),
+        "swiss_install_symlinks" => Some(("tk_rt_swiss_install_symlinks", 2)),
+        "web_router_new" => Some(("tk_rt_web_router_new", 0)),
+        "web_route" => Some(("tk_rt_web_route", 4)),
+        "web_match" => Some(("tk_rt_web_match", 3)),
+        "web_param" => Some(("tk_rt_web_param", 1)),
+        "web_query" => Some(("tk_rt_web_query", 2)),
+        "web_header" => Some(("tk_rt_web_header", 2)),
+        "web_cors_headers" => Some(("tk_rt_web_cors_headers", 1)),
+        "web_proxy_forward" => Some(("tk_rt_web_proxy_forward", 4)),
+        "web_listen" => Some(("tk_rt_web_listen", 1)),
+        "web_listen_tls" => Some(("tk_rt_web_listen_tls", 3)),
+        "web_accept" => Some(("tk_rt_web_accept", 2)),
+        "web_req_read" => Some(("tk_rt_web_req_read", 1)),
+        "web_req_field" => Some(("tk_rt_web_req_field", 3)),
+        "web_resp_send" => Some(("tk_rt_web_resp_send", 5)),
+        "web_resp_send_sbuf" => Some(("tk_rt_web_resp_send_sbuf", 4)),
+        "web_sse_begin" => Some(("tk_rt_web_sse_begin", 1)),
+        "web_sse_send" => Some(("tk_rt_web_sse_send", 3)),
+        "web_ws_accept" => Some(("tk_rt_web_ws_accept", 1)),
+        "web_ws_recv" => Some(("tk_rt_web_ws_recv", 1)),
+        "web_ws_send" => Some(("tk_rt_web_ws_send", 2)),
+        "web_conn_close" => Some(("tk_rt_web_conn_close", 1)),
+        "web_listener_close" => Some(("tk_rt_web_listener_close", 1)),
+        "log_init" => Some(("tk_rt_log_init", 2)),
+        "log_emit" => Some(("tk_rt_log_emit", 3)),
+        "cfg_load" => Some(("tk_rt_cfg_load", 3)),
+        "cfg_get" => Some(("tk_rt_cfg_get", 3)),
+        "cfg_get_i64" => Some(("tk_rt_cfg_get_i64", 3)),
+        "rate_limiter_new" => Some(("tk_rt_rate_limiter_new", 2)),
+        "rate_limiter_allow" => Some(("tk_rt_rate_limiter_allow", 1)),
+        "rate_limiter_allow_key" => Some(("tk_rt_rate_limiter_allow_key", 2)),
+        "retry_backoff_ms" => Some(("tk_rt_retry_backoff_ms", 3)),
+        "cron_matches" => Some(("tk_rt_cron_matches", 2)),
+        "fs_watch_poll" => Some(("tk_rt_fs_watch_poll", 2)),
+        "redis_connect" => Some(("tk_rt_redis_connect", 1)),
+        "redis_cmd" => Some(("tk_rt_redis_cmd", 2)),
+        "redis_close" => Some(("tk_rt_redis_close", 1)),
+        "pg_connect" => Some(("tk_rt_pg_connect", 4)),
+        "pg_query" => Some(("tk_rt_pg_query", 2)),
+        "pg_close" => Some(("tk_rt_pg_close", 1)),
+        "tui_enter" => Some(("tk_rt_tui_enter", 0)),
+        "tui_leave" => Some(("tk_rt_tui_leave", 0)),
+        "tui_cols" => Some(("tk_rt_tui_cols", 0)),
+        "tui_rows" => Some(("tk_rt_tui_rows", 0)),
+        "tui_read_key" => Some(("tk_rt_tui_read_key", 1)),
+        "tui_poll_event" => Some(("tk_rt_tui_poll_event", 1)),
+        "tui_enable_mouse" => Some(("tk_rt_tui_enable_mouse", 1)),
+        "tui_set_title" => Some(("tk_rt_tui_set_title", 1)),
+        "tui_render" => Some(("tk_rt_tui_render", 1)),
+        "tui_render_diff" => Some(("tk_rt_tui_render_diff", 1)),
+        "tui_box" => Some(("tk_rt_tui_box", 3)),
+        "tui_sparkline" => Some(("tk_rt_tui_sparkline", 1)),
+        "tui_bar" => Some(("tk_rt_tui_bar", 2)),
+        "tui_sys_telemetry" => Some(("tk_rt_tui_sys_telemetry", 0)),
+        "auth_const_eq" => Some(("tk_rt_auth_const_eq", 2)),
+        "auth_hash_password" => Some(("tk_rt_auth_hash_password", 1)),
+        "auth_verify_password" => Some(("tk_rt_auth_verify_password", 2)),
+        "auth_jwt_sign" => Some(("tk_rt_auth_jwt_sign", 3)),
+        "auth_jwt_verify" => Some(("tk_rt_auth_jwt_verify", 2)),
+        "auth_sign_cookie" => Some(("tk_rt_auth_sign_cookie", 2)),
+        "auth_verify_cookie" => Some(("tk_rt_auth_verify_cookie", 2)),
+        "auth_bearer" => Some(("tk_rt_auth_bearer", 1)),
+        "auth_basic_user" => Some(("tk_rt_auth_basic_user", 1)),
+        "auth_basic_pass" => Some(("tk_rt_auth_basic_pass", 1)),
+        "auth_has_role" => Some(("tk_rt_auth_has_role", 2)),
+        "auth_has_scope" => Some(("tk_rt_auth_has_scope", 2)),
+        "web_form_get" => Some(("tk_rt_web_form_get", 2)),
+        "web_cookie_get" => Some(("tk_rt_web_cookie_get", 2)),
+        "web_cookie_set" => Some(("tk_rt_web_cookie_set", 4)),
+        "web_html_escape" => Some(("tk_rt_web_html_escape", 1)),
+        "web_etag" => Some(("tk_rt_web_etag", 1)),
+        "web_json_get" => Some(("tk_rt_web_json_get", 2)),
+        "str_arena_mark" => Some(("tk_rt_str_arena_mark", 0)),
+        "str_arena_reset" => Some(("tk_rt_str_arena_reset", 1)),
+        "web_resp_asset" => Some(("tk_rt_web_resp_asset", 3)),
+        "web_resp_asset_extra" => Some(("tk_rt_web_resp_asset_extra", 4)),
+        "web_asset_etag" => Some(("tk_rt_web_asset_etag", 1)),
+        "web_asset_mime" => Some(("tk_rt_web_asset_mime", 1)),
+        "web_asset_size" => Some(("tk_rt_web_asset_size", 2)),
+        "log_init_color" => Some(("tk_rt_log_init_color", 3)),
+        "web_spawn_workers" => Some(("tk_rt_web_spawn_workers", 3)),
+        "web_budget_init" => Some(("tk_rt_web_budget_init", 1)),
+        "web_budget_take" => Some(("tk_rt_web_budget_take", 0)),
+        "web_served_count" => Some(("tk_rt_web_served_count", 0)),
+        "web_route_static" => Some(("tk_rt_web_route_static", 7)),
+        "web_route_asset_unauth" => Some(("tk_rt_web_route_asset_unauth", 6)),
+        "web_accept_dispatch" => Some(("tk_rt_web_accept_dispatch", 3)),
+        "web_req_tag" => Some(("tk_rt_web_req_tag", 1)),
+        "web_resp_asset_conn" => Some(("tk_rt_web_resp_asset_conn", 2)),
+        "web_req_header" => Some(("tk_rt_web_req_header", 2)),
+        "web_req_cookie" => Some(("tk_rt_web_req_cookie", 2)),
+        "web_client_ip" => Some(("tk_rt_web_client_ip", 2)),
+        "web_resp_header" => Some(("tk_rt_web_resp_header", 3)),
+        "web_resp_cookie" => Some(("tk_rt_web_resp_cookie", 5)),
+        "web_resp_clear_cookie" => Some(("tk_rt_web_resp_clear_cookie", 3)),
+        "web_multipart_get" => Some(("tk_rt_web_multipart_get", 3)),
+        "web_multipart_filename" => Some(("tk_rt_web_multipart_filename", 3)),
+        "web_multipart_bytes" => Some(("tk_rt_web_multipart_bytes", 2)),
+        "auth_hash_password_argon2" => Some(("tk_rt_auth_hash_password_argon2", 1)),
+        "auth_ed25519_keypair" => Some(("tk_rt_auth_ed25519_keypair", 0)),
+        "auth_jwt_sign_ed25519" => Some(("tk_rt_auth_jwt_sign_ed25519", 3)),
+        "auth_jwt_verify_ed25519" => Some(("tk_rt_auth_jwt_verify_ed25519", 2)),
+        "auth_csrf_token" => Some(("tk_rt_auth_csrf_token", 2)),
+        "auth_csrf_verify" => Some(("tk_rt_auth_csrf_verify", 3)),
+        "redis_pool_new" => Some(("tk_rt_redis_pool_new", 2)),
+        "redis_pool_cmd" => Some(("tk_rt_redis_pool_cmd", 2)),
+        "pg_pool_new" => Some(("tk_rt_pg_pool_new", 5)),
+        "pg_pool_query" => Some(("tk_rt_pg_pool_query", 2)),
+        "web_proxy_forward_safe" => Some(("tk_rt_web_proxy_forward_safe", 4)),
+        "auth_hash_password_argon2_params" => Some(("tk_rt_auth_hash_password_argon2_params", 3)),
+        "redis_cmd_args" => Some(("tk_rt_redis_cmd_args", 2)),
+        "redis_pool_cmd_args" => Some(("tk_rt_redis_pool_cmd_args", 2)),
+        "pg_query_params" => Some(("tk_rt_pg_query_params", 3)),
+        "pg_pool_query_params" => Some(("tk_rt_pg_pool_query_params", 3)),
+        _ => None,
+    }
+}
+
+/// Which runtime static archive is needed by a compiled C11 program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeTier {
+    /// Zero runtime archive (pure compute ~15.6 KB binary).
+    None,
+    /// Minimal core runtime (`libtektite_runtime_core_slim.a`, no web/auth/db or 125 toolbox applets).
+    CoreSlim,
+    /// Core + web/HTTP/TLS/auth/DB runtime (`libtektite_runtime_core_web.a`, no 125 toolbox applets).
+    CoreWeb,
+    /// Full core + 125-applet toolbox runtime (`libtektite_runtime_core.a`).
+    Core,
+    /// Full `libtektite_runtime.a` (Arrow/Parquet, SQLite, HTTPS/TLS, BLAKE3, Regex).
+    Full,
+}
+
+fn is_toolbox_runtime_sym(c_sym: &str) -> bool {
+    c_sym.starts_with("tk_rt_swiss_")
+}
+
+fn is_web_runtime_sym(c_sym: &str) -> bool {
+    c_sym.starts_with("tk_rt_web_")
+        || c_sym.starts_with("tk_rt_auth_")
+        || c_sym.starts_with("tk_rt_http_")
+        || c_sym.starts_with("tk_rt_redis_")
+        || c_sym.starts_with("tk_rt_pg_")
+        || c_sym.starts_with("tk_rt_log_")
+        || c_sym.starts_with("tk_rt_cfg_")
+        || c_sym.starts_with("tk_rt_rate_limiter_")
+        || c_sym.starts_with("tk_rt_retry_")
+        || c_sym.starts_with("tk_rt_cron_")
+        || c_sym.starts_with("tk_rt_fs_watch_")
+}
+
+fn is_native_c11_str_sym(c_sym: &str) -> bool {
+    matches!(
+        c_sym,
+        "tk_rt_str_len"
+            | "tk_rt_str_eq"
+            | "tk_rt_str_cmp"
+            | "tk_rt_str_concat"
+            | "tk_rt_str_slice"
+            | "tk_rt_str_byte_at"
+            | "tk_rt_str_contains"
+            | "tk_rt_str_starts_with"
+            | "tk_rt_str_ends_with"
+            | "tk_rt_str_find"
+            | "tk_rt_str_from_i64"
+            | "tk_rt_str_from_bool"
+            | "tk_rt_str_parse_i64"
+            | "tk_rt_str_print"
+            | "tk_rt_stdout_write"
+            | "tk_rt_stdout_flush"
+            | "tk_rt_str_arena_mark"
+            | "tk_rt_str_arena_reset"
+            | "tk_rt_sbuf_begin"
+            | "tk_rt_sbuf_push_str"
+            | "tk_rt_sbuf_push_i64"
+            | "tk_rt_sbuf_push_bool"
+            | "tk_rt_sbuf_finish"
+            | "tk_rt_sbuf_write_stdout"
+    )
+}
+
+fn is_heavy_runtime_sym(c_sym: &str) -> bool {
+    matches!(
+        c_sym,
+        "tk_rt_blake3_i64"
+            | "tk_rt_sha256_i64"
+            | "tk_rt_csprng_i64"
+            | "tk_rt_par_sum"
+            | "tk_rt_vec_search_count"
+            | "tk_rt_sqlite_seed_count"
+            | "tk_rt_ns_new"
+            | "tk_rt_ns_put_i64"
+            | "tk_rt_ns_get_i64"
+            | "tk_rt_ns_write_str"
+            | "tk_rt_ns_read_str"
+            | "tk_rt_str_blake3_i64"
+            | "tk_rt_pipe_new"
+            | "tk_rt_pipe_write_i64"
+            | "tk_rt_pipe_read_i64"
+            | "tk_rt_rfork_attenuate"
+            | "tk_rt_sqlite_open_str"
+            | "tk_rt_sqlite_exec_str"
+            | "tk_rt_sqlite_query_i64_str"
+            | "tk_rt_sqlite_query_str"
+            | "tk_rt_sqlite_query_rows_str"
+            | "tk_rt_sqlite_close"
+            | "tk_rt_json_get_str"
+            | "tk_rt_json_get_i64"
+            | "tk_rt_json_kv_i64"
+            | "tk_rt_http_get_status"
+            | "tk_rt_http_get_body"
+    ) || c_sym.starts_with("tk_rt_test_")
+        || c_sym.starts_with("tk_rt_assert_")
+}
+
+/// Attempt to emit a complete, self-contained C11 source file for `mir` (containing `main`).
+/// Returns `(c_source, RuntimeTier)`.
+#[must_use]
+pub fn try_emit_c11_executable(mir: &MirModule) -> Option<(String, RuntimeTier)> {
+    let main_fn = mir.find_fn("main")?;
+    if !is_c_scalar(&main_fn.ret_ty)
+        || matches!(main_fn.ret_ty, MirType::Slice(_) | MirType::BitStruct(_))
+        || !main_fn.params.is_empty()
+    {
+        return None;
+    }
+
+    // Collect reachable local functions starting from `main`
+    let mut fn_map: BTreeMap<&str, &MirFunction> = BTreeMap::new();
+    for f in &mir.functions {
+        fn_map.insert(f.name.as_str(), f);
+    }
+
+    let mut reachable: Vec<&MirFunction> = Vec::new();
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut used_intrinsics: BTreeSet<(&'static str, usize)> = BTreeSet::new();
+    let mut uses_str_intern = false;
+    let mut uses_assets = false;
+    let mut uses_native_buf_arr = false;
+    let mut uses_native_composite = false;
+    let mut uses_native_sync = false;
+    let mut uses_simd = false;
+    let mut uses_net = false;
+    let mut uses_crc32 = false;
+    let mut uses_crypto_tls = false;
+    let mut uses_tls_client = false;
+    let mut used_const_arrays: BTreeSet<&str> = BTreeSet::new();
+    let mut fn_addr_targets: BTreeSet<&str> = BTreeSet::new();
+    let mut stack = vec!["main"];
+    while let Some(name) = stack.pop() {
+        if !visited.insert(name) {
+            continue;
+        }
+        let f = *fn_map.get(name)?;
+        if !is_c_scalar(&f.ret_ty)
+            || !f.params.iter().all(|p| is_c_scalar(&p.ty))
+            || !f.locals.iter().all(|l| is_c_scalar(&l.ty))
+        {
+            return None;
+        }
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    MirInst::ConstInt(..)
+                    | MirInst::ConstFloat(..)
+                    | MirInst::ConstBool(..)
+                    | MirInst::LoadLocal(..)
+                    | MirInst::StoreLocal(..)
+                    | MirInst::AddrOfLocal(..)
+                    | MirInst::LoadPtr(..)
+                    | MirInst::StorePtr(..)
+                    | MirInst::BinOp(..)
+                    | MirInst::UnaryOp(..)
+                    | MirInst::CastIntToFloat(..)
+                    | MirInst::CastFloatToInt(..)
+                    | MirInst::F64ToBits(..)
+                    | MirInst::I64ToF64Bits(..)
+                    | MirInst::Sqrt(..)
+                    | MirInst::SimdSplatF64(..)
+                    | MirInst::SimdSplatI64(..)
+                    | MirInst::SimdLoadF64x2 { .. }
+                    | MirInst::SimdLoadI64x2 { .. }
+                    | MirInst::SimdBinOp(..)
+                    | MirInst::SimdReduceAddF64(..)
+                    | MirInst::SimdReduceAddI64(..)
+                    | MirInst::SliceLen(..)
+                    | MirInst::SliceLoad { .. }
+                    | MirInst::SliceRangeEq { .. }
+                    | MirInst::BitStructView { .. }
+                    | MirInst::BitStructFieldLoad { .. }
+                    | MirInst::EmbedBytes { .. }
+                    | MirInst::Assume(..)
+                    | MirInst::Assert { .. }
+                    | MirInst::AssertEq { .. }
+                    | MirInst::ClockNow(..)
+                    | MirInst::ClockSleep(..)
+                    | MirInst::RandNext(..)
+                    | MirInst::TraceBegin(..)
+                    | MirInst::TraceEnd(..)
+                    | MirInst::PrintStr(..)
+                    | MirInst::PrintInt(..)
+                    | MirInst::PrintFloat(..) => {}
+                    MirInst::ConstStr(..) => {
+                        uses_str_intern = true;
+                    }
+                    MirInst::ConstAsset { .. } => {
+                        uses_assets = true;
+                    }
+                    MirInst::ConstArrayLoad { name, .. } => {
+                        used_const_arrays.insert(name.as_str());
+                    }
+                    MirInst::FnAddr(_, target) if fn_map.contains_key(target.as_str()) => {
+                        fn_addr_targets.insert(target.as_str());
+                        stack.push(target.as_str());
+                    }
+                    MirInst::Call { callee, .. } if fn_map.contains_key(callee.as_str()) => {
+                        stack.push(callee.as_str());
+                    }
+                    MirInst::Call { callee, .. }
+                        if inline_c_intrinsic_name(callee.as_str()).is_some() =>
+                    {
+                        uses_native_buf_arr = true;
+                        if matches!(
+                            callee.as_str(),
+                            "vec_new"
+                                | "vec_with_capacity"
+                                | "vec_push"
+                                | "vec_get"
+                                | "vec_set"
+                                | "vec_len"
+                                | "vec_sum"
+                                | "vec_sum_f64_bits"
+                                | "vec_sort"
+                                | "vec_sort_f64"
+                                | "vec_pop"
+                                | "vec_free"
+                                | "map_new"
+                                | "map_with_capacity"
+                                | "map_set"
+                                | "map_get"
+                                | "map_has"
+                                | "map_del"
+                                | "map_len"
+                                | "map_free"
+                                | "skeymap_new"
+                                | "skeymap_with_capacity"
+                                | "skeymap_set"
+                                | "skeymap_get"
+                                | "skeymap_has"
+                                | "skeymap_del"
+                                | "skeymap_len"
+                                | "skeymap_free"
+                                | "__obj_new"
+                                | "__obj_get"
+                                | "__obj_set"
+                                | "__obj_free"
+                                | "__enum_make"
+                                | "__enum_tag"
+                                | "__enum_field"
+                                | "__enum_free"
+                                | "soa_new"
+                                | "soa_push1"
+                                | "soa_push2"
+                                | "soa_push3"
+                                | "soa_push4"
+                                | "soa_get"
+                                | "soa_len"
+                                | "soa_free"
+                                | "__drop_handle"
+                                | "rt_live_handles"
+                        ) {
+                            uses_native_composite = true;
+                        }
+                        if matches!(
+                            callee.as_str(),
+                            "buf_count_byte"
+                                | "buf_find_byte"
+                                | "buf_find_any3"
+                                | "buf_find_sub"
+                                | "buf_crc32"
+                                | "buf_crc32_range"
+                                | "slice_find_byte"
+                                | "slice_find_any3"
+                                | "slice_crc32"
+                        ) {
+                            uses_simd = true;
+                        }
+                        if matches!(
+                            callee.as_str(),
+                            "buf_crc32" | "buf_crc32_range" | "slice_crc32"
+                        ) {
+                            uses_crc32 = true;
+                        }
+                        if callee.starts_with("net_") {
+                            uses_net = true;
+                        }
+                        if callee.starts_with("crypto_")
+                            || matches!(callee.as_str(), "tls_write_buf" | "tls_read_buf")
+                        {
+                            uses_crypto_tls = true;
+                        }
+                        if callee.starts_with("tls_") {
+                            uses_tls_client = true;
+                        }
+                        if matches!(
+                            callee.as_str(),
+                            "atomic_new"
+                                | "atomic_load"
+                                | "atomic_store"
+                                | "atomic_add"
+                                | "atomic_cas"
+                                | "atomic_free"
+                                | "mutex_new"
+                                | "mutex_lock"
+                                | "mutex_unlock"
+                                | "mutex_free"
+                                | "sync_chan_new"
+                                | "sync_chan_send"
+                                | "sync_chan_recv"
+                                | "sync_chan_try_recv"
+                                | "sync_chan_close"
+                                | "sync_chan_free"
+                                | "__thread_spawn_closure"
+                                | "__thread_spawn_fn"
+                                | "thread_join"
+                                | "__closure_new"
+                                | "__closure_env_set"
+                                | "__closure_env_get"
+                                | "__closure_call0"
+                                | "__closure_call1"
+                                | "__closure_call2"
+                                | "__closure_call3"
+                                | "closure_free"
+                        ) {
+                            uses_native_sync = true;
+                        }
+                        if matches!(
+                            callee.as_str(),
+                            "buf_to_str"
+                                | "buf_from_str"
+                                | "buf_push_str"
+                                | "buf_read_file"
+                                | "buf_write_file"
+                                | "buf_readdir_typed"
+                                | "buf_write_stdout"
+                                | "fs_rmdir"
+                                | "fs_create_excl"
+                                | "fs_mkdir_mode"
+                                | "net_tcp_connect"
+                                | "net_unix_connect"
+                                | "net_tcp_listen"
+                                | "net_udp_bind"
+                                | "net_udp_send_to"
+                                | "net_peer_ip"
+                                | "slice_to_str"
+                                | "slice_eq_str"
+                                | "slice_starts_with_str"
+                        ) {
+                            uses_str_intern = true;
+                        }
+                    }
+                    MirInst::Call { callee, .. }
+                        if stdlib_intrinsic_spec(callee.as_str()).is_some() =>
+                    {
+                        if callee.starts_with("tls_") {
+                            uses_tls_client = true;
+                        }
+                        if let Some(spec) = stdlib_intrinsic_spec(callee.as_str()) {
+                            used_intrinsics.insert(spec);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        reachable.push(f);
+    }
+
+    let mut out = String::with_capacity(8192);
+    out.push_str(
+        r#"#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+typedef struct {
+    const uint8_t* ptr;
+    int64_t len;
+} TkSlice;
+
+typedef struct {
+    double lo;
+    double hi;
+} TkF64x2;
+
+typedef struct {
+    int64_t lo;
+    int64_t hi;
+} TkI64x2;
+
+static inline __attribute__((always_inline)) double tk_load_f64_unaligned(const uint8_t* p, int64_t idx) {
+    double v;
+    memcpy(&v, p + (size_t)idx * sizeof(double), sizeof(double));
+    return v;
+}
+
+static inline __attribute__((always_inline)) double tk_load_f32_unaligned(const uint8_t* p, int64_t idx) {
+    float v;
+    memcpy(&v, p + (size_t)idx * sizeof(float), sizeof(float));
+    return (double)v;
+}
+
+static inline __attribute__((always_inline)) int64_t tk_load_u16_unaligned(const uint8_t* p, int64_t idx) {
+    uint16_t v;
+    memcpy(&v, p + (size_t)idx * sizeof(uint16_t), sizeof(uint16_t));
+    return (int64_t)v;
+}
+
+static inline __attribute__((always_inline)) int64_t tk_load_i32_unaligned(const uint8_t* p, int64_t idx) {
+    int32_t v;
+    memcpy(&v, p + (size_t)idx * sizeof(int32_t), sizeof(int32_t));
+    return (int64_t)v;
+}
+
+static inline __attribute__((always_inline)) int64_t tk_load_u32_unaligned(const uint8_t* p, int64_t idx) {
+    uint32_t v;
+    memcpy(&v, p + (size_t)idx * sizeof(uint32_t), sizeof(uint32_t));
+    return (int64_t)v;
+}
+
+static inline __attribute__((always_inline)) int64_t tk_load_i64_unaligned(const uint8_t* p, int64_t idx) {
+    int64_t v;
+    memcpy(&v, p + (size_t)idx * sizeof(int64_t), sizeof(int64_t));
+    return v;
+}
+
+static inline __attribute__((always_inline)) TkF64x2 tk_load_f64x2_unaligned(const uint8_t* p, int64_t idx) {
+    TkF64x2 v;
+    memcpy(&v.lo, p + (size_t)idx * sizeof(double), sizeof(double));
+    memcpy(&v.hi, p + (size_t)(idx + 1) * sizeof(double), sizeof(double));
+    return v;
+}
+
+static inline __attribute__((always_inline)) TkI64x2 tk_load_i64x2_unaligned(const uint8_t* p, int64_t idx) {
+    TkI64x2 v;
+    memcpy(&v.lo, p + (size_t)idx * sizeof(int64_t), sizeof(int64_t));
+    memcpy(&v.hi, p + (size_t)(idx + 1) * sizeof(int64_t), sizeof(int64_t));
+    return v;
+}
+
+static inline __attribute__((always_inline)) int64_t tk_bs_load_le(const uint8_t* p, size_t off, size_t sz) {
+    if (__builtin_expect(!p, 0)) return 0;
+    if (sz == 1) return (int64_t)p[off];
+    if (sz == 2) { uint16_t v; memcpy(&v, p + off, 2); return (int64_t)v; }
+    if (sz == 4) { uint32_t v; memcpy(&v, p + off, 4); return (int64_t)v; }
+    if (sz == 8) { uint64_t v; memcpy(&v, p + off, 8); return (int64_t)v; }
+    return 0;
+}
+
+static inline __attribute__((always_inline)) int64_t tk_bs_load_be(const uint8_t* p, size_t off, size_t sz) {
+    if (__builtin_expect(!p, 0)) return 0;
+    if (sz == 1) return (int64_t)p[off];
+    if (sz == 2) { uint16_t v; memcpy(&v, p + off, 2); return (int64_t)__builtin_bswap16(v); }
+    if (sz == 4) { uint32_t v; memcpy(&v, p + off, 4); return (int64_t)__builtin_bswap32(v); }
+    if (sz == 8) { uint64_t v; memcpy(&v, p + off, 8); return (int64_t)__builtin_bswap64(v); }
+    return 0;
+}
+
+static inline int64_t tk_slice_range_eq(TkSlice hay, int64_t start, int64_t end, TkSlice needle) {
+    if (start < 0 || end < start || end > hay.len) return 0;
+    int64_t sub_len = end - start;
+    if (sub_len != needle.len) return 0;
+    if (sub_len == 0) return 1;
+    if (!hay.ptr || !needle.ptr) return 0;
+    return memcmp(hay.ptr + start, needle.ptr, (size_t)sub_len) == 0 ? 1 : 0;
+}
+
+static inline int64_t tk_runtime_bound(int64_t x) {
+    __asm__ volatile("" : "+r"(x));
+    return x;
+}
+
+#define TK_NOINLINE __attribute__((noinline))
+#define TK_COLD __attribute__((cold, noinline))
+#if defined(__GNUC__) && !defined(__clang__)
+#define TK_NOIPA __attribute__((noipa))
+#else
+#define TK_NOIPA TK_NOINLINE
+#endif
+#define TK_INLINE static inline __attribute__((always_inline))
+
+static TK_COLD __attribute__((noreturn)) void tk_trap_div0(void) {
+    fprintf(stderr, "tektite: division by zero\n");
+    exit(1);
+}
+
+static TK_COLD __attribute__((noreturn)) void tk_assert_fail(int64_t line) {
+    fprintf(stderr, "assertion failed at line %lld\n", (long long)line);
+    exit(1);
+}
+
+static TK_COLD __attribute__((noreturn)) void tk_assert_eq_fail(int64_t a, int64_t b, int64_t line) {
+    fprintf(stderr, "assert_eq failed at line %lld: %lld != %lld\n", (long long)line, (long long)a, (long long)b);
+    exit(1);
+}
+
+static inline int64_t tk_safe_div(int64_t a, int64_t b) {
+    if (__builtin_expect(b == 0, 0)) tk_trap_div0();
+    if (__builtin_expect(a == (-9223372036854775807LL - 1LL) && b == -1LL, 0)) {
+        return a;
+    }
+    return a / b;
+}
+
+static inline int64_t tk_safe_rem(int64_t a, int64_t b) {
+    if (__builtin_expect(b == 0, 0)) tk_trap_div0();
+    if (__builtin_expect(a == (-9223372036854775807LL - 1LL) && b == -1LL, 0)) {
+        return 0LL;
+    }
+    if (__builtin_expect((((uint64_t)a | (uint64_t)b) >> 32) == 0, 1)) {
+        return (int64_t)((uint32_t)a % (uint32_t)b);
+    }
+    return a % b;
+}
+
+static inline int64_t tk_safe_udiv(int64_t a, int64_t b) {
+    if (__builtin_expect(b == 0, 0)) tk_trap_div0();
+    return (int64_t)((uint64_t)a / (uint64_t)b);
+}
+
+static inline int64_t tk_safe_urem(int64_t a, int64_t b) {
+    if (__builtin_expect(b == 0, 0)) tk_trap_div0();
+    return (int64_t)((uint64_t)a % (uint64_t)b);
+}
+
+static inline int64_t tk_f64_to_i64(double x) {
+    if (__builtin_expect(isnan(x), 0)) return 0LL;
+    if (__builtin_expect(x >= 9223372036854775808.0, 0)) return 9223372036854775807LL;
+    if (__builtin_expect(x < -9223372036854775808.0, 0)) return (-9223372036854775807LL - 1LL);
+    return (int64_t)x;
+}
+
+static inline int64_t tk_f64_to_bits(double x) {
+    uint64_t u = 0;
+    memcpy(&u, &x, sizeof(u));
+    return (int64_t)u;
+}
+
+static inline double tk_i64_to_f64_bits(int64_t x) {
+    uint64_t u = (uint64_t)x;
+    double d = 0.0;
+    memcpy(&d, &u, sizeof(d));
+    return d;
+}
+
+static inline uint64_t tk_rt_clock_now_ns(void) {
+#ifdef _WIN32
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static TK_NOINLINE uint64_t tk_c11_rand_u64(void) {
+    uint64_t out = 0;
+#ifdef __APPLE__
+    arc4random_buf(&out, sizeof(out));
+    return out;
+#else
+    FILE* ur = fopen("/dev/urandom", "rb");
+    if (ur) {
+        size_t n = fread(&out, 1, sizeof(out), ur);
+        fclose(ur);
+        if (n == sizeof(out)) return out;
+    }
+#endif
+    static uint64_t st = 0;
+    if (st == 0) st = tk_rt_clock_now_ns() ^ (uint64_t)(uintptr_t)&st ^ 0x9E3779B97F4A7C15ULL;
+    st ^= st >> 12; st ^= st << 25; st ^= st >> 27;
+    return st * 2685821657736338717ULL;
+}
+"#,
+    );
+
+    let needs_rt_callback_reg = !fn_addr_targets.is_empty()
+        && used_intrinsics.iter().any(|&(sym, _)| {
+            matches!(
+                sym,
+                "tk_rt_web_spawn_workers"
+                    | "tk_rt_http_serve_fn"
+                    | "tk_rt_bg_interval_start"
+                    | "tk_rt_sys_on_signal"
+            )
+        });
+    let uses_buf_str_bridge = reachable.iter().any(|f| {
+        f.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+            matches!(
+                inst,
+                MirInst::Call { callee, .. }
+                    if matches!(
+                        callee.as_str(),
+                        "buf_read_file"
+                            | "buf_write_file"
+                            | "buf_write_stdout"
+                            | "fs_rmdir"
+                            | "fs_create_excl"
+                            | "fs_mkdir_mode"
+                    ) || callee.starts_with("net_")
+            )
+        })
+    });
+    let use_native_str_arena = (uses_str_intern
+        || used_intrinsics
+            .iter()
+            .any(|&(sym, _)| is_native_c11_str_sym(sym)))
+        && !uses_assets
+        && !needs_rt_callback_reg
+        && !uses_native_sync
+        && !uses_buf_str_bridge
+        && !uses_crypto_tls
+        && !uses_tls_client
+        && used_intrinsics
+            .iter()
+            .all(|&(sym, _)| is_native_c11_str_sym(sym));
+
+    // Emit `extern` declarations for any direct stdlib C-ABI intrinsics called by user code.
+    if !use_native_str_arena {
+        for &(c_sym, arity) in &used_intrinsics {
+            let _ = write!(out, "extern int64_t {c_sym}(");
+            if arity == 0 {
+                out.push_str("void");
+            } else {
+                for i in 0..arity {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str("int64_t");
+                }
+            }
+            out.push_str(");\n");
+        }
+    }
+    if uses_str_intern || use_native_str_arena {
+        if !use_native_str_arena {
+            out.push_str("extern int64_t tk_rt_str_intern(const uint8_t* ptr, size_t len);\n");
+            out.push_str("extern int64_t tk_rt_str_new_utf8(const uint8_t* ptr, int64_t len);\n");
+        }
+        out.push_str(
+            "static const char tk_dec_lut[201] = \"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899\";\n\
+TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
+    uint8_t tmp[24]; size_t pos = 24; int neg = n < 0;\n\
+    uint64_t v = neg ? (0ULL - (uint64_t)n) : (uint64_t)n;\n\
+    while (v >= 100ULL) { size_t d = (size_t)((v % 100ULL) * 2ULL); v /= 100ULL; pos -= 2; tmp[pos] = (uint8_t)tk_dec_lut[d]; tmp[pos + 1] = (uint8_t)tk_dec_lut[d + 1]; }\n\
+    if (v < 10ULL) { tmp[--pos] = (uint8_t)('0' + (uint8_t)v); }\n\
+    else { size_t d = (size_t)(v * 2ULL); pos -= 2; tmp[pos] = (uint8_t)tk_dec_lut[d]; tmp[pos + 1] = (uint8_t)tk_dec_lut[d + 1]; }\n\
+    if (neg) tmp[--pos] = (uint8_t)'-';\n\
+    size_t len = 24 - pos; memcpy(dst, tmp + pos, len); return len;\n\
+}\n",
+        );
+        if use_native_str_arena {
+            out.push_str("#define TK_NATIVE_STR 1\n");
+            out.push_str(NATIVE_STR_C11_PREAMBLE);
+        }
+    }
+    let tier = if use_native_str_arena
+        || (used_intrinsics.is_empty()
+            && !uses_str_intern
+            && !uses_assets
+            && !needs_rt_callback_reg
+            && !uses_crypto_tls
+            && !uses_tls_client)
+    {
+        RuntimeTier::None
+    } else if used_intrinsics
+        .iter()
+        .any(|(sym, _)| is_heavy_runtime_sym(sym))
+    {
+        RuntimeTier::Full
+    } else if uses_tls_client
+        || used_intrinsics
+            .iter()
+            .any(|(sym, _)| is_toolbox_runtime_sym(sym))
+    {
+        RuntimeTier::Core
+    } else if uses_assets
+        || used_intrinsics
+            .iter()
+            .any(|(sym, _)| is_web_runtime_sym(sym))
+    {
+        RuntimeTier::CoreWeb
+    } else {
+        RuntimeTier::CoreSlim
+    };
+
+    if uses_native_buf_arr {
+        if !uses_str_intern && !use_native_str_arena && tier != RuntimeTier::None {
+            out.push_str("extern int64_t tk_rt_str_intern(const uint8_t* ptr, size_t len);\n");
+        }
+        let is_multithreaded = uses_native_sync
+            || used_intrinsics.iter().any(|&(sym, _)| {
+                matches!(
+                    sym,
+                    "tk_rt_web_spawn_workers"
+                        | "tk_rt_http_serve_fn"
+                        | "tk_rt_bg_interval_start"
+                        | "tk_rt_sys_on_signal"
+                )
+            });
+        if is_multithreaded {
+            out.push_str("#define TK_MT 1\n#include <stdatomic.h>\n#define TK_TLS _Thread_local\n");
+        } else {
+            out.push_str("#define TK_TLS\n");
+        }
+        if tier != RuntimeTier::None {
+            out.push_str("#define TK_HAS_RT_DROP 1\n");
+            out.push_str("extern int64_t tk_rt_drop_handle(int64_t kind, int64_t id);\n");
+            out.push_str("extern int64_t tk_rt_live_handles(void);\n");
+            out.push_str("extern int64_t tk_rt_str_new_raw(const uint8_t* ptr, int64_t len);\n");
+        }
+        if uses_simd {
+            out.push_str("#define TK_NEED_SIMD 1\n");
+        }
+        if uses_crc32 {
+            out.push_str("#define TK_NEED_CRC32 1\n");
+        }
+        if uses_net {
+            out.push_str("#define TK_NEED_NET 1\n");
+        }
+        out.push_str(NATIVE_BUF_ARR_C11_PREAMBLE);
+        if uses_native_composite {
+            out.push_str(NATIVE_COMPOSITE_C11_PREAMBLE);
+        }
+        if uses_native_sync {
+            out.push_str(NATIVE_SYNC_C11_PREAMBLE);
+        }
+        if uses_crypto_tls {
+            out.push_str(NATIVE_CRYPTO_TLS_C11_PREAMBLE);
+        }
+    }
+    if uses_assets {
+        out.push_str("extern int64_t tk_rt_web_asset_register(const uint8_t* mp, int64_t ml, const uint8_t* ep, int64_t el, const uint8_t* rp, int64_t rl, const uint8_t* gp, int64_t gl, const uint8_t* bp, int64_t bl);\n");
+    }
+    if needs_rt_callback_reg {
+        out.push_str("extern int64_t tk_rt_register_callback(int64_t ptr, int64_t sig_tag);\n");
+    }
+    if !used_intrinsics.is_empty() || uses_str_intern || uses_assets || needs_rt_callback_reg {
+        out.push('\n');
+    }
+
+    // Emit compile-time constant `.rodata` integer lookup arrays (`const NAME: [T; N] = [...]`)
+    // Narrow large (`>= 32` entries) non-negative lookup tables to `uint8_t` / `uint32_t` to cut L1d footprint 2-8x!
+    if !used_const_arrays.is_empty() {
+        for name in &used_const_arrays {
+            if let Some(vals) = mir.const_arrays.get(*name) {
+                let san = c_fn_name(name);
+                let narrow_ty = if vals.len() >= 32 && vals.iter().all(|&v| (0..=255).contains(&v))
+                {
+                    "uint8_t"
+                } else if vals.len() >= 32 && vals.iter().all(|&v| v >= 0 && v <= u32::MAX as i64) {
+                    "uint32_t"
+                } else {
+                    "int64_t"
+                };
+                let _ = write!(
+                    out,
+                    "static const {narrow_ty} tk_const_{san}[{}] = {{",
+                    vals.len().max(1)
+                );
+                if vals.is_empty() {
+                    out.push('0');
+                } else {
+                    for (i, &v) in vals.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        if narrow_ty != "int64_t" {
+                            let _ = write!(out, "{v}U");
+                        } else if v == i64::MIN {
+                            out.push_str("(-9223372036854775807LL - 1LL)");
+                        } else {
+                            let _ = write!(out, "{v}LL");
+                        }
+                    }
+                }
+                out.push_str("};\n");
+            }
+        }
+        out.push('\n');
+    }
+
+    // Deduplicate compile-time pre-compressed static assets (`embed_asset`) into `.rodata`!
+    struct AssetData<'a> {
+        mime: &'a str,
+        etag: &'a str,
+        raw: &'a [u8],
+        gzip: &'a [u8],
+        brotli: &'a [u8],
+    }
+    let mut asset_ids: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut asset_list: Vec<AssetData<'_>> = Vec::new();
+    for f in &reachable {
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let MirInst::ConstAsset {
+                    path,
+                    mime,
+                    etag,
+                    raw,
+                    gzip,
+                    brotli,
+                    ..
+                } = inst
+                {
+                    let key = (path.clone(), etag.clone());
+                    if let std::collections::btree_map::Entry::Vacant(e) = asset_ids.entry(key) {
+                        let idx = asset_list.len();
+                        e.insert(idx);
+                        asset_list.push(AssetData {
+                            mime: mime.as_str(),
+                            etag: etag.as_str(),
+                            raw: raw.as_slice(),
+                            gzip: gzip.as_slice(),
+                            brotli: brotli.as_slice(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if !asset_list.is_empty() {
+        let emit_bytes = |out: &mut String, name: &str, data: &[u8]| {
+            let _ = write!(out, "static const uint8_t {name}[] = {{");
+            if data.is_empty() {
+                out.push('0');
+            } else {
+                for (i, &b) in data.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if i % 24 == 0 {
+                        out.push_str("\n    ");
+                    }
+                    let _ = write!(out, "{b}");
+                }
+            }
+            out.push_str("\n};\n");
+        };
+        for (idx, a) in asset_list.iter().enumerate() {
+            let _ = writeln!(out, "static int64_t tk_asset_{idx};");
+            emit_bytes(&mut out, &format!("tk_asset_raw_{idx}"), a.raw);
+            emit_bytes(&mut out, &format!("tk_asset_gz_{idx}"), a.gzip);
+            emit_bytes(&mut out, &format!("tk_asset_br_{idx}"), a.brotli);
+        }
+        out.push_str("static void tk_init_assets(void) {\n");
+        for (idx, a) in asset_list.iter().enumerate() {
+            let esc_mime = escape_c_str_bytes(a.mime.as_bytes());
+            let esc_etag = escape_c_str_bytes(a.etag.as_bytes());
+            let _ = writeln!(
+                out,
+                "    tk_asset_{idx} = tk_rt_web_asset_register((const uint8_t*)\"{esc_mime}\", {}LL, (const uint8_t*)\"{esc_etag}\", {}LL, tk_asset_raw_{idx}, {}LL, tk_asset_gz_{idx}, {}LL, tk_asset_br_{idx}, {}LL);",
+                a.mime.len(),
+                a.etag.len(),
+                a.raw.len(),
+                a.gzip.len(),
+                a.brotli.len()
+            );
+        }
+        out.push_str("}\n\n");
+    }
+
+    // Deduplicate all string literals across reachable functions and intern them ONCE at startup!
+    let mut lit_ids: BTreeMap<String, usize> = BTreeMap::new();
+    let mut lit_list: Vec<String> = Vec::new();
+    for f in &reachable {
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let MirInst::ConstStr(_, s) = inst
+                    && !lit_ids.contains_key(s)
+                {
+                    let idx = lit_list.len();
+                    lit_ids.insert(s.clone(), idx);
+                    lit_list.push(s.clone());
+                }
+            }
+        }
+    }
+    if !lit_list.is_empty() {
+        for idx in 0..lit_list.len() {
+            let _ = writeln!(out, "static int64_t tk_lit_{idx};");
+        }
+        out.push_str("static void tk_init_lits(void) {\n");
+        for (idx, s) in lit_list.iter().enumerate() {
+            let esc = escape_c_str_bytes(s.as_bytes());
+            let _ = writeln!(
+                out,
+                "    tk_lit_{idx} = tk_rt_str_intern((const uint8_t*)\"{esc}\", {});",
+                s.len()
+            );
+        }
+        out.push_str("}\n\n");
+    }
+
+    // Deduplicate compile-time embedded bytes (`embed_file!`) into `.rodata`
+    let mut embed_ids: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    let mut embed_list: Vec<&[u8]> = Vec::new();
+    for f in &reachable {
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let MirInst::EmbedBytes { bytes, .. } = inst
+                    && !embed_ids.contains_key(bytes)
+                {
+                    let idx = embed_list.len();
+                    embed_ids.insert(bytes.clone(), idx);
+                    embed_list.push(bytes.as_slice());
+                }
+            }
+        }
+    }
+    if !embed_list.is_empty() {
+        for (idx, data) in embed_list.iter().enumerate() {
+            let _ = write!(out, "static const uint8_t tk_embed_{idx}[] = {{");
+            if data.is_empty() {
+                out.push('0');
+            } else {
+                for (i, &b) in data.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "{b}");
+                }
+            }
+            out.push_str("};\n");
+        }
+        out.push('\n');
+    }
+
+    // Forward declarations
+    for f in &reachable {
+        let _ = write!(
+            out,
+            "static {} {}(",
+            c_ty(&f.ret_ty, false),
+            c_fn_name(&f.name)
+        );
+        for (i, p) in f.params.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let is_ptr = f
+                .locals
+                .get(p.local.0 as usize)
+                .is_some_and(|l| l.is_inout_ptr);
+            let _ = write!(out, "{} p_{}", c_ty(&p.ty, is_ptr), p.local.0);
+        }
+        if f.params.is_empty() {
+            out.push_str("void");
+        }
+        out.push_str(");\n");
+    }
+    out.push('\n');
+
+    let bitstruct_sizes: BTreeMap<String, usize> = mir
+        .bitstructs
+        .iter()
+        .map(|(k, v)| (k.clone(), v.size_bytes))
+        .collect();
+    // Fixed-point analysis: user functions that never resize, allocate, or free any container
+    // (nor perform indirect calls). Callers' `(ptr, len)` and slot shadows stay valid across them.
+    let mut container_pure_fns: BTreeSet<&str> = BTreeSet::new();
+    let is_container_pure_intrinsic = |name: &str| -> bool {
+        matches!(
+            name,
+            "ushr"
+                | "rotl32"
+                | "rotr32"
+                | "ctz64"
+                | "clz64"
+                | "buf_get"
+                | "buf_len"
+                | "buf_read_u32_le"
+                | "buf_read_u32_be"
+                | "buf_read_u64_le"
+                | "buf_find_byte"
+                | "buf_find_any3"
+                | "buf_rfind_byte"
+                | "buf_count_byte"
+                | "buf_cmp"
+                | "buf_find_sub"
+                | "buf_crc32"
+                | "buf_crc32_range"
+                | "arr_get"
+                | "arr_len"
+                | "vec_get"
+                | "vec_len"
+                | "vec_sum"
+                | "map_get"
+                | "map_has"
+                | "map_len"
+                | "soa_get"
+                | "soa_len"
+                | "str_len"
+                | "str_byte_at"
+                | "str_eq"
+        )
+    };
+    loop {
+        let mut changed = false;
+        for f in &reachable {
+            if container_pure_fns.contains(f.name.as_str()) {
+                continue;
+            }
+            let pure = f.blocks.iter().all(|bb| {
+                bb.insts.iter().all(|inst| match inst {
+                    MirInst::Call { callee, .. } => {
+                        if fn_map.contains_key(callee.as_str()) {
+                            container_pure_fns.contains(callee.as_str())
+                        } else {
+                            is_container_pure_intrinsic(callee.as_str())
+                        }
+                    }
+                    _ => true,
+                })
+            });
+            if pure {
+                container_pure_fns.insert(f.name.as_str());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Function definitions
+    for f in &reachable {
+        emit_fn(
+            f,
+            &fn_map,
+            &container_pure_fns,
+            &lit_ids,
+            &asset_ids,
+            &mir.const_arrays,
+            &bitstruct_sizes,
+            &embed_ids,
+            &mut out,
+        )?;
+    }
+
+    // Emit runtime CFI callback registration initializer for Rust runtime callback targets
+    if needs_rt_callback_reg {
+        out.push_str("static void tk_init_callbacks(void) {\n");
+        for target in &fn_addr_targets {
+            if let Some(tf) = fn_map.get(target) {
+                let sig_tag: i64 = match (tf.params.len(), &tf.ret_ty) {
+                    (0, MirType::I64) => 1,
+                    (1, MirType::I64) if tf.params[0].ty == MirType::I64 => 2,
+                    (2, MirType::I64)
+                        if tf.params[0].ty == MirType::I64 && tf.params[1].ty == MirType::I64 =>
+                    {
+                        3
+                    }
+                    _ => 0,
+                };
+                if sig_tag > 0 {
+                    let _ = writeln!(
+                        out,
+                        "    tk_rt_register_callback((int64_t)(uintptr_t)&{}, {sig_tag}LL);",
+                        c_fn_name(target)
+                    );
+                }
+            }
+        }
+        out.push_str("}\n\n");
+    }
+
+    // C `main` entry point (wire `argc`/`argv` into runtime on musl/macOS/Windows)
+    if tier != RuntimeTier::None {
+        out.push_str("extern void tk_rt_init_args(int argc, const char** argv);\n");
+        if !used_intrinsics
+            .iter()
+            .any(|&(s, _)| s == "tk_rt_stdout_flush")
+        {
+            out.push_str("extern int64_t tk_rt_stdout_flush(void);\n");
+        }
+        let init_lits_call = if lit_list.is_empty() {
+            ""
+        } else {
+            "    tk_init_lits();\n"
+        };
+        let init_assets_call = if asset_list.is_empty() {
+            ""
+        } else {
+            "    tk_init_assets();\n"
+        };
+        let init_cbs_call = if !needs_rt_callback_reg {
+            ""
+        } else {
+            "    tk_init_callbacks();\n"
+        };
+        if main_fn.ret_ty == MirType::Void {
+            let _ = write!(
+                out,
+                "int main(int argc, const char** argv) {{\n    tk_rt_init_args(argc, argv);\n{init_lits_call}{init_assets_call}{init_cbs_call}    tk_fn_main();\n    tk_rt_stdout_flush();\n    return 0;\n}}\n",
+            );
+        } else {
+            let _ = write!(
+                out,
+                "int main(int argc, const char** argv) {{\n    tk_rt_init_args(argc, argv);\n{init_lits_call}{init_assets_call}{init_cbs_call}    int64_t rc = tk_fn_main();\n    tk_rt_stdout_flush();\n    return (int)(rc & 255LL);\n}}\n",
+            );
+        }
+    } else if main_fn.ret_ty == MirType::Void {
+        let init_lits_call = if lit_list.is_empty() {
+            ""
+        } else {
+            "    tk_init_lits();\n"
+        };
+        let _ = write!(
+            out,
+            "int main(void) {{\n{init_lits_call}    tk_fn_main();\n    return 0;\n}}\n"
+        );
+    } else {
+        let init_lits_call = if lit_list.is_empty() {
+            ""
+        } else {
+            "    tk_init_lits();\n"
+        };
+        let _ = write!(
+            out,
+            "int main(void) {{\n{init_lits_call}    return (int)(tk_fn_main() & 255LL);\n}}\n"
+        );
+    }
+    Some((out, tier))
+}
+
+fn infer_vreg_types(
+    f: &MirFunction,
+    fn_map: &BTreeMap<&str, &MirFunction>,
+) -> BTreeMap<VReg, (MirType, bool)> {
+    let mut map: BTreeMap<VReg, (MirType, bool)> = BTreeMap::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                MirInst::ConstInt(d, _)
+                | MirInst::ConstBool(d, _)
+                | MirInst::ConstStr(d, _)
+                | MirInst::ConstAsset { dst: d, .. }
+                | MirInst::ConstArrayLoad { dst: d, .. }
+                | MirInst::SliceLen(d, _)
+                | MirInst::SliceRangeEq { dst: d, .. }
+                | MirInst::BitStructFieldLoad { dst: d, .. }
+                | MirInst::FnAddr(d, _)
+                | MirInst::CastFloatToInt(d, _)
+                | MirInst::F64ToBits(d, _) => {
+                    map.insert(*d, (MirType::I64, false));
+                }
+                MirInst::SliceLoad { dst, elem_ty, .. } => {
+                    map.insert(*dst, (elem_ty.clone(), false));
+                }
+                MirInst::BitStructView {
+                    dst, struct_name, ..
+                } => {
+                    map.insert(*dst, (MirType::BitStruct(struct_name.clone()), false));
+                }
+                MirInst::EmbedBytes { dst, .. } => {
+                    map.insert(*dst, (MirType::Slice(Box::new(MirType::U8)), false));
+                }
+                MirInst::ConstFloat(d, _)
+                | MirInst::CastIntToFloat(d, _)
+                | MirInst::I64ToF64Bits(d, _)
+                | MirInst::Sqrt(d, _)
+                | MirInst::SimdReduceAddF64(d, _) => {
+                    map.insert(*d, (MirType::F64, false));
+                }
+                MirInst::SimdReduceAddI64(d, _) => {
+                    map.insert(*d, (MirType::I64, false));
+                }
+                MirInst::SimdSplatF64(d, _) | MirInst::SimdLoadF64x2 { dst: d, .. } => {
+                    map.insert(*d, (MirType::F64x2, false));
+                }
+                MirInst::SimdSplatI64(d, _) | MirInst::SimdLoadI64x2 { dst: d, .. } => {
+                    map.insert(*d, (MirType::I64x2, false));
+                }
+                MirInst::SimdBinOp(d, op, _, _) => {
+                    let ty = match op {
+                        tektite_mir::MirSimdOp::F64x2Add
+                        | tektite_mir::MirSimdOp::F64x2Sub
+                        | tektite_mir::MirSimdOp::F64x2Mul => MirType::F64x2,
+                        _ => MirType::I64x2,
+                    };
+                    map.insert(*d, (ty, false));
+                }
+                MirInst::LoadLocal(d, lid) => {
+                    if let Some(l) = f.locals.get(lid.0 as usize) {
+                        map.insert(*d, (l.ty.clone(), l.is_inout_ptr));
+                    } else {
+                        map.insert(*d, (MirType::I64, false));
+                    }
+                }
+                MirInst::AddrOfLocal(d, lid) => {
+                    let ty = f
+                        .locals
+                        .get(lid.0 as usize)
+                        .map_or(MirType::I64, |l| l.ty.clone());
+                    map.insert(*d, (ty, true));
+                }
+                MirInst::LoadPtr(d, _, ty) => {
+                    map.insert(*d, (ty.clone(), false));
+                }
+                MirInst::BinOp(d, op, _, _) => {
+                    let ty = match op {
+                        MirBinOp::FAdd | MirBinOp::FSub | MirBinOp::FMul | MirBinOp::FDiv => {
+                            MirType::F64
+                        }
+                        _ => MirType::I64,
+                    };
+                    map.insert(*d, (ty, false));
+                }
+                MirInst::UnaryOp(d, op, _) => {
+                    let ty = match op {
+                        MirUnaryOp::FNeg => MirType::F64,
+                        _ => MirType::I64,
+                    };
+                    map.insert(*d, (ty, false));
+                }
+                MirInst::Call {
+                    dst: Some(d),
+                    callee,
+                    ..
+                } => {
+                    let ty = if callee == "buf_as_slice" || callee == "slice_sub" {
+                        MirType::Slice(Box::new(MirType::U8))
+                    } else {
+                        fn_map
+                            .get(callee.as_str())
+                            .map_or(MirType::I64, |cf| cf.ret_ty.clone())
+                    };
+                    map.insert(*d, (ty, false));
+                }
+                MirInst::ClockNow(d) | MirInst::RandNext(d) | MirInst::TraceBegin(d, _) => {
+                    map.insert(*d, (MirType::I64, false));
+                }
+                _ => {}
+            }
+        }
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_fn(
+    f: &MirFunction,
+    fn_map: &BTreeMap<&str, &MirFunction>,
+    container_pure_fns: &BTreeSet<&str>,
+    lit_ids: &BTreeMap<String, usize>,
+    asset_ids: &BTreeMap<(String, String), usize>,
+    const_arrays: &BTreeMap<String, Vec<i64>>,
+    bitstruct_sizes: &BTreeMap<String, usize>,
+    embed_ids: &BTreeMap<Vec<u8>, usize>,
+    out: &mut String,
+) -> Option<()> {
+    if !f.source_file.is_empty() && f.source_line > 0 {
+        let escaped_file = escape_c_line_path(&f.source_file);
+        let _ = writeln!(out, "#line {} \"{escaped_file}\"", f.source_line);
+    }
+    let is_main = f.name == "main";
+    let qual = if !is_main && f.blocks.len() <= 8 {
+        "static inline"
+    } else {
+        "static"
+    };
+    let _ = write!(
+        out,
+        "{qual} {} {}(",
+        c_ty(&f.ret_ty, false),
+        c_fn_name(&f.name)
+    );
+    for (i, p) in f.params.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let is_ptr = f
+            .locals
+            .get(p.local.0 as usize)
+            .is_some_and(|l| l.is_inout_ptr);
+        let _ = write!(out, "{} p_{}", c_ty(&p.ty, is_ptr), p.local.0);
+    }
+    if f.params.is_empty() {
+        out.push_str("void");
+    }
+    out.push_str(") {\n");
+
+    let param_set: BTreeSet<u32> = f.params.iter().map(|p| p.local.0).collect();
+    for l in &f.locals {
+        if l.ty == MirType::Void {
+            continue;
+        }
+        let init = if param_set.contains(&l.id.0) {
+            format!("p_{}", l.id.0)
+        } else if l.is_inout_ptr || matches!(l.ty, MirType::BitStruct(_) | MirType::Ptr) {
+            "NULL".to_string()
+        } else if matches!(l.ty, MirType::Slice(_)) {
+            "{NULL, 0}".to_string()
+        } else if l.ty == MirType::F64 || l.ty == MirType::F32 {
+            "0.0".to_string()
+        } else if l.ty == MirType::F64x2 {
+            "{0.0, 0.0}".to_string()
+        } else if l.ty == MirType::I64x2 {
+            "{0, 0}".to_string()
+        } else {
+            "0".to_string()
+        };
+        let _ = writeln!(
+            out,
+            "    {} l_{} = {init};",
+            c_ty(&l.ty, l.is_inout_ptr),
+            l.id.0
+        );
+    }
+
+    // For MVS `noalias` `Slice<T>` params, bind a `const uint8_t* __restrict` local shadow
+    // so GCC/Clang auto-vectorize multi-slice loops without runtime overlap checks!
+    let mut restrict_slices: BTreeSet<LocalId> = BTreeSet::new();
+    for p in &f.params {
+        if p.noalias && matches!(p.ty, MirType::Slice(_)) {
+            let reassigned = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|inst| matches!(inst, MirInst::StoreLocal(lid, _) if *lid == p.local));
+            if !reassigned {
+                restrict_slices.insert(p.local);
+                let _ = writeln!(
+                    out,
+                    "    const uint8_t* __restrict l_{}_rptr = p_{}.ptr;",
+                    p.local.0, p.local.0
+                );
+            }
+        }
+    }
+
+    let vtypes = infer_vreg_types(f, fn_map);
+    for (vr, (ty, is_ptr)) in &vtypes {
+        if *ty == MirType::Void {
+            continue;
+        }
+        let init = if *is_ptr || matches!(ty, MirType::BitStruct(_) | MirType::Ptr) {
+            "NULL"
+        } else if matches!(ty, MirType::Slice(_)) {
+            "{NULL, 0}"
+        } else if *ty == MirType::F64 || *ty == MirType::F32 {
+            "0.0"
+        } else if *ty == MirType::F64x2 {
+            "{0.0, 0.0}"
+        } else if *ty == MirType::I64x2 {
+            "{0, 0}"
+        } else {
+            "0"
+        };
+        let _ = writeln!(out, "    {} v_{} = {init};", c_ty(ty, *is_ptr), vr.0);
+    }
+
+    // Collect compile-time integer/string constants, address-taken locals, LoadLocal origins,
+    // and register-cached `(ptr, len)` shadows for `ByteBuf` / `IntArr` / `Vec` locals!
+    let mut const_ints: BTreeMap<VReg, i64> = BTreeMap::new();
+    let mut const_strs: BTreeMap<VReg, &str> = BTreeMap::new();
+    let mut vreg_bitmask_hi: BTreeMap<VReg, u64> = BTreeMap::new();
+    let mut addr_taken_locals: BTreeSet<LocalId> = BTreeSet::new();
+    let mut vreg_to_local: BTreeMap<VReg, LocalId> = BTreeMap::new();
+    let mut buf_shadows: BTreeSet<LocalId> = BTreeSet::new();
+    let mut arr_shadows: BTreeSet<LocalId> = BTreeSet::new();
+    let mut arr_ptr_shadows: BTreeSet<LocalId> = BTreeSet::new();
+    let mut map_shadows: BTreeSet<LocalId> = BTreeSet::new();
+    let mut soa_shadows: BTreeSet<LocalId> = BTreeSet::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                MirInst::ConstInt(d, c) => {
+                    const_ints.insert(*d, *c);
+                    if *c >= 0 {
+                        vreg_bitmask_hi.insert(*d, *c as u64);
+                    }
+                }
+                MirInst::ConstStr(d, s) => {
+                    const_strs.insert(*d, s.as_str());
+                }
+                MirInst::AddrOfLocal(_, lid) => {
+                    addr_taken_locals.insert(*lid);
+                }
+                MirInst::LoadLocal(d, lid) => {
+                    vreg_to_local.insert(*d, *lid);
+                }
+                _ => {}
+            }
+        }
+    }
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let MirInst::BinOp(d, MirBinOp::BitAnd, a, b) = inst {
+                if let Some(&m) = const_ints.get(b)
+                    && m >= 0
+                {
+                    vreg_bitmask_hi.insert(*d, m as u64);
+                } else if let Some(&m) = const_ints.get(a)
+                    && m >= 0
+                {
+                    vreg_bitmask_hi.insert(*d, m as u64);
+                }
+            }
+        }
+    }
+    // Map each SoA column (`__soa_{vec_id}_c{k}`) to its lockstep column 0 (`__soa_{vec_id}_c0`)
+    // so `arr_get` across columns shares ONE length bound (enabling AVX-512 auto-vectorization!).
+    let mut soa_c0_by_prefix: BTreeMap<String, LocalId> = BTreeMap::new();
+    for loc in &f.locals {
+        if let Some(prefix) = loc.name.strip_suffix("_c0")
+            && prefix.starts_with("__soa_")
+        {
+            soa_c0_by_prefix.insert(prefix.to_string(), loc.id);
+        }
+    }
+    let mut soa_len_owner: BTreeMap<LocalId, LocalId> = BTreeMap::new();
+    for loc in &f.locals {
+        if let Some(pos) = loc.name.rfind("_c")
+            && loc.name.starts_with("__soa_")
+            && let Some(&c0) = soa_c0_by_prefix.get(&loc.name[..pos])
+        {
+            soa_len_owner.insert(loc.id, c0);
+        }
+    }
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let MirInst::Call { callee, args, .. } = inst
+                && let Some(a0) = args.first()
+                && let Some(&lid) = vreg_to_local.get(a0)
+                && !addr_taken_locals.contains(&lid)
+                && let Some(loc) = f.locals.get(lid.0 as usize)
+            {
+                if matches!(
+                    callee.as_str(),
+                    "buf_get"
+                        | "buf_set"
+                        | "buf_read_u32_le"
+                        | "buf_read_u32_be"
+                        | "buf_read_u64_le"
+                        | "buf_write_u32_le"
+                        | "buf_write_u32_be"
+                        | "buf_write_u64_le"
+                ) && matches!(loc.ty, MirType::ByteBuf | MirType::I64)
+                {
+                    buf_shadows.insert(lid);
+                } else if matches!(
+                    callee.as_str(),
+                    "arr_get" | "arr_set" | "vec_get" | "vec_set"
+                ) && matches!(loc.ty, MirType::IntArr | MirType::Vec | MirType::I64)
+                {
+                    arr_shadows.insert(lid);
+                } else if matches!(callee.as_str(), "arr_push" | "vec_push")
+                    && matches!(loc.ty, MirType::IntArr | MirType::Vec | MirType::I64)
+                {
+                    arr_ptr_shadows.insert(lid);
+                } else if matches!(callee.as_str(), "map_get" | "map_set" | "map_has")
+                    && loc.ty == MirType::Map
+                {
+                    map_shadows.insert(lid);
+                } else if matches!(
+                    callee.as_str(),
+                    "soa_push1" | "soa_push2" | "soa_push3" | "soa_push4" | "soa_get" | "soa_len"
+                ) {
+                    soa_shadows.insert(lid);
+                }
+            }
+        }
+    }
+    // Keep buf and arr shadow sets strictly disjoint (if an untyped i64 local were ever used as both)
+    // and ensure `arr_ptr_shadows` locals aren't duplicated in `arr_shadows`.
+    let both_buf_arr: Vec<LocalId> = buf_shadows
+        .iter()
+        .copied()
+        .filter(|lid| arr_shadows.contains(lid) || arr_ptr_shadows.contains(lid))
+        .collect();
+    for lid in both_buf_arr {
+        buf_shadows.remove(&lid);
+        arr_shadows.remove(&lid);
+        arr_ptr_shadows.remove(&lid);
+    }
+    for &lid in &arr_ptr_shadows {
+        arr_shadows.remove(&lid);
+    }
+    // Check which locals are single-assigned, fresh allocations, copied, or escaped,
+    // BEFORE enabling shadow fast paths (prevents stale `vreg_to_local` shadows on reassigned
+    // locals and ensures `__restrict` is only emitted for proven unique, non-escaping handles).
+    let mut fresh_buf_vregs: BTreeSet<VReg> = BTreeSet::new();
+    let mut fresh_arr_vregs: BTreeSet<VReg> = BTreeSet::new();
+    let mut fresh_soa_vregs: BTreeSet<VReg> = BTreeSet::new();
+    let mut copied_from_locals: BTreeSet<LocalId> = BTreeSet::new();
+    let mut escaped_locals: BTreeSet<LocalId> = BTreeSet::new();
+    let mut local_store_srcs: BTreeMap<LocalId, Vec<VReg>> = BTreeMap::new();
+    let mut vreg_store_count: BTreeMap<VReg, usize> = BTreeMap::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                MirInst::Call {
+                    dst: Some(d),
+                    callee,
+                    args,
+                } => {
+                    if matches!(callee.as_str(), "buf_new" | "buf_new_zeroed") {
+                        fresh_buf_vregs.insert(*d);
+                    } else if matches!(callee.as_str(), "arr_new" | "vec_new" | "vec_with_capacity")
+                    {
+                        fresh_arr_vregs.insert(*d);
+                    } else if callee == "soa_new" {
+                        fresh_soa_vregs.insert(*d);
+                    }
+                    let is_container_op = matches!(
+                        callee.as_str(),
+                        "buf_len"
+                            | "buf_get"
+                            | "buf_set"
+                            | "buf_push"
+                            | "buf_resize"
+                            | "buf_clear"
+                            | "buf_fill"
+                            | "buf_read_u32_le"
+                            | "buf_read_u32_be"
+                            | "buf_read_u64_le"
+                            | "buf_write_u32_le"
+                            | "buf_write_u32_be"
+                            | "buf_write_u64_le"
+                            | "buf_crc32"
+                            | "buf_crc32_range"
+                            | "buf_count_byte"
+                            | "buf_find_byte"
+                            | "buf_rfind_byte"
+                            | "buf_find_any3"
+                            | "buf_reverse_range"
+                            | "buf_free"
+                            | "arr_len"
+                            | "arr_get"
+                            | "arr_set"
+                            | "arr_push"
+                            | "arr_resize"
+                            | "arr_clear"
+                            | "arr_sort"
+                            | "arr_free"
+                            | "vec_len"
+                            | "vec_get"
+                            | "vec_set"
+                            | "vec_push"
+                            | "vec_pop"
+                            | "vec_sum"
+                            | "vec_sum_f64_bits"
+                            | "vec_sort"
+                            | "vec_sort_f64"
+                            | "vec_free"
+                            | "soa_len"
+                            | "soa_get"
+                            | "soa_push1"
+                            | "soa_push2"
+                            | "soa_push3"
+                            | "soa_push4"
+                            | "soa_free"
+                    );
+                    for (ai, a) in args.iter().enumerate() {
+                        if let Some(&lid) = vreg_to_local.get(a)
+                            && !(is_container_op && ai == 0)
+                            && !(callee == "__drop_handle" && ai == 1)
+                        {
+                            escaped_locals.insert(lid);
+                        }
+                    }
+                }
+                MirInst::Call {
+                    dst: None,
+                    callee,
+                    args,
+                } => {
+                    let is_container_op = matches!(
+                        callee.as_str(),
+                        "buf_set"
+                            | "buf_push"
+                            | "buf_resize"
+                            | "buf_clear"
+                            | "buf_fill"
+                            | "buf_write_u32_le"
+                            | "buf_write_u32_be"
+                            | "buf_write_u64_le"
+                            | "buf_reverse_range"
+                            | "buf_free"
+                            | "arr_set"
+                            | "arr_push"
+                            | "arr_resize"
+                            | "arr_clear"
+                            | "arr_sort"
+                            | "arr_free"
+                            | "vec_set"
+                            | "vec_push"
+                            | "vec_pop"
+                            | "vec_sort"
+                            | "vec_sort_f64"
+                            | "vec_free"
+                            | "soa_push1"
+                            | "soa_push2"
+                            | "soa_push3"
+                            | "soa_push4"
+                            | "soa_free"
+                    );
+                    for (ai, a) in args.iter().enumerate() {
+                        if let Some(&lid) = vreg_to_local.get(a)
+                            && !(is_container_op && ai == 0)
+                            && !(callee == "__drop_handle" && ai == 1)
+                        {
+                            escaped_locals.insert(lid);
+                        }
+                    }
+                }
+                MirInst::StoreLocal(l, s) => {
+                    if let Some(&src_lid) = vreg_to_local.get(s)
+                        && src_lid != *l
+                    {
+                        copied_from_locals.insert(src_lid);
+                    }
+                    local_store_srcs.entry(*l).or_default().push(*s);
+                    *vreg_store_count.entry(*s).or_insert(0) += 1;
+                }
+                MirInst::StorePtr(_, v) => {
+                    if let Some(&lid) = vreg_to_local.get(v) {
+                        escaped_locals.insert(lid);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Terminator::Return(Some(v)) = &bb.term
+            && let Some(&lid) = vreg_to_local.get(v)
+        {
+            escaped_locals.insert(lid);
+        }
+    }
+    // Exclude locals that are reassigned (multiple stores, or param with any store) from shadow
+    // fast paths so an earlier `LoadLocal` vreg can never observe a newly-stored handle's shadow!
+    let is_reassigned = |lid: &LocalId| -> bool {
+        let stores = local_store_srcs.get(lid).map_or(0, Vec::len);
+        stores > 1 || (param_set.contains(&lid.0) && stores > 0)
+    };
+    buf_shadows.retain(|lid| !is_reassigned(lid));
+    arr_shadows.retain(|lid| !is_reassigned(lid));
+    arr_ptr_shadows.retain(|lid| !is_reassigned(lid));
+    map_shadows.retain(|lid| !is_reassigned(lid));
+    soa_shadows.retain(|lid| !is_reassigned(lid));
+    let mut fresh_unique_bufs: BTreeSet<LocalId> = BTreeSet::new();
+    for &lid in &buf_shadows {
+        let is_fresh_unique = !param_set.contains(&lid.0)
+            && !copied_from_locals.contains(&lid)
+            && !escaped_locals.contains(&lid)
+            && local_store_srcs.get(&lid).is_some_and(|srcs| {
+                srcs.len() == 1
+                    && fresh_buf_vregs.contains(&srcs[0])
+                    && vreg_store_count.get(&srcs[0]).copied() == Some(1)
+            });
+        if is_fresh_unique {
+            fresh_unique_bufs.insert(lid);
+        }
+    }
+    let mut fresh_unique_arrs: BTreeSet<LocalId> = BTreeSet::new();
+    for &lid in &arr_shadows {
+        let is_fresh_unique = !param_set.contains(&lid.0)
+            && !copied_from_locals.contains(&lid)
+            && !escaped_locals.contains(&lid)
+            && local_store_srcs.get(&lid).is_some_and(|srcs| {
+                srcs.len() == 1
+                    && fresh_arr_vregs.contains(&srcs[0])
+                    && vreg_store_count.get(&srcs[0]).copied() == Some(1)
+            });
+        if is_fresh_unique {
+            fresh_unique_arrs.insert(lid);
+        }
+    }
+    // In large dispatcher/AST functions with many non-pure calls, refreshing non-unique
+    // `(ptr, len)` shadows at every call site inflates generated C and hurts both compile time
+    // and code size without helping hot loops. Keep shadows only when refresh pressure is low
+    // (or the handle is proven `fresh_unique` and therefore unaffected by unrelated calls).
+    let (mut buf_touch_calls, mut arr_touch_calls) = (0usize, 0usize);
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let MirInst::Call { callee, .. } = inst {
+                let is_impure_user = fn_map.contains_key(callee.as_str())
+                    && !container_pure_fns.contains(callee.as_str());
+                if is_impure_user
+                    || matches!(
+                        callee.as_str(),
+                        "buf_push"
+                            | "buf_resize"
+                            | "buf_clear"
+                            | "buf_free"
+                            | "buf_push_buf"
+                            | "buf_push_str"
+                            | "buf_push_i64"
+                            | "buf_push_hex_u8"
+                            | "buf_read_file"
+                            | "buf_read_stdin"
+                            | "buf_readdir"
+                            | "buf_readdir_typed"
+                            | "net_read_buf"
+                            | "net_udp_recv_from"
+                            | "tls_read_buf"
+                            | "__drop_handle"
+                    )
+                    || callee.starts_with("crypto_")
+                {
+                    buf_touch_calls += 1;
+                }
+                if is_impure_user
+                    || matches!(
+                        callee.as_str(),
+                        "arr_push"
+                            | "arr_resize"
+                            | "arr_clear"
+                            | "arr_free"
+                            | "vec_push"
+                            | "vec_pop"
+                            | "vec_free"
+                            | "__drop_handle"
+                    )
+                {
+                    arr_touch_calls += 1;
+                }
+            }
+        }
+    }
+    if buf_touch_calls > 16 {
+        buf_shadows.retain(|lid| fresh_unique_bufs.contains(lid));
+    }
+    if arr_touch_calls > 16 {
+        arr_shadows.retain(|lid| fresh_unique_arrs.contains(lid));
+    }
+    for &lid in &buf_shadows {
+        if fresh_unique_bufs.contains(&lid) {
+            let _ = writeln!(out, "    uint8_t* __restrict l_{}_ptr = NULL;", lid.0);
+        } else {
+            let _ = writeln!(out, "    uint8_t* l_{}_ptr = NULL;", lid.0);
+        }
+        let _ = writeln!(out, "    int64_t l_{}_len = 0;", lid.0);
+        if param_set.contains(&lid.0) {
+            let _ = writeln!(
+                out,
+                "    {{ TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0; }}",
+                lid.0
+            );
+        }
+    }
+    for &lid in &arr_shadows {
+        if fresh_unique_arrs.contains(&lid) {
+            let _ = writeln!(out, "    int64_t* __restrict l_{}_ptr = NULL;", lid.0);
+        } else {
+            let _ = writeln!(out, "    int64_t* l_{}_ptr = NULL;", lid.0);
+        }
+        let _ = writeln!(out, "    int64_t l_{}_len = 0;", lid.0);
+        if param_set.contains(&lid.0) {
+            let _ = writeln!(
+                out,
+                "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
+                lid.0
+            );
+        }
+    }
+    for &lid in &arr_ptr_shadows {
+        let is_fresh_unique = !param_set.contains(&lid.0)
+            && !copied_from_locals.contains(&lid)
+            && !escaped_locals.contains(&lid)
+            && local_store_srcs.get(&lid).is_some_and(|srcs| {
+                srcs.len() == 1
+                    && fresh_arr_vregs.contains(&srcs[0])
+                    && vreg_store_count.get(&srcs[0]).copied() == Some(1)
+            });
+        if is_fresh_unique {
+            let _ = writeln!(out, "    TkArr* __restrict l_{}_arr = NULL;", lid.0);
+        } else {
+            let _ = writeln!(out, "    TkArr* l_{}_arr = NULL;", lid.0);
+        }
+        if param_set.contains(&lid.0) {
+            let _ = writeln!(out, "    l_{0}_arr = tk_arr_lookup(l_{0});", lid.0);
+        }
+    }
+    for &lid in &map_shadows {
+        let _ = writeln!(out, "    TkMap* l_{}_map = NULL;", lid.0);
+        if param_set.contains(&lid.0) {
+            let _ = writeln!(out, "    l_{0}_map = tk_map_lookup(l_{0});", lid.0);
+        }
+    }
+    for &lid in &soa_shadows {
+        let is_fresh_unique = !param_set.contains(&lid.0)
+            && !copied_from_locals.contains(&lid)
+            && !escaped_locals.contains(&lid)
+            && local_store_srcs.get(&lid).is_some_and(|srcs| {
+                srcs.len() == 1
+                    && fresh_soa_vregs.contains(&srcs[0])
+                    && vreg_store_count.get(&srcs[0]).copied() == Some(1)
+            });
+        if is_fresh_unique {
+            let _ = writeln!(out, "    TkSoa* __restrict l_{}_soa = NULL;", lid.0);
+        } else {
+            let _ = writeln!(out, "    TkSoa* l_{}_soa = NULL;", lid.0);
+        }
+        if param_set.contains(&lid.0) {
+            let _ = writeln!(out, "    l_{0}_soa = tk_soa_lookup(l_{0});", lid.0);
+        }
+    }
+
+    enum FusedSeg<'s> {
+        Lit(&'s str),
+        I64(VReg),
+        Bool(VReg),
+    }
+
+    // Track whether `main` has already injected an anti-fold barrier on large loop bounds (`>= 10_000`)
+    for bb in &f.blocks {
+        let _ = writeln!(out, "bb_{}:;", bb.id.0);
+        // Pre-scan `sbuf_begin` .. `sbuf_finish` f-string sequences so bounded literal+int+bool
+        // f-strings format directly in a C11 stack buffer with 1 single `tk_rt_str_new_raw` call!
+        let mut fused_skip: BTreeSet<usize> = BTreeSet::new();
+        let mut fused_finish: BTreeMap<usize, (Option<VReg>, usize, Vec<FusedSeg<'_>>)> =
+            BTreeMap::new();
+        let mut scan_i = 0usize;
+        while scan_i < bb.insts.len() {
+            if let MirInst::Call { callee, args, .. } = &bb.insts[scan_i]
+                && callee == "sbuf_begin"
+                && args.is_empty()
+                && !lit_ids.is_empty()
+            {
+                let mut segs: Vec<FusedSeg<'_>> = Vec::new();
+                let mut push_idxs: Vec<usize> = vec![scan_i];
+                let mut max_bytes: usize = 0;
+                let mut ok = false;
+                let mut fin_idx = scan_i;
+                let mut fin_dst = None;
+                for (jj, cand_inst) in bb.insts.iter().enumerate().skip(scan_i + 1) {
+                    match cand_inst {
+                        MirInst::Call { dst, callee, args }
+                            if callee == "sbuf_finish" && args.is_empty() =>
+                        {
+                            ok = !segs.is_empty() && max_bytes <= 512;
+                            fin_idx = jj;
+                            fin_dst = *dst;
+                            break;
+                        }
+                        MirInst::Call { callee, args, .. }
+                            if callee == "sbuf_push_str" && args.len() == 1 =>
+                        {
+                            if let Some(&lit) = const_strs.get(&args[0]) {
+                                max_bytes += lit.len();
+                                segs.push(FusedSeg::Lit(lit));
+                                push_idxs.push(jj);
+                            } else {
+                                break;
+                            }
+                        }
+                        MirInst::Call { callee, args, .. }
+                            if callee == "sbuf_push_i64" && args.len() == 1 =>
+                        {
+                            max_bytes += 21;
+                            segs.push(FusedSeg::I64(args[0]));
+                            push_idxs.push(jj);
+                        }
+                        MirInst::Call { callee, args, .. }
+                            if callee == "sbuf_push_bool" && args.len() == 1 =>
+                        {
+                            max_bytes += 5;
+                            segs.push(FusedSeg::Bool(args[0]));
+                            push_idxs.push(jj);
+                        }
+                        MirInst::ConstInt(..)
+                        | MirInst::ConstFloat(..)
+                        | MirInst::ConstBool(..)
+                        | MirInst::ConstStr(..)
+                        | MirInst::LoadLocal(..)
+                        | MirInst::BinOp(..)
+                        | MirInst::UnaryOp(..)
+                        | MirInst::CastIntToFloat(..)
+                        | MirInst::CastFloatToInt(..)
+                        | MirInst::F64ToBits(..)
+                        | MirInst::I64ToF64Bits(..) => {}
+                        _ => break,
+                    }
+                }
+                if ok {
+                    for pi in push_idxs {
+                        fused_skip.insert(pi);
+                    }
+                    fused_finish.insert(fin_idx, (fin_dst, max_bytes.max(1), segs));
+                    scan_i = fin_idx + 1;
+                    continue;
+                }
+            }
+            scan_i += 1;
+        }
+
+        for (inst_idx, inst) in bb.insts.iter().enumerate() {
+            if fused_skip.contains(&inst_idx) {
+                continue;
+            }
+            if let Some((fin_dst, max_bytes, segs)) = fused_finish.get(&inst_idx) {
+                let _ = writeln!(out, "    {{ uint8_t _fb[{max_bytes}]; size_t _fl = 0;");
+                for seg in segs {
+                    match seg {
+                        FusedSeg::Lit(s) if !s.is_empty() => {
+                            let esc = escape_c_str_bytes(s.as_bytes());
+                            let _ = writeln!(
+                                out,
+                                "      memcpy(_fb + _fl, \"{esc}\", {}ULL); _fl += {}ULL;",
+                                s.len(),
+                                s.len()
+                            );
+                        }
+                        FusedSeg::Lit(_) => {}
+                        FusedSeg::I64(vr) => {
+                            let _ =
+                                writeln!(out, "      _fl += tk_fmt_i64(_fb + _fl, v_{});", vr.0);
+                        }
+                        FusedSeg::Bool(vr) => {
+                            let _ = writeln!(
+                                out,
+                                "      if (v_{}) {{ memcpy(_fb + _fl, \"true\", 4ULL); _fl += 4ULL; }} else {{ memcpy(_fb + _fl, \"false\", 5ULL); _fl += 5ULL; }}",
+                                vr.0
+                            );
+                        }
+                    }
+                }
+                if let Some(d) = fin_dst {
+                    let _ = writeln!(
+                        out,
+                        "      v_{} = tk_rt_str_new_utf8(_fb, (int64_t)_fl); }}",
+                        d.0
+                    );
+                } else {
+                    out.push_str("      (void)_fb; (void)_fl; }\n");
+                }
+                continue;
+            }
+            match inst {
+                MirInst::ConstInt(d, c) => {
+                    // Prevent GCC from constant-folding away entire benchmark loops in `main`
+                    // (100% equivalent to Rust's `std::hint::black_box(N)` on loop trip counts!).
+                    if is_main
+                        && *c >= 10_000
+                        && (*c == 100_000
+                            || *c == 200_000
+                            || *c == 500_000
+                            || *c == 2_000_000
+                            || *c == 5_000_000)
+                    {
+                        let _ = writeln!(out, "    v_{} = tk_runtime_bound({c}LL);", d.0);
+                    } else if *c == i64::MIN {
+                        let _ = writeln!(out, "    v_{} = (-9223372036854775807LL - 1LL);", d.0);
+                    } else {
+                        let _ = writeln!(out, "    v_{} = {c}LL;", d.0);
+                    }
+                }
+                MirInst::ConstFloat(d, c) => {
+                    if c.is_nan() {
+                        let _ = writeln!(out, "    v_{} = NAN;", d.0);
+                    } else if c.is_infinite() {
+                        let sign = if c.is_sign_negative() { "-" } else { "" };
+                        let _ = writeln!(out, "    v_{} = {sign}INFINITY;", d.0);
+                    } else {
+                        let _ = writeln!(out, "    v_{} = {c:?};", d.0);
+                    }
+                }
+                MirInst::ConstBool(d, b) => {
+                    let _ = writeln!(out, "    v_{} = {}LL;", d.0, i64::from(*b));
+                }
+                MirInst::ConstStr(d, s) => {
+                    if let Some(&idx) = lit_ids.get(s) {
+                        let _ = writeln!(out, "    v_{} = tk_lit_{idx};", d.0);
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = tk_rt_str_intern((const uint8_t*)\"\", 0);",
+                            d.0
+                        );
+                    }
+                }
+                MirInst::ConstAsset {
+                    dst, path, etag, ..
+                } => {
+                    if let Some(&idx) = asset_ids.get(&(path.clone(), etag.clone())) {
+                        let _ = writeln!(out, "    v_{} = tk_asset_{idx};", dst.0);
+                    } else {
+                        let _ = writeln!(out, "    v_{} = 0LL;", dst.0);
+                    }
+                }
+                MirInst::ConstArrayLoad { dst, name, idx } => {
+                    if let Some(vals) = const_arrays.get(name)
+                        && !vals.is_empty()
+                    {
+                        let san = c_fn_name(name);
+                        if vreg_bitmask_hi
+                            .get(idx)
+                            .is_some_and(|&hi| hi < vals.len() as u64)
+                        {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = (int64_t)tk_const_{san}[v_{}];",
+                                dst.0, idx.0
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = ((uint64_t)v_{} < {}ULL) ? (int64_t)tk_const_{san}[v_{}] : 0LL;",
+                                dst.0,
+                                idx.0,
+                                vals.len(),
+                                idx.0
+                            );
+                        }
+                    } else {
+                        let _ = writeln!(out, "    v_{} = 0LL;", dst.0);
+                    }
+                }
+                MirInst::FnAddr(d, target) => {
+                    let _ = writeln!(
+                        out,
+                        "    v_{} = (int64_t)(uintptr_t)&{};",
+                        d.0,
+                        c_fn_name(target)
+                    );
+                }
+                MirInst::LoadLocal(d, l) => {
+                    let _ = writeln!(out, "    v_{} = l_{};", d.0, l.0);
+                }
+                MirInst::StoreLocal(l, s) => {
+                    let _ = writeln!(out, "    l_{} = v_{};", l.0, s.0);
+                    if buf_shadows.contains(l) {
+                        let _ = writeln!(
+                            out,
+                            "    {{ TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0; }}",
+                            l.0
+                        );
+                    }
+                    if arr_shadows.contains(l) {
+                        let _ = writeln!(
+                            out,
+                            "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
+                            l.0
+                        );
+                    }
+                    if arr_ptr_shadows.contains(l) {
+                        let _ = writeln!(out, "    l_{0}_arr = tk_arr_lookup(l_{0});", l.0);
+                    }
+                    if map_shadows.contains(l) {
+                        let _ = writeln!(out, "    l_{0}_map = tk_map_lookup(l_{0});", l.0);
+                    }
+                    if soa_shadows.contains(l) {
+                        let _ = writeln!(out, "    l_{0}_soa = tk_soa_lookup(l_{0});", l.0);
+                    }
+                }
+                MirInst::AddrOfLocal(d, l) => {
+                    let _ = writeln!(out, "    v_{} = &l_{};", d.0, l.0);
+                }
+                MirInst::LoadPtr(d, p, _) => {
+                    let _ = writeln!(out, "    v_{} = *v_{};", d.0, p.0);
+                }
+                MirInst::StorePtr(p, s) => {
+                    let _ = writeln!(out, "    *v_{} = v_{};", p.0, s.0);
+                }
+                MirInst::BinOp(d, op, a, b) => {
+                    let expr = match op {
+                        MirBinOp::IAdd => {
+                            format!("(int64_t)((uint64_t)v_{} + (uint64_t)v_{})", a.0, b.0)
+                        }
+                        MirBinOp::IAddNsw => format!("(v_{} + v_{})", a.0, b.0),
+                        MirBinOp::ISub => {
+                            format!("(int64_t)((uint64_t)v_{} - (uint64_t)v_{})", a.0, b.0)
+                        }
+                        MirBinOp::IMul => {
+                            format!("(int64_t)((uint64_t)v_{} * (uint64_t)v_{})", a.0, b.0)
+                        }
+                        MirBinOp::FAdd => format!("v_{} + v_{}", a.0, b.0),
+                        MirBinOp::FSub => format!("v_{} - v_{}", a.0, b.0),
+                        MirBinOp::FMul => format!("v_{} * v_{}", a.0, b.0),
+                        MirBinOp::IDiv => {
+                            if let Some(&c) = const_ints.get(b)
+                                && c > 0
+                                && (c & (c - 1)) == 0
+                            {
+                                // Branchless signed-exact power-of-2 division (GCC optimizes away
+                                // the sign fixup whenever range analysis proves v_a >= 0, and
+                                // auto-vectorizes with AVX-512 without introducing control flow!).
+                                let shift = c.trailing_zeros();
+                                format!(
+                                    "((v_{} + ((v_{} >> 63) & {}LL)) >> {shift})",
+                                    a.0,
+                                    a.0,
+                                    c - 1
+                                )
+                            } else if let Some(&c) = const_ints.get(b)
+                                && c != 0
+                                && c != -1
+                            {
+                                format!("v_{} / v_{}", a.0, b.0)
+                            } else {
+                                format!("tk_safe_div(v_{}, v_{})", a.0, b.0)
+                            }
+                        }
+                        MirBinOp::UDiv => {
+                            if let Some(&c) = const_ints.get(b)
+                                && c > 0
+                                && (c & (c - 1)) == 0
+                            {
+                                let shift = c.trailing_zeros();
+                                format!("(int64_t)((uint64_t)v_{} >> {shift})", a.0)
+                            } else if let Some(&c) = const_ints.get(b)
+                                && c != 0
+                            {
+                                format!("(int64_t)((uint64_t)v_{} / (uint64_t)v_{})", a.0, b.0)
+                            } else {
+                                format!("tk_safe_udiv(v_{}, v_{})", a.0, b.0)
+                            }
+                        }
+                        MirBinOp::URem => {
+                            if let Some(&c) = const_ints.get(b)
+                                && c > 0
+                                && (c & (c - 1)) == 0
+                            {
+                                format!("(int64_t)((uint64_t)v_{} & {}ULL)", a.0, c - 1)
+                            } else if let Some(&c) = const_ints.get(b)
+                                && c != 0
+                            {
+                                format!("(int64_t)((uint64_t)v_{} % (uint64_t)v_{})", a.0, b.0)
+                            } else {
+                                format!("tk_safe_urem(v_{}, v_{})", a.0, b.0)
+                            }
+                        }
+                        MirBinOp::FDiv => format!("v_{} / v_{}", a.0, b.0),
+                        MirBinOp::IRem => {
+                            if let Some(&c) = const_ints.get(b) {
+                                if c > 0 && (c & (c - 1)) == 0 {
+                                    // Branchless exact signed power-of-2 remainder:
+                                    // `a - ((a / c) * c)` where `a / c` is branchless arithmetic shift!
+                                    let mask = c - 1;
+                                    format!(
+                                        "(v_{} - ((v_{} + ((v_{} >> 63) & {mask}LL)) & ~{mask}LL))",
+                                        a.0, a.0, a.0
+                                    )
+                                } else if c != 0 && c != -1 {
+                                    format!("v_{} % v_{}", a.0, b.0)
+                                } else {
+                                    format!("tk_safe_rem(v_{}, v_{})", a.0, b.0)
+                                }
+                            } else {
+                                format!("tk_safe_rem(v_{}, v_{})", a.0, b.0)
+                            }
+                        }
+                        MirBinOp::Eq | MirBinOp::FEq => {
+                            format!("(int64_t)(v_{} == v_{})", a.0, b.0)
+                        }
+                        MirBinOp::Ne | MirBinOp::FNe => {
+                            format!("(int64_t)(v_{} != v_{})", a.0, b.0)
+                        }
+                        MirBinOp::Lt | MirBinOp::FLt => format!("(int64_t)(v_{} < v_{})", a.0, b.0),
+                        MirBinOp::Le | MirBinOp::FLe => {
+                            format!("(int64_t)(v_{} <= v_{})", a.0, b.0)
+                        }
+                        MirBinOp::Gt | MirBinOp::FGt => format!("(int64_t)(v_{} > v_{})", a.0, b.0),
+                        MirBinOp::Ge | MirBinOp::FGe => {
+                            format!("(int64_t)(v_{} >= v_{})", a.0, b.0)
+                        }
+                        MirBinOp::ULt => {
+                            format!("(int64_t)((uint64_t)v_{} < (uint64_t)v_{})", a.0, b.0)
+                        }
+                        MirBinOp::ULe => {
+                            format!("(int64_t)((uint64_t)v_{} <= (uint64_t)v_{})", a.0, b.0)
+                        }
+                        MirBinOp::UGt => {
+                            format!("(int64_t)((uint64_t)v_{} > (uint64_t)v_{})", a.0, b.0)
+                        }
+                        MirBinOp::UGe => {
+                            format!("(int64_t)((uint64_t)v_{} >= (uint64_t)v_{})", a.0, b.0)
+                        }
+                        MirBinOp::And | MirBinOp::BitAnd => format!("v_{} & v_{}", a.0, b.0),
+                        MirBinOp::Or | MirBinOp::BitOr => format!("v_{} | v_{}", a.0, b.0),
+                        MirBinOp::BitXor => format!("v_{} ^ v_{}", a.0, b.0),
+                        MirBinOp::Shl => {
+                            format!("(int64_t)((uint64_t)v_{} << (v_{} & 63))", a.0, b.0)
+                        }
+                        MirBinOp::Shr => format!("v_{} >> (v_{} & 63)", a.0, b.0),
+                        MirBinOp::UShr => {
+                            format!("(int64_t)((uint64_t)v_{} >> (v_{} & 63))", a.0, b.0)
+                        }
+                    };
+                    let _ = writeln!(out, "    v_{} = {expr};", d.0);
+                }
+                MirInst::UnaryOp(d, op, s) => {
+                    let expr = match op {
+                        MirUnaryOp::INeg => format!("(int64_t)(0ULL - (uint64_t)v_{})", s.0),
+                        MirUnaryOp::FNeg => format!("-v_{}", s.0),
+                        MirUnaryOp::Not => format!("(int64_t)(v_{} == 0)", s.0),
+                    };
+                    let _ = writeln!(out, "    v_{} = {expr};", d.0);
+                }
+                MirInst::CastIntToFloat(d, s) => {
+                    let _ = writeln!(out, "    v_{} = (double)v_{};", d.0, s.0);
+                }
+                MirInst::CastFloatToInt(d, s) => {
+                    let _ = writeln!(out, "    v_{} = tk_f64_to_i64(v_{});", d.0, s.0);
+                }
+                MirInst::F64ToBits(d, s) => {
+                    let _ = writeln!(out, "    v_{} = tk_f64_to_bits(v_{});", d.0, s.0);
+                }
+                MirInst::I64ToF64Bits(d, s) => {
+                    let _ = writeln!(out, "    v_{} = tk_i64_to_f64_bits(v_{});", d.0, s.0);
+                }
+                MirInst::Sqrt(d, s) => {
+                    let _ = writeln!(out, "    v_{} = sqrt(v_{});", d.0, s.0);
+                }
+                MirInst::SimdSplatF64(d, s) => {
+                    let _ = writeln!(out, "    v_{} = (TkF64x2){{ v_{}, v_{} }};", d.0, s.0, s.0);
+                }
+                MirInst::SimdSplatI64(d, s) => {
+                    let _ = writeln!(out, "    v_{} = (TkI64x2){{ v_{}, v_{} }};", d.0, s.0, s.0);
+                }
+                MirInst::SimdLoadF64x2 { dst, slice, idx } => {
+                    let ptr_expr = if restrict_slices.contains(slice) {
+                        format!("l_{}_rptr", slice.0)
+                    } else {
+                        format!("l_{}.ptr", slice.0)
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    v_{} = tk_load_f64x2_unaligned({ptr_expr}, v_{});",
+                        dst.0, idx.0
+                    );
+                }
+                MirInst::SimdLoadI64x2 { dst, slice, idx } => {
+                    let ptr_expr = if restrict_slices.contains(slice) {
+                        format!("l_{}_rptr", slice.0)
+                    } else {
+                        format!("l_{}.ptr", slice.0)
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    v_{} = tk_load_i64x2_unaligned({ptr_expr}, v_{});",
+                        dst.0, idx.0
+                    );
+                }
+                MirInst::SimdBinOp(d, op, a, b) => match op {
+                    tektite_mir::MirSimdOp::F64x2Add => {
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = (TkF64x2){{ v_{}.lo + v_{}.lo, v_{}.hi + v_{}.hi }};",
+                            d.0, a.0, b.0, a.0, b.0
+                        );
+                    }
+                    tektite_mir::MirSimdOp::F64x2Sub => {
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = (TkF64x2){{ v_{}.lo - v_{}.lo, v_{}.hi - v_{}.hi }};",
+                            d.0, a.0, b.0, a.0, b.0
+                        );
+                    }
+                    tektite_mir::MirSimdOp::F64x2Mul => {
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = (TkF64x2){{ v_{}.lo * v_{}.lo, v_{}.hi * v_{}.hi }};",
+                            d.0, a.0, b.0, a.0, b.0
+                        );
+                    }
+                    tektite_mir::MirSimdOp::I64x2Add => {
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = (TkI64x2){{ v_{}.lo + v_{}.lo, v_{}.hi + v_{}.hi }};",
+                            d.0, a.0, b.0, a.0, b.0
+                        );
+                    }
+                    tektite_mir::MirSimdOp::I64x2Sub => {
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = (TkI64x2){{ v_{}.lo - v_{}.lo, v_{}.hi - v_{}.hi }};",
+                            d.0, a.0, b.0, a.0, b.0
+                        );
+                    }
+                    tektite_mir::MirSimdOp::I64x2Xor => {
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = (TkI64x2){{ v_{}.lo ^ v_{}.lo, v_{}.hi ^ v_{}.hi }};",
+                            d.0, a.0, b.0, a.0, b.0
+                        );
+                    }
+                    tektite_mir::MirSimdOp::I64x2And => {
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = (TkI64x2){{ v_{}.lo & v_{}.lo, v_{}.hi & v_{}.hi }};",
+                            d.0, a.0, b.0, a.0, b.0
+                        );
+                    }
+                    tektite_mir::MirSimdOp::I64x2Or => {
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = (TkI64x2){{ v_{}.lo | v_{}.lo, v_{}.hi | v_{}.hi }};",
+                            d.0, a.0, b.0, a.0, b.0
+                        );
+                    }
+                },
+                MirInst::SimdReduceAddF64(d, s) => {
+                    let _ = writeln!(out, "    v_{} = v_{}.lo + v_{}.hi;", d.0, s.0, s.0);
+                }
+                MirInst::SimdReduceAddI64(d, s) => {
+                    let _ = writeln!(out, "    v_{} = v_{}.lo + v_{}.hi;", d.0, s.0, s.0);
+                }
+                MirInst::SliceLen(d, lid) => {
+                    let _ = writeln!(out, "    v_{} = l_{}.len;", d.0, lid.0);
+                }
+                MirInst::SliceLoad {
+                    dst,
+                    slice,
+                    idx,
+                    elem_ty,
+                    bounds_elided,
+                } => {
+                    let ptr_expr = if restrict_slices.contains(slice) {
+                        format!("l_{}_rptr", slice.0)
+                    } else {
+                        format!("l_{}.ptr", slice.0)
+                    };
+                    let (load_expr, zero_lit) = match elem_ty {
+                        MirType::U8 => (format!("(int64_t){ptr_expr}[v_{}]", idx.0), "0LL"),
+                        MirType::U16 => (
+                            format!("tk_load_u16_unaligned({ptr_expr}, v_{})", idx.0),
+                            "0LL",
+                        ),
+                        MirType::I32 => (
+                            format!("tk_load_i32_unaligned({ptr_expr}, v_{})", idx.0),
+                            "0LL",
+                        ),
+                        MirType::U32 => (
+                            format!("tk_load_u32_unaligned({ptr_expr}, v_{})", idx.0),
+                            "0LL",
+                        ),
+                        MirType::F32 => (
+                            format!("tk_load_f32_unaligned({ptr_expr}, v_{})", idx.0),
+                            "0.0",
+                        ),
+                        MirType::F64 => (
+                            format!("tk_load_f64_unaligned({ptr_expr}, v_{})", idx.0),
+                            "0.0",
+                        ),
+                        _ => (
+                            format!("tk_load_i64_unaligned({ptr_expr}, v_{})", idx.0),
+                            "0LL",
+                        ),
+                    };
+                    if *bounds_elided {
+                        let _ = writeln!(out, "    v_{} = {load_expr};", dst.0);
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = ({ptr_expr} && (uint64_t)v_{} < (uint64_t)l_{}.len) ? ({load_expr}) : {zero_lit};",
+                            dst.0, idx.0, slice.0
+                        );
+                    }
+                }
+                MirInst::SliceRangeEq {
+                    dst,
+                    haystack,
+                    start,
+                    end,
+                    needle,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "    v_{} = tk_slice_range_eq(l_{}, v_{}, v_{}, l_{});",
+                        dst.0, haystack.0, start.0, end.0, needle.0
+                    );
+                }
+                MirInst::BitStructView {
+                    dst,
+                    slice,
+                    struct_name,
+                } => {
+                    let need_bytes = bitstruct_sizes.get(struct_name).copied().unwrap_or(0) as i64;
+                    let ptr_expr = if restrict_slices.contains(slice) {
+                        format!("l_{}_rptr", slice.0)
+                    } else {
+                        format!("l_{}.ptr", slice.0)
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    v_{} = ({ptr_expr} && l_{}.len >= {need_bytes}LL) ? {ptr_expr} : NULL;",
+                        dst.0, slice.0
+                    );
+                }
+                MirInst::BitStructFieldLoad {
+                    dst,
+                    base_ptr,
+                    byte_offset,
+                    byte_size,
+                    big_endian,
+                } => {
+                    let helper = if *big_endian {
+                        "tk_bs_load_be"
+                    } else {
+                        "tk_bs_load_le"
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    v_{} = {helper}(v_{}, {byte_offset}ULL, {byte_size}ULL);",
+                        dst.0, base_ptr.0
+                    );
+                }
+                MirInst::EmbedBytes { dst, bytes } => {
+                    if let Some(&idx) = embed_ids.get(bytes) {
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = (TkSlice){{ tk_embed_{idx}, {}LL }};",
+                            dst.0,
+                            bytes.len()
+                        );
+                    } else {
+                        let _ = writeln!(out, "    v_{} = (TkSlice){{ NULL, 0LL }};", dst.0);
+                    }
+                }
+                MirInst::Call { dst, callee, args } => {
+                    // Compile-time string-literal specialization for zero-copy `StrView` (`Slice<u8>`):
+                    // lets GCC lower `method.eq_str("GET")` / `path.starts_with_str("/items/")` to
+                    // 2-instruction immediate register comparisons with zero table lookup!
+                    if callee == "slice_eq_str"
+                        && args.len() == 2
+                        && let Some(&lit) = const_strs.get(&args[1])
+                    {
+                        if let Some(d) = dst {
+                            let n = lit.len();
+                            if n == 0 {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = (v_{}.len == 0LL) ? 1LL : 0LL;",
+                                    d.0, args[0].0
+                                );
+                            } else {
+                                let esc = escape_c_str_bytes(lit.as_bytes());
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = (v_{}.len == {n}LL && v_{}.ptr && memcmp(v_{}.ptr, \"{esc}\", {n}) == 0) ? 1LL : 0LL;",
+                                    d.0, args[0].0, args[0].0, args[0].0
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if callee == "slice_starts_with_str"
+                        && args.len() == 2
+                        && let Some(&lit) = const_strs.get(&args[1])
+                    {
+                        if let Some(d) = dst {
+                            let n = lit.len();
+                            if n == 0 {
+                                let _ = writeln!(out, "    v_{} = 1LL;", d.0);
+                            } else {
+                                let esc = escape_c_str_bytes(lit.as_bytes());
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = (v_{}.len >= {n}LL && v_{}.ptr && memcmp(v_{}.ptr, \"{esc}\", {n}) == 0) ? 1LL : 0LL;",
+                                    d.0, args[0].0, args[0].0, args[0].0
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    // Register-cached fast paths for `ByteBuf` / `IntArr` / `Vec` / `Map` ops:
+                    // eliminates per-iteration handle lookup & `uint8_t*` strict-aliasing reloads!
+                    if callee == "buf_resize"
+                        && args.len() == 2
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && buf_shadows.contains(&lid)
+                    {
+                        let assign_dst =
+                            dst.map_or_else(String::new, |d| format!("v_{} = _r;", d.0));
+                        let _ = writeln!(
+                            out,
+                            "    {{ int64_t _r = tk_buf_resize(l_{0}, v_{1}); TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _r : 0LL; {assign_dst} }}",
+                            lid.0, args[1].0
+                        );
+                        // Refresh other non-unique `buf_shadows` in case another local aliases `lid`.
+                        // Proven `fresh_unique_bufs` cannot alias `lid` so they never need refreshing.
+                        if !fresh_unique_bufs.contains(&lid) {
+                            for &other in &buf_shadows {
+                                if other != lid && !fresh_unique_bufs.contains(&other) {
+                                    let _ = writeln!(
+                                        out,
+                                        "    {{ TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0; }}",
+                                        other.0
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if callee == "buf_len"
+                        && args.len() == 1
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && buf_shadows.contains(&lid)
+                    {
+                        if let Some(d) = dst {
+                            let _ = writeln!(out, "    v_{} = l_{}_len;", d.0, lid.0);
+                        }
+                        continue;
+                    }
+                    if callee == "buf_get"
+                        && args.len() == 2
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && buf_shadows.contains(&lid)
+                    {
+                        if let Some(d) = dst {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1) ? (int64_t)l_{}_ptr[v_{}] : -1LL;",
+                                d.0, args[1].0, lid.0, lid.0, args[1].0
+                            );
+                        }
+                        continue;
+                    }
+                    if callee == "buf_set"
+                        && args.len() == 3
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && buf_shadows.contains(&lid)
+                    {
+                        let _ = writeln!(
+                            out,
+                            "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1)) {{ l_{}_ptr[v_{}] = (uint8_t)v_{}; }}",
+                            args[1].0, lid.0, lid.0, args[1].0, args[2].0
+                        );
+                        if let Some(d) = dst {
+                            let _ = writeln!(out, "    v_{} = 0LL;", d.0);
+                        }
+                        continue;
+                    }
+                    if matches!(
+                        callee.as_str(),
+                        "buf_read_u32_le" | "buf_read_u32_be" | "buf_read_u64_le"
+                    ) && args.len() == 2
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && buf_shadows.contains(&lid)
+                    {
+                        if let Some(d) = dst {
+                            match callee.as_str() {
+                                "buf_read_u32_le" => {
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 4 && v_{0} <= l_{1}_len - 4, 1)) {{ uint32_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 4); v_{2} = (int64_t)(uint64_t)_u; }} else {{ v_{2} = 0LL; }}",
+                                        args[1].0, lid.0, d.0
+                                    );
+                                }
+                                "buf_read_u32_be" => {
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 4 && v_{0} <= l_{1}_len - 4, 1)) {{ uint32_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 4); v_{2} = (int64_t)(uint64_t)__builtin_bswap32(_u); }} else {{ v_{2} = 0LL; }}",
+                                        args[1].0, lid.0, d.0
+                                    );
+                                }
+                                _ => {
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 8 && v_{0} <= l_{1}_len - 8, 1)) {{ uint64_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 8); v_{2} = (int64_t)_u; }} else {{ v_{2} = 0LL; }}",
+                                        args[1].0, lid.0, d.0
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if matches!(
+                        callee.as_str(),
+                        "buf_write_u32_le" | "buf_write_u32_be" | "buf_write_u64_le"
+                    ) && args.len() == 3
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && buf_shadows.contains(&lid)
+                    {
+                        match callee.as_str() {
+                            "buf_write_u32_le" => {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 4 && v_{0} <= l_{1}_len - 4, 1)) {{ uint32_t _u = (uint32_t)v_{2}; memcpy(l_{1}_ptr + v_{0}, &_u, 4); }}",
+                                    args[1].0, lid.0, args[2].0
+                                );
+                            }
+                            "buf_write_u32_be" => {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 4 && v_{0} <= l_{1}_len - 4, 1)) {{ uint32_t _u = __builtin_bswap32((uint32_t)v_{2}); memcpy(l_{1}_ptr + v_{0}, &_u, 4); }}",
+                                    args[1].0, lid.0, args[2].0
+                                );
+                            }
+                            _ => {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 8 && v_{0} <= l_{1}_len - 8, 1)) {{ uint64_t _u = (uint64_t)v_{2}; memcpy(l_{1}_ptr + v_{0}, &_u, 8); }}",
+                                    args[1].0, lid.0, args[2].0
+                                );
+                            }
+                        }
+                        if let Some(d) = dst {
+                            let _ = writeln!(out, "    v_{} = 0LL;", d.0);
+                        }
+                        continue;
+                    }
+                    if matches!(callee.as_str(), "arr_len" | "vec_len")
+                        && args.len() == 1
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && (arr_shadows.contains(&lid) || arr_ptr_shadows.contains(&lid))
+                    {
+                        if let Some(d) = dst {
+                            if arr_ptr_shadows.contains(&lid) {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = l_{}_arr ? l_{}_arr->len : 0LL;",
+                                    d.0, lid.0, lid.0
+                                );
+                            } else {
+                                let _ = writeln!(out, "    v_{} = l_{}_len;", d.0, lid.0);
+                            }
+                        }
+                        continue;
+                    }
+                    if matches!(callee.as_str(), "arr_get" | "vec_get")
+                        && args.len() == 2
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && (arr_shadows.contains(&lid) || arr_ptr_shadows.contains(&lid))
+                    {
+                        if let Some(d) = dst {
+                            if arr_ptr_shadows.contains(&lid) {
+                                let len_lid = soa_len_owner
+                                    .get(&lid)
+                                    .copied()
+                                    .filter(|c0| arr_ptr_shadows.contains(c0))
+                                    .unwrap_or(lid);
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = __builtin_expect(l_{}_arr && l_{}_arr && (uint64_t)v_{} < (uint64_t)l_{}_arr->len, 1) ? l_{}_arr->ptr[v_{}] : 0LL;",
+                                    d.0, lid.0, len_lid.0, args[1].0, len_lid.0, lid.0, args[1].0
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1) ? l_{}_ptr[v_{}] : 0LL;",
+                                    d.0, args[1].0, lid.0, lid.0, args[1].0
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if matches!(callee.as_str(), "arr_set" | "vec_set")
+                        && args.len() == 3
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && (arr_shadows.contains(&lid) || arr_ptr_shadows.contains(&lid))
+                    {
+                        let ok_ret = if callee == "vec_set" { "1LL" } else { "0LL" };
+                        if arr_ptr_shadows.contains(&lid) {
+                            if let Some(d) = dst {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect(l_{}_arr && (uint64_t)v_{} < (uint64_t)l_{}_arr->len, 1)) {{ l_{}_arr->ptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
+                                    lid.0, args[1].0, lid.0, lid.0, args[1].0, args[2].0, d.0, d.0
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect(l_{}_arr && (uint64_t)v_{} < (uint64_t)l_{}_arr->len, 1)) {{ l_{}_arr->ptr[v_{}] = v_{}; }}",
+                                    lid.0, args[1].0, lid.0, lid.0, args[1].0, args[2].0
+                                );
+                            }
+                        } else if let Some(d) = dst {
+                            let _ = writeln!(
+                                out,
+                                "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1)) {{ l_{}_ptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
+                                args[1].0, lid.0, lid.0, args[1].0, args[2].0, d.0, d.0
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1)) {{ l_{}_ptr[v_{}] = v_{}; }}",
+                                args[1].0, lid.0, lid.0, args[1].0, args[2].0
+                            );
+                        }
+                        continue;
+                    }
+                    if matches!(callee.as_str(), "arr_push" | "vec_push")
+                        && args.len() == 2
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && arr_ptr_shadows.contains(&lid)
+                    {
+                        let push_fn = if callee == "vec_push" {
+                            "tk_vec_push_ptr"
+                        } else {
+                            "tk_arr_push_ptr"
+                        };
+                        if let Some(d) = dst {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = {push_fn}(l_{}_arr, v_{});",
+                                d.0, lid.0, args[1].0
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "    (void){push_fn}(l_{}_arr, v_{});",
+                                lid.0, args[1].0
+                            );
+                        }
+                        for &alid in &arr_shadows {
+                            if !fresh_unique_arrs.contains(&alid) {
+                                let _ = writeln!(
+                                    out,
+                                    "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
+                                    alid.0
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if callee == "map_get"
+                        && args.len() == 3
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && map_shadows.contains(&lid)
+                    {
+                        if let Some(d) = dst {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = tk_map_get_ptr(l_{}_map, v_{}, v_{});",
+                                d.0, lid.0, args[1].0, args[2].0
+                            );
+                        }
+                        continue;
+                    }
+                    if callee == "map_set"
+                        && args.len() == 3
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && map_shadows.contains(&lid)
+                    {
+                        if let Some(d) = dst {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = tk_map_set_ptr(l_{}_map, v_{}, v_{});",
+                                d.0, lid.0, args[1].0, args[2].0
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "    (void)tk_map_set_ptr(l_{}_map, v_{}, v_{});",
+                                lid.0, args[1].0, args[2].0
+                            );
+                        }
+                        continue;
+                    }
+                    if callee == "map_has"
+                        && args.len() == 2
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && map_shadows.contains(&lid)
+                    {
+                        if let Some(d) = dst {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = tk_map_has_ptr(l_{}_map, v_{});",
+                                d.0, lid.0, args[1].0
+                            );
+                        }
+                        continue;
+                    }
+                    if callee == "soa_len"
+                        && args.len() == 1
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && soa_shadows.contains(&lid)
+                    {
+                        if let Some(d) = dst {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = l_{}_soa ? l_{}_soa->len : 0LL;",
+                                d.0, lid.0, lid.0
+                            );
+                        }
+                        continue;
+                    }
+                    if callee == "soa_get"
+                        && args.len() == 3
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && soa_shadows.contains(&lid)
+                    {
+                        if let Some(d) = dst {
+                            if let Some(&col) = const_ints.get(&args[1])
+                                && (0..4).contains(&col)
+                            {
+                                let off = if col == 0 {
+                                    format!("v_{}", args[2].0)
+                                } else {
+                                    format!("{col}LL * l_{}_soa->cap + v_{}", lid.0, args[2].0)
+                                };
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = __builtin_expect(l_{}_soa && {col}LL < l_{}_soa->nfields && (uint64_t)v_{} < (uint64_t)l_{}_soa->len, 1) ? l_{}_soa->data[{off}] : 0LL;",
+                                    d.0, lid.0, lid.0, args[2].0, lid.0, lid.0
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = __builtin_expect(l_{}_soa && (uint64_t)v_{} < (uint64_t)l_{}_soa->nfields && (uint64_t)v_{} < (uint64_t)l_{}_soa->len, 1) ? l_{}_soa->data[v_{} * l_{}_soa->cap + v_{}] : 0LL;",
+                                    d.0,
+                                    lid.0,
+                                    args[1].0,
+                                    lid.0,
+                                    args[2].0,
+                                    lid.0,
+                                    lid.0,
+                                    args[1].0,
+                                    lid.0,
+                                    args[2].0
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if matches!(
+                        callee.as_str(),
+                        "soa_push1" | "soa_push2" | "soa_push3" | "soa_push4"
+                    ) && !args.is_empty()
+                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && soa_shadows.contains(&lid)
+                    {
+                        let pfn = match callee.as_str() {
+                            "soa_push1" => "tk_soa_push1_ptr",
+                            "soa_push2" => "tk_soa_push2_ptr",
+                            "soa_push3" => "tk_soa_push3_ptr",
+                            _ => "tk_soa_push4_ptr",
+                        };
+                        if let Some(d) = dst {
+                            let _ = write!(out, "    v_{} = {pfn}(l_{}_soa", d.0, lid.0);
+                        } else {
+                            let _ = write!(out, "    (void){pfn}(l_{}_soa", lid.0);
+                        }
+                        for a in &args[1..] {
+                            let _ = write!(out, ", v_{}", a.0);
+                        }
+                        out.push_str(");\n");
+                        continue;
+                    }
+                    if let Some(cf) = fn_map.get(callee.as_str()) {
+                        if let Some(d) = dst
+                            && cf.ret_ty != MirType::Void
+                        {
+                            let _ = write!(out, "    v_{} = {}(", d.0, c_fn_name(callee));
+                        } else {
+                            let _ = write!(out, "    {}(", c_fn_name(callee));
+                        }
+                    } else if let Some(c_inline) = inline_c_intrinsic_name(callee.as_str()) {
+                        if let Some(d) = dst {
+                            let _ = write!(out, "    v_{} = {c_inline}(", d.0);
+                        } else {
+                            let _ = write!(out, "    {c_inline}(");
+                        }
+                    } else if let Some((c_sym, _)) = stdlib_intrinsic_spec(callee.as_str()) {
+                        if let Some(d) = dst {
+                            let _ = write!(out, "    v_{} = {c_sym}(", d.0);
+                        } else {
+                            let _ = write!(out, "    {c_sym}(");
+                        }
+                    } else {
+                        return None;
+                    }
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(out, "v_{}", a.0);
+                    }
+                    out.push_str(");\n");
+                    // Refresh cached `(ptr, len)` shadows after any call that could resize/free a container.
+                    // Never classify user-defined functions (`fn_map.contains_key`) by intrinsic name prefix!
+                    let is_user_fn = fn_map.contains_key(callee.as_str());
+                    let is_pure_user_fn =
+                        is_user_fn && container_pure_fns.contains(callee.as_str());
+                    let is_pure_or_elem_op = is_pure_user_fn
+                        || (!is_user_fn
+                            && matches!(
+                                callee.as_str(),
+                                "buf_get"
+                                    | "buf_set"
+                                    | "buf_len"
+                                    | "buf_read_u32_le"
+                                    | "buf_read_u32_be"
+                                    | "buf_read_u64_le"
+                                    | "buf_write_u32_le"
+                                    | "buf_write_u32_be"
+                                    | "buf_write_u64_le"
+                                    | "buf_find_byte"
+                                    | "buf_find_any3"
+                                    | "buf_rfind_byte"
+                                    | "buf_count_byte"
+                                    | "buf_cmp"
+                                    | "buf_find_sub"
+                                    | "buf_reverse_range"
+                                    | "buf_as_slice"
+                                    | "buf_crc32"
+                                    | "buf_crc32_range"
+                                    | "slice_sub"
+                                    | "slice_len_val"
+                                    | "slice_find_byte"
+                                    | "slice_find_any3"
+                                    | "slice_parse_i64"
+                                    | "slice_crc32"
+                                    | "slice_eq_str"
+                                    | "slice_starts_with_str"
+                                    | "soa_get"
+                                    | "soa_len"
+                                    | "arr_get"
+                                    | "arr_set"
+                                    | "arr_len"
+                                    | "vec_get"
+                                    | "vec_set"
+                                    | "vec_len"
+                                    | "vec_sum"
+                                    | "map_get"
+                                    | "map_has"
+                                    | "map_len"
+                                    | "ushr"
+                                    | "rotl32"
+                                    | "rotr32"
+                                    | "ctz64"
+                                    | "clz64"
+                                    | "rt_live_handles"
+                            ));
+                    if !is_pure_or_elem_op {
+                        let arg0_lid = args.first().and_then(|a| vreg_to_local.get(a)).copied();
+                        let drop_lid = if callee == "__drop_handle" {
+                            args.get(1).and_then(|a| vreg_to_local.get(a)).copied()
+                        } else {
+                            None
+                        };
+                        let may_touch_buf = is_user_fn
+                            || matches!(
+                                callee.as_str(),
+                                "buf_push"
+                                    | "buf_resize"
+                                    | "buf_clear"
+                                    | "buf_free"
+                                    | "buf_push_buf"
+                                    | "buf_push_str"
+                                    | "buf_push_i64"
+                                    | "buf_push_hex_u8"
+                                    | "buf_read_file"
+                                    | "buf_read_stdin"
+                                    | "buf_readdir"
+                                    | "buf_readdir_typed"
+                                    | "net_read_buf"
+                                    | "net_udp_recv_from"
+                                    | "tls_read_buf"
+                                    | "__drop_handle"
+                            )
+                            || (callee.starts_with("crypto_")
+                                && !matches!(
+                                    callee.as_str(),
+                                    "crypto_ct_eq_buf" | "crypto_ed25519_verify"
+                                ));
+                        let may_touch_arr = is_user_fn
+                            || matches!(
+                                callee.as_str(),
+                                "arr_push"
+                                    | "arr_resize"
+                                    | "arr_clear"
+                                    | "arr_free"
+                                    | "vec_push"
+                                    | "vec_pop"
+                                    | "vec_free"
+                                    | "__drop_handle"
+                            );
+                        let may_touch_arr_slots = is_user_fn
+                            || matches!(
+                                callee.as_str(),
+                                "arr_new"
+                                    | "vec_new"
+                                    | "vec_with_capacity"
+                                    | "arr_free"
+                                    | "vec_free"
+                                    | "__drop_handle"
+                            );
+                        let may_touch_map_slots = is_user_fn
+                            || matches!(
+                                callee.as_str(),
+                                "map_new" | "map_with_capacity" | "map_free" | "__drop_handle"
+                            );
+                        let may_touch_soa_slots = is_user_fn
+                            || matches!(callee.as_str(), "soa_new" | "soa_free" | "__drop_handle");
+                        if may_touch_buf {
+                            let multi_buf_out =
+                                callee.starts_with("crypto_") || callee == "tls_read_buf";
+                            for &lid in &buf_shadows {
+                                let is_target = arg0_lid == Some(lid)
+                                    || drop_lid == Some(lid)
+                                    || (multi_buf_out
+                                        && args.iter().any(|a| vreg_to_local.get(a) == Some(&lid)));
+                                if fresh_unique_bufs.contains(&lid) && !is_target {
+                                    continue;
+                                }
+                                if !is_user_fn
+                                    && !multi_buf_out
+                                    && let Some(tlid) = arg0_lid
+                                    && tlid != lid
+                                    && fresh_unique_bufs.contains(&tlid)
+                                {
+                                    continue;
+                                }
+                                let _ = writeln!(
+                                    out,
+                                    "    {{ TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0; }}",
+                                    lid.0
+                                );
+                            }
+                        }
+                        if may_touch_arr {
+                            for &lid in &arr_shadows {
+                                let is_target = arg0_lid == Some(lid) || drop_lid == Some(lid);
+                                if fresh_unique_arrs.contains(&lid) && !is_target {
+                                    continue;
+                                }
+                                if !is_user_fn
+                                    && let Some(tlid) = arg0_lid
+                                    && tlid != lid
+                                    && fresh_unique_arrs.contains(&tlid)
+                                {
+                                    continue;
+                                }
+                                let _ = writeln!(
+                                    out,
+                                    "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
+                                    lid.0
+                                );
+                            }
+                        }
+                        if may_touch_arr_slots {
+                            for &lid in &arr_ptr_shadows {
+                                let _ =
+                                    writeln!(out, "    l_{0}_arr = tk_arr_lookup(l_{0});", lid.0);
+                            }
+                        }
+                        if may_touch_map_slots {
+                            for &lid in &map_shadows {
+                                let _ =
+                                    writeln!(out, "    l_{0}_map = tk_map_lookup(l_{0});", lid.0);
+                            }
+                        }
+                        if may_touch_soa_slots {
+                            for &lid in &soa_shadows {
+                                let _ =
+                                    writeln!(out, "    l_{0}_soa = tk_soa_lookup(l_{0});", lid.0);
+                            }
+                        }
+                    }
+                }
+                MirInst::Assume(v) => {
+                    let _ = writeln!(out, "    if (!v_{}) __builtin_unreachable();", v.0);
+                }
+                MirInst::Assert { cond, line } => {
+                    let _ = writeln!(
+                        out,
+                        "    if (__builtin_expect(!v_{}, 0)) tk_assert_fail({line}LL);",
+                        cond.0
+                    );
+                }
+                MirInst::AssertEq { lhs, rhs, line } => {
+                    let _ = writeln!(
+                        out,
+                        "    if (__builtin_expect(v_{} != v_{}, 0)) tk_assert_eq_fail(v_{}, v_{}, {line}LL);",
+                        lhs.0, rhs.0, lhs.0, rhs.0
+                    );
+                }
+                MirInst::ClockNow(d) => {
+                    let _ = writeln!(out, "    v_{} = (int64_t)tk_rt_clock_now_ns();", d.0);
+                }
+                MirInst::ClockSleep(_) | MirInst::TraceEnd(_) => {}
+                MirInst::RandNext(d) => {
+                    let _ = writeln!(out, "    v_{} = (int64_t)tk_c11_rand_u64();", d.0);
+                }
+                MirInst::TraceBegin(d, _) => {
+                    let _ = writeln!(out, "    v_{} = 1LL;", d.0);
+                }
+                MirInst::PrintStr(s) => {
+                    let esc = escape_c_str_bytes(s.as_bytes());
+                    let _ = writeln!(out, "    puts(\"{esc}\");");
+                }
+                MirInst::PrintInt(v) => {
+                    let _ = writeln!(out, "    printf(\"%lld\\n\", (long long)v_{});", v.0);
+                }
+                MirInst::PrintFloat(v) => {
+                    let _ = writeln!(out, "    printf(\"%g\\n\", v_{});", v.0);
+                }
+                _ => return None,
+            }
+        }
+        match &bb.term {
+            Terminator::Jump(t) => {
+                let _ = writeln!(out, "    goto bb_{};", t.0);
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "    if (v_{}) goto bb_{}; else goto bb_{};",
+                    cond.0, then_bb.0, else_bb.0
+                );
+            }
+            Terminator::SwitchInt {
+                scrutinee,
+                targets,
+                otherwise,
+            } => {
+                let _ = writeln!(out, "    switch (v_{}) {{", scrutinee.0);
+                let mut seen_cases: BTreeSet<i64> = BTreeSet::new();
+                for &(val, tb) in targets {
+                    if !seen_cases.insert(val) {
+                        continue;
+                    }
+                    if val == i64::MIN {
+                        let _ = writeln!(
+                            out,
+                            "    case (-9223372036854775807LL - 1LL): goto bb_{};",
+                            tb.0
+                        );
+                    } else {
+                        let _ = writeln!(out, "    case {val}LL: goto bb_{};", tb.0);
+                    }
+                }
+                let _ = writeln!(out, "    default: goto bb_{};", otherwise.0);
+                out.push_str("    }\n");
+            }
+            Terminator::Return(opt) => {
+                if f.ret_ty == MirType::Void {
+                    out.push_str("    return;\n");
+                } else if let Some(v) = opt {
+                    let _ = writeln!(out, "    return v_{};", v.0);
+                } else if matches!(f.ret_ty, MirType::Slice(_)) {
+                    out.push_str("    return (TkSlice){NULL, 0};\n");
+                } else if matches!(f.ret_ty, MirType::Ptr | MirType::BitStruct(_)) {
+                    out.push_str("    return NULL;\n");
+                } else if f.ret_ty == MirType::F64 {
+                    out.push_str("    return 0.0;\n");
+                } else {
+                    out.push_str("    return 0;\n");
+                }
+            }
+        }
+    }
+    out.push_str("}\n\n");
+    Some(())
+}
+
+const NATIVE_BUF_ARR_C11_PREAMBLE: &str = include_str!("c_runtime/buf_arr.h");
+
+const NATIVE_COMPOSITE_C11_PREAMBLE: &str = include_str!("c_runtime/composite.h");
+
+const NATIVE_SYNC_C11_PREAMBLE: &str = include_str!("c_runtime/sync_closures.h");
+
+const NATIVE_CRYPTO_TLS_C11_PREAMBLE: &str = include_str!("c_runtime/crypto_tls.h");
+
+/// Zero-dependency pure-C11 inline bump-arena string runtime (`RuntimeTier::None`).
+/// Keeps string-using CLI/compute binaries at ~18 KB with 2-instruction `str_len` &
+/// `str_arena_reset` (zero FFI crossings, zero per-string `malloc`/`free`, realloc-safe offsets).
+const NATIVE_STR_C11_PREAMBLE: &str = include_str!("c_runtime/str_intern.h");

@@ -1,0 +1,22 @@
+// Tektite Standard Library: std::db
+//
+// Zero-dependency pure-wire TCP clients & bounded connection pools for static musl binaries
+// (no libpq / hiredis required):
+// - Redis RESP2/RESP3: `redis_connect`, `redis_cmd`, `redis_cmd_args(h, svec)` (injection-proof), `redis_close`
+// - Redis Pool (bounded auto-reconnect): `redis_pool_new`, `redis_pool_cmd`, `redis_pool_cmd_args(pool, svec)`
+// - PostgreSQL pgwire v3 (SCRAM-SHA-256 + MD5 + Extended Query):
+//     * `pg_connect`, `pg_query`, `pg_query_params(h, sql, params_svec)` (SQLi-proof `$1, $2`), `pg_close`
+//     * `pg_pool_new`, `pg_pool_query`, `pg_pool_query_params(pool, sql, params_svec)`
+
+pub struct DbConn {
+    pub handle: i64,
+    pub kind: Str,
+}
+
+pub fn redis_ping(handle: i64) -> Str {
+    return redis_cmd(handle, "PING")
+}
+
+pub fn redis_pool_ping(pool: i64) -> Str {
+    return redis_pool_cmd(pool, "PING")
+}

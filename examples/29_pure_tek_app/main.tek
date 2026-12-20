@@ -1,0 +1,14 @@
+#!/usr/bin/env -S tektite run
+import lib_store
+// Pure multi-file Tektite application (`examples/29_pure_tek_app/`):
+// Zero `app_dispatch.rs` glue — compiles directly via MIR to Cranelift JIT
+// AND standalone AOT native ELF (`tektite build --release`).
+
+pub fn main() -> i64 {
+    return build_and_verify_ledger(20)
+}
+
+test "pure_tek_multifile_app_e2e" {
+    assert_eq(build_and_verify_ledger(10), 4)
+    assert_eq(build_and_verify_ledger(20), 4)
+}

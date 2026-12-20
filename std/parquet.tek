@@ -1,0 +1,14 @@
+// Tektite Standard Library: std::parquet
+
+pub enum Compression {
+    Uncompressed,
+    Snappy,
+    Gzip,
+    Lz4,
+    Zstd,
+}
+
+pub struct ParquetScanStats {
+    pub row_groups_total: usize,
+    pub row_groups_pruned: usize,
+}

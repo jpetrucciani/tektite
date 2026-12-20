@@ -1,0 +1,19 @@
+{
+  "openapi": "3.0.3",
+  "info": { "title": "Tektite Gateway API", "version": "0.1.0" },
+  "components": {
+    "schemas": {
+      "OrderDto": {
+        "type": "object",
+        "required": ["order_id", "symbol", "price", "qty"],
+        "properties": {
+          "order_id": { "type": "integer", "format": "int64" },
+          "symbol": { "type": "string" },
+          "price": { "type": "number", "format": "double" },
+          "qty": { "type": "integer", "format": "int32" },
+          "note": { "type": "string" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,34 @@
+import std::table
+
+repr(C)
+pub struct VolResult {
+    pub realized_vol: f64,
+    pub sample_count: u64,
+}
+
+export(c)
+pub fn realized_volatility(returns: Slice<f64>) -> VolResult
+    where returns.len > 1
+{
+    var sum_sq = 0.0
+    for r in returns {
+        sum_sq += r * r
+    }
+    let vol = (sum_sq / f64(returns.len - 1)).sqrt()
+    return VolResult { realized_vol: vol, sample_count: u64(returns.len) }
+}
+
+type Bar = {
+    symbol: Str,
+    close: f64,
+    volume: u64,
+}
+
+export(python)
+pub fn filter_liquid_bars(bars: Table<Bar>, min_vol: u64) -> Table<{ symbol: Str, close: f64 }>
+    needs { Par, Alloc }
+{
+    return bars
+        .filter(.volume >= min_vol)
+        .select(.symbol, .close)
+}

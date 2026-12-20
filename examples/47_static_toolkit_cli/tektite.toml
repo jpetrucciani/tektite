@@ -1,0 +1,14 @@
+[package]
+name = "static_toolkit_cli"
+version = "0.1.0"
+edition = "2026"
+capabilities = ["sys_raw"]
+
+[[bin]]
+name = "tekhash"
+path = "src/main.tek"
+
+[build]
+runtime = "auto"
+strip = false
+debug = false

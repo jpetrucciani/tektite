@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Tektite Job Queue Dashboard</title>
+  <style>
+    body { background:#0d0e12; color:#e6e8ef; font-family:system-ui,sans-serif; margin:2rem; }
+    h1 { color:#ef4444; margin-bottom:0.25rem; }
+    .card { background:#161822; border:1px solid #2a2e42; border-radius:10px; padding:1rem 1.25rem; margin:1rem 0; }
+    code { color:#38bdf8; }
+  </style>
+</head>
+<body>
+  <h1>Tektite Job Queue</h1>
+  <p>Embedded single-binary static dashboard served via <code>embed_str()</code> + live SSE events.</p>
+  <div class="card"><strong>Endpoints:</strong> <code>POST /jobs</code> · <code>GET /jobs</code> · <code>GET /events</code> (SSE) · <code>GET /metrics</code> · <code>GET /healthz</code></div>
+</body>
+</html>

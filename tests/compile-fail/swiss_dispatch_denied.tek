@@ -1,0 +1,6 @@
+// Compile-fail: `swiss_dispatch` invokes OS-privileged syscalls and requires
+// `capabilities = ["sys_raw"]` + `needs { SysRaw }` + `trusted { ... }` (E0601 / E0602).
+pub fn try_bypass() -> i64 {
+    let args = svec_new()
+    return swiss_dispatch("mount", args)
+}

@@ -1,0 +1,24 @@
+[package]
+name = "tektite-runtime-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = ["toolbox", "web"]
+c_abi = []
+toolbox = []
+web = []
+tls = ["web", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-root-certs"]
+
+[dependencies]
+# Core builds with ZERO external dependencies by default (< 650 KiB static musl ELFs).
+# Enabling `--features tls` adds pure-Rust `rustls` + `ring` + `webpki-root-certs`
+# for zero-OpenSSL static HTTPS (`https://`) support; dead-code-eliminated via
+# `-Wl,--gc-sections` for binaries that do not call `http_fetch_body`.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pki-types = { version = "1", optional = true }
+webpki-root-certs = { version = "1", optional = true }

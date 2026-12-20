@@ -1,0 +1,91 @@
+#!/usr/bin/env -S tektite run
+//! 39_mcp_server — Standalone static JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio!
+//!
+//! Compile to a ~3 MB static musl binary and plug directly into Antigravity, Claude Desktop, or Cursor:
+//!   tektite build --release --static examples/39_mcp_server.tek -o ./tektite-mcp
+//!
+//! Supports `initialize`, `notifications/initialized`, `tools/list`, and `tools/call`:
+//!   - `system_info`: live CPU, memory, and host load telemetry
+//!   - `cron_check`:  evaluate whether a 5-field cron expression matches a Unix timestamp
+//!   - `read_file`:   read a local file safely
+
+pub fn extract_json_field(line: Str, key: Str) -> Str {
+    let needle = f"\"{key}\":"
+    let idx = line.index_of(needle)
+    if idx < 0 {
+        return ""
+    }
+    let rest = line.slice(idx + needle.len(), line.len()).trim()
+    if rest.starts_with("\"") == 1 {
+        let after = rest.slice(1, rest.len())
+        let end_q = after.index_of("\"")
+        if end_q >= 0 {
+            return after.slice(0, end_q)
+        }
+        return ""
+    }
+    var end = 0
+    while end < rest.len() {
+        let ch = rest.slice(end, end + 1)
+        if ch.eq(",") == 1 || ch.eq("}") == 1 || ch.eq(" ") == 1 {
+            break
+        }
+        end = end + 1
+    }
+    return rest.slice(0, end)
+}
+
+pub fn handle_rpc_line(line: Str) -> Str {
+    let id = extract_json_field(line, "id")
+    let method = extract_json_field(line, "method")
+    if method.eq("initialize") == 1 {
+        return f"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"tektite-mcp\",\"version\":\"0.1.0\"}}}}}}"
+    }
+    if method.eq("tools/list") == 1 {
+        return f"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[{{\"name\":\"system_info\",\"description\":\"Return live host CPU/RAM/load telemetry\"}},{{\"name\":\"cron_check\",\"description\":\"Evaluate 5-field cron expression against epoch_secs\"}},{{\"name\":\"read_file\",\"description\":\"Read a UTF-8 text file\"}}]}}}}"
+    }
+    if method.eq("tools/call") == 1 {
+        let tool = extract_json_field(line, "name")
+        if tool.eq("system_info") == 1 {
+            let info = tui_sys_telemetry().replace("\n", " | ")
+            return f"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{info}\"}}]}}}}"
+        }
+        if tool.eq("cron_check") == 1 {
+            let expr = extract_json_field(line, "expr")
+            let epoch = extract_json_field(line, "epoch").to_i64(0)
+            let ok = cron_matches(expr, epoch)
+            return f"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"match={ok}\"}}]}}}}"
+        }
+        if tool.eq("read_file") == 1 {
+            let path = extract_json_field(line, "path")
+            let content = fs_read_str(path).replace("\n", "\\n").replace("\"", "\\\"")
+            return f"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{content}\"}}]}}}}"
+        }
+        return f"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32601,\"message\":\"unknown tool\"}}}}"
+    }
+    if id.len() == 0 {
+        return ""
+    }
+    return f"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}"
+}
+
+pub fn main() -> i64 {
+    let _ = log_init("info", "json")
+    let r = io_open_stdin()
+    while io_eof(r) == 0 {
+        let line = io_read_line(r).trim()
+        if line.len() == 0 {
+            if io_eof(r) == 1 {
+                break
+            }
+            continue
+        }
+        let resp = handle_rpc_line(line)
+        if resp.len() > 0 {
+            let _ = stdout_write(f"{resp}\n")
+            let _ = stdout_flush()
+        }
+    }
+    let _ = io_close(r)
+    return 0
+}

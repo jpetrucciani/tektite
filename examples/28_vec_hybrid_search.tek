@@ -1,0 +1,33 @@
+#!/usr/bin/env -S tektite run
+import std::vec
+// Hyper-optimized SIMD Vector & Hybrid Search CLI (`std::vec`):
+// Runs exact parallel 8-wide FMA cosine search AND IVF-Flat approximate search
+// with hybrid metadata tag filtering (`--tag=code`).
+
+derive(Cli, Mcp, Json)
+pub struct VecSearchArgs {
+    /// Number of vectors to index
+    pub count: i64,
+    /// Embedding dimension (e.g. 128, 384, 768)
+    pub dim: i64,
+    /// Number of top-K hits to return
+    pub top_k: i64,
+    /// Number of queries to benchmark
+    pub queries: i64,
+    /// Optional metadata tag filter (e.g. `code`, `docs`, `logs`)
+    pub tag: Str,
+}
+
+pub fn expected_vector_bytes(count: i64, dim: i64) -> i64
+    where count >= 0 && dim >= 0
+{
+    return count * dim * 4
+}
+
+pub fn main() -> i64 {
+    return expected_vector_bytes(1024, 128)
+}
+
+test "vec_memory_layout_math" {
+    assert_eq(expected_vector_bytes(1024, 128), 524288)
+}

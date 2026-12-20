@@ -1,0 +1,47 @@
+*.db
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.redb
+.env
+*.rel.c
+*.ll
+*.shim.c
+*.rt.c
+*.rt_entry.c
+fuzz/artifacts/
+fuzz/corpus/
+tla/*_trace.jsonl
+dist/
+sysroot/
+bundled-sysroots/
+artifacts/
+local-apps/
+.direnv
+/result*
+/tmp
+
+# rust
+debug/
+target/
+**/*.rs.bk
+*.pdb
+
+# tektite caches & PGO profiles
+.tektite-cache/
+*.gcda
+*.gcno
+*.profraw
+*.profdata
+
+# python & docs caches
+.venv/
+__pycache__/
+*.pyc
+docs/.vitepress/cache/
+docs/.vitepress/dist/
+node_modules/
+.impeccable
+
+# os
+.DS_Store

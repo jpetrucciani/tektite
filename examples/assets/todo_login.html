@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Sign In · Tektite Todo</title>
+  <style>
+    :root { --bg:#0c0d11; --card:#151722; --border:#272b3d; --text:#eef0f7; --muted:#939bb4; --accent:#e11d48; --accent2:#fb7185; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; display:grid; place-items:center; background:radial-gradient(circle at top,#1d1422,var(--bg) 55%); color:var(--text); font-family:system-ui,-apple-system,sans-serif; padding:1rem; }
+    .card { width:100%; max-width:390px; background:var(--card); border:1px solid var(--border); border-radius:16px; padding:2rem; box-shadow:0 24px 60px rgba(0,0,0,.45); }
+    h1 { margin:0 0 .35rem; font-size:1.5rem; letter-spacing:-.02em; }
+    h1 span { color:var(--accent); }
+    p.sub { margin:0 0 1.4rem; color:var(--muted); font-size:.9rem; }
+    label { display:block; font-size:.8rem; color:var(--muted); margin:.8rem 0 .35rem; }
+    input { width:100%; padding:.7rem .85rem; border-radius:10px; border:1px solid var(--border); background:#0f111a; color:var(--text); font-size:.95rem; }
+    input:focus { outline:none; border-color:var(--accent); }
+    button { margin-top:1.25rem; width:100%; padding:.75rem; border:0; border-radius:10px; background:linear-gradient(135deg,var(--accent),#be123c); color:#fff; font-weight:600; font-size:.95rem; cursor:pointer; }
+    button:hover { filter:brightness(1.08); }
+    .hint { margin-top:1.25rem; padding:.75rem; border-radius:10px; background:#0f111a; border:1px solid var(--border); font-size:.8rem; color:var(--muted); line-height:1.5; }
+    .hint code { color:var(--accent2); }
+    .err { color:#fca5a5; background:rgba(225,29,72,.14); border:1px solid rgba(225,29,72,.35); padding:.6rem .75rem; border-radius:8px; font-size:.85rem; margin-bottom:1rem; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1><span>tektite</span> todo</h1>
+    <p class="sub">Single-binary static musl HTMX + REST Web API</p>
+    <!--ERR-->
+    <form method="POST" action="/login">
+      <label for="username">Username</label>
+      <input id="username" name="username" autocomplete="username" required placeholder="alice or admin" />
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required placeholder="••••••••" />
+      <button type="submit">Sign In</button>
+    </form>
+    <div class="hint">
+      Demo accounts (PBKDF2-HMAC-SHA256 + signed HttpOnly cookie):<br />
+      • User: <code>alice</code> / <code>alice123</code><br />
+      • Admin: <code>admin</code> / <code>admin123</code>
+    </div>
+  </main>
+</body>
+</html>

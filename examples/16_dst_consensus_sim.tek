@@ -1,0 +1,73 @@
+#!/usr/bin/env -S tektite run
+import std::sim
+// Deterministic Simulation Testing (DST) consensus & retry state machine.
+// Run deterministically with: `tektite test --dst --seed=42 examples/16_dst_consensus_sim.tek`
+
+pub fn quorum_size(cluster_nodes: i64) -> i64
+    where cluster_nodes > 0
+{
+    return (cluster_nodes / 2) + 1
+}
+
+pub fn has_quorum(votes: i64, cluster_nodes: i64) -> bool
+    where votes >= 0 && cluster_nodes > 0
+{
+    return votes >= quorum_size(cluster_nodes)
+}
+
+pub fn retry_backoff_ms(attempt: i64, base_ms: i64, cap_ms: i64) -> i64
+    where attempt >= 0 && base_ms > 0 && cap_ms >= base_ms
+{
+    var delay = base_ms
+    for _ in 0..attempt {
+        delay = delay * 2
+        if delay >= cap_ms {
+            return cap_ms
+        }
+    }
+    return delay
+}
+
+pub fn simulate_heartbeat_rounds(rounds: i64) -> i64
+    needs { Clock, Rand, Trace }
+    where rounds > 0
+{
+    var acks = 0
+    for r in 0..rounds {
+        if r % 5 != 0 {
+            acks += 1
+        }
+    }
+    return acks
+}
+
+pub fn main() -> i64
+    needs { Clock, Rand, Trace }
+{
+    let acks = simulate_heartbeat_rounds(2000000)
+    var score = acks
+    for i in 0..500000 {
+        let nodes = (i % 9) + 1
+        let votes = (i * 3) % (nodes + 1)
+        if votes >= 0 && nodes > 0 {
+            if has_quorum(votes, nodes) {
+                let att = i % 8
+                if att >= 0 {
+                    score += retry_backoff_ms(att, 10, 500)
+                }
+            }
+        }
+    }
+    return score % 256
+}
+
+test "consensus_quorum_and_backoff" {
+    assert_eq(quorum_size(1), 1)
+    assert_eq(quorum_size(3), 2)
+    assert_eq(quorum_size(5), 3)
+    assert(has_quorum(3, 5))
+    assert(!has_quorum(2, 5))
+    assert_eq(retry_backoff_ms(0, 10, 500), 10)
+    assert_eq(retry_backoff_ms(3, 10, 500), 80)
+    assert_eq(retry_backoff_ms(10, 10, 500), 500)
+}

@@ -1,0 +1,98 @@
+#!/usr/bin/env -S tektite run
+//! 41_reverse_proxy — Standalone static L7 Reverse Proxy with Rate Limiting, Layered Config, TLS, & Prometheus Metrics!
+//!
+//! Features:
+//!   - Layered configuration (TOML/YAML/JSON file -> `.env` -> `PROXY_*` env vars -> CLI flags)
+//!   - Token-bucket rate limiter returning `429 Too Many Requests`
+//!   - Plain HTTP OR native zero-dep `rustls` HTTPS (`--tls-cert` + `--tls-key`)
+//!   - Built-in `/healthz`, `/readyz`, and `/metrics` endpoints
+
+pub fn main() -> i64 {
+    let app = cli_new("tekproxy", "0.1.0", "Standalone static L7 reverse proxy with TLS & rate limiting")
+    let _ = cli_opt(app, "listen", "l", "Listen address", "127.0.0.1")
+    let _ = cli_int_opt(app, "port", "p", "Listen port", 8091)
+    let _ = cli_opt(app, "upstream", "u", "Upstream base URL (e.g. http://127.0.0.1:9000)", "")
+    let _ = cli_opt(app, "config", "c", "Optional config file (TOML/JSON/.env)", "")
+    let _ = cli_opt(app, "tls-cert", "", "Optional PEM certificate for HTTPS mode", "")
+    let _ = cli_opt(app, "tls-key", "", "Optional PEM private key for HTTPS mode", "")
+    let _ = cli_int_opt(app, "burst", "b", "Rate limiter burst tokens", 100)
+    let _ = cli_int_opt(app, "max-requests", "n", "Stop after N requests (0 = unlimited)", 0)
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+
+    let _ = log_init("info", "json")
+    let _ = sys_install_signals()
+
+    let cfg = cfg_load(".env", cli_get(m, "config"), "PROXY_")
+    let host = cli_get(m, "listen")
+    let port = cli_get_int(m, "port")
+    var upstream = cli_get(m, "upstream")
+    if upstream.len() == 0 {
+        upstream = cfg_get(cfg, "upstream", "http://127.0.0.1:9000")
+    }
+    let cert = cli_get(m, "tls-cert")
+    let key = cli_get(m, "tls-key")
+    let burst = cli_get_int(m, "burst")
+    let max_reqs = cli_get_int(m, "max-requests")
+
+    let limiter = rate_limiter_new(burst, burst)
+    var listener = -1
+    if cert.len() > 0 && key.len() > 0 {
+        listener = web_listen_tls(f"{host}:{port}", cert, key)
+    } else {
+        listener = web_listen(f"{host}:{port}")
+    }
+    if listener < 0 {
+        let _ = log_emit("error", "proxy failed to bind", f"addr={host}:{port}")
+        return 1
+    }
+    let _ = log_emit("info", "reverse proxy started", f"addr={host}:{port};upstream={upstream}")
+
+    var proxied = 0
+    var limited = 0
+    var served = 0
+
+    while true {
+        if sys_poll_signal() != 0 {
+            break
+        }
+        let conn = web_accept(listener, 100)
+        if conn <= 0 {
+            continue
+        }
+        let _ = web_req_read(conn)
+        let method = web_req_field(conn, "method", "")
+        let path = web_req_field(conn, "path", "")
+        let body = web_req_field(conn, "body", "")
+
+        if path.eq("/healthz") == 1 || path.eq("/readyz") == 1 {
+            let _ = web_resp_send(conn, 200, "application/json", "", "{\"status\":\"ok\"}")
+        } else if path.eq("/metrics") == 1 {
+            let mbody = f"tekproxy_proxied_total {proxied}\ntekproxy_rate_limited_total {limited}\n"
+            let _ = web_resp_send(conn, 200, "text/plain", "", mbody)
+        } else if rate_limiter_allow(limiter) == 0 {
+            limited = limited + 1
+            let _ = web_resp_send(conn, 429, "application/json", "", "{\"error\":\"rate limit exceeded\"}")
+        } else {
+            let res = web_proxy_forward(upstream, method, path, body)
+            let nl = res.index_of("\n")
+            var st = 502
+            var up_body = res
+            if nl >= 0 {
+                st = res.slice(0, nl).to_i64(502)
+                up_body = res.slice(nl + 1, res.len())
+            }
+            proxied = proxied + 1
+            let _ = web_resp_send(conn, st, "application/json", "X-Proxied-By: tektite\r\n", up_body)
+        }
+        let _ = web_conn_close(conn)
+        served = served + 1
+        if max_reqs > 0 && served >= max_reqs {
+            break
+        }
+    }
+    let _ = web_listener_close(listener)
+    return 0
+}

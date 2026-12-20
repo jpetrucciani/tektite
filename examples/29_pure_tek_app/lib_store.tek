@@ -1,0 +1,69 @@
+// Imported module for `examples/29_pure_tek_app/main.tek`
+// Pure Tektite implementation using native Vec, Map, Str, RingPipe, Plan 9 Namespace, and rfork!
+
+pub enum StorePhase {
+    Init,
+    Loaded,
+    Verified,
+    Closed,
+}
+
+pub fn build_and_verify_ledger(n: i64) -> i64
+    where n >= 1
+{
+    let v = vec_new()
+    let m = map_new()
+    let p = pipe_new(256)
+    let ns = ns_new()
+
+    // Populate Vec + Map + RingPipe + Plan 9 Namespace directly from pure `.tek`
+    for i in 1..(n + 1) {
+        let _ = vec_push(v, (n + 1) - i)
+        let _ = map_set(m, i, i * i)
+    }
+
+    // Sort the Vec in-place, compute sum, and stream through a zero-copy RingPipe
+    let _ = vec_sort(v)
+    let total = vec_sum(v)
+    let first = vec_get(v, 0)
+    let last = vec_get(v, n - 1)
+    let _ = pipe_write_i64(p, total)
+    let piped_total = pipe_read_i64(p)
+
+    // Store & read back through Plan 9 private Namespace `/kv`
+    let _ = ns_put_i64(ns, 1, piped_total)
+    let ns_total = ns_get_i64(ns, 1)
+
+    // Verify heap Str concat + equality + BLAKE3 hashing
+    let s1 = str_from_i64(first)
+    let s2 = str_from_i64(last)
+    let joined = str_concat(s1, s2)
+    let h_joined = str_blake3_i64(joined)
+
+    // Verify monotone `rfork` capability attenuation (SAFE_ALL=255 -> FS_READ=1 ok; SYS_RAW=256 blocked!)
+    let ok_cap = rfork_attenuate(255, 1)
+    let bad_cap = rfork_attenuate(255, 256)
+
+    // Check Map lookup (`n * n`) + cleanup
+    let sq = map_get(m, n, -1)
+    let _ = vec_free(v)
+    let _ = map_free(m)
+    let _ = str_free(s1)
+    let _ = str_free(s2)
+    let _ = str_free(joined)
+
+    var checks = 0
+    if first == 1 && last == n {
+        checks += 1
+    }
+    if ns_total == total && piped_total == total {
+        checks += 1
+    }
+    if sq == n * n && h_joined != 0 {
+        checks += 1
+    }
+    if ok_cap == 1 && bad_cap == -1 {
+        checks += 1
+    }
+    return checks
+}

@@ -1,0 +1,16 @@
+// Tektite Standard Library: std::bytes
+// SIMD-accelerated byte search (memchr/memrchr/memmem) and linear-time Aho-Corasick multi-literal matching.
+
+pub struct SearchError {
+    pub message: Str,
+}
+
+pub struct ByteMatch {
+    pub pattern_id: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub struct MultiLiteral {
+    pattern_count: usize,
+}

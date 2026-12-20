@@ -1,0 +1,21 @@
+//! std::ninep_l — 9P2000.L (Linux `v9fs`) servers & confined LocalFS / NixStore providers.
+
+pub fn serve_local(root: Str) -> i64 {
+    return ninep_l_serve_local(root)
+}
+
+pub fn serve_nix_closure(store_root: Str, allowed_csv: Str) -> i64 {
+    return ninep_l_serve_nix_closure(store_root, allowed_csv)
+}
+
+pub fn port(srv: i64) -> i64 {
+    return ninep_l_port(srv)
+}
+
+pub fn read_str(srv: i64, rel_path: Str) -> i64 {
+    return ninep_l_read_str(srv, rel_path)
+}
+
+pub fn stop(srv: i64) -> i64 {
+    return ninep_l_stop(srv)
+}

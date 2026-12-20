@@ -1,0 +1,47 @@
+#!/usr/bin/env -S tektite run
+import std::cli
+import std::fs
+import std::io
+
+// Automatically provides --help, --completions=bash|zsh|fish|nushell,
+// dynamic COMPLETE=<shell> completions, and --mcp-serve.
+derive(Cli, Mcp)
+struct Args {
+    pattern: Str,
+    root: Path = ".",
+}
+
+fn count_matches(haystack: Slice<u8>, needle: Slice<u8>) -> usize
+    where needle.len > 0
+{
+    if needle.len > haystack.len { return 0 }
+    var hits: usize = 0
+    let limit = haystack.len - needle.len + 1
+    for i in 0..limit {
+        if haystack[i..(i + needle.len)] == needle {
+            hits += 1
+        }
+    }
+    return hits
+}
+
+pub fn main() -> () ! IoError | CliError
+    needs { Fs, Par, Stdout, Env }
+{
+    let args = cli.parse<Args>()?
+    let needle = args.pattern.as_bytes()
+    if needle.len == 0 {
+        Stdout.writeln("pattern must not be empty")?
+        return
+    }
+
+    let files = Fs.walk_files(args.root)?
+    par for file in files {
+        let data = Fs.mmap_readonly(file) catch |_| continue
+        defer data.close()
+        let n = count_matches(data.as_slice(), needle)
+        if n > 0 {
+            Stdout.writeln("{file}: {n}")?
+        }
+    }
+}

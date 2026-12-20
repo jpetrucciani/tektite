@@ -1,0 +1,141 @@
+// Example 49: Decidable Verified Contracts, Termination & Bounds-Check Elision
+//
+// Demonstrates Tektite's fast, fuel-bounded, decidable verification engine (no external SMT solver):
+//   - `where` preconditions & `ensures` postconditions (including `old(x)` on `inout`)
+//   - `invariant` & `decreases` clauses on loops and recursive functions
+//   - `total` functions (guaranteed termination + no panics)
+//   - Euclidean `gcd` termination via linear remainder axioms (`0 <= a % b < b`)
+//   - Chained call-site `ensures` propagation -> 100% static bounds-check elision
+//   - Zero `trusted` blocks -> passes `tektite lint --strict-trusted --deny-warnings`
+//     (in `capabilities = ["sys_raw"]` packages, use `trusted requires(pred) { ... }`)
+//
+// Try:
+//   tektite check examples/49_verified_contracts.tek
+//   tektite test examples/49_verified_contracts.tek
+//   tektite lint --strict-trusted --deny-warnings examples/49_verified_contracts.tek
+//   tektite inspect gcd --json examples/49_verified_contracts.tek
+//   tektite inspect safe_lookup --json examples/49_verified_contracts.tek
+//   tektite build --standalone --release examples/49_verified_contracts.tek -o /tmp/contracts_demo
+
+/// Euclidean GCD proved `total` and terminating via linear remainder axiom `0 <= a % b < b`.
+total
+pub fn gcd(a: i64, b: i64) -> i64
+    where a >= 0 && b >= 0
+    ensures result >= 0
+    decreases b
+{
+    if b == 0 {
+        return a
+    }
+    return gcd(b, a % b)
+}
+
+/// Clamp `x` into `[0, limit - 1]`, exporting a postcondition that callers use to elide bounds checks.
+total
+pub fn clamp_index(x: i64, limit: i64) -> i64
+    where limit >= 1
+    ensures result >= 0 && result < limit
+{
+    if x < 0 {
+        return 0
+    }
+    if x >= limit {
+        return limit - 1
+    }
+    return x
+}
+
+/// Call-site `ensures` from `clamp_index` proves `0 <= idx < data.len`, eliminating the bounds check!
+pub fn safe_lookup(data: Slice<i64>, raw_idx: i64) -> i64
+    where data.len >= 1
+{
+    let idx = clamp_index(raw_idx, data.len)
+    return data[idx]
+}
+
+/// Monotonic `inout` balance update verified with `old(bal)` postcondition.
+total
+pub fn deposit(inout bal: i64, amount: i64)
+    where bal >= 0 && amount >= 0
+    ensures bal >= old(bal)
+{
+    bal = bal + amount
+}
+
+/// Exact step `inout` sequence counter verified with `seq == old(seq) + 1`.
+total
+pub fn bump_seq(inout seq: i64)
+    where seq >= 0
+    ensures seq == old(seq) + 1
+{
+    seq = seq + 1
+}
+
+/// Loop with verified `invariant` + `decreases` + `ensures` (`sum(0..n) >= 0`).
+total
+pub fn triangular(n: i64) -> i64
+    where n >= 0
+    ensures result >= 0
+{
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n
+        invariant i >= 0 && i <= n && acc >= 0
+        decreases n - i
+    {
+        acc = acc + i
+        i = i + 1
+    }
+    return acc
+}
+
+/// Verified loop over a `Slice<i64>` with `invariant` + `decreases` + 100% bounds-check elision.
+total
+pub fn sum_slice(xs: Slice<i64>) -> i64 {
+    var acc: i64 = 0
+    var i: usize = 0
+    while i < xs.len
+        invariant i >= 0 && i <= xs.len
+        decreases xs.len - i
+    {
+        acc = acc + xs[i]
+        i = i + 1
+    }
+    return acc
+}
+
+test "verified contracts: gcd, clamp, triangular, deposit, bump_seq" {
+    assert_eq(gcd(1071, 462), 21)
+    assert_eq(gcd(0, 17), 17)
+    assert_eq(clamp_index(-5, 10), 0)
+    assert_eq(clamp_index(42, 10), 9)
+    assert_eq(triangular(10), 45)
+
+    var balance: i64 = 100
+    deposit(inout balance, 250)
+    assert_eq(balance, 350)
+
+    var seq: i64 = 41
+    bump_seq(inout seq)
+    assert_eq(seq, 42)
+}
+
+pub fn main() -> i64 needs { Stdout } {
+    let g = gcd(1071, 462)
+    let tri = triangular(100)
+    let idx = clamp_index(999, 64)
+    var balance: i64 = 1000
+    deposit(inout balance, 250)
+    var seq: i64 = 0
+    bump_seq(inout seq)
+
+    assert_eq(g, 21)
+    assert_eq(tri, 4950)
+    assert_eq(idx, 63)
+    assert_eq(balance, 1250)
+    assert_eq(seq, 1)
+
+    let summary = f"contracts-ok: gcd={g} tri={tri} idx={idx} bal={balance} seq={seq}"
+    str_print(summary)
+    return 0
+}

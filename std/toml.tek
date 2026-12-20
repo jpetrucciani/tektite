@@ -1,0 +1,10 @@
+// Tektite Standard Library: std::toml
+// Zero-macro declarative TOML parser and built-in derive(Toml) support.
+
+pub struct TomlError {
+    pub message: Str,
+}
+
+pub struct TomlDocument {
+    key_count: usize,
+}

@@ -1,0 +1,22 @@
+// Milestone benchmark suite for `tektite bench --json`
+
+fn sum_loop(n: i64) -> i64 {
+    var acc = 0
+    for i in 0..n {
+        acc += i
+    }
+    return acc
+}
+
+bench "compute_sum_100k" {
+    let _s = sum_loop(100_000)
+}
+
+bench "vwap_pipeline_1m" {
+    let df = generate_synthetic_trades(1_000_000)
+    b.iter(|| {
+        df.filter(.px >= 100.0 && .qty > 0)
+          .group_by(.symbol)
+          .agg({ vwap: sum(.px * f64(.qty)) / sum(f64(.qty)) })
+    })
+}

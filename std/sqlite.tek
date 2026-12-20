@@ -1,0 +1,15 @@
+// Tektite Standard Library: std::sqlite (Native Embedded WAL SQLite)
+
+pub struct SqliteError {
+    pub code: i32,
+    pub message: Str,
+}
+
+pub linear struct SqliteDb {
+    handle: usize,
+}
+
+pub effect Db {
+    fn open(path: Path) -> SqliteDb ! SqliteError
+    fn exec(inout db: SqliteDb, sql: Str) -> () ! SqliteError
+}

@@ -1,0 +1,11 @@
+// Tektite Standard Library: std::compress (zstd, gzip, lz4)
+
+pub struct CompressError {
+    pub message: Str,
+}
+
+pub enum Codec {
+    Zstd,
+    Gzip,
+    Lz4,
+}

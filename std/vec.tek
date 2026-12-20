@@ -1,0 +1,17 @@
+// Tektite Standard Library: std::vec
+// SIMD-accelerated vector similarity (dot, L2, cosine) & hybrid Flat/IVF-Flat search index.
+
+pub struct VecError {
+    pub message: Str,
+}
+
+pub struct SearchHit {
+    pub id: u64,
+    pub score: f32,
+    pub tag: Str,
+}
+
+pub linear struct VectorIndex {
+    dim: usize,
+    handle: i64,
+}

@@ -1,0 +1,24 @@
+#!/usr/bin/env -S tektite run
+// Minimal zero-runtime pure-compute shebang script for startup & binary-size benchmarks.
+// Warm `tektite run` executes from the BLAKE3-keyed native cache in < 2 ms, and
+// `tektite build --release` emits a ~16 KB standalone native binary with no GC or runtime.
+
+pub fn sum_squares(n: i64) -> i64
+    where n >= 0
+{
+    var acc = 0
+    for i in 1..=n {
+        acc += i * i
+    }
+    return acc
+}
+
+pub fn main() -> i64 {
+    return sum_squares(10)
+}
+
+test "sum_squares_identity" {
+    assert_eq(sum_squares(0), 0)
+    assert_eq(sum_squares(3), 14)
+    assert_eq(sum_squares(10), 385)
+}

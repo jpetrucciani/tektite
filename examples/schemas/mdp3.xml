@@ -1,0 +1,18 @@
+<sbe:messageSchema package="mdp3" id="1" version="1" byteOrder="littleEndian">
+  <types>
+    <enum name="Side" encodingType="uint8">
+      <validValue name="Buy">1</validValue>
+      <validValue name="Sell">2</validValue>
+    </enum>
+  </types>
+  <sbe:message name="SbeQuoteFrame" id="101">
+    <field name="block_length" id="1" type="uint16"/>
+    <field name="template_id" id="2" type="uint16"/>
+    <field name="schema_id" id="3" type="uint16"/>
+    <field name="version" id="4" type="uint16"/>
+    <field name="ts_ns" id="5" type="uint64"/>
+    <field name="symbol_id" id="6" type="uint32"/>
+    <field name="qty" id="7" type="uint32"/>
+    <field name="price_ticks" id="8" type="int64"/>
+  </sbe:message>
+</sbe:messageSchema>

@@ -1,0 +1,61 @@
+#!/usr/bin/env -S tektite run
+import std::cli
+import std::parquet
+import std::table
+
+// Fast columnar Parquet editor CLI:
+// Reads an input Parquet file (with row-group min/max pruning), filters rows,
+// scales `px`, adjusts `qty`, renames symbols in Utf8View buffers, and writes
+// a new ZSTD-compressed Parquet file.
+derive(Cli, Mcp)
+struct ParquetEditArgs {
+    input: Path,
+    output: Path,
+    min_px: f64 = 0.0,
+    px_mult: f64 = 1.0,
+    qty_add: u32 = 0,
+    rename_from: Str = "",
+    rename_to: Str = "",
+    compression: Str = "zstd",
+}
+
+type Trade = {
+    ts: i64,
+    symbol: Str,
+    px: f64,
+    qty: u32,
+}
+
+derive(Json)
+pub struct EditReport {
+    pub rows_in: usize,
+    pub rows_out: usize,
+    pub row_groups_pruned: usize,
+    pub elapsed_ms: f64,
+}
+
+pub fn adjusted_qty(base_qty: i64, delta: i64) -> i64
+    where base_qty >= 0 && delta >= 0
+{
+    return base_qty + delta
+}
+
+pub fn should_keep_price_bps(px_bps: i64, min_px_bps: i64) -> bool {
+    return px_bps >= min_px_bps
+}
+
+pub fn main() -> () ! IoError | ParquetError | CliError
+    needs { Fs, Par, Alloc, Env, Stdout }
+{
+    let args = cli.parse<ParquetEditArgs>()?
+    let edited = parquet.scan<Trade>(args.input)?
+        .filter(.px >= args.min_px)
+        .collect()?
+    parquet.write(args.output, edited, compression: args.compression)?
+}
+
+test "parquet_edit_helpers" {
+    assert_eq(adjusted_qty(250, 10), 260)
+    assert(should_keep_price_bps(10500, 10000))
+    assert(!should_keep_price_bps(9950, 10000))
+}

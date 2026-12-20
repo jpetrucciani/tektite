@@ -1,0 +1,29 @@
+{
+  "name": "tektite-lang",
+  "displayName": "Tektite Language Support",
+  "description": "Syntax highlighting, formatting, linting, and LSP support for Tektite (.tek)",
+  "version": "0.1.0",
+  "publisher": "tektite",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "tektite",
+        "aliases": ["Tektite", "tektite", "tek"],
+        "extensions": [".tek"],
+        "firstLine": "^#!.*\\btektite\\b",
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "tektite",
+        "scopeName": "source.tektite",
+        "path": "./syntaxes/tektite.tmLanguage.json"
+      }
+    ]
+  }
+}

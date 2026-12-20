@@ -1,0 +1,23 @@
+// Tektite Standard Library: std::ns
+// Plan 9 per-process capability namespaces (bind, mount, union directories) — zero root required.
+
+pub struct NsError {
+    pub message: Str,
+}
+
+pub enum BindMode {
+    Replace,
+    Before,
+    After,
+}
+
+pub linear struct Namespace {
+    handle: i64,
+}
+
+pub effect Mount {
+    fn bind_before(target: Path, source: Path) -> () ! NsError
+    fn bind_after(target: Path, source: Path) -> () ! NsError
+    fn bind_replace(target: Path, source: Path) -> () ! NsError
+    fn unmount(target: Path) -> () ! NsError
+}

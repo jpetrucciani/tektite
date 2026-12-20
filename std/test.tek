@@ -1,0 +1,52 @@
+//! std::test — Baked-in Unit & E2E/Integration Testing Harness.
+//!
+//! Assertions (built into the language):
+//!   assert(cond)
+//!   assert_eq(actual, expected)
+//!   assert_ne(actual, unexpected)
+//!   assert_gt(lhs, rhs)
+//!   assert_lt(lhs, rhs)
+//!   assert_str_eq(actual, expected)
+//!   assert_contains(haystack, needle)
+//!   assert_snapshot(name, actual)
+//!
+//! E2E & Integration Helpers (auto-cleaned on test exit):
+//!   test_seed() -> i64
+//!   test_tempdir() -> Str
+//!   test_path_join(dir, rel) -> Str
+//!   test_run_cmd(cmd, args) -> i64
+//!   test_run_tek(path, args) -> i64
+//!   test_build_and_exec(path, args) -> i64
+//!   test_proc_exit(run_id) -> i64
+//!   test_proc_stdout(run_id) -> Str
+//!   test_proc_stderr(run_id) -> Str
+//!   test_http_start() -> i64
+//!   test_http_url(srv_id, path) -> Str
+//!   test_http_post_status(url, json_body) -> i64
+//!   test_http_post_body(url, json_body) -> Str
+
+pub struct ProcResult {
+    pub exit_code: i64,
+    pub stdout: Str,
+    pub stderr: Str,
+}
+
+pub fn seed() -> i64 {
+    return test_seed()
+}
+
+pub fn tempdir() -> i64 {
+    return test_tempdir()
+}
+
+pub fn join_path(dir: i64, rel: i64) -> i64 {
+    return test_path_join(dir, rel)
+}
+
+pub fn http_start() -> i64 {
+    return test_http_start()
+}
+
+pub fn http_url(srv_id: i64, path: i64) -> i64 {
+    return test_http_url(srv_id, path)
+}

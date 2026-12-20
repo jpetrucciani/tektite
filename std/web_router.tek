@@ -1,0 +1,156 @@
+// Tektite Standard Library: std::web_router (100% Pure `.tek` Native Machine Code)
+//
+// Cross-platform O(1) exact + parameterized (`:id`, `*wildcard`) HTTP router,
+// security headers, and sanitized CORS helpers written completely in pure `.tek`!
+//
+// Router layout (stored in a `StrMap` handle `r`):
+//   - Exact routes:       smap key `"E:<METHOD>:<PATH>"` -> tag (O(1) lookup!)
+//   - Parameterized count: smap key `"P:N"` -> count
+//   - Parameterized slots: `"P:M:<i>"`, `"P:P:<i>"`, `"P:T:<i>"`
+
+import std::web_http
+
+pub fn tek_router_new() -> StrMap {
+    let r = smap_new()
+    let _ = smap_set_i64(r, "P:N", 0)
+    return r
+}
+
+pub fn tek_router_add(r: StrMap, method: Str, pattern: Str, tag: Str) -> i64 {
+    var m = method.to_upper()
+    if m.eq("ANY") == 1 {
+        m = "*"
+    }
+    if pattern.contains(":") == 0 && pattern.contains("*") == 0 {
+        let _ = smap_set(r, f"E:{m}:{pattern}", tag)
+        return 1
+    }
+    let idx = smap_get_i64(r, "P:N")
+    let _ = smap_set(r, f"P:M:{idx}", m)
+    let _ = smap_set(r, f"P:P:{idx}", pattern)
+    let _ = smap_set(r, f"P:T:{idx}", tag)
+    let _ = smap_set_i64(r, "P:N", idx + 1)
+    return 1
+}
+
+pub fn tek_has_nul_byte(s: Str) -> i64 {
+    let b = buf_from_str(s)
+    let hit = buf_find_byte(b, 0, 0)
+    let _ = buf_free(b)
+    if hit >= 0 {
+        return 1
+    }
+    return 0
+}
+
+// Match `(method, path)` against router `r`.
+// Populates extracted `:param` / `*wildcard` values into `params_map` (`StrMap`).
+// Rejects NUL bytes (`%00`) in decoded params!
+pub fn tek_router_match(r: StrMap, method: Str, path: Str, params_map: StrMap) -> Str {
+    let m = method.to_upper()
+    var clean = path
+    if path.contains("?") == 1 {
+        clean = path.split_get("?", 0)
+    }
+    // 1. O(1) exact route lookup
+    let exact_k = f"E:{m}:{clean}"
+    if smap_has(r, exact_k) == 1 {
+        return smap_get(r, exact_k)
+    }
+    let any_k = f"E:*:{clean}"
+    if smap_has(r, any_k) == 1 {
+        return smap_get(r, any_k)
+    }
+
+    // 2. Parameterized / wildcard routes
+    let pcnt = smap_get_i64(r, "P:N")
+    let u_segs = clean.split_count("/")
+    var idx = 0
+    while idx < pcnt {
+        let rm = smap_get(r, f"P:M:{idx}")
+        if rm.eq("*") == 1 || rm.eq("ANY") == 1 || rm.eq(m) == 1 {
+            let pat = smap_get(r, f"P:P:{idx}")
+            let p_segs = pat.split_count("/")
+            let cap_keys = svec_new()
+            let cap_vals = svec_new()
+            var ok = 1
+            var pi = 0
+            var matched_wild = 0
+            while pi < p_segs {
+                let ps = pat.split_get("/", pi)
+                if ps.starts_with("*") == 1 {
+                    // Capture remaining path segments
+                    let pname = ps.slice(1, ps.len())
+                    var rest = ""
+                    var ui = pi
+                    while ui < u_segs {
+                        if ui > pi {
+                            rest = f"{rest}/"
+                        }
+                        let seg = clean.split_get("/", ui)
+                        rest = f"{rest}{seg}"
+                        ui = ui + 1
+                    }
+                    let dec = http11_url_decode(rest)
+                    if tek_has_nul_byte(dec) == 1 {
+                        ok = 0
+                    } else {
+                        let _ = cap_keys.push(pname)
+                        let _ = cap_vals.push(dec)
+                    }
+                    matched_wild = 1
+                    break
+                }
+                if pi >= u_segs {
+                    ok = 0
+                    break
+                }
+                let us = clean.split_get("/", pi)
+                if ps.starts_with(":") == 1 {
+                    if us.len() == 0 {
+                        ok = 0
+                        break
+                    }
+                    let dec = http11_url_decode(us)
+                    if tek_has_nul_byte(dec) == 1 {
+                        ok = 0
+                        break
+                    }
+                    let _ = cap_keys.push(ps.slice(1, ps.len()))
+                    let _ = cap_vals.push(dec)
+                } else if ps.eq(us) == 0 {
+                    ok = 0
+                    break
+                }
+                pi = pi + 1
+            }
+            if ok == 1 && (matched_wild == 1 || p_segs == u_segs) {
+                var ci = 0
+                let cn = cap_keys.len()
+                while ci < cn {
+                    let _ = smap_set(params_map, cap_keys.get(ci), cap_vals.get(ci))
+                    ci = ci + 1
+                }
+                return smap_get(r, f"P:T:{idx}")
+            }
+        }
+        idx = idx + 1
+    }
+    return ""
+}
+
+pub fn tek_sec_headers(hsts: i64) -> Str {
+    if hsts != 0 {
+        return "Strict-Transport-Security: max-age=31536000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nCache-Control: no-store\r\n"
+    }
+    return "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nCache-Control: no-store\r\n"
+}
+
+pub fn tek_cors_headers(origin: Str) -> Str {
+    let clean = origin.replace("\r", "").replace("\n", "")
+    var o = clean
+    if o.len() == 0 {
+        o = "*"
+    }
+    return f"Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Request-Id, X-CSRF-Token\r\n"
+}

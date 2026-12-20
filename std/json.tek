@@ -1,0 +1,18 @@
+// Tektite Standard Library: std::json
+// Zero-copy SIMD structural tape (JsonTape) for lazy field access & NDJSON filtering,
+// plus built-in derive(Json) and derive(JsonSchema) serialization.
+
+pub struct JsonError {
+    pub message: Str,
+}
+
+pub struct FieldSpan {
+    pub key_start: usize,
+    pub key_end: usize,
+    pub val_start: usize,
+    pub val_end: usize,
+}
+
+pub struct JsonTape {
+    field_count: usize,
+}

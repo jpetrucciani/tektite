@@ -1,0 +1,121 @@
+// Tektite Standard Library: std::crypto
+// Hardware-accelerated BLAKE3, SHA-256, HMAC-SHA256, AEAD (ChaCha20-Poly1305 / AES-256-GCM),
+// Ed25519 digital signatures, and OS CSPRNG.
+
+pub struct CryptoError {
+    pub message: Str,
+}
+
+pub enum AeadAlgorithm {
+    ChaCha20Poly1305,
+    Aes256Gcm,
+}
+
+pub struct Digest32 {
+    pub hex: Str,
+}
+
+pub linear struct Ed25519Key {
+    handle: i64,
+}
+
+pub effect CryptoRand {
+    fn fill_bytes(len: usize) -> Vec<u8> ! CryptoError
+    fn next_u64() -> u64 ! CryptoError
+}
+
+pub fn is_valid_hex_digest(len: i64) -> bool {
+    return len == 64
+}
+
+pub fn is_valid_aead_nonce_len(len: i64) -> bool {
+    return len == 12
+}
+
+// Constant-time Post-Quantum (NIST FIPS 203 ML-KEM-768) & SSH/TLS ByteBuf primitives:
+// - OS CSPRNG & constant-time compare
+pub fn random_bytes_into(out_buf: i64, nbytes: i64) -> i64 {
+    return crypto_random_buf(out_buf, nbytes)
+}
+
+pub fn ct_eq_bufs(a_buf: i64, b_buf: i64) -> i64 {
+    return crypto_ct_eq_buf(a_buf, b_buf)
+}
+
+// - Cryptographic hashes & MACs
+pub fn sha256_into(in_buf: i64, out_buf: i64) -> i64 {
+    return crypto_sha256_buf(in_buf, out_buf)
+}
+
+pub fn sha512_into(in_buf: i64, out_buf: i64) -> i64 {
+    return crypto_sha512_buf(in_buf, out_buf)
+}
+
+pub fn sha3_256_into(in_buf: i64, out_buf: i64) -> i64 {
+    return crypto_sha3_256_buf(in_buf, out_buf)
+}
+
+pub fn hmac_sha256_into(key_buf: i64, msg_buf: i64, out_buf: i64) -> i64 {
+    return crypto_hmac_sha256_buf(key_buf, msg_buf, out_buf)
+}
+
+// - RFC 7748 X25519 ECDH
+pub fn x25519_keygen_into(sk_out: i64, pk_out: i64) -> i64 {
+    return crypto_x25519_keygen(sk_out, pk_out)
+}
+
+pub fn x25519_public_into(sk_buf: i64, pk_out: i64) -> i64 {
+    return crypto_x25519_public(sk_buf, pk_out)
+}
+
+pub fn x25519_dh_into(sk_buf: i64, peer_pk_buf: i64, shared_out: i64) -> i64 {
+    return crypto_x25519_dh(sk_buf, peer_pk_buf, shared_out)
+}
+
+// - NIST FIPS 203 ML-KEM-768 Post-Quantum KEM (ek=1184B, dk=2400B, ct=1088B, ss=32B)
+//   Composes directly with X25519 + SHA-256 for OpenSSH `mlkem768x25519-sha256`.
+pub fn mlkem768_keygen_into(dk_out: i64, ek_out: i64) -> i64 {
+    return crypto_mlkem768_keygen(dk_out, ek_out)
+}
+
+pub fn mlkem768_encaps_into(ek_buf: i64, ct_out: i64, ss_out: i64) -> i64 {
+    return crypto_mlkem768_encaps(ek_buf, ct_out, ss_out)
+}
+
+pub fn mlkem768_decaps_into(dk_buf: i64, ct_buf: i64, ss_out: i64) -> i64 {
+    return crypto_mlkem768_decaps(dk_buf, ct_buf, ss_out)
+}
+
+// - RFC 8032 Ed25519 digital signatures
+pub fn ed25519_keygen_into(seed_out: i64, pk_out: i64) -> i64 {
+    return crypto_ed25519_keygen(seed_out, pk_out)
+}
+
+pub fn ed25519_public_into(seed_buf: i64, pk_out: i64) -> i64 {
+    return crypto_ed25519_public(seed_buf, pk_out)
+}
+
+pub fn ed25519_sign_into(seed_buf: i64, msg_buf: i64, sig_out: i64) -> i64 {
+    return crypto_ed25519_sign(seed_buf, msg_buf, sig_out)
+}
+
+pub fn ed25519_verify_buf(pk_buf: i64, msg_buf: i64, sig_buf: i64) -> i64 {
+    return crypto_ed25519_verify(pk_buf, msg_buf, sig_buf)
+}
+
+// - AEAD (0 = ChaCha20-Poly1305 RFC 8439, 1 = AES-256-GCM NIST SP 800-38D) + OpenSSH ChaCha20/Poly1305
+pub fn aead_seal_into(alg: i64, key_buf: i64, nonce_buf: i64, aad_buf: i64, pt_buf: i64, ct_out: i64) -> i64 {
+    return crypto_aead_seal(alg, key_buf, nonce_buf, aad_buf, pt_buf, ct_out)
+}
+
+pub fn aead_open_into(alg: i64, key_buf: i64, nonce_buf: i64, aad_buf: i64, ct_buf: i64, pt_out: i64) -> i64 {
+    return crypto_aead_open(alg, key_buf, nonce_buf, aad_buf, ct_buf, pt_out)
+}
+
+pub fn chacha20_xor_into(key_buf: i64, nonce_buf: i64, counter: i64, in_buf: i64, out_buf: i64) -> i64 {
+    return crypto_chacha20_xor(key_buf, nonce_buf, counter, in_buf, out_buf)
+}
+
+pub fn poly1305_mac_into(key_buf: i64, msg_buf: i64, tag_out: i64) -> i64 {
+    return crypto_poly1305_mac(key_buf, msg_buf, tag_out)
+}

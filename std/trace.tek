@@ -1,0 +1,14 @@
+// Tektite Standard Library: std::trace
+// Lock-free ring-buffer flight recorder with Perfetto JSON export.
+
+pub struct SpanEvent {
+    pub name: Str,
+    pub category: Str,
+    pub timestamp_ns: u64,
+}
+
+pub effect Trace {
+    fn begin_span(name: Str) -> u64
+    fn end_span(span_id: u64) -> ()
+    fn dump_perfetto(path: Path) -> () ! IoError
+}

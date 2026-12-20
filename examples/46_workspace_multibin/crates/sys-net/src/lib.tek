@@ -1,0 +1,77 @@
+//! sys-net — Confined 9P2000.L LocalFS, L3 IPv4/UDP framing, and RFC 6455 WebSocket helpers.
+//!
+//! Demonstrates capability-gated `needs { SysRaw }` + `trusted { ... }` blocks, path confinement
+//! via `sys_resolve_beneath`, live 9P2000.L servers, and userspace L3 packet construction.
+
+import std::ninep_l
+import std::sys_raw
+import std::net_l3
+
+/// Build a canonical Linux `v9fs` 9P2000.L mount command string.
+///
+/// ```tek
+/// trusted {
+///     let cmd = sys_mount_9p_cmd("127.0.0.1", 5640, "/mnt/workspace")
+///     assert_contains(cmd, "version=9p2000.L")
+/// }
+/// ```
+pub fn v9fs_mount_cmd(host: Str, port: i64, mountpoint: Str) -> Str needs { SysRaw } {
+    trusted {
+        return sys_mount_9p_cmd(host, port, mountpoint)
+    }
+}
+
+/// Check whether `rel` stays strictly confined inside `root` (blocks `..` and symlink escapes).
+pub fn is_path_confined(root: Str, rel: Str) -> i64 {
+    return sys_resolve_beneath(root, rel)
+}
+
+/// Start a confined live 9P2000.L LocalFS server over `root`.
+pub fn start_local_fs(root: Str) -> i64 {
+    return ninep_l_serve_local(root)
+}
+
+/// Construct and verify an IPv4/UDP datagram checksum.
+///
+/// ```tek
+/// let pkt = l3_build_udp(53001, 53, "dns-query")
+/// assert_eq(l3_verify_ipv4(pkt), 1)
+/// assert_eq(l3_udp_dst_port(pkt), 53)
+/// ```
+pub fn build_verified_udp(src_port: i64, dst_port: i64, payload: Str) -> Bytes {
+    let pkt = l3_build_udp(src_port, dst_port, payload)
+    if l3_verify_ipv4(pkt) == 0 {
+        return 0
+    }
+    return pkt
+}
+
+/// Encode a UTF-8 command payload into a masked RFC 6455 WebSocket text frame.
+pub fn ws_wrap_text(msg: Str) -> Bytes {
+    return ws_encode_text(msg)
+}
+
+test "ninep_confinement_and_l3_udp_ws" {
+    let dir = test_tempdir()
+    let fpath = test_path_join(dir, "hello.txt")
+    let _ = fs_write_str(fpath, "confined-9p-ok")
+
+    assert_eq(is_path_confined(dir, "hello.txt"), 1)
+    assert_lt(is_path_confined(dir, "../../etc/passwd"), 0)
+
+    let srv = start_local_fs(dir)
+    assert_gt(ninep_l_port(srv), 0)
+    assert_str_eq(ninep_l_read_str(srv, "hello.txt"), "confined-9p-ok")
+    let _ = ninep_l_stop(srv)
+
+    let pkt = build_verified_udp(41000, 53, "A:service.default.svc")
+    assert_eq(l3_verify_ipv4(pkt), 1)
+    assert_eq(l3_udp_dst_port(pkt), 53)
+    assert_str_eq(l3_udp_payload_str(pkt), "A:service.default.svc")
+
+    let echoed = l3_udp_echo_roundtrip("workspace-egress")
+    assert_str_eq(echoed, "echo:workspace-egress")
+
+    let ws = ws_wrap_text("ping-frame")
+    assert_str_eq(ws_decode_text(ws), "ping-frame")
+}

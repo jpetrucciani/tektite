@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="csrf-token" content="__CSRF_META__" />
+  <title>Tektite Todo · Embedded HTMX WebApp</title>
+  <style>
+    :root { --bg:#0c0d11; --card:#151722; --item:#1b1e2d; --border:#272b3d; --text:#eef0f7; --muted:#939bb4; --accent:#e11d48; --ok:#22c55e; --warn:#f59e0b; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; background:radial-gradient(circle at top,#1d1422,var(--bg) 55%); color:var(--text); font-family:system-ui,-apple-system,sans-serif; padding:1.25rem; }
+    .shell { max-width:720px; margin:0 auto; }
+    header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.75rem; margin-bottom:1.25rem; }
+    .brand { font-size:1.4rem; font-weight:700; letter-spacing:-.02em; }
+    .brand span { color:var(--accent); }
+    .user-bar { display:flex; align-items:center; gap:.6rem; font-size:.85rem; color:var(--muted); }
+    .badge { padding:.2rem .55rem; border-radius:999px; font-size:.75rem; font-weight:600; background:rgba(225,29,72,.18); color:#fda4af; border:1px solid rgba(225,29,72,.35); }
+    .btn-ghost { background:transparent; color:var(--muted); border:1px solid var(--border); padding:.35rem .7rem; border-radius:8px; cursor:pointer; font-size:.8rem; }
+    .btn-ghost:hover { color:var(--text); border-color:var(--accent); }
+    .panel { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:1.25rem; box-shadow:0 18px 50px rgba(0,0,0,.4); }
+    .add-form { display:flex; flex-wrap:wrap; gap:.6rem; margin-bottom:1rem; }
+    .add-form input[type="text"] { flex:1 1 220px; padding:.68rem .85rem; border-radius:10px; border:1px solid var(--border); background:#0f111a; color:var(--text); font-size:.95rem; }
+    .add-form select { padding:.68rem .75rem; border-radius:10px; border:1px solid var(--border); background:#0f111a; color:var(--text); }
+    .btn-primary { padding:.68rem 1.15rem; border:0; border-radius:10px; background:linear-gradient(135deg,var(--accent),#be123c); color:#fff; font-weight:600; cursor:pointer; }
+    .toolbar { display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; justify-content:space-between; margin-bottom:1rem; }
+    .tabs { display:flex; gap:.4rem; }
+    .tab { padding:.35rem .75rem; border-radius:8px; border:1px solid var(--border); background:#0f111a; color:var(--muted); cursor:pointer; font-size:.82rem; }
+    .tab:hover { border-color:var(--accent); color:var(--text); }
+    .search { flex:1 1 180px; max-width:260px; padding:.45rem .75rem; border-radius:8px; border:1px solid var(--border); background:#0f111a; color:var(--text); font-size:.85rem; }
+    .todo-list { display:flex; flex-direction:column; gap:.55rem; }
+    .todo-item { display:flex; align-items:center; justify-content:space-between; gap:.75rem; padding:.75rem .9rem; border-radius:12px; background:var(--item); border:1px solid var(--border); }
+    .todo-left { display:flex; align-items:center; gap:.65rem; min-width:0; }
+    .todo-title { font-size:.95rem; word-break:break-word; }
+    .todo-item.done .todo-title { text-decoration:line-through; color:var(--muted); }
+    .prio { font-size:.7rem; text-transform:uppercase; padding:.15rem .45rem; border-radius:6px; border:1px solid var(--border); color:var(--muted); }
+    .prio.high { color:#fca5a5; border-color:rgba(225,29,72,.45); }
+    .prio.low { color:#86efac; border-color:rgba(34,197,94,.4); }
+    .empty { text-align:center; padding:2rem 1rem; color:var(--muted); font-size:.9rem; }
+    footer { margin-top:1rem; font-size:.78rem; color:var(--muted); text-align:center; }
+    @media (max-width:520px) { .add-form button { width:100%; } .search { max-width:none; } }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand"><span>tektite</span> todo</div>
+      <div class="user-bar">
+        Signed in as <strong>__USER__</strong>
+        <span class="badge">__ROLE__</span>
+        <form method="POST" action="/logout" style="margin:0"><input type="hidden" name="_csrf" value="__CSRF_LOGOUT__" /><button class="btn-ghost" type="submit">Logout</button></form>
+      </div>
+    </header>
+    <section class="panel">
+      <form class="add-form" hx-post="/partials/todos" hx-target="#todo-list" hx-swap="innerHTML">
+        <input type="text" name="title" placeholder="What needs to be done?" required />
+        <select name="priority" aria-label="Priority">
+          <option value="normal">Normal</option>
+          <option value="high">High</option>
+          <option value="low">Low</option>
+        </select>
+        <button class="btn-primary" type="submit">Add Todo</button>
+      </form>
+      <div class="toolbar">
+        <div class="tabs">
+          <button class="tab" type="button" hx-get="/partials/todos?filter=all" hx-target="#todo-list">All</button>
+          <button class="tab" type="button" hx-get="/partials/todos?filter=active" hx-target="#todo-list">Active</button>
+          <button class="tab" type="button" hx-get="/partials/todos?filter=done" hx-target="#todo-list">Done</button>
+        </div>
+        <input class="search" type="search" name="q" placeholder="Search todos…" hx-get="/partials/todos" hx-trigger="keyup changed delay:150ms" hx-target="#todo-list" />
+      </div>
+      <div id="todo-list" class="todo-list">__INITIAL_TODOS__</div>
+    </section>
+    <footer>Zero-dependency static musl Tektite WebApp · REST API at <code>/api/v1/todos</code> (JWT / Basic / API-Key)</footer>
+  </div>
+  <script>
+  // Minimal zero-CDN embedded HTMX-compatible attribute runtime (hx-get/post/patch/delete/target/trigger)
+  (function(){
+    async function runHx(el, method, url, body) {
+      const targetSel = el.getAttribute('hx-target');
+      const target = targetSel ? document.querySelector(targetSel) : el;
+      const csrfMeta = document.querySelector('meta[name="csrf-token"]');
+      const opts = { method, headers: { 'HX-Request': 'true' } };
+      if (csrfMeta && method !== 'GET') {
+        opts.headers['X-CSRF-Token'] = csrfMeta.getAttribute('content') || '';
+      }
+      if (body !== null) {
+        opts.headers['Content-Type'] = 'application/x-www-form-urlencoded';
+        opts.body = body;
+      }
+      const resp = await fetch(url, opts);
+      const html = await resp.text();
+      if (target) target.innerHTML = html;
+    }
+    document.addEventListener('submit', function(ev) {
+      const form = ev.target.closest('form[hx-post]');
+      if (!form) return;
+      ev.preventDefault();
+      const body = new URLSearchParams(new FormData(form)).toString();
+      runHx(form, 'POST', form.getAttribute('hx-post'), body).then(() => form.reset());
+    });
+    document.addEventListener('click', function(ev) {
+      const el = ev.target.closest('[hx-get],[hx-patch],[hx-delete]');
+      if (!el) return;
+      ev.preventDefault();
+      if (el.hasAttribute('hx-get')) runHx(el, 'GET', el.getAttribute('hx-get'), null);
+      else if (el.hasAttribute('hx-patch')) runHx(el, 'PATCH', el.getAttribute('hx-patch'), '');
+      else if (el.hasAttribute('hx-delete')) runHx(el, 'DELETE', el.getAttribute('hx-delete'), null);
+    });
+    let timer = null;
+    document.addEventListener('input', function(ev) {
+      const el = ev.target.closest('input[hx-get]');
+      if (!el) return;
+      clearTimeout(timer);
+      timer = setTimeout(function() {
+        const base = el.getAttribute('hx-get');
+        const sep = base.includes('?') ? '&' : '?';
+        runHx(el, 'GET', base + sep + encodeURIComponent(el.name || 'q') + '=' + encodeURIComponent(el.value), null);
+      }, 150);
+    });
+  })();
+  </script>
+</body>
+</html>

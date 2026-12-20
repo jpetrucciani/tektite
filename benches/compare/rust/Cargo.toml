@@ -1,0 +1,24 @@
+[package]
+name = "tektite-bench-rust-ref"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+arrow-array = "60.2"
+arrow-schema = "60.2"
+blake3 = "1.8"
+memmap2 = "0.9"
+parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd", "flate2-zlib-rs", "lz4"] }
+rayon = "1.11"
+regex = "1.12"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+walkdir = "2.5"
+zstd = "0.14"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

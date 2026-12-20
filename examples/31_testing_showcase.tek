@@ -1,0 +1,68 @@
+import std::test
+import std::ns
+import std::sqlite
+
+// Example 31: Baked-in Unit + E2E/Integration Testing Showcase
+// Run with:
+//   tektite test examples/31_testing_showcase.tek
+//   tektite test examples/31_testing_showcase.tek --unit --json
+//   tektite test examples/31_testing_showcase.tek --e2e --json
+
+pub fn score_order(qty: i64, price: i64) -> i64 {
+    return qty * price
+}
+
+pub fn main() -> i64 {
+    return score_order(6, 7)
+}
+
+test "unit_math_and_assertions" {
+    assert_eq(score_order(6, 7), 42)
+    assert_ne(score_order(6, 7), 0)
+    assert_gt(score_order(10, 5), 40)
+    assert_lt(score_order(2, 3), 10)
+    assert_str_eq("tektite-ready", "tektite-ready")
+    assert_contains("hello from tektite test runner", "tektite")
+    assert_gt(test_seed(), 0)
+}
+
+test "unit_plan9_namespace_and_sqlite_isolation" {
+    let ns = ns_new()
+    let _ = ns_write_str(ns, "/kv/service", "orders")
+    assert_str_eq(ns_read_str(ns, "/kv/service"), "orders")
+
+    let db = sqlite_open_str(":memory:")
+    let _ = sqlite_exec_str(db, "CREATE TABLE t (v INT); INSERT INTO t VALUES (10), (32);")
+    assert_eq(sqlite_query_i64_str(db, "SELECT SUM(v) FROM t"), 42)
+    let _ = sqlite_close(db)
+}
+
+test "e2e_ephemeral_tempdir_and_files" {
+    let dir = test_tempdir()
+    let cfg = test_path_join(dir, "config.toml")
+    let _ = fs_write_str(cfg, "mode = \"fast\"\n")
+    assert_eq(fs_exists_str(cfg), 1)
+    assert_contains(fs_read_str(cfg), "mode = \"fast\"")
+}
+
+test "e2e_http_sqlite_api_roundtrip" {
+    let srv = test_http_start()
+    assert_gt(srv, 0)
+
+    let health_url = test_http_url(srv, "/healthz")
+    assert_eq(http_get_status(health_url), 200)
+    assert_contains(http_get_body(health_url), "ok")
+
+    let items_url = test_http_url(srv, "/api/v1/items")
+    let st = test_http_post_status(items_url, "{\"name\":\"tektite\",\"qty\":4,\"price\":19.5}")
+    assert_eq(st, 201)
+
+    let stats_url = test_http_url(srv, "/api/v1/stats")
+    assert_eq(http_get_status(stats_url), 200)
+    assert_contains(http_get_body(stats_url), "\"item_count\":1")
+}
+
+test "e2e_blackbox_cli_execution" {
+    let run = test_run_tek("examples/11_startup_script.tek", "")
+    assert_eq(test_proc_exit(run), 129)
+}

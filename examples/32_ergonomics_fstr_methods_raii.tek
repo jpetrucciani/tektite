@@ -1,0 +1,105 @@
+#!/usr/bin/env -S tektite run
+//! Showcase of Tektite Milestone A ergonomics:
+//! - `f"..."` string interpolation with expressions
+//! - Method syntax on `Str`, `Vec`, `Map`, `Bytes`, `Option`, `Result`
+//! - Built-in `Option<T>` / `Result<T, E>` with typed `?` error propagation
+//! - Zero-allocation capturing closures (`v.map`, `v.filter`, `v.fold`)
+//! - Automatic RAII scope-exit handle cleanup (zero leaks across 1,000+ loop iterations!)
+
+pub fn safe_div(a: i64, b: i64) -> Result<i64, Str> {
+    if b == 0 {
+        return Err("division by zero")
+    }
+    return Ok(a / b)
+}
+
+pub fn pipeline_div(a: i64, b: i64, c: i64) -> Result<i64, Str> {
+    let first = safe_div(a, b)?
+    let second = safe_div(first, c)?
+    return Ok(second + 1)
+}
+
+pub fn find_positive(x: i64) -> Option<i64> {
+    if x > 0 {
+        return Some(x * 10)
+    }
+    return None
+}
+
+pub fn run_zero_leak_loop(iters: i64) -> i64 {
+    var acc = 0
+    for i in 0..iters {
+        let buf = bytes_new()
+        let _ = buf.push_u32_le(i)
+        let v = [i, i + 1, i + 2]
+        acc = acc + buf.read_u32_le(0) + v.len()
+    }
+    return acc
+}
+
+pub fn main() -> i64 {
+    let name = "Tektite"
+    let port = 8080
+    let banner = f"Hello {name}! Listening on 127.0.0.1:{port + 1}"
+    let _ = banner.print()
+
+    let factor = 3
+    let nums = [1, 2, 3, 4, 5, 6]
+    let scaled = nums.map(|x| x * factor)
+    let evens = scaled.filter(|x| x % 2 == 0)
+    let total = evens.fold(0, |acc, x| acc + x)
+    let _ = str_print(f"scaled_even_sum={total}")
+    return 0
+}
+
+test "fstr_methods_option_result_closures_and_zero_leak_raii" {
+    // 1. String interpolation & Str methods
+    let host = "  back9.local  "
+    let clean = host.trim()
+    let port = 5640
+    let msg = f"dial 9p!{clean}!{port} (len={clean.len()})"
+    assert_str_eq(msg, "dial 9p!back9.local!5640 (len=11)")
+    assert_eq(clean.starts_with("back9"), 1)
+    assert_eq(clean.ends_with(".local"), 1)
+    assert_eq(clean.split_count("."), 2)
+    assert_str_eq(clean.split_get(".", 1), "local")
+
+    // 2. Built-in Option<T> & Result<T, E> with typed `?`
+    let ok_res = pipeline_div(100, 5, 2)
+    assert(ok_res.is_ok())
+    assert_eq(ok_res.unwrap(), 11)
+
+    let err_res = pipeline_div(100, 0, 2)
+    assert(err_res.is_err())
+    assert_str_eq(err_res.unwrap_err(), "division by zero")
+    assert_eq(err_res.unwrap_or(-1), -1)
+
+    let some_v = find_positive(4)
+    assert(some_v.is_some())
+    assert_eq(some_v.unwrap(), 40)
+    let none_v = find_positive(-2)
+    assert(none_v.is_none())
+    assert_eq(none_v.unwrap_or(99), 99)
+
+    // 3. Capturing closures + Vec higher-order methods
+    let factor = 3
+    let nums = [1, 2, 3, 4, 5, 6]
+    let scaled = nums.map(|x| x * factor)
+    let evens = scaled.filter(|x| x % 2 == 0)
+    let total = evens.fold(0, |acc, x| acc + x)
+    assert_eq(total, 36)
+
+    // 4. Bytes method chaining
+    let b = bytes_new()
+    let _ = b.push_u16_be(443)
+    let _ = b.push_u32_le(123456)
+    assert_eq(b.read_u16_be(0), 443)
+    assert_eq(b.read_u32_le(2), 123456)
+
+    // 5. Automatic RAII scope-exit drops: 1,000 loop iterations allocate 2,000 handles and leak ZERO!
+    let before = rt_live_handles()
+    let sum = run_zero_leak_loop(1000)
+    let after = rt_live_handles()
+    assert_gt(sum, 0)
+    assert_eq(after, before)
+}

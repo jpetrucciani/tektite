@@ -1,0 +1,17 @@
+// Tektite Standard Library: std::mcp
+// Built-in Model Context Protocol (MCP) JSON-RPC tool server for derive(Cli, Mcp).
+
+pub struct McpError {
+    pub code: i32,
+    pub message: Str,
+}
+
+pub struct McpToolSpec {
+    pub name: Str,
+    pub description: Str,
+    pub input_schema_json: Str,
+}
+
+pub effect Mcp {
+    fn serve_stdio() -> () ! McpError
+}

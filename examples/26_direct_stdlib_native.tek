@@ -1,0 +1,56 @@
+#!/usr/bin/env -S tektite run
+import std::crypto
+import std::nursery
+import std::ns
+import std::sqlite
+import std::vec
+// Pure user-written `.tek` program calling stdlib C-ABI intrinsics DIRECTLY from MIR!
+// Zero `app_dispatch.rs` entry: compiles directly via Cranelift JIT (`tektite run`)
+// AND directly to a standalone native ELF binary (`tektite build --release`).
+
+pub fn compute_direct_stdlib_check() -> i64 {
+    // 1. Plan 9 per-process Namespace direct write + read
+    let ns = ns_new()
+    let wrote = ns_put_i64(ns, 7, 100)
+    let read_back = ns_get_i64(ns, 7)
+
+    // 2. Parallel work-stealing nursery reduction (`sum(0..1000) == 499500`)
+    let psum = par_sum(1000)
+
+    // 3. Hardware-accelerated BLAKE3 & SHA-256 & OS CSPRNG
+    let h1 = blake3_i64(read_back)
+    let h2 = sha256_i64(read_back)
+    let rnd = csprng_i64()
+
+    // 4. Native bundled SQLite in-memory seed + count
+    let db_rows = sqlite_seed_count(50)
+
+    // 5. SIMD vector cosine top-1 exact search (256 x 64-dim + 1 query target = 257)
+    let vec_total = vec_search_count(256, 64)
+
+    var ok = 0
+    if wrote > 0 && read_back == 100 {
+        ok += 1
+    }
+    if psum == 499500 {
+        ok += 1
+    }
+    if h1 != h2 && rnd >= 0 {
+        ok += 1
+    }
+    if db_rows == 50 {
+        ok += 1
+    }
+    if vec_total == 257 {
+        ok += 1
+    }
+    return ok
+}
+
+pub fn main() -> i64 {
+    return compute_direct_stdlib_check()
+}
+
+test "direct_stdlib_mir_lowering_works" {
+    assert_eq(compute_direct_stdlib_check(), 5)
+}

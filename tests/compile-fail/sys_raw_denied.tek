@@ -1,0 +1,8 @@
+// Compile-fail: SysRaw / trusted without manifest grant (E0601 / E0602)
+pub fn raw_call() -> i64
+    needs { SysRaw }
+{
+    trusted {
+        return sys.raw_syscall(1, 0)
+    }
+}

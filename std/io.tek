@@ -1,0 +1,11 @@
+// Tektite Standard Library: std::io
+
+pub effect Stdout {
+    fn write(text: Str) -> () ! IoError
+    fn writeln(text: Str) -> () ! IoError
+}
+
+pub effect Stderr {
+    fn write(text: Str) -> () ! IoError
+    fn writeln(text: Str) -> () ! IoError
+}

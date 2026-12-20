@@ -1,0 +1,162 @@
+//! Pure-Tektite zero-copy ByteBuf codecs:
+//! - Hardware-accelerated CRC32 (`PCLMULQDQ` via `buf_crc32`)
+//! - RFC 4648 Base64 encode & decode (with malformed-input bounds safety)
+//! - SIMD byte-counting `wc` (`buf_count_byte`)
+
+pub fn hex_nibble(n: i64) -> i64 {
+    let v = n & 15
+    if v < 10 {
+        return 48 + v
+    }
+    return 87 + v
+}
+
+pub fn crc32_to_hex(crc: i64) -> Str {
+    let out = buf_new(8)
+    var shift = 28
+    while shift >= 0 {
+        let _ = buf_push(out, hex_nibble(ushr(crc, shift)))
+        shift = shift - 4
+    }
+    let s = buf_to_str(out, 0, buf_len(out))
+    let _ = buf_free(out)
+    return s
+}
+
+pub fn b64_enc_char(v: i64) -> i64 {
+    if v < 26 { return 65 + v }
+    if v < 52 { return 71 + v }
+    if v < 62 { return v - 4 }
+    if v == 62 { return 43 }
+    return 47
+}
+
+pub fn b64_dec_val(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c - 65 }
+    if c >= 97 && c <= 122 { return c - 71 }
+    if c >= 48 && c <= 57 { return c + 4 }
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+    return -1
+}
+
+/// Encode `inp` bytes to RFC 4648 Base64 into `out`.
+pub fn b64_encode_into(inp: i64, out: i64) -> i64 {
+    let n = buf_len(inp)
+    var i = 0
+    while i + 3 <= n {
+        let b0 = buf_get(inp, i)
+        let b1 = buf_get(inp, i + 1)
+        let b2 = buf_get(inp, i + 2)
+        let tri = (b0 << 16) | (b1 << 8) | b2
+        let _ = buf_push(out, b64_enc_char((tri >> 18) & 63))
+        let _ = buf_push(out, b64_enc_char((tri >> 12) & 63))
+        let _ = buf_push(out, b64_enc_char((tri >> 6) & 63))
+        let _ = buf_push(out, b64_enc_char(tri & 63))
+        i = i + 3
+    }
+    let rem = n - i
+    if rem == 1 {
+        let b0 = buf_get(inp, i)
+        let _ = buf_push(out, b64_enc_char((b0 >> 2) & 63))
+        let _ = buf_push(out, b64_enc_char((b0 & 3) << 4))
+        let _ = buf_push(out, 61)
+        let _ = buf_push(out, 61)
+    } else if rem == 2 {
+        let b0 = buf_get(inp, i)
+        let b1 = buf_get(inp, i + 1)
+        let _ = buf_push(out, b64_enc_char((b0 >> 2) & 63))
+        let _ = buf_push(out, b64_enc_char(((b0 & 3) << 4) | ((b1 >> 4) & 15)))
+        let _ = buf_push(out, b64_enc_char((b1 & 15) << 2))
+        let _ = buf_push(out, 61)
+    }
+    return buf_len(out)
+}
+
+/// Decode RFC 4648 Base64 from `inp` into `out` (ignoring ASCII whitespace).
+/// Returns 0 on success, 1 on malformed input.
+pub fn b64_decode_into(inp: i64, out: i64) -> i64 {
+    let n = buf_len(inp)
+    var acc = 0
+    var bits = 0
+    var pad = 0
+    var i = 0
+    while i < n {
+        let c = buf_get(inp, i)
+        i = i + 1
+        if c == 10 || c == 13 || c == 32 || c == 9 {
+            continue
+        }
+        if c == 61 {
+            pad = pad + 1
+            if pad > 2 {
+                return 1
+            }
+            continue
+        }
+        if pad > 0 {
+            return 1
+        }
+        let v = b64_dec_val(c)
+        if v < 0 {
+            return 1
+        }
+        acc = (acc << 6) | v
+        bits = bits + 6
+        if bits >= 8 {
+            bits = bits - 8
+            let _ = buf_push(out, (acc >> bits) & 255)
+        }
+    }
+    if pad == 0 && bits >= 6 {
+        return 1
+    }
+    return 0
+}
+
+/// Count newlines, whitespace-separated words, and total bytes in `inp`.
+pub fn wc_format_stats(inp: i64) -> Str {
+    let n = buf_len(inp)
+    let lines = buf_count_byte(inp, 10)
+    var words = 0
+    var in_word = 0
+    var i = 0
+    while i < n {
+        let c = buf_get(inp, i)
+        let is_ws = if c == 32 || c == 10 || c == 9 || c == 13 { 1 } else { 0 }
+        if is_ws == 1 {
+            in_word = 0
+        } else if in_word == 0 {
+            in_word = 1
+            words = words + 1
+        }
+        i = i + 1
+    }
+    return f"{lines} {words} {n}"
+}
+
+test "codecs_crc32_b64_and_wc" {
+    let vec = buf_from_str("123456789")
+    assert_str_eq(crc32_to_hex(buf_crc32(vec)), "cbf43926")
+    let _ = buf_free(vec)
+
+    let raw = buf_from_str("hello tektite!\n")
+    let enc = buf_new(64)
+    let dec = buf_new(64)
+    let _ = b64_encode_into(raw, enc)
+    assert_str_eq(buf_to_str(enc, 0, buf_len(enc)), "aGVsbG8gdGVrdGl0ZSEK")
+    assert_eq(b64_decode_into(enc, dec), 0)
+    assert_str_eq(buf_to_str(dec, 0, buf_len(dec)), "hello tektite!\n")
+    let bad = buf_from_str("@@@invalid@@@")
+    let bad_out = buf_new(16)
+    assert_eq(b64_decode_into(bad, bad_out), 1)
+    let _ = buf_free(raw)
+    let _ = buf_free(enc)
+    let _ = buf_free(dec)
+    let _ = buf_free(bad)
+    let _ = buf_free(bad_out)
+
+    let txt = buf_from_str("one two\nthree four five\n")
+    assert_str_eq(wc_format_stats(txt), "2 5 24")
+    let _ = buf_free(txt)
+}

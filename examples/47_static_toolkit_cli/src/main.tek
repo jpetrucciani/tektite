@@ -1,0 +1,171 @@
+//! tekhash — Pure-Tektite multi-call static CLI toolkit demonstrating:
+//! - Multi-module project structure (`src/main.tek`, `src/codecs.tek`, `src/fs_scan.tek`)
+//! - Multi-call `argv[0]` symlink dispatch (`crc32`, `b64`, `wcount`, `fscan`, `sigcheck`)
+//! - Zero-copy `ByteBuf` codecs, hardware `PCLMULQDQ` CRC32, and zero-stat `d_type` scanning
+//! - Capability-gated `needs { SysRaw }` + `trusted { ... }` signal delivery
+
+import codecs
+import fs_scan
+
+fn basename_of(p: Str) -> Str {
+    let b = buf_from_str(p)
+    let n = buf_len(b)
+    let slash = buf_rfind_byte(b, 47, n)
+    var out = p
+    if slash >= 0 && slash + 1 < n {
+        out = buf_to_str(b, slash + 1, n - slash - 1)
+    }
+    let _ = buf_free(b)
+    return out
+}
+
+fn is_subcmd(name: Str) -> i64 {
+    if name == "crc32" || name == "b64" || name == "wcount" || name == "fscan" || name == "sigcheck" {
+        return 1
+    }
+    return 0
+}
+
+fn read_input_buf(arg_idx: i64, argc: i64) -> i64 {
+    var path = "-"
+    if arg_idx < argc {
+        path = cli_arg(arg_idx)
+    }
+    return buf_read_file(path)
+}
+
+fn print_help() -> i64 {
+    let _ = str_print("tekhash 0.1.0 — Pure-Tektite multi-call static CLI toolkit")
+    let _ = str_print("Usage: tekhash <subcommand> [options] [path]")
+    let _ = str_print("Subcommands: crc32, b64 [-d], wcount, fscan <dir>, sigcheck")
+    let _ = str_print("Flags: --help, --version, --list, --completions <bash|zsh|fish>")
+    return 0
+}
+
+fn print_completions(shell: Str) -> i64 {
+    if shell == "fish" {
+        let _ = str_print("complete -c tekhash -f -a 'crc32 b64 wcount fscan sigcheck'")
+    } else if shell == "zsh" {
+        let _ = str_print("#compdef tekhash\n_arguments '1: :(crc32 b64 wcount fscan sigcheck)'")
+    } else {
+        let _ = str_print("complete -W 'crc32 b64 wcount fscan sigcheck' tekhash")
+    }
+    return 0
+}
+
+pub fn main() -> i64 needs { SysRaw } {
+    let argc = cli_arg_count()
+    let prog = basename_of(cli_argv0())
+
+    var cmd = ""
+    var first_arg = 0
+    if is_subcmd(prog) == 1 {
+        cmd = prog
+        first_arg = 0
+    } else {
+        if argc < 1 {
+            return print_help()
+        }
+        cmd = cli_arg(0)
+        first_arg = 1
+    }
+
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return print_help()
+    }
+    if cmd == "--version" || cmd == "-V" {
+        let _ = str_print("tekhash 0.1.0")
+        return 0
+    }
+    if cmd == "--list" {
+        let _ = str_print("crc32\nb64\nwcount\nfscan\nsigcheck")
+        return 0
+    }
+    if cmd == "--completions" {
+        var sh = "bash"
+        if first_arg < argc {
+            sh = cli_arg(first_arg)
+        }
+        return print_completions(sh)
+    }
+
+    if cmd == "crc32" {
+        let inp = read_input_buf(first_arg, argc)
+        if inp <= 0 {
+            let _ = eprint_str("tekhash crc32: failed to read input")
+            return 1
+        }
+        let crc = buf_crc32(inp)
+        let _ = buf_free(inp)
+        let _ = str_print(crc32_to_hex(crc))
+        return 0
+    }
+
+    if cmd == "b64" {
+        var decode = 0
+        var path_idx = first_arg
+        if first_arg < argc && (cli_arg(first_arg) == "-d" || cli_arg(first_arg) == "--decode") {
+            decode = 1
+            path_idx = first_arg + 1
+        }
+        let inp = read_input_buf(path_idx, argc)
+        if inp <= 0 {
+            let _ = eprint_str("tekhash b64: failed to read input")
+            return 1
+        }
+        let out = buf_new(buf_len(inp) * 2 + 16)
+        if decode == 1 {
+            let rc = b64_decode_into(inp, out)
+            let _ = buf_free(inp)
+            if rc != 0 {
+                let _ = buf_free(out)
+                let _ = eprint_str("tekhash b64: invalid base64 input")
+                return 1
+            }
+            let _ = buf_write_stdout(out)
+            let _ = buf_free(out)
+            return 0
+        }
+        let _ = b64_encode_into(inp, out)
+        let _ = buf_push(out, 10)
+        let _ = buf_write_stdout(out)
+        let _ = buf_free(inp)
+        let _ = buf_free(out)
+        return 0
+    }
+
+    if cmd == "wcount" {
+        let inp = read_input_buf(first_arg, argc)
+        if inp <= 0 {
+            let _ = eprint_str("tekhash wcount: failed to read input")
+            return 1
+        }
+        let stats = wc_format_stats(inp)
+        let _ = buf_free(inp)
+        let _ = str_print(stats)
+        return 0
+    }
+
+    if cmd == "fscan" {
+        var root = "."
+        if first_arg < argc {
+            root = cli_arg(first_arg)
+        }
+        let count = scan_file_count(root)
+        let _ = str_print(f"{count}")
+        return 0
+    }
+
+    if cmd == "sigcheck" {
+        let hits = verify_sigusr1_roundtrip()
+        if hits == 1 {
+            let _ = str_print("sigcheck: SIGUSR1 delivered")
+            return 0
+        }
+        let _ = eprint_str("sigcheck: failed to observe SIGUSR1")
+        return 1
+    }
+
+    let _ = eprint_str(f"tekhash: unknown subcommand `{cmd}`")
+    return 2
+}

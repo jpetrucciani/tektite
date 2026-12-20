@@ -1,0 +1,108 @@
+//! mux-proto — Credit-based multiplexed binary stream framing, traits, enums, and channels.
+//!
+//! Demonstrates multi-package Tektite workspaces, `pub enum` tuple variants, `pub trait`
+//! implementations, `///` documentation generation (`tektite doc`), executable doctests
+//! (`tektite test --doc`), and prioritized Stream 0 control framing (`std::mux`).
+
+import std::mux
+import std::bytes
+import std::chan
+
+/// Typed Stream 0 control-plane events with payload fields.
+pub enum MuxEvent {
+    Resize(i64, i64),
+    Signal(i64),
+    Exit(i64),
+    Closed,
+}
+
+/// Owned handle to an opened credit-controlled data channel.
+pub struct MuxChannel {
+    pub mux_id: i64,
+    pub stream_id: i64,
+    pub kind: i64,
+}
+
+/// Framing contract implemented by multiplexed channel endpoints.
+pub trait Framing {
+    fn channel_kind(self) -> i64
+    fn remaining_credit(self) -> i64
+}
+
+impl Framing for MuxChannel {
+    fn channel_kind(self) -> i64 {
+        return self.kind
+    }
+
+    fn remaining_credit(self) -> i64 {
+        return mux_credit(self.mux_id, self.stream_id)
+    }
+}
+
+/// Decode a `MuxEvent` into a compact numeric summary for control-loop dispatch.
+///
+/// ```tek
+/// import std::mux
+/// let m = mux_new()
+/// let sid = mux_open(m, 1, 64)
+/// assert_eq(mux_credit(m, sid), 64)
+/// ```
+pub fn describe_mux_event(ev: MuxEvent) -> i64 {
+    match ev {
+        MuxEvent::Resize(cols, rows) => { return cols * 1000 + rows }
+        MuxEvent::Signal(sig) => { return 100000 + sig }
+        MuxEvent::Exit(code) => { return code }
+        MuxEvent::Closed => { return -1 }
+    }
+}
+
+/// Open a multiplexed data channel (kind: 1=NineP, 2=Stdio, 3=NetL3).
+pub fn open_mux_channel(mux_id: i64, kind: i64, window: i64) -> MuxChannel {
+    let sid = mux_open(mux_id, kind, window)
+    return MuxChannel {
+        mux_id: mux_id,
+        stream_id: sid,
+        kind: kind,
+    }
+}
+
+/// Send a framed little-endian message header + payload over `ch`.
+pub fn send_framed_u32(ch: MuxChannel, tag: i64, payload_val: i64) -> i64 {
+    let b = bytes_new()
+    let _ = bytes_push_u32_le(b, tag)
+    let _ = bytes_push_u32_le(b, payload_val)
+    return mux_send_bytes(ch.mux_id, ch.stream_id, b)
+}
+
+test "mux_control_priority_and_enum_match" {
+    let m = mux_new()
+    let ch = open_mux_channel(m, 1, 8)
+    assert_eq(ch.channel_kind(), 1)
+    assert_eq(ch.remaining_credit(), 8)
+
+    // Exhaust credit on the data channel (8 bytes)
+    let sent = send_framed_u32(ch, 100, 42)
+    assert_eq(sent, 8)
+    assert_eq(ch.remaining_credit(), 0)
+
+    // Control Stream 0 MUST never be starved even when data credit == 0
+    let ok_ctl = mux_send_control(m, 2, 120, 40)
+    assert_gt(ok_ctl, 0)
+    let ctl_frame = mux_poll_control(m)
+    assert_eq(bytes_get_u8(ctl_frame, 0), 2)
+    assert_eq(bytes_read_u32_le(ctl_frame, 1), 120)
+    assert_eq(bytes_read_u32_le(ctl_frame, 5), 40)
+
+    // Tagged enum payload matching
+    let ev = MuxEvent::Resize(120, 40)
+    assert_eq(describe_mux_event(ev), 120040)
+    assert_eq(describe_mux_event(MuxEvent::Exit(0)), 0)
+    assert_eq(describe_mux_event(MuxEvent::Closed), -1)
+
+    // Bounded channel + select2 readiness
+    let c1 = chan_new(4)
+    let c2 = chan_new(4)
+    let _ = chan_send(c2, 99)
+    assert_eq(chan_select2(c1, c2), 2)
+    assert_eq(chan_recv(c2), 99)
+}

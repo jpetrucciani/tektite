@@ -1,0 +1,16 @@
+// Tektite Standard Library: std::config
+//
+// Layered configuration loader: TOML/YAML/JSON file -> .env -> ENV_PREFIX_* overrides.
+// Builtins: `cfg_load(dotenv, cfg_file, env_prefix)`, `cfg_get(h, key, def)`, `cfg_get_i64(h, key, def)`,
+//           `rate_limiter_new(rate, burst)`, `rate_limiter_allow(h)`,
+//           `retry_backoff_ms(attempt, base_ms, max_ms)`, `cron_matches(expr, epoch_secs)`,
+//           `fs_watch_poll(path, timeout_ms)`.
+
+pub struct AppConfig {
+    pub handle: i64,
+    pub env_prefix: Str,
+}
+
+pub fn load_config(dotenv: Str, cfg_file: Str, env_prefix: Str) -> i64 {
+    return cfg_load(dotenv, cfg_file, env_prefix)
+}

@@ -1,0 +1,76 @@
+#!/usr/bin/env -S tektite run
+//! schema: schemas/api.openapi.json
+import std::cli
+import std::http
+import std::sqlite
+
+// Native Tektite HTTP/1.1 keep-alive + bundled WAL SQLite API server.
+// Automatically ships with --help, --completions=bash|zsh|fish|nushell, --mcp-serve,
+// and transparent OpenAPI 3.x types (`OrderResponse`) compiled from `schemas/api.openapi.json`.
+//
+// Endpoints:
+//   GET    /healthz         -> 200 {"status":"ok"}
+//   GET    /readyz          -> 200 {"ready":true,"db":"sqlite"} (live `SELECT 1`)
+//   GET    /api/v1/items    -> 200 JSON array (?limit=N)
+//   POST   /api/v1/items    -> 201 JSON created item ({name, qty, price})
+//   GET    /api/v1/items/:id
+//   DELETE /api/v1/items/:id
+//   GET    /api/v1/stats    -> 200 aggregate inventory stats
+derive(Cli, Mcp)
+struct ServerArgs {
+    bind: Str = "127.0.0.1:8080",
+    db: Path = "tektite_app.sqlite",
+}
+
+derive(Json, JsonSchema)
+pub struct Item {
+    pub id: i64,
+    pub name: Str,
+    pub qty: i64,
+    pub price: f64,
+}
+
+derive(Json)
+pub struct HealthResponse {
+    pub status: Str,
+    pub ready: bool,
+}
+
+derive(Json)
+pub struct InventoryStats {
+    pub item_count: i64,
+    pub total_qty: i64,
+    pub total_value: f64,
+}
+
+pub fn clamp_page_limit(requested: i64) -> i64 {
+    if requested <= 0 {
+        return 100
+    }
+    if requested > 1000 {
+        return 1000
+    }
+    return requested
+}
+
+pub fn line_item_cents(qty: i64, price_cents: i64) -> i64
+    where qty >= 0 && price_cents >= 0
+{
+    return qty * price_cents
+}
+
+pub fn main() -> () ! HttpError | SqliteError | CliError
+    needs { Net, Fs, Db, Env }
+{
+    let args = cli.parse<ServerArgs>()?
+    let db = Db.open(args.db)?
+    defer db.close()
+    http.serve(args.bind, db)?
+}
+
+test "pagination_and_valuation" {
+    assert_eq(clamp_page_limit(0), 100)
+    assert_eq(clamp_page_limit(25), 25)
+    assert_eq(clamp_page_limit(5000), 1000)
+    assert_eq(line_item_cents(4, 1995), 7980)
+}

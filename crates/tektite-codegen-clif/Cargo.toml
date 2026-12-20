@@ -1,0 +1,27 @@
+[package]
+name = "tektite-codegen-clif"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3 = { workspace = true }
+cranelift-codegen = { workspace = true }
+cranelift-frontend = { workspace = true }
+cranelift-jit = { workspace = true }
+cranelift-module = { workspace = true }
+cranelift-native = { workspace = true }
+object = { workspace = true }
+rayon = { workspace = true }
+target-lexicon = { workspace = true }
+tektite-mir = { workspace = true }
+tektite-runtime = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tektite-diag = { workspace = true }
+tektite-hir = { workspace = true }
+tektite-span = { workspace = true }
+tektite-syntax = { workspace = true }
+tektite-types = { workspace = true }
+tempfile = { workspace = true }

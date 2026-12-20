@@ -1,0 +1,6 @@
+// Compile-fail: refinement violation with concrete counterexample (E0701)
+type Port = u16 where self >= 1 && self <= 65535
+
+fn invalid_port() {
+    let p: Port = 0
+}

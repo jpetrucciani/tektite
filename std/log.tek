@@ -1,0 +1,55 @@
+// Tektite Standard Library: std::log
+//
+// Zero-dependency structured leveled logging for static musl binaries & daemons.
+// Supports `auto`, `pretty`, `logfmt`, and `json` formats with configurable ANSI colors
+// (`auto`, `always`, `never`, respecting `NO_COLOR`, `CLICOLOR_FORCE`, `LOG_LEVEL`, `LOG_FORMAT`, `LOG_COLOR`).
+// Builtins: `log_init(level, format)`, `log_init_color(level, format, color)`, `log_emit(level, msg, fields_kv)`
+
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+pub enum LogFormat {
+    Auto,
+    Pretty,
+    Logfmt,
+    Json,
+}
+
+pub enum LogColor {
+    Auto,
+    Always,
+    Never,
+}
+
+pub fn add_log_cli_flags(app: i64) -> i64 {
+    let _ = cli_opt(app, "log-level", "", "Log verbosity level", "info")
+    let _ = cli_env(app, "log-level", "LOG_LEVEL")
+    let _ = cli_choices(app, "log-level", "debug,info,warn,error")
+    let _ = cli_opt(app, "log-format", "", "Structured log output format", "auto")
+    let _ = cli_env(app, "log-format", "LOG_FORMAT")
+    let _ = cli_choices(app, "log-format", "auto,pretty,logfmt,json")
+    let _ = cli_opt(app, "log-color", "", "ANSI color output mode", "auto")
+    let _ = cli_env(app, "log-color", "LOG_COLOR")
+    let _ = cli_choices(app, "log-color", "auto,always,never")
+    return 0
+}
+
+pub fn log_info(msg: Str, fields: Str) -> i64 {
+    return log_emit("info", msg, fields)
+}
+
+pub fn log_warn(msg: Str, fields: Str) -> i64 {
+    return log_emit("warn", msg, fields)
+}
+
+pub fn log_error(msg: Str, fields: Str) -> i64 {
+    return log_emit("error", msg, fields)
+}
+
+pub fn log_debug(msg: Str, fields: Str) -> i64 {
+    return log_emit("debug", msg, fields)
+}

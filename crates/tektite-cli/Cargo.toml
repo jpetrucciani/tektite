@@ -1,0 +1,37 @@
+[package]
+name = "tektite-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[[bin]]
+name = "tektite"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = { workspace = true }
+clap = { workspace = true }
+clap_complete = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tektite-codegen-clif = { workspace = true }
+tektite-codegen-llvm = { workspace = true }
+tektite-diag = { workspace = true }
+tektite-ffi = { workspace = true }
+tektite-hir = { workspace = true }
+tektite-mir = { workspace = true }
+tektite-pkg = { workspace = true }
+tektite-runtime = { workspace = true }
+tektite-span = { workspace = true }
+tektite-syntax = { workspace = true }
+tektite-types = { workspace = true }
+
+[dev-dependencies]
+jsonschema = { workspace = true }
+tempfile = { workspace = true }

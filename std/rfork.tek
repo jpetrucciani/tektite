@@ -1,0 +1,29 @@
+// Tektite Standard Library: std::rfork
+// Plan 9 rfork-style scoped capability attenuation, private namespaces, env, and note groups.
+
+pub struct RforkError {
+    pub message: Str,
+}
+
+pub struct CapMask {
+    pub bits: u32,
+}
+
+pub struct RforkFlags {
+    pub bits: u32,
+}
+
+pub linear struct ProcScope {
+    handle: i64,
+}
+
+pub fn cap_is_monotone_subset(parent_bits: i64, child_bits: i64) -> bool
+    where parent_bits >= 0 && child_bits >= 0
+{
+    return child_bits <= parent_bits
+}
+
+pub effect Rfork {
+    fn fork_scope(flags: RforkFlags, caps: CapMask) -> ProcScope ! RforkError
+    fn post_note(note: Str) -> ()
+}

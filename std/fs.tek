@@ -1,0 +1,18 @@
+// Tektite Standard Library: std::fs
+
+pub struct IoError {
+    pub code: i32,
+    pub message: Str,
+}
+
+pub linear struct MappedFile {
+    fd: i32,
+    len: usize,
+}
+
+pub effect Fs {
+    fn read_bytes(path: Path) -> Vec<u8> ! IoError
+    fn write_bytes(path: Path, data: Slice<u8>) -> () ! IoError
+    fn walk_files(root: Path) -> Vec<Path> ! IoError
+    fn mmap_readonly(path: Path) -> MappedFile ! IoError
+}

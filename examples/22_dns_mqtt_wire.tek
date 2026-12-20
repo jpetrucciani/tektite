@@ -1,0 +1,74 @@
+#!/usr/bin/env -S tektite run
+import std::net
+// Zero-copy network protocol library demo:
+// Big-endian DNS header (`DnsHeader`, 12 bytes) + MQTT v3.1.1 fixed header (`MqttFixedHeader`, 2 bytes)
+// with statically proven bounds-check elision (`tektite inspect`) and a 5M-packet classifier benchmark.
+
+endian(big)
+pub bitstruct DnsHeader {
+    tx_id: u16,
+    flags: u16,
+    qd_count: u16,
+    an_count: u16,
+    ns_count: u16,
+    ar_count: u16,
+}
+
+endian(big)
+pub bitstruct MqttFixedHeader {
+    ctrl_flags: u8,
+    remaining_len: u8,
+}
+
+pub fn dns_question_count(buf: Slice<u8>) -> u64
+    where buf.len >= DnsHeader.SIZE
+{
+    let hdr = DnsHeader.view(buf)
+    return hdr.qd_count
+}
+
+pub fn mqtt_packet_type_from_byte(ctrl_byte: i64) -> i64
+    where ctrl_byte >= 0 && ctrl_byte <= 255
+{
+    return ctrl_byte / 16
+}
+
+pub fn mqtt_qos_from_byte(ctrl_byte: i64) -> i64
+    where ctrl_byte >= 0 && ctrl_byte <= 255
+{
+    return (ctrl_byte / 2) % 4
+}
+
+pub fn dns_is_response_ok(flags: i64) -> bool {
+    let qr = (flags / 32768) % 2
+    let rcode = flags % 16
+    return qr == 1 && rcode == 0
+}
+
+pub fn main() -> i64 {
+    var acc = 0
+    for i in 0..5000000 {
+        let dns_flags = 32768 + (i % 16)
+        if dns_is_response_ok(dns_flags) {
+            acc += 3
+        }
+        let mqtt_ctrl = (i * 19) % 256
+        if mqtt_ctrl >= 0 && mqtt_ctrl <= 255 {
+            let ptype = mqtt_packet_type_from_byte(mqtt_ctrl)
+            let qos = mqtt_qos_from_byte(mqtt_ctrl)
+            if ptype == 3 {
+                acc += qos + 1
+            }
+        }
+    }
+    return acc % 256
+}
+
+test "dns_and_mqtt_wire_decoders" {
+    assert(dns_is_response_ok(33152))
+    assert(!dns_is_response_ok(33155))
+    assert(!dns_is_response_ok(256))
+    assert_eq(mqtt_packet_type_from_byte(48), 3)
+    assert_eq(mqtt_qos_from_byte(50), 1)
+    assert_eq(mqtt_qos_from_byte(52), 2)
+}

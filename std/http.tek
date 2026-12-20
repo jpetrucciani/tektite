@@ -1,0 +1,28 @@
+// Tektite Standard Library: std::http, std::json, std::compress
+
+pub struct HttpError {
+    pub status: u16,
+    pub message: Str,
+}
+
+pub struct JsonError {
+    pub message: Str,
+}
+
+pub struct HttpClientConfig {
+    pub base_url: Str,
+    pub timeout_ms: u64,
+    pub retries: u32,
+    pub bearer_token: Str,
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Str,
+    pub elapsed_ms: f64,
+}
+
+pub effect Net {
+    fn http_get(url: Str) -> Str ! HttpError
+    fn http_request(method: Str, url: Str, body: Str, bearer_token: Str) -> HttpResponse ! HttpError
+}

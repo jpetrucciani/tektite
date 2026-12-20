@@ -1,0 +1,19 @@
+namespace market;
+
+enum Venue : ubyte {
+  CME = 0,
+  NASDAQ = 1,
+  NYSE = 2,
+}
+
+struct FlatTick {
+  ts_ns: ulong;
+  symbol_id: uint;
+  qty: uint;
+  price_ticks: long;
+}
+
+table TickBatch {
+  source: string;
+  ticks: [FlatTick];
+}

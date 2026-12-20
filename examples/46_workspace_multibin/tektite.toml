@@ -1,0 +1,24 @@
+[package]
+name = "workspace_multibin"
+version = "0.1.0"
+edition = "2026"
+capabilities = ["sys_raw"]
+
+[workspace]
+members = [
+    "crates/mux-proto",
+    "crates/sys-net",
+]
+
+[[bin]]
+name = "mux-client"
+path = "bins/mux_client.tek"
+
+[[bin]]
+name = "mux-server"
+path = "bins/mux_server.tek"
+
+[build]
+runtime = "auto"
+strip = false
+debug = false

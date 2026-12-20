@@ -1,0 +1,284 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="136 136 752 752" width="752" height="752" role="img" aria-labelledby="title desc">
+  <title id="title">Tektite — Interlocking Penrose Prism</title>
+  <desc id="desc">Two precision-beveled 3D diamond prisms—satin obsidian black and glossy crimson red—interlocked in a 180-degree symmetric Penrose weave.</desc>
+  <defs>
+    <filter id="drop" x="-14%" y="-14%" width="128%" height="128%">
+      <feDropShadow dx="0" dy="14" stdDeviation="15" flood-color="#000000" flood-opacity="0.46"/>
+    </filter>
+    <filter id="blur-sm" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="5.5"/>
+    </filter>
+    <filter id="sheen-blur" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="2.2"/>
+    </filter>
+
+    <!-- Strict clip paths so overlap shadows never bleed into transparent areas -->
+    <clipPath id="clip-red-tl">
+      <polygon points="555.00,282.00 552.00,410.00 346.00,616.00 283.50,553.50"/>
+    </clipPath>
+    <clipPath id="clip-obs-br">
+      <polygon points="469.00,742.00 472.00,614.00 678.00,408.00 740.50,470.50"/>
+    </clipPath>
+    <clipPath id="clip-obs-tr">
+      <polygon points="512.00,176.00 848.00,512.00 699.00,512.00 512.00,325.00"/>
+    </clipPath>
+    <clipPath id="clip-red-bl">
+      <polygon points="176.00,512.00 512.00,848.00 512.00,699.00 325.00,512.00"/>
+    </clipPath>
+
+    <!-- =================== OBSIDIAN SATIN GRADIENTS =================== -->
+    <linearGradient id="obs-tl-out" gradientUnits="userSpaceOnUse" x1="176" y1="512" x2="512" y2="176">
+      <stop offset="0%" stop-color="#1d1f26"/>
+      <stop offset="40%" stop-color="#30333c"/>
+      <stop offset="82%" stop-color="#434752"/>
+      <stop offset="100%" stop-color="#4e5360"/>
+    </linearGradient>
+    <linearGradient id="obs-tl-in" gradientUnits="userSpaceOnUse" x1="254" y1="508" x2="512" y2="251">
+      <stop offset="0%" stop-color="#0b0c10"/>
+      <stop offset="52%" stop-color="#151317"/>
+      <stop offset="100%" stop-color="#0e0e12"/>
+    </linearGradient>
+    <linearGradient id="obs-bl-out" gradientUnits="userSpaceOnUse" x1="176" y1="512" x2="469" y2="742">
+      <stop offset="0%" stop-color="#0e0f14"/>
+      <stop offset="55%" stop-color="#13151b"/>
+      <stop offset="100%" stop-color="#191c24"/>
+    </linearGradient>
+    <linearGradient id="obs-bl-in" gradientUnits="userSpaceOnUse" x1="254" y1="508" x2="470" y2="679">
+      <stop offset="0%" stop-color="#292b33"/>
+      <stop offset="55%" stop-color="#22242c"/>
+      <stop offset="100%" stop-color="#2b2d36"/>
+    </linearGradient>
+    <linearGradient id="obs-br-in" gradientUnits="userSpaceOnUse" x1="472" y1="614" x2="626" y2="464">
+      <stop offset="0%" stop-color="#32353f"/>
+      <stop offset="52%" stop-color="#2c2e37"/>
+      <stop offset="80%" stop-color="#1b1c22"/>
+      <stop offset="100%" stop-color="#0d0e12"/>
+    </linearGradient>
+    <linearGradient id="obs-br-out" gradientUnits="userSpaceOnUse" x1="469" y1="742" x2="670" y2="540">
+      <stop offset="0%" stop-color="#191315"/>
+      <stop offset="46%" stop-color="#251314"/>
+      <stop offset="80%" stop-color="#130d0e"/>
+      <stop offset="100%" stop-color="#09090c"/>
+    </linearGradient>
+    <linearGradient id="obs-tr-out" gradientUnits="userSpaceOnUse" x1="512" y1="176" x2="848" y2="512">
+      <stop offset="0%" stop-color="#3a3d47"/>
+      <stop offset="35%" stop-color="#2a2d36"/>
+      <stop offset="72%" stop-color="#272127"/>
+      <stop offset="100%" stop-color="#1e1a20"/>
+    </linearGradient>
+    <linearGradient id="obs-tr-in" gradientUnits="userSpaceOnUse" x1="512" y1="251" x2="680" y2="420">
+      <stop offset="0%" stop-color="#16181f"/>
+      <stop offset="100%" stop-color="#0b0c10"/>
+    </linearGradient>
+
+    <!-- =================== CRIMSON LACQUER GRADIENTS =================== -->
+    <linearGradient id="red-tr-out" gradientUnits="userSpaceOnUse" x1="555" y1="282" x2="848" y2="512">
+      <stop offset="0%" stop-color="#e8494c"/>
+      <stop offset="28%" stop-color="#dc3639"/>
+      <stop offset="68%" stop-color="#cc2022"/>
+      <stop offset="100%" stop-color="#b81618"/>
+    </linearGradient>
+    <linearGradient id="red-tr-in" gradientUnits="userSpaceOnUse" x1="552" y1="410" x2="770" y2="516">
+      <stop offset="0%" stop-color="#5d0a0c"/>
+      <stop offset="52%" stop-color="#530809"/>
+      <stop offset="100%" stop-color="#450607"/>
+    </linearGradient>
+    <linearGradient id="red-br-in" gradientUnits="userSpaceOnUse" x1="512" y1="773" x2="770" y2="516">
+      <stop offset="0%" stop-color="#961416"/>
+      <stop offset="35%" stop-color="#c32a2c"/>
+      <stop offset="72%" stop-color="#d64042"/>
+      <stop offset="100%" stop-color="#c42729"/>
+    </linearGradient>
+    <linearGradient id="red-br-out" gradientUnits="userSpaceOnUse" x1="512" y1="848" x2="848" y2="512">
+      <stop offset="0%" stop-color="#680d0f"/>
+      <stop offset="54%" stop-color="#6f0f11"/>
+      <stop offset="86%" stop-color="#87181a"/>
+      <stop offset="100%" stop-color="#a82022"/>
+    </linearGradient>
+    <linearGradient id="red-tl-out" gradientUnits="userSpaceOnUse" x1="370" y1="525" x2="555" y2="282">
+      <stop offset="0%" stop-color="#3a0506"/>
+      <stop offset="28%" stop-color="#7c1012"/>
+      <stop offset="66%" stop-color="#b41c1e"/>
+      <stop offset="100%" stop-color="#d62c2f"/>
+    </linearGradient>
+    <linearGradient id="red-tl-in" gradientUnits="userSpaceOnUse" x1="400" y1="555" x2="554" y2="345">
+      <stop offset="0%" stop-color="#310506"/>
+      <stop offset="52%" stop-color="#530a0b"/>
+      <stop offset="100%" stop-color="#681213"/>
+    </linearGradient>
+    <linearGradient id="red-bl-out" gradientUnits="userSpaceOnUse" x1="176" y1="512" x2="512" y2="848">
+      <stop offset="0%" stop-color="#480c0e"/>
+      <stop offset="46%" stop-color="#621011"/>
+      <stop offset="82%" stop-color="#7a1516"/>
+      <stop offset="100%" stop-color="#8b1b1c"/>
+    </linearGradient>
+
+    <!-- =================== SPECULAR RIDGE HIGHLIGHTS =================== -->
+    <linearGradient id="spec-obs-tl" gradientUnits="userSpaceOnUse" x1="254" y1="508" x2="512" y2="251">
+      <stop offset="0%" stop-color="#565d6a" stop-opacity="0.62"/>
+      <stop offset="50%" stop-color="#8b95a3" stop-opacity="0.90"/>
+      <stop offset="100%" stop-color="#9ca6b4" stop-opacity="0.80"/>
+    </linearGradient>
+    <linearGradient id="spec-obs-bl" gradientUnits="userSpaceOnUse" x1="254" y1="508" x2="470" y2="679">
+      <stop offset="0%" stop-color="#68707d" stop-opacity="0.80"/>
+      <stop offset="62%" stop-color="#4c525d" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#6d7583" stop-opacity="0.78"/>
+    </linearGradient>
+    <linearGradient id="spec-obs-br" gradientUnits="userSpaceOnUse" x1="470" y1="679" x2="645" y2="505">
+      <stop offset="0%" stop-color="#8e949f" stop-opacity="0.86"/>
+      <stop offset="55%" stop-color="#777d88" stop-opacity="0.74"/>
+      <stop offset="100%" stop-color="#1e2027" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="spec-red-tr" gradientUnits="userSpaceOnUse" x1="554" y1="345" x2="770" y2="516">
+      <stop offset="0%" stop-color="#ffb4b6" stop-opacity="0.96"/>
+      <stop offset="48%" stop-color="#f57c7f" stop-opacity="0.84"/>
+      <stop offset="100%" stop-color="#ffa1a3" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="spec-red-br" gradientUnits="userSpaceOnUse" x1="512" y1="773" x2="770" y2="516">
+      <stop offset="0%" stop-color="#e35658" stop-opacity="0.76"/>
+      <stop offset="48%" stop-color="#ffa6a8" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#ff8c8f" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="spec-red-tl" gradientUnits="userSpaceOnUse" x1="365" y1="530" x2="554" y2="345">
+      <stop offset="0%" stop-color="#6b1416" stop-opacity="0.08"/>
+      <stop offset="45%" stop-color="#d84e50" stop-opacity="0.74"/>
+      <stop offset="100%" stop-color="#ffa0a2" stop-opacity="0.94"/>
+    </linearGradient>
+
+    <!-- Smooth seamless overlap cast shadows (fade completely to 0 before polygon edge!) -->
+    <linearGradient id="sh-under-obs" gradientUnits="userSpaceOnUse" x1="358" y1="542" x2="452" y2="448">
+      <stop offset="0%" stop-color="#020204" stop-opacity="0.92"/>
+      <stop offset="38%" stop-color="#020204" stop-opacity="0.52"/>
+      <stop offset="72%" stop-color="#020204" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#020204" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="sh-under-red" gradientUnits="userSpaceOnUse" x1="666" y1="482" x2="572" y2="576">
+      <stop offset="0%" stop-color="#020204" stop-opacity="0.94"/>
+      <stop offset="38%" stop-color="#020204" stop-opacity="0.54"/>
+      <stop offset="72%" stop-color="#020204" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#020204" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <g filter="url(#drop)">
+    <!-- ================================================================ -->
+    <!-- LAYER 1: Back-most shoulders peeking behind opposing front arms  -->
+    <!-- ================================================================ -->
+    <g clip-path="url(#clip-obs-tr)">
+      <polygon points="512.00,176.00 848.00,512.00 773.00,512.00 512.00,251.00" fill="url(#obs-tr-out)"/>
+      <polygon points="512.00,251.00 773.00,512.00 699.00,512.00 512.00,325.00" fill="url(#obs-tr-in)"/>
+      <polygon points="549.00,288.00 848.00,514.00 856.00,502.00 559.00,268.00"
+               fill="#040407" fill-opacity="0.62" filter="url(#blur-sm)"/>
+    </g>
+    <line x1="512.00" y1="176.00" x2="848.00" y2="512.00"
+          stroke="#6a717e" stroke-opacity="0.50" stroke-width="1.8" stroke-linecap="round"/>
+
+    <g clip-path="url(#clip-red-bl)">
+      <polygon points="176.00,512.00 512.00,848.00 512.00,773.00 251.00,512.00" fill="url(#red-bl-out)"/>
+      <polygon points="251.00,512.00 512.00,773.00 512.00,699.00 325.00,512.00" fill="#440708"/>
+      <polygon points="176.00,514.00 475.00,752.00 483.00,738.00 186.00,504.00"
+               fill="#040407" fill-opacity="0.68" filter="url(#blur-sm)"/>
+    </g>
+    <line x1="176.00" y1="512.00" x2="512.00" y2="848.00"
+          stroke="#982527" stroke-opacity="0.52" stroke-width="1.8" stroke-linecap="round"/>
+
+    <!-- ================================================================ -->
+    <!-- LAYER 2: Interlocking inner-crossing arms (seamless shadows)     -->
+    <!-- ================================================================ -->
+    <g clip-path="url(#clip-red-tl)">
+      <polygon points="555.00,282.00 553.50,346.00 314.75,584.75 283.50,553.50" fill="url(#red-tl-out)"/>
+      <polygon points="553.50,346.00 552.00,410.00 346.00,616.00 314.75,584.75" fill="url(#red-tl-in)"/>
+      <line x1="553.50" y1="346.00" x2="314.75" y2="584.75"
+            stroke="url(#spec-red-tl)" stroke-width="4.8" stroke-opacity="0.35" filter="url(#sheen-blur)"/>
+      <line x1="553.50" y1="346.00" x2="314.75" y2="584.75"
+            stroke="url(#spec-red-tl)" stroke-width="2.2" stroke-linecap="round"/>
+      <!-- Full-arm clipped cast shadow fading smoothly before polygon edge -->
+      <polygon points="555.00,282.00 552.00,410.00 346.00,616.00 283.50,553.50" fill="url(#sh-under-obs)"/>
+    </g>
+
+    <g clip-path="url(#clip-obs-br)">
+      <polygon points="472.00,614.00 470.50,678.00 709.25,439.25 678.00,408.00" fill="url(#obs-br-in)"/>
+      <polygon points="470.50,678.00 469.00,742.00 740.50,470.50 709.25,439.25" fill="url(#obs-br-out)"/>
+      <line x1="470.50" y1="678.00" x2="709.25" y2="439.25"
+            stroke="url(#spec-obs-br)" stroke-width="4.8" stroke-opacity="0.32" filter="url(#sheen-blur)"/>
+      <line x1="470.50" y1="678.00" x2="709.25" y2="439.25"
+            stroke="url(#spec-obs-br)" stroke-width="2.4" stroke-linecap="round"/>
+      <!-- Full-arm clipped cast shadow fading smoothly before polygon edge -->
+      <polygon points="469.00,742.00 472.00,614.00 678.00,408.00 740.50,470.50" fill="url(#sh-under-red)"/>
+    </g>
+
+    <!-- ================================================================ -->
+    <!-- LAYER 3A: Front Obsidian TL + BL arms                            -->
+    <!-- ================================================================ -->
+    <polygon points="512.00,176.00 512.00,251.00 254.53,508.47 176.00,512.00" fill="url(#obs-tl-out)"/>
+    <polygon points="512.00,251.00 512.00,325.00 332.50,504.50 254.53,508.47" fill="url(#obs-tl-in)"/>
+
+    <polygon points="176.00,512.00 254.53,508.47 470.50,678.00 469.00,742.00" fill="url(#obs-bl-out)"/>
+    <polygon points="254.53,508.47 332.50,504.50 472.00,614.00 470.50,678.00" fill="url(#obs-bl-in)"/>
+
+    <!-- Ambient occlusion crevice where Obsidian TL meets Red TL flush -->
+    <line x1="512.00" y1="325.00" x2="332.50" y2="504.50"
+          stroke="#060406" stroke-opacity="0.78" stroke-width="2.4" stroke-linecap="round"/>
+
+    <!-- Machined specular sheen + sharp crest lines -->
+    <line x1="512.00" y1="251.00" x2="254.53" y2="508.47"
+          stroke="url(#spec-obs-tl)" stroke-width="5.2" stroke-opacity="0.32" filter="url(#sheen-blur)"/>
+    <line x1="512.00" y1="176.00" x2="176.00" y2="512.00"
+          stroke="#7c8593" stroke-opacity="0.58" stroke-width="1.9" stroke-linecap="round"/>
+    <line x1="512.00" y1="251.00" x2="254.53" y2="508.47"
+          stroke="url(#spec-obs-tl)" stroke-width="2.4" stroke-linecap="round"/>
+    <line x1="254.53" y1="508.47" x2="470.50" y2="678.00"
+          stroke="url(#spec-obs-bl)" stroke-width="2.2" stroke-linecap="round"/>
+    <line x1="176.00" y1="512.00" x2="254.53" y2="508.47"
+          stroke="#555c69" stroke-opacity="0.55" stroke-width="1.8" stroke-linecap="round"/>
+    <line x1="254.53" y1="508.47" x2="332.50" y2="504.50"
+          stroke="#434853" stroke-opacity="0.50" stroke-width="1.5" stroke-linecap="round"/>
+    <line x1="512.00" y1="176.00" x2="512.00" y2="251.00"
+          stroke="#8892a0" stroke-opacity="0.68" stroke-width="2.0" stroke-linecap="round"/>
+    <line x1="469.00" y1="742.00" x2="470.50" y2="678.00"
+          stroke="#525966" stroke-opacity="0.62" stroke-width="1.8" stroke-linecap="round"/>
+    <line x1="470.50" y1="678.00" x2="472.00" y2="614.00"
+          stroke="#5e6573" stroke-opacity="0.58" stroke-width="1.6" stroke-linecap="round"/>
+    <polyline points="402.53,559.47 472.00,614.00 621.47,464.53" fill="none"
+              stroke="#484e5a" stroke-opacity="0.55" stroke-width="1.4" stroke-linejoin="round"/>
+
+    <!-- ================================================================ -->
+    <!-- LAYER 3B: Front Crimson Red TR + BR arms                         -->
+    <!-- ================================================================ -->
+    <polygon points="555.00,282.00 848.00,512.00 769.47,515.53 553.50,346.00" fill="url(#red-tr-out)"/>
+    <polygon points="553.50,346.00 769.47,515.53 691.50,519.50 552.00,410.00" fill="url(#red-tr-in)"/>
+
+    <polygon points="769.47,515.53 848.00,512.00 512.00,848.00 512.00,773.00" fill="url(#red-br-out)"/>
+    <polygon points="691.50,519.50 769.47,515.53 512.00,773.00 512.00,699.00" fill="url(#red-br-in)"/>
+
+    <!-- Ambient occlusion crevice where Red BR meets Obsidian BR flush -->
+    <line x1="512.00" y1="699.00" x2="691.50" y2="519.50"
+          stroke="#1a0506" stroke-opacity="0.72" stroke-width="2.2" stroke-linecap="round"/>
+
+    <!-- Silky glossy lacquer specular sheen + sharp crest highlights -->
+    <line x1="553.50" y1="346.00" x2="769.47" y2="515.53"
+          stroke="url(#spec-red-tr)" stroke-width="6.0" stroke-opacity="0.38" filter="url(#sheen-blur)"/>
+    <line x1="769.47" y1="515.53" x2="512.00" y2="773.00"
+          stroke="url(#spec-red-br)" stroke-width="6.4" stroke-opacity="0.40" filter="url(#sheen-blur)"/>
+    <line x1="555.00" y1="282.00" x2="848.00" y2="512.00"
+          stroke="#ff8c8f" stroke-opacity="0.72" stroke-width="2.0" stroke-linecap="round"/>
+    <line x1="553.50" y1="346.00" x2="769.47" y2="515.53"
+          stroke="url(#spec-red-tr)" stroke-width="2.5" stroke-linecap="round"/>
+    <line x1="769.47" y1="515.53" x2="512.00" y2="773.00"
+          stroke="url(#spec-red-br)" stroke-width="2.6" stroke-linecap="round"/>
+    <line x1="555.00" y1="282.00" x2="553.50" y2="346.00"
+          stroke="#ffbfc1" stroke-opacity="0.92" stroke-width="2.4" stroke-linecap="round"/>
+    <line x1="553.50" y1="346.00" x2="552.00" y2="410.00"
+          stroke="#c94548" stroke-opacity="0.60" stroke-width="1.8" stroke-linecap="round"/>
+    <line x1="848.00" y1="512.00" x2="769.47" y2="515.53"
+          stroke="#ff9699" stroke-opacity="0.82" stroke-width="2.0" stroke-linecap="round"/>
+    <line x1="769.47" y1="515.53" x2="691.50" y2="519.50"
+          stroke="#e55658" stroke-opacity="0.65" stroke-width="1.8" stroke-linecap="round"/>
+    <line x1="512.00" y1="848.00" x2="512.00" y2="773.00"
+          stroke="#d14245" stroke-opacity="0.65" stroke-width="2.0" stroke-linecap="round"/>
+    <line x1="848.00" y1="512.00" x2="512.00" y2="848.00"
+          stroke="#a82d30" stroke-opacity="0.55" stroke-width="1.8" stroke-linecap="round"/>
+    <polyline points="402.53,559.47 552.00,410.00 621.47,464.53" fill="none"
+              stroke="#9e2022" stroke-opacity="0.60" stroke-width="1.5" stroke-linejoin="round"/>
+  </g>
+</svg>

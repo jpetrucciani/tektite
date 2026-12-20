@@ -1,0 +1,56 @@
+// Tektite Standard Library: std::web
+//
+// Zero-dependency production web server framework for standalone static binaries:
+// - O(1) exact + prefix-indexed router (`:id`, `*rest`), query string, header, cookie & CORS helpers
+// - Ergonomic headers & cookies:
+//     * Read:  `web_req_header(conn, name)`, `web_req_cookie(conn, name)`, `web_client_ip(conn, trusted_proxies)`
+//     * Write: `web_resp_header(conn, name, val)`, `web_resp_cookie(conn, name, val, max_age, flags)`,
+//              `web_resp_clear_cookie(conn, name, flags)`
+// - Plain TCP and native `rustls` HTTPS/TLS listeners with non-blocking Slowloris-proof epoll(7)
+// - RFC 9112 anti-smuggling HTTP/1.1 parser (chunked TE streaming, CL.CL / TE.CL / overflow / flood protection)
+// - RFC 7578 multipart/form-data uploads: `web_multipart_get(ct_or_hdrs, body, name)`,
+//   `web_multipart_bytes(conn, name)` (lossless binary `Bytes` handle),
+//   `web_multipart_filename(ct_or_hdrs, body, name)` (sanitized against path traversal)
+// - Server-Sent Events (SSE) and RFC 6455 masked/Ping-Pong WebSocket server upgrade/send/recv
+// - Hardened L7 HTTP reverse proxy forwarder (`web_proxy_forward`, SSRF-safe `web_proxy_forward_safe`)
+// - Compile-time `embed_str("path")` & pre-compressed Brotli-11 / Gzip-9 `embed_asset("path")`
+// - Zero-copy streaming responses (`sbuf_begin` / `sbuf_push_svec_html` / `web_resp_send_sbuf`)
+// - Bounded per-IP/per-key token-bucket rate limiter (`rate_limiter_allow_key`) & O(1) arena reset
+
+pub struct Route {
+    pub method: Str,
+    pub pattern: Str,
+    pub tag: Str,
+}
+
+pub fn req_header(conn: i64, name: Str) -> Str {
+    return web_req_header(conn, name)
+}
+
+pub fn req_cookie(conn: i64, name: Str) -> Str {
+    return web_req_cookie(conn, name)
+}
+
+pub fn set_header(conn: i64, name: Str, value: Str) -> i64 {
+    return web_resp_header(conn, name, value)
+}
+
+pub fn set_cookie(conn: i64, name: Str, value: Str, max_age: i64, flags: Str) -> i64 {
+    return web_resp_cookie(conn, name, value, max_age, flags)
+}
+
+pub fn clear_cookie(conn: i64, name: Str, flags: Str) -> i64 {
+    return web_resp_clear_cookie(conn, name, flags)
+}
+
+pub fn send_json(conn: i64, status: i64, body: Str) -> i64 {
+    return web_resp_send(conn, status, "application/json", web_cors_headers("*"), body)
+}
+
+pub fn send_html(conn: i64, status: i64, html: Str) -> i64 {
+    return web_resp_send(conn, status, "text/html; charset=utf-8", "", html)
+}
+
+pub fn send_asset(conn: i64, req_headers: Str, asset: i64) -> i64 {
+    return web_resp_asset(conn, req_headers, asset)
+}

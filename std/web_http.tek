@@ -1,0 +1,1123 @@
+// Tektite Standard Library: std::web_http (100% Pure `.tek` Native Machine Code)
+//
+// Zero-lock, cross-platform (Linux / macOS / Windows) RFC 9112 HTTP/1.1 parser,
+// chunked Transfer-Encoding decoder, binary-safe RFC 7578 multipart upload parser,
+// CIDR multi-header X-Forwarded-For extractor, URL/query/form/cookie codecs,
+// HTML/JSON escapers, and HTTP/1.1 wire response serializer.
+//
+// Formally verified by `tla/Http11Parser.tla` (`./scripts/verify-tla.sh`):
+//   - NoTeClSmuggling, NoClClSmuggling, NoMissingHostInHttp11,
+//     NoOversizeBodyAccepted, NoKeepAliveAfterError.
+
+pub fn http11_to_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+pub fn http11_is_token_byte(b: i64) -> i64 {
+    if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+        return 1
+    }
+    if b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126 {
+        return 1
+    }
+    return 0
+}
+
+pub fn http11_hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    return -1
+}
+
+pub fn http11_is_host_hdr(buf: i64, off: i64) -> i64 {
+    if http11_to_lower_byte(buf_get(buf, off)) == 104 && http11_to_lower_byte(buf_get(buf, off + 1)) == 111 && http11_to_lower_byte(buf_get(buf, off + 2)) == 115 && http11_to_lower_byte(buf_get(buf, off + 3)) == 116 {
+        return 1
+    }
+    return 0
+}
+
+pub fn http11_is_http11_ver(buf: i64, off: i64, len: i64) -> i64 {
+    if len != 8 {
+        return 0
+    }
+    // "HTTP/1.1" = 72,84,84,80,47,49,46,49
+    if buf_get(buf, off) == 72 && buf_get(buf, off + 1) == 84 && buf_get(buf, off + 2) == 84 && buf_get(buf, off + 3) == 80 && buf_get(buf, off + 4) == 47 && buf_get(buf, off + 5) == 49 && buf_get(buf, off + 6) == 46 {
+        let last = buf_get(buf, off + 7)
+        if last == 49 {
+            return 11
+        }
+        if last == 48 {
+            return 10
+        }
+    }
+    return 0
+}
+
+pub fn http11_is_connection_hdr(buf: i64, off: i64) -> i64 {
+    // "connection" = 99,111,110,110,101,99,116,105,111,110
+    if http11_to_lower_byte(buf_get(buf, off)) == 99 && http11_to_lower_byte(buf_get(buf, off + 1)) == 111 && http11_to_lower_byte(buf_get(buf, off + 2)) == 110 && http11_to_lower_byte(buf_get(buf, off + 3)) == 110 && http11_to_lower_byte(buf_get(buf, off + 4)) == 101 && http11_to_lower_byte(buf_get(buf, off + 5)) == 99 && http11_to_lower_byte(buf_get(buf, off + 6)) == 116 && http11_to_lower_byte(buf_get(buf, off + 7)) == 105 && http11_to_lower_byte(buf_get(buf, off + 8)) == 111 && http11_to_lower_byte(buf_get(buf, off + 9)) == 110 {
+        return 1
+    }
+    return 0
+}
+
+pub fn http11_is_keep_alive(buf: i64, off: i64) -> i64 {
+    // "keep-alive" = 107,101,101,112,45,97,108,105,118,101
+    if http11_to_lower_byte(buf_get(buf, off)) == 107 && http11_to_lower_byte(buf_get(buf, off + 1)) == 101 && http11_to_lower_byte(buf_get(buf, off + 2)) == 101 && http11_to_lower_byte(buf_get(buf, off + 3)) == 112 && buf_get(buf, off + 4) == 45 && http11_to_lower_byte(buf_get(buf, off + 5)) == 97 && http11_to_lower_byte(buf_get(buf, off + 6)) == 108 && http11_to_lower_byte(buf_get(buf, off + 7)) == 105 && http11_to_lower_byte(buf_get(buf, off + 8)) == 118 && http11_to_lower_byte(buf_get(buf, off + 9)) == 101 {
+        return 1
+    }
+    return 0
+}
+
+pub fn http11_buf_eq_ascii_ci(buf: i64, off: i64, len: i64, want_lower: Str) -> i64 {
+    let wb = buf_from_str(want_lower)
+    let wn = buf_len(wb)
+    var ok = 0
+    if len == wn {
+        ok = 1
+        var i = 0
+        while i < wn {
+            if http11_to_lower_byte(buf_get(buf, off + i)) != buf_get(wb, i) {
+                ok = 0
+                break
+            }
+            i = i + 1
+        }
+    }
+    let _ = buf_free(wb)
+    return ok
+}
+
+pub fn http11_buf_eq_exact(buf: i64, off: i64, len: i64, want: Str) -> i64 {
+    let wb = buf_from_str(want)
+    let wn = buf_len(wb)
+    var ok = 0
+    if len == wn && buf_cmp(buf, off, wb, 0, wn) == 0 {
+        ok = 1
+    }
+    let _ = buf_free(wb)
+    return ok
+}
+
+// Validate an HTTP/1.1 request head (`buf[0..head_end]`, excluding `\r\n\r\n`).
+// Returns `0` on valid request and populates `meta` (`arr_new`, >= 7 slots):
+//   meta[0] = method_off, meta[1] = method_len,
+//   meta[2] = path_off,   meta[3] = path_len,
+//   meta[4] = body_mode (0 = Fixed, 1 = Chunked),
+//   meta[5] = content_length (0 for Chunked),
+//   meta[6] = keep_alive (0 or 1).
+// Returns HTTP error status (`400`, `413`, `431`, `501`) on any violation!
+pub fn http11_validate_head(buf: i64, head_end: i64, meta: i64) -> i64 {
+    let max_hdr_bytes = 65536
+    let max_body_bytes = 4194304
+    let max_headers = 128
+    let max_uri = 8192
+
+    if head_end <= 0 {
+        return 400
+    }
+    if head_end > max_hdr_bytes {
+        return 431
+    }
+    // Reject NUL anywhere in header block
+    if buf_find_byte(buf, 0, 0) >= 0 && buf_find_byte(buf, 0, 0) < head_end {
+        return 400
+    }
+
+    // Locate end of request-line (`\r\n`)
+    var line_end = head_end
+    var pos = 0
+    while pos + 1 < head_end {
+        if buf_get(buf, pos) == 13 && buf_get(buf, pos + 1) == 10 {
+            line_end = pos
+            break
+        }
+        pos = pos + 1
+    }
+    if line_end <= 0 {
+        return 400
+    }
+    // Reject control chars / bare CR / bare LF inside request line
+    var sp1 = -1
+    var sp2 = -1
+    var sp_cnt = 0
+    var i = 0
+    while i < line_end {
+        let ch = buf_get(buf, i)
+        if ch < 32 || ch == 127 {
+            return 400
+        }
+        if ch == 32 {
+            sp_cnt = sp_cnt + 1
+            if sp_cnt == 1 {
+                sp1 = i
+            } else if sp_cnt == 2 {
+                sp2 = i
+            }
+        }
+        i = i + 1
+    }
+    if sp_cnt != 2 || sp1 <= 0 || sp1 > 16 || sp2 <= sp1 + 1 || sp2 + 1 >= line_end {
+        return 400
+    }
+    // Validate method token bytes
+    i = 0
+    while i < sp1 {
+        if http11_is_token_byte(buf_get(buf, i)) == 0 {
+            return 400
+        }
+        i = i + 1
+    }
+    let path_off = sp1 + 1
+    let path_len = sp2 - path_off
+    if path_len <= 0 || path_len > max_uri {
+        return 400
+    }
+    let p0 = buf_get(buf, path_off)
+    if p0 != 47 {
+        // Only allow `OPTIONS *`
+        if !(p0 == 42 && path_len == 1 && http11_buf_eq_exact(buf, 0, sp1, "OPTIONS") == 1) {
+            return 400
+        }
+    }
+    let ver_off = sp2 + 1
+    let ver_len = line_end - ver_off
+    let ver_code = http11_is_http11_ver(buf, ver_off, ver_len)
+    if ver_code == 0 {
+        return 400
+    }
+    var is_http11 = 0
+    if ver_code == 11 {
+        is_http11 = 1
+    }
+
+    // Parse headers strictly
+    var has_cl = 0
+    var cl_val = 0
+    var te_chunked = 0
+    var te_other = 0
+    var hdr_count = 0
+    var host_count = 0
+    var conn_ka = 0
+    var conn_close = 0
+
+    var cur = line_end + 2
+    while cur < head_end {
+        var next_eol = head_end
+        var k = cur
+        while k + 1 < head_end {
+            if buf_get(buf, k) == 13 && buf_get(buf, k + 1) == 10 {
+                next_eol = k
+                break
+            }
+            k = k + 1
+        }
+        if next_eol > cur {
+            hdr_count = hdr_count + 1
+            if hdr_count > max_headers {
+                return 431
+            }
+            var colon = -1
+            var j = cur
+            while j < next_eol {
+                let c = buf_get(buf, j)
+                if (c < 32 && c != 9) || c == 127 {
+                    return 400
+                }
+                if c == 58 && colon < 0 {
+                    colon = j
+                }
+                j = j + 1
+            }
+            if colon <= cur {
+                return 400
+            }
+            // Validate header name token bytes
+            j = cur
+            while j < colon {
+                if http11_is_token_byte(buf_get(buf, j)) == 0 {
+                    return 400
+                }
+                j = j + 1
+            }
+            let name_len = colon - cur
+            // Trim OWS around value
+            var vs = colon + 1
+            var ve = next_eol
+            while vs < ve && (buf_get(buf, vs) == 32 || buf_get(buf, vs) == 9) {
+                vs = vs + 1
+            }
+            while ve > vs && (buf_get(buf, ve - 1) == 32 || buf_get(buf, ve - 1) == 9) {
+                ve = ve - 1
+            }
+            let vlen = ve - vs
+
+            if name_len == 4 && http11_is_host_hdr(buf, cur) == 1 {
+                host_count = host_count + 1
+                if vlen == 0 || host_count > 1 {
+                    return 400
+                }
+            } else if name_len == 14 && http11_buf_eq_ascii_ci(buf, cur, 14, "content-length") == 1 {
+                if vlen == 0 || vlen > 18 {
+                    return 400
+                }
+                var parsed = 0
+                var d = vs
+                while d < ve {
+                    let db = buf_get(buf, d)
+                    if db < 48 || db > 57 {
+                        return 400
+                    }
+                    parsed = parsed * 10 + (db - 48)
+                    if parsed > max_body_bytes {
+                        return 413
+                    }
+                    d = d + 1
+                }
+                if has_cl == 1 {
+                    if cl_val != parsed {
+                        return 400
+                    }
+                } else {
+                    has_cl = 1
+                    cl_val = parsed
+                }
+            } else if name_len == 17 && http11_buf_eq_ascii_ci(buf, cur, 17, "transfer-encoding") == 1 {
+                if vlen == 7 && http11_buf_eq_ascii_ci(buf, vs, 7, "chunked") == 1 && te_chunked == 0 {
+                    te_chunked = 1
+                } else {
+                    te_other = 1
+                }
+            } else if name_len == 10 && http11_is_connection_hdr(buf, cur) == 1 {
+                // Scan comma-separated connection tokens
+                var ts = vs
+                while ts < ve {
+                    var te = ts
+                    while te < ve && buf_get(buf, te) != 44 {
+                        te = te + 1
+                    }
+                    var a = ts
+                    var b = te
+                    while a < b && (buf_get(buf, a) == 32 || buf_get(buf, a) == 9) {
+                        a = a + 1
+                    }
+                    while b > a && (buf_get(buf, b - 1) == 32 || buf_get(buf, b - 1) == 9) {
+                        b = b - 1
+                    }
+                    if b - a == 10 && http11_is_keep_alive(buf, a) == 1 {
+                        conn_ka = 1
+                    } else if b - a == 5 && http11_buf_eq_ascii_ci(buf, a, 5, "close") == 1 {
+                        conn_close = 1
+                    }
+                    ts = te + 1
+                }
+            }
+        }
+        cur = next_eol + 2
+    }
+
+    if te_chunked == 1 || te_other == 1 {
+        // RFC 9112 §6.3: NEVER accept Transfer-Encoding + Content-Length together!
+        if has_cl == 1 {
+            return 400
+        }
+        if te_other == 1 {
+            return 501
+        }
+        if is_http11 == 1 && host_count != 1 {
+            return 400
+        }
+        let ka = 0
+        var keep_a = conn_ka
+        if conn_close == 1 {
+            keep_a = ka
+        }
+        let _ = arr_set(meta, 0, 0)
+        let _ = arr_set(meta, 1, sp1)
+        let _ = arr_set(meta, 2, path_off)
+        let _ = arr_set(meta, 3, path_len)
+        let _ = arr_set(meta, 4, 1)
+        let _ = arr_set(meta, 5, 0)
+        let _ = arr_set(meta, 6, keep_a)
+        return 0
+    }
+
+    if is_http11 == 1 && host_count != 1 {
+        return 400
+    }
+    var keep_alive = conn_ka
+    if conn_close == 1 {
+        keep_alive = 0
+    }
+    let _ = arr_set(meta, 0, 0)
+    let _ = arr_set(meta, 1, sp1)
+    let _ = arr_set(meta, 2, path_off)
+    let _ = arr_set(meta, 3, path_len)
+    let _ = arr_set(meta, 4, 0)
+    let _ = arr_set(meta, 5, cl_val)
+    let _ = arr_set(meta, 6, keep_alive)
+    return 0
+}
+
+// RFC 9112 §7.1 streaming chunked Transfer-Encoding decoder in pure `.tek`!
+// Decodes `buf[start..end]` into `out_body`.
+// Returns: `>= 0` total bytes consumed (complete!), `-1` incomplete, `-400` malformed, `-413` oversize.
+pub fn http11_decode_chunked(buf: i64, start: i64, end: i64, out_body: i64) -> i64 {
+    let max_body = 4194304
+    let _ = buf_clear(out_body)
+    var pos = start
+    var chunks = 0
+    while true {
+        // Find `\r\n` terminating chunk-size line
+        var crlf = -1
+        var k = pos
+        while k + 1 < end {
+            if buf_get(buf, k) == 13 && buf_get(buf, k + 1) == 10 {
+                crlf = k
+                break
+            }
+            k = k + 1
+        }
+        if crlf < 0 {
+            if end - pos > 256 {
+                return -400
+            }
+            return -1
+        }
+        // Parse hex chunk size (stripping optional `;ext=val`)
+        var hex_end = crlf
+        var s = pos
+        while s < crlf {
+            if buf_get(buf, s) == 59 {
+                hex_end = s
+                break
+            }
+            s = s + 1
+        }
+        var hs = pos
+        while hs < hex_end && (buf_get(buf, hs) == 32 || buf_get(buf, hs) == 9) {
+            hs = hs + 1
+        }
+        while hex_end > hs && (buf_get(buf, hex_end - 1) == 32 || buf_get(buf, hex_end - 1) == 9) {
+            hex_end = hex_end - 1
+        }
+        if hex_end <= hs || hex_end - hs > 16 {
+            return -400
+        }
+        var chunk_len = 0
+        var hi = hs
+        while hi < hex_end {
+            let d = http11_hex_val(buf_get(buf, hi))
+            if d < 0 {
+                return -400
+            }
+            chunk_len = chunk_len * 16 + d
+            if chunk_len > max_body {
+                return -413
+            }
+            hi = hi + 1
+        }
+        pos = crlf + 2
+        if chunk_len == 0 {
+            // Terminal chunk: consume optional trailers ending in `\r\n`
+            if pos + 2 <= end && buf_get(buf, pos) == 13 && buf_get(buf, pos + 1) == 10 {
+                return (pos + 2) - start
+            }
+            var t = pos
+            while t + 3 < end {
+                if buf_get(buf, t) == 13 && buf_get(buf, t + 1) == 10 && buf_get(buf, t + 2) == 13 && buf_get(buf, t + 3) == 10 {
+                    return (t + 4) - start
+                }
+                t = t + 1
+            }
+            if end - pos > 16384 {
+                return -431
+            }
+            return -1
+        }
+        chunks = chunks + 1
+        if chunks > 10000 {
+            return -413
+        }
+        if buf_len(out_body) + chunk_len > max_body {
+            return -413
+        }
+        if pos + chunk_len + 2 > end {
+            return -1
+        }
+        if buf_get(buf, pos + chunk_len) != 13 || buf_get(buf, pos + chunk_len + 1) != 10 {
+            return -400
+        }
+        let _ = buf_push_buf(out_body, buf, pos, chunk_len)
+        pos = pos + chunk_len + 2
+    }
+    return -400
+}
+
+// Case-insensitive RFC 9110 header lookup in pure `.tek`
+pub fn http11_header_get(buf: i64, head_end: i64, name: Str) -> Str {
+    let want = name.to_lower()
+    let wlen = want.len()
+    var cur = 0
+    // Skip request line
+    while cur + 1 < head_end {
+        if buf_get(buf, cur) == 13 && buf_get(buf, cur + 1) == 10 {
+            cur = cur + 2
+            break
+        }
+        cur = cur + 1
+    }
+    while cur < head_end {
+        var eol = head_end
+        var k = cur
+        while k + 1 < head_end {
+            if buf_get(buf, k) == 13 && buf_get(buf, k + 1) == 10 {
+                eol = k
+                break
+            }
+            k = k + 1
+        }
+        var colon = -1
+        var j = cur
+        while j < eol {
+            if buf_get(buf, j) == 58 {
+                colon = j
+                break
+            }
+            j = j + 1
+        }
+        if colon > cur && colon - cur == wlen && http11_buf_eq_ascii_ci(buf, cur, wlen, want) == 1 {
+            var vs = colon + 1
+            var ve = eol
+            while vs < ve && (buf_get(buf, vs) == 32 || buf_get(buf, vs) == 9) {
+                vs = vs + 1
+            }
+            while ve > vs && (buf_get(buf, ve - 1) == 32 || buf_get(buf, ve - 1) == 9) {
+                ve = ve - 1
+            }
+            return buf_to_str(buf, vs, ve - vs)
+        }
+        cur = eol + 2
+    }
+    return ""
+}
+
+// Multi-`Cookie:` header extractor in pure `.tek`
+pub fn http11_cookie_get(buf: i64, head_end: i64, name: Str) -> Str {
+    var cur = 0
+    while cur + 1 < head_end {
+        if buf_get(buf, cur) == 13 && buf_get(buf, cur + 1) == 10 {
+            cur = cur + 2
+            break
+        }
+        cur = cur + 1
+    }
+    while cur < head_end {
+        var eol = head_end
+        var k = cur
+        while k + 1 < head_end {
+            if buf_get(buf, k) == 13 && buf_get(buf, k + 1) == 10 {
+                eol = k
+                break
+            }
+            k = k + 1
+        }
+        var colon = -1
+        var j = cur
+        while j < eol {
+            if buf_get(buf, j) == 58 {
+                colon = j
+                break
+            }
+            j = j + 1
+        }
+        if colon - cur == 6 && http11_buf_eq_ascii_ci(buf, cur, 6, "cookie") == 1 {
+            let raw = buf_to_str(buf, colon + 1, eol - (colon + 1))
+            let parts = raw.split_count(";")
+            var pi = 0
+            while pi < parts {
+                let p = raw.split_get(";", pi).trim()
+                if p.contains("=") == 1 {
+                    let ck = p.split_get("=", 0).trim()
+                    if ck.eq(name) == 1 {
+                        let eq_pos = p.len() - ck.len()
+                        if eq_pos > 0 {
+                            let val_start = ck.len() + 1
+                            return p.slice(val_start, p.len()).trim()
+                        }
+                    }
+                }
+                pi = pi + 1
+            }
+        }
+        cur = eol + 2
+    }
+    return ""
+}
+
+// Pure-`.tek` IPv4 parser to 32-bit unsigned integer (`-1` if invalid)
+pub fn http11_parse_ipv4(ip: Str) -> i64 {
+    if ip.split_count(".") != 4 {
+        return -1
+    }
+    var acc = 0
+    var i = 0
+    while i < 4 {
+        let seg = ip.split_get(".", i)
+        if seg.len() == 0 || seg.len() > 3 {
+            return -1
+        }
+        let v = seg.to_i64(-1)
+        if v < 0 || v > 255 {
+            return -1
+        }
+        acc = acc * 256 + v
+        i = i + 1
+    }
+    return acc
+}
+
+// Pure-`.tek` exact IP or IPv4 CIDR matcher (`"10.0.0.0/8"`, `"127.0.0.0/8"`, `"*"`)
+pub fn http11_ip_matches_cidr(ip: Str, entry: Str) -> i64 {
+    let e = entry.trim()
+    if e.len() == 0 {
+        return 0
+    }
+    if e.eq("*") == 1 || e.eq(ip) == 1 {
+        return 1
+    }
+    if e.contains("/") == 0 {
+        return 0
+    }
+    let net_s = e.split_get("/", 0)
+    let pref = e.split_get("/", 1).to_i64(-1)
+    if pref < 0 || pref > 32 {
+        return 0
+    }
+    let ip_n = http11_parse_ipv4(ip)
+    let net_n = http11_parse_ipv4(net_s)
+    if ip_n < 0 || net_n < 0 {
+        return 0
+    }
+    if pref == 0 {
+        return 1
+    }
+    var shift = 32 - pref
+    var a = ip_n
+    var b = net_n
+    while shift > 0 {
+        a = a / 2
+        b = b / 2
+        shift = shift - 1
+    }
+    if a == b {
+        return 1
+    }
+    return 0
+}
+
+pub fn http11_ip_in_list(ip: Str, csv: Str) -> i64 {
+    if csv.len() == 0 {
+        return 0
+    }
+    let n = csv.split_count(",")
+    var i = 0
+    while i < n {
+        if http11_ip_matches_cidr(ip, csv.split_get(",", i)) == 1 {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// Pure-`.tek` RFC 9110 §5.3 multi-header bottom-to-top, right-to-left `X-Forwarded-For` extractor!
+pub fn http11_client_ip(buf: i64, head_end: i64, remote_ip: Str, trusted_csv: Str) -> Str {
+    if http11_ip_in_list(remote_ip, trusted_csv) == 0 {
+        return remote_ip
+    }
+    // Collect all X-Forwarded-For lines so we can walk bottom-to-top
+    let xffs = svec_new()
+    var cur = 0
+    while cur + 1 < head_end {
+        if buf_get(buf, cur) == 13 && buf_get(buf, cur + 1) == 10 {
+            cur = cur + 2
+            break
+        }
+        cur = cur + 1
+    }
+    while cur < head_end {
+        var eol = head_end
+        var k = cur
+        while k + 1 < head_end {
+            if buf_get(buf, k) == 13 && buf_get(buf, k + 1) == 10 {
+                eol = k
+                break
+            }
+            k = k + 1
+        }
+        var colon = -1
+        var j = cur
+        while j < eol {
+            if buf_get(buf, j) == 58 {
+                colon = j
+                break
+            }
+            j = j + 1
+        }
+        if colon - cur == 15 && http11_buf_eq_ascii_ci(buf, cur, 15, "x-forwarded-for") == 1 {
+            let _ = svec_push(xffs, buf_to_str(buf, colon + 1, eol - (colon + 1)))
+        }
+        cur = eol + 2
+    }
+    let xlen = svec_len(xffs)
+    if xlen > 0 {
+        var xi = xlen - 1
+        while xi >= 0 {
+            let line = svec_get(xffs, xi)
+            let hops = line.split_count(",")
+            var hi = hops - 1
+            while hi >= 0 {
+                let cand = line.split_get(",", hi).trim()
+                if cand.len() > 0 && http11_ip_in_list(cand, trusted_csv) == 0 {
+                    return cand
+                }
+                hi = hi - 1
+            }
+            xi = xi - 1
+        }
+        return remote_ip
+    }
+    let xri = http11_header_get(buf, head_end, "X-Real-IP")
+    if xri.len() > 0 {
+        return xri
+    }
+    return remote_ip
+}
+
+// Pure-`.tek` URL percent-decoder (for query strings and form bodies)
+pub fn http11_url_decode(s: Str) -> Str {
+    let sb = buf_from_str(s)
+    let n = buf_len(sb)
+    let out = buf_new(n + 8)
+    var i = 0
+    while i < n {
+        let c = buf_get(sb, i)
+        if c == 43 {
+            let _ = buf_push(out, 32)
+            i = i + 1
+        } else if c == 37 && i + 2 < n {
+            let h1 = http11_hex_val(buf_get(sb, i + 1))
+            let h2 = http11_hex_val(buf_get(sb, i + 2))
+            if h1 >= 0 && h2 >= 0 {
+                let _ = buf_push(out, h1 * 16 + h2)
+                i = i + 3
+            } else {
+                let _ = buf_push(out, c)
+                i = i + 1
+            }
+        } else {
+            let _ = buf_push(out, c)
+            i = i + 1
+        }
+    }
+    let res = buf_to_str(out, 0, buf_len(out))
+    let _ = buf_free(out)
+    let _ = buf_free(sb)
+    return res
+}
+
+pub fn http11_form_get(body: Str, key: Str) -> Str {
+    let trimmed = body.trim()
+    if trimmed.len() == 0 {
+        return ""
+    }
+    let n = trimmed.split_count("&")
+    var i = 0
+    while i < n {
+        let pair = trimmed.split_get("&", i)
+        if pair.contains("=") == 1 {
+            let k = pair.split_get("=", 0)
+            if http11_url_decode(k).eq(key) == 1 {
+                return http11_url_decode(pair.slice(k.len() + 1, pair.len()))
+            }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+pub fn http11_query_get(path: Str, key: Str) -> Str {
+    if path.contains("?") == 0 {
+        return ""
+    }
+    let qs = path.split_get("?", 1)
+    return http11_form_get(qs, key)
+}
+
+// Pure-`.tek` XSS HTML escaper (`& < > " '`)
+pub fn http11_html_escape(s: Str) -> Str {
+    let sb = buf_from_str(s)
+    let n = buf_len(sb)
+    let out = buf_new(n + 16)
+    var i = 0
+    while i < n {
+        let c = buf_get(sb, i)
+        if c == 38 {
+            let _ = buf_push_str(out, "&amp;")
+        } else if c == 60 {
+            let _ = buf_push_str(out, "&lt;")
+        } else if c == 62 {
+            let _ = buf_push_str(out, "&gt;")
+        } else if c == 34 {
+            let _ = buf_push_str(out, "&quot;")
+        } else if c == 39 {
+            let _ = buf_push_str(out, "&#x27;")
+        } else {
+            let _ = buf_push(out, c)
+        }
+        i = i + 1
+    }
+    let res = buf_to_str(out, 0, buf_len(out))
+    let _ = buf_free(out)
+    let _ = buf_free(sb)
+    return res
+}
+
+// Pure-`.tek` RFC 8259 JSON string escaper (escapes `"`, `\`, and ALL control chars `< 0x20`)
+pub fn http11_json_escape(s: Str) -> Str {
+    let sb = buf_from_str(s)
+    let n = buf_len(sb)
+    let out = buf_new(n + 16)
+    var i = 0
+    while i < n {
+        let c = buf_get(sb, i)
+        if c == 34 {
+            let _ = buf_push_str(out, "\\\"")
+        } else if c == 92 {
+            let _ = buf_push_str(out, "\\\\")
+        } else if c == 10 {
+            let _ = buf_push_str(out, "\\n")
+        } else if c == 13 {
+            let _ = buf_push_str(out, "\\r")
+        } else if c == 9 {
+            let _ = buf_push_str(out, "\\t")
+        } else if c < 32 {
+            let _ = buf_push_str(out, "\\u00")
+            let _ = buf_push_hex_u8(out, c)
+        } else {
+            let _ = buf_push(out, c)
+        }
+        i = i + 1
+    }
+    let res = buf_to_str(out, 0, buf_len(out))
+    let _ = buf_free(out)
+    let _ = buf_free(sb)
+    return res
+}
+
+// Pure-`.tek` CRLF-stripped, `SameSite`-deduplicated `Set-Cookie` builder
+pub fn http11_cookie_set(name: Str, val: Str, max_age: i64, flags: Str) -> Str {
+    let out = buf_new(128)
+    let _ = buf_push_str(out, "Set-Cookie: ")
+    let nb = buf_from_str(name)
+    var i = 0
+    while i < buf_len(nb) {
+        let c = buf_get(nb, i)
+        if c != 13 && c != 10 && c != 0 && c != 59 && c != 61 && c != 32 {
+            let _ = buf_push(out, c)
+        }
+        i = i + 1
+    }
+    let _ = buf_free(nb)
+    let _ = buf_push(out, 61)
+    let vb = buf_from_str(val)
+    i = 0
+    while i < buf_len(vb) {
+        let c = buf_get(vb, i)
+        if c != 13 && c != 10 && c != 0 && c != 59 {
+            let _ = buf_push(out, c)
+        }
+        i = i + 1
+    }
+    let _ = buf_free(vb)
+    let fl = flags.to_lower()
+    if fl.contains("path=") == 0 {
+        let _ = buf_push_str(out, "; Path=/")
+    }
+    if fl.contains("httponly") == 0 {
+        let _ = buf_push_str(out, "; HttpOnly")
+    }
+    if fl.contains("samesite=") == 0 {
+        let _ = buf_push_str(out, "; SameSite=Lax")
+    }
+    if max_age >= 0 {
+        let _ = buf_push_str(out, "; Max-Age=")
+        let _ = buf_push_i64(out, max_age)
+    }
+    if flags.trim().len() > 0 {
+        let _ = buf_push_str(out, "; ")
+        let fb = buf_from_str(flags.trim())
+        i = 0
+        while i < buf_len(fb) {
+            let c = buf_get(fb, i)
+            if c != 13 && c != 10 && c != 0 {
+                let _ = buf_push(out, c)
+            }
+            i = i + 1
+        }
+        let _ = buf_free(fb)
+    }
+    let _ = buf_push_str(out, "\r\n")
+    let res = buf_to_str(out, 0, buf_len(out))
+    let _ = buf_free(out)
+    return res
+}
+
+// Pure-`.tek` RFC 7578 lossless binary `multipart/form-data` extractor!
+// Writes untouched raw bytes into `out_bytes` (`Buf`) and returns the path-traversal-sanitized
+// filename (or `""` if not a file upload or part not found).
+pub fn http11_multipart_part(ct: Str, body_buf: i64, want_name: Str, out_bytes: i64) -> Str {
+    let _ = buf_clear(out_bytes)
+    if ct.to_lower().contains("multipart/form-data") == 0 {
+        return ""
+    }
+    var boundary = ""
+    let pcnt = ct.split_count(";")
+    var pi = 1
+    while pi < pcnt {
+        let part = ct.split_get(";", pi).trim()
+        if part.contains("=") == 1 && part.split_get("=", 0).trim().to_lower().eq("boundary") == 1 {
+            boundary = part.slice(part.split_get("=", 0).len() + 1, part.len()).trim().replace("\"", "")
+            break
+        }
+        pi = pi + 1
+    }
+    if boundary.len() == 0 || boundary.len() > 128 {
+        return ""
+    }
+    let delim = buf_from_str(f"--{boundary}")
+    let dlen = buf_len(delim)
+    let sep = buf_from_str("\r\n\r\n")
+    let blen = buf_len(body_buf)
+    var pos = 0
+    while pos < blen {
+        let hit = buf_find_sub(body_buf, pos, blen, delim, 0, dlen)
+        if hit < 0 {
+            break
+        }
+        let pstart = hit + dlen
+        if pstart + 2 <= blen && buf_get(body_buf, pstart) == 45 && buf_get(body_buf, pstart + 1) == 45 {
+            break
+        }
+        var next_hit = buf_find_sub(body_buf, pstart, blen, delim, 0, dlen)
+        if next_hit < 0 {
+            next_hit = blen
+        }
+        var cur = pstart
+        if cur + 2 <= next_hit && buf_get(body_buf, cur) == 13 && buf_get(body_buf, cur + 1) == 10 {
+            cur = cur + 2
+        }
+        let hsep = buf_find_sub(body_buf, cur, next_hit, sep, 0, 4)
+        if hsep >= cur {
+            let phead = buf_to_str(body_buf, cur, hsep - cur)
+            var vstart = hsep + 4
+            var vend = next_hit
+            if vend - 2 >= vstart && buf_get(body_buf, vend - 2) == 13 && buf_get(body_buf, vend - 1) == 10 {
+                vend = vend - 2
+            }
+            // Extract `name` and optional `filename` from Content-Disposition
+            var matched = 0
+            var raw_fn = ""
+            let lcnt = phead.split_count("\r\n")
+            var li = 0
+            while li < lcnt {
+                let hl = phead.split_get("\r\n", li)
+                if hl.to_lower().starts_with("content-disposition:") == 1 {
+                    let kvc = hl.split_count(";")
+                    var ki = 1
+                    while ki < kvc {
+                        let kv = hl.split_get(";", ki).trim()
+                        if kv.contains("=") == 1 {
+                            let k = kv.split_get("=", 0).trim().to_lower()
+                            let v = kv.slice(kv.split_get("=", 0).len() + 1, kv.len()).trim().replace("\"", "")
+                            if k.eq("name") == 1 && v.eq(want_name) == 1 {
+                                matched = 1
+                            } else if k.eq("filename") == 1 {
+                                raw_fn = v
+                            }
+                        }
+                        ki = ki + 1
+                    }
+                }
+                li = li + 1
+            }
+            if matched == 1 {
+                let _ = buf_push_buf(out_bytes, body_buf, vstart, vend - vstart)
+                let _ = buf_free(delim)
+                let _ = buf_free(sep)
+                // Sanitize upload filename: strip any `/` or `\` directory prefix, `..`, CR/LF/NUL
+                let norm = raw_fn.replace("\\", "/")
+                let segs = norm.split_count("/")
+                let raw_base = norm.split_get("/", segs - 1).replace("\r", "").replace("\n", "").replace("\0", "")
+                var base = raw_base.replace("..", "")
+                if base.eq(".") == 1 || base.eq("..") == 1 {
+                    base = ""
+                }
+                return base
+            }
+        }
+        pos = next_hit
+    }
+    let _ = buf_free(delim)
+    let _ = buf_free(sep)
+    return ""
+}
+
+pub fn http11_reason(status: i64) -> Str {
+    if status == 200 { return "OK" }
+    if status == 201 { return "Created" }
+    if status == 204 { return "No Content" }
+    if status == 302 { return "Found" }
+    if status == 303 { return "See Other" }
+    if status == 304 { return "Not Modified" }
+    if status == 400 { return "Bad Request" }
+    if status == 401 { return "Unauthorized" }
+    if status == 403 { return "Forbidden" }
+    if status == 404 { return "Not Found" }
+    if status == 408 { return "Request Timeout" }
+    if status == 413 { return "Payload Too Large" }
+    if status == 429 { return "Too Many Requests" }
+    if status == 431 { return "Request Header Fields Too Large" }
+    if status == 500 { return "Internal Server Error" }
+    if status == 501 { return "Not Implemented" }
+    return "OK"
+}
+
+// Pure-`.tek` HTTP/1.1 wire response serializer with CR/LF/body-split sanitization
+pub fn http11_write_response(out: i64, status: i64, ct: Str, extra_hdrs: Str, body_buf: i64, keep_alive: i64) -> i64 {
+    var st = status
+    if st < 100 || st > 599 {
+        st = 500
+    }
+    let _ = buf_clear(out)
+    let _ = buf_push_str(out, "HTTP/1.1 ")
+    let _ = buf_push_i64(out, st)
+    let _ = buf_push_str(out, " ")
+    let _ = buf_push_str(out, http11_reason(st))
+    let _ = buf_push_str(out, "\r\nContent-Type: ")
+    let _ = buf_push_str(out, ct.replace("\r", "").replace("\n", "").replace("\0", ""))
+    let _ = buf_push_str(out, "\r\nContent-Length: ")
+    let _ = buf_push_i64(out, buf_len(body_buf))
+    if keep_alive == 1 {
+        let _ = buf_push_str(out, "\r\nConnection: keep-alive\r\n")
+    } else {
+        let _ = buf_push_str(out, "\r\nConnection: close\r\n")
+    }
+    if extra_hdrs.len() > 0 {
+        let lcnt = extra_hdrs.split_count("\n")
+        var li = 0
+        while li < lcnt {
+            let line = extra_hdrs.split_get("\n", li).replace("\r", "").replace("\0", "")
+            let col = line.index_of(":")
+            if col > 0 {
+                let hname = line.slice(0, col)
+                if hname.contains(" ") == 0 && hname.contains("\t") == 0 {
+                    let _ = buf_push_str(out, line)
+                    let _ = buf_push_str(out, "\r\n")
+                }
+            }
+            li = li + 1
+        }
+    }
+    let _ = buf_push_str(out, "\r\n")
+    if buf_len(body_buf) > 0 {
+        let _ = buf_push_buf(out, body_buf, 0, buf_len(body_buf))
+    }
+    return buf_len(out)
+}
+
+// Pure-`.tek` live TCP HTTP/1.1 reader over raw `net_read_buf`!
+// Returns `head_end` (`> 0`) on valid complete request (body written into `out_body`, metadata in `meta`),
+// `0` on clean EOF, or `-status` (`-400`, `-413`, `-431`, `-501`) after writing an error response.
+pub fn http11_read_request(fd: i64, rbuf: i64, meta: i64, out_body: i64) -> i64 {
+    let sep = buf_from_str("\r\n\r\n")
+    var head_end = -1
+    var validated = 0
+    var status_err = 0
+
+    while true {
+        let blen = buf_len(rbuf)
+        if head_end < 0 {
+            head_end = buf_find_sub(rbuf, 0, blen, sep, 0, 4)
+            if head_end < 0 && blen > 65536 {
+                status_err = 431
+                break
+            }
+        }
+        if head_end >= 0 {
+            if validated == 0 {
+                let rc = http11_validate_head(rbuf, head_end, meta)
+                if rc != 0 {
+                    status_err = rc
+                    break
+                }
+                validated = 1
+            }
+            let mode = arr_get(meta, 4)
+            if mode == 0 {
+                let cl = arr_get(meta, 5)
+                let need = head_end + 4 + cl
+                if blen >= need {
+                    let _ = buf_clear(out_body)
+                    if cl > 0 {
+                        let _ = buf_push_buf(out_body, rbuf, head_end + 4, cl)
+                    }
+                    let _ = buf_free(sep)
+                    return head_end
+                }
+            } else {
+                let c_rc = http11_decode_chunked(rbuf, head_end + 4, blen, out_body)
+                if c_rc >= 0 {
+                    let _ = buf_free(sep)
+                    return head_end
+                }
+                if c_rc < -1 {
+                    status_err = 0 - c_rc
+                    break
+                }
+            }
+        }
+        let n = net_read_buf(fd, rbuf, 4096)
+        if n <= 0 {
+            let _ = buf_free(sep)
+            if buf_len(rbuf) == 0 {
+                return 0
+            }
+            return -400
+        }
+        if buf_len(rbuf) > 65536 + 4194304 + 4 {
+            status_err = 413
+            break
+        }
+    }
+
+    let _ = buf_free(sep)
+    let err_out = buf_new(256)
+    let err_body = buf_from_str(http11_reason(status_err))
+    let wlen = http11_write_response(err_out, status_err, "text/plain; charset=utf-8", "", err_body, 0)
+    let _ = net_write_buf(fd, err_out, 0, wlen)
+    let _ = buf_free(err_body)
+    let _ = buf_free(err_out)
+    return 0 - status_err
+}

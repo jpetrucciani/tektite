@@ -1,0 +1,59 @@
+#!/usr/bin/env -S tektite run
+//! 38_tektop — Zero-dependency interactive TUI system monitor (`htop`-lite) in native Tektite!
+//!
+//! Compile to a standalone static musl ELF:
+//!   tektite build --release --static examples/38_tektop.tek -o ./tektop
+//!
+//! Usage:
+//!   ./tektop           # Interactive alternate-screen TUI (press `q` or `Esc` to quit)
+//!   ./tektop --once    # Single rendered snapshot frame (great for CI / SSH checks)
+
+pub fn build_frame(width: i64, samples: Str) -> Str {
+    let telem = tui_sys_telemetry()
+    let spark = tui_sparkline(samples)
+    let hdr_body = f"{telem}\nLoad Trend: {spark}   (press 'q' or Esc to quit)"
+    let top_box = tui_box("tektop — Tektite Live System Monitor", hdr_body, width)
+    let bar_cpu = tui_bar(28, 20)
+    let bar_io = tui_bar(12, 20)
+    let panel = tui_box("Subsystems", f"Compute: {bar_cpu}\nDisk IO: {bar_io}", width)
+    return f"{top_box}{panel}"
+}
+
+pub fn main() -> i64 {
+    let app = cli_new("tektop", "0.1.0", "Zero-dependency interactive TUI system monitor in Tektite")
+    let _ = cli_flag(app, "once", "1", "Render a single snapshot frame and exit")
+    let _ = cli_int_opt(app, "interval", "i", "Refresh interval in milliseconds", 500)
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+
+    let once = cli_has(m, "once")
+    let interval_ms = cli_get_int(m, "interval")
+    let w = tui_cols()
+    let samples = "12,18,15,24,31,28,22,19,27,35,30,25"
+
+    if once == 1 {
+        let frame = build_frame(w, samples)
+        let _ = stdout_write(frame)
+        let _ = stdout_flush()
+        return 0
+    }
+
+    let _ = sys_install_signals()
+    let _ = tui_enter()
+    var running = 1
+    while running == 1 {
+        let frame = build_frame(tui_cols(), samples)
+        let _ = tui_render(frame)
+        let key = tui_read_key(interval_ms)
+        if key.eq("q") == 1 || key.eq("esc") == 1 || key.eq("ctrl-c") == 1 {
+            running = 0
+        }
+        if sys_poll_signal() != 0 {
+            running = 0
+        }
+    }
+    let _ = tui_leave()
+    return 0
+}

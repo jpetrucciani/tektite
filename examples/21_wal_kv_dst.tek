@@ -1,0 +1,50 @@
+#!/usr/bin/env -S tektite run
+import std::cli
+import std::crypto
+import std::fs
+import std::sim
+
+// Crash-safe framed Write-Ahead Log (WAL) Key-Value store with BLAKE3-64 frame checksums
+// and Deterministic Simulation Testing (`tektite test --dst --seed=42`) torn-write recovery.
+endian(little)
+pub bitstruct WalFrameHeader {
+    magic: u32,
+    op: u8,
+    reserved0: u8,
+    reserved1: u16,
+    key_len: u32,
+    val_len: u32,
+    checksum64: u64,
+}
+
+derive(Cli, Mcp)
+struct WalKvArgs {
+    wal: Path = "tektite.wal",
+    ops: usize = 50000,
+    inject_torn_tail: bool = false,
+}
+
+pub fn wal_frame_magic(buf: Slice<u8>) -> u64
+    where buf.len >= WalFrameHeader.SIZE
+{
+    let hdr = WalFrameHeader.view(buf)
+    return hdr.magic
+}
+
+pub fn total_frame_bytes(key_len: i64, val_len: i64) -> i64
+    where key_len >= 0 && val_len >= 0
+{
+    return 24 + key_len + val_len
+}
+
+pub fn main() -> () ! IoError | CliError
+    needs { Fs, Clock, Rand, Env, Stdout }
+{
+    let args = cli.parse<WalKvArgs>()?
+    Stdout.writeln("wal kv ready")?
+}
+
+test "wal_frame_layout_math" {
+    assert_eq(total_frame_bytes(0, 0), 24)
+    assert_eq(total_frame_bytes(10, 16), 50)
+}

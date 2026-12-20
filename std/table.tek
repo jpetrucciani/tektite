@@ -1,0 +1,13 @@
+// Tektite Standard Library: std::table & std::parquet
+
+pub struct ParquetError {
+    pub message: Str,
+}
+
+pub struct SchemaError {
+    pub message: Str,
+}
+
+pub struct DynTable {
+    pub row_count: usize,
+}

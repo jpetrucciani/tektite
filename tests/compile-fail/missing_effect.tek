@@ -1,0 +1,4 @@
+// Compile-fail: missing effect in `needs` clause (E0501)
+fn pure_calls_fs(path: Path) -> () ! IoError {
+    let _b = Fs.read_bytes(path)?
+}

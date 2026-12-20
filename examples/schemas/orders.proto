@@ -1,0 +1,17 @@
+syntax = "proto3";
+package gateway.v1;
+
+enum OrderSide {
+  BUY = 0;
+  SELL = 1;
+}
+
+message NewOrder {
+  uint64 order_id = 1;
+  string symbol = 2;
+  double price = 3;
+  uint32 qty = 4;
+  OrderSide side = 5;
+  optional string client_tag = 6;
+  repeated string venues = 7;
+}

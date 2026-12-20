@@ -1,0 +1,112 @@
+(* Tektite v0.1 Canonical Grammar — LL(k) / Pratt Expression Parsing *)
+
+Program        = { TopLevelItem } ;
+
+TopLevelItem   = [ Visibility ] { Attr } (
+                   FnDecl
+                 | StructDecl
+                 | BitStructDecl
+                 | EnumDecl
+                 | TypeAlias
+                 | EffectDecl
+                 | TestDecl
+                 | BenchDecl
+                 | ImportDecl
+                 ) ;
+
+Visibility     = "pub" ;
+Attr           = "export" "(" ( "c" | "python" ) ")"
+               | "repr" "(" "C" ")"
+               | "endian" "(" ( "little" | "big" ) ")"
+               | "derive" "(" Ident { "," Ident } ")" ;
+
+ImportDecl     = "import" ModulePath [ "as" Ident ] ;
+ModulePath     = Ident { "::" Ident } ;
+
+TypeAlias      = "type" Ident [ GenericParams ] "=" Type [ WhereClause ] ;
+
+StructDecl     = [ "linear" ] "struct" Ident [ GenericParams ] "{" { FieldDecl } "}" ;
+BitStructDecl  = "bitstruct" Ident "{" { FieldDecl } "}" ;
+FieldDecl      = [ Visibility ] Ident ":" Type [ "=" Expr ] [ "," ] ;
+
+EnumDecl       = "enum" Ident [ GenericParams ] "{" { VariantDecl } "}" ;
+VariantDecl    = Ident [ "(" TypeList ")" | "{" { FieldDecl } "}" ] [ "," ] ;
+
+EffectDecl     = "effect" Ident "{" { FnSig } "}" ;
+
+FnDecl         = FnSig Block ;
+FnSig          = "fn" Ident [ GenericParams ] "(" [ ParamList ] ")"
+                 [ "->" Type [ "!" ErrorType ] ]
+                 [ NeedsClause ]
+                 [ WhereClause ] ;
+
+ParamList      = Param { "," Param } [ "," ] ;
+Param          = [ ParamMode ] Ident ":" Type ;
+ParamMode      = "inout" | "sink" ;
+
+NeedsClause    = "needs" "{" [ Ident { "," Ident } [ "," ] ] "}" ;
+WhereClause    = "where" Expr { "," Expr } ;
+
+TestDecl       = "test" StringLit Block ;
+BenchDecl      = "bench" StringLit Block ;
+
+(* Types *)
+Type           = PrimaryType [ "?" ] ;
+PrimaryType    = Ident [ "<" TypeArgList ">" ]
+               | "Table" "<" ( SchemaType | Ident ) ">"
+               | "{" { Ident ":" Type [ "," ] } "}"
+               | "(" [ TypeList ] ")" ;
+SchemaType     = "{" { Ident ":" Type [ "," ] } "}" ;
+TypeArgList    = Type { "," Type } [ "," ] ;
+TypeList       = Type { "," Type } [ "," ] ;
+ErrorType      = Type { "|" Type } ;
+GenericParams  = "<" GenericParam { "," GenericParam } [ "," ] ">" ;
+GenericParam   = Ident [ ":" Type ] ;
+
+(* Statements *)
+Block          = "{" { Stmt } "}" ;
+Stmt           = LetStmt
+               | VarStmt
+               | ReturnStmt
+               | DeferStmt
+               | WithStmt
+               | TrustedStmt
+               | ForStmt
+               | WhileStmt
+               | IfStmt
+               | MatchStmt
+               | ExprStmt ;
+
+LetStmt        = "let" Ident [ ":" Type ] "=" Expr ;
+VarStmt        = "var" Ident [ ":" Type ] "=" Expr ;
+ReturnStmt     = "return" [ Expr ] ;
+DeferStmt      = "defer" ( Block | Expr ) ;
+WithStmt       = "with" Ident "=" Expr Block ;
+TrustedStmt    = "trusted" Block ;
+ForStmt        = [ "par" ] "for" Ident "in" Expr Block ;
+WhileStmt      = "while" Expr Block ;
+IfStmt         = "if" Expr Block [ "else" ( IfStmt | Block ) ] ;
+MatchStmt      = "match" Expr "{" { MatchArm } "}" ;
+MatchArm       = Pattern [ "if" Expr ] "=>" ( Expr | Block ) [ "," ] ;
+ExprStmt       = Expr [ AssignOp Expr ] ;
+AssignOp       = "=" | "+=" | "-=" | "*=" | "/=" ;
+
+(* Expressions — parsed via Pratt precedence climbing *)
+Expr           = ClosureExpr | BinaryExpr ;
+ClosureExpr    = "|" [ Ident { "," Ident } ] "|" ( Expr | Block ) ;
+BinaryExpr     = UnaryExpr { BinaryOp UnaryExpr } ;
+UnaryExpr      = ( "!" | "-" | "inout" | "sink" ) UnaryExpr | PostfixExpr ;
+PostfixExpr    = PrimaryExpr {
+                   "." Ident [ "<" TypeArgList ">" ] [ "(" [ ArgList ] ")" ]
+                 | "[" Expr "]"
+                 | "?"
+                 | "!"
+                 | "catch" ( Block | "|" Ident "|" Expr )
+                 } ;
+PrimaryExpr    = Literal
+               | Ident [ "!" ] [ "<" TypeArgList ">" ] [ "(" [ ArgList ] ")" ]
+               | "." Ident
+               | "(" Expr ")"
+               | "[" [ ArgList ] "]"
+               | "{" { Ident ":" Expr [ "," ] } "}" ;
+ArgList        = Expr { "," Expr } [ "," ] ;

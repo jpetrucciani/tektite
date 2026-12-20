@@ -1,0 +1,52 @@
+#!/usr/bin/env -S tektite run
+import std::cli
+import std::http
+import std::sim
+
+// High-concurrency HTTP/1.1 keep-alive reverse proxy with:
+//   • Upstream keep-alive connection pooling per client worker
+//   • Lock-free atomic per-second rate limiter (`--rate-limit`)
+//   • Live `/proxy/healthz` health probe
+//   • Live `/proxy/trace` Perfetto JSON flight recorder (`std::trace`)
+derive(Cli, Mcp)
+struct ProxyArgs {
+    bind: Str = "127.0.0.1:8081",
+    upstream: Str = "127.0.0.1:8080",
+    rate_limit: u64 = 100000,
+}
+
+derive(Json)
+pub struct ProxyHealth {
+    pub status: Str,
+    pub upstream: Str,
+}
+
+pub fn allow_within_budget(current_count: i64, max_rps: i64) -> bool
+    where current_count >= 0 && max_rps >= 0
+{
+    if max_rps == 0 {
+        return true
+    }
+    return current_count < max_rps
+}
+
+pub fn backoff_ms(attempt: i64) -> i64
+    where attempt >= 1
+{
+    return attempt * 25
+}
+
+pub fn main() -> () ! HttpError | CliError
+    needs { Net, Trace, Env }
+{
+    let args = cli.parse<ProxyArgs>()?
+    http.serve(args.bind, args.upstream)?
+}
+
+test "proxy_rate_limit_and_backoff" {
+    assert(allow_within_budget(0, 100))
+    assert(allow_within_budget(99, 100))
+    assert(!allow_within_budget(100, 100))
+    assert(allow_within_budget(500, 0))
+    assert_eq(backoff_ms(3), 75)
+}

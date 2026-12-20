@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p tektite-runtime-core --features "c_abi,tls" --all-targets -- -D warnings
+          cargo clippy -p tektite-runtime-core --no-default-features --features "c_abi,web" --all-targets -- -D warnings
+          cargo clippy -p tektite-runtime-core --no-default-features --features c_abi --all-targets -- -D warnings
+
+      - name: Install QEMU user-mode & everystate for deep verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install everystate CLI
+        run: npm install -g everystate@0.4.12
+
+      - name: Tests
+        env:
+          TEKTITE_REQUIRE_DEEP_VERIFY: '1'
+        run: |
+          cargo test --workspace --locked
+          cargo test -p tektite-runtime-core --features "c_abi,tls" --lib --locked
+
+  macos:
+    name: macOS (aarch64-darwin clippy & tests)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p tektite-runtime-core --features "c_abi,tls" --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  windows:
+    name: Windows (x86_64-windows clippy & core tests)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: |
+          cargo clippy -p tektite-runtime-core --features c_abi --all-targets -- -D warnings
+          cargo clippy -p tektite-runtime-core --no-default-features --features c_abi --all-targets -- -D warnings
+          cargo clippy -p tektite-span -p tektite-diag -p tektite-syntax -p tektite-hir -p tektite-types -p tektite-mir -p tektite-pkg -p tektite-ffi -p tektite-codegen-clif -p tektite-codegen-llvm --all-targets -- -D warnings
+          cargo check --locked -p tektite-cli
+
+      - name: Core & Compiler Unit Tests
+        run: |
+          cargo test -p tektite-runtime-core --lib --locked
+          cargo test -p tektite-syntax -p tektite-types -p tektite-mir -p tektite-pkg -p tektite-codegen-clif -p tektite-codegen-llvm --lib --locked
+
+      - name: Native Windows CLI & --standalone Smoke Test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p tektite-cli --locked
+          ./target/debug/tektite.exe check examples/49_verified_contracts.tek
+          ./target/debug/tektite.exe test examples/49_verified_contracts.tek
+          ./target/debug/tektite.exe lint --strict-trusted --deny-warnings examples/49_verified_contracts.tek
+          ./target/debug/tektite.exe build --standalone --release examples/49_verified_contracts.tek -o "$RUNNER_TEMP/win49_standalone.exe"
+          out="$("$RUNNER_TEMP/win49_standalone.exe" | tr -d '\r')"
+          echo "win49_standalone.exe -> $out"
+          test "$out" = "contracts-ok: gcd=21 tri=4950 idx=63 bal=1250 seq=1"
+
+  tla:
+    name: TLA+ Formal Verification (everystate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run TLA+ specs & broken-mutation checks
+        run: ./scripts/verify-tla.sh
+
+  release-readiness:
+    name: Check Cargo.toml / CHANGELOG.md sync
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate CHANGELOG.md if Cargo.toml version is untagged
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c '
+          import tomllib, pathlib
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text())
+          print(data.get("workspace", {}).get("package", {}).get("version") or data["package"]["version"])
+          ')"
+          if git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null; then
+            echo "Version ${VERSION} is already tagged; no release bump in this PR."
+            exit 0
+          fi
+          echo "Detected untagged Cargo.toml version ${VERSION}; verifying CHANGELOG.md..."
+          python3 - "${VERSION}" <<'PY'
+          import pathlib, re, sys
+          version = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              sys.exit(f"error: Cargo.toml bumped to {version}, but CHANGELOG.md lacks a non-empty '## [{version}]' section.")
+          print(f"Found valid CHANGELOG.md entry for {version}.")
+          PY

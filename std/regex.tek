@@ -1,0 +1,14 @@
+// Tektite Standard Library: std::regex
+// Linear-time DFA Regex and single-pass RegexSet (guaranteed immune to catastrophic backtracking / ReDoS).
+
+pub struct RegexError {
+    pub message: Str,
+}
+
+pub struct Regex {
+    pattern: Str,
+}
+
+pub struct RegexSet {
+    pattern_count: usize,
+}

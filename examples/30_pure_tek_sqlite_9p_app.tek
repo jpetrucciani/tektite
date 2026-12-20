@@ -1,0 +1,95 @@
+#!/usr/bin/env -S tektite run
+import std::sqlite
+import std::ns
+import std::json
+import std::fs
+// Flagship 100% pure-`.tek` real-world application (ZERO `app_dispatch.rs` glue!):
+// Exercises first-class string literals, `[...]` array -> native Vec, inline closures,
+// `defer` automatic cleanup, `?` propagation + `catch` recovery, SQLite WAL SQL queries,
+// Plan 9 `Namespace` string mounts, zero-copy `JsonTape`, `.to_json()`, and `enum` + `match`.
+
+pub struct AppError {
+    pub code: i64,
+}
+
+pub enum RunMode {
+    Dev,
+    Staging,
+    Prod,
+}
+
+pub fn run_sqlite_and_plan9_pipeline() -> i64 ! AppError {
+    // 1. Real SQLite in-memory database with automatic `defer` cleanup & `?` error propagation
+    let db = sqlite_open_str(":memory:")?
+    defer sqlite_close(db)
+
+    let _ = sqlite_exec_str(
+        db,
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, qty INTEGER); INSERT INTO orders VALUES (1, 15), (2, 25), (3, 60);",
+    )?
+    let total_qty = sqlite_query_i64_str(db, "SELECT SUM(qty) FROM orders")?
+
+    // 2. Plan 9 per-process union Namespace storing UTF-8 config strings
+    let ns = ns_new()
+    let _ = ns_write_str(ns, "/kv/service", "tektite-orders")?
+    let svc_name = ns_read_str(ns, "/kv/service")?
+    let has_tektite = str_contains(svc_name, "tektite")
+
+    // 3. Array literal `[...]` -> native heap Vec + zero-overhead inline closure
+    let weights = [10, 20, 30]
+    defer vec_free(weights)
+    let scale = |x| x * 2 + 5
+    let w_total = scale(vec_sum(weights))
+
+    // 4. Zero-copy JsonTape parsing + `.to_json()` serialization
+    let payload = "{\"service\":\"orders\",\"count\":42}"
+    let parsed_count = json_get_i64(payload, "count")
+    let parsed_svc = json_get_str(payload, "service")
+    let svc_match = str_eq(parsed_svc, "orders")
+    let encoded = total_qty.to_json()
+    let encoded_ok = str_contains(encoded, "100")
+
+    // 5. `catch` error recovery when reading a nonexistent file path
+    let missing_fallback = fs_read_str("/nonexistent/tektite/path.txt") catch |err| 99
+
+    // 6. Enum `match` dispatch
+    let mode = RunMode.Prod
+    var mode_bonus = 0
+    match mode {
+        RunMode.Dev => {
+            mode_bonus = 1
+        }
+        RunMode.Staging => {
+            mode_bonus = 2
+        }
+        RunMode.Prod => {
+            mode_bonus = 3
+        }
+    }
+
+    var passed = 0
+    if total_qty == 100 {
+        passed += 1
+    }
+    if has_tektite == 1 {
+        passed += 1
+    }
+    if w_total == 125 {
+        passed += 1
+    }
+    if parsed_count == 42 && svc_match == 1 && encoded_ok == 1 {
+        passed += 1
+    }
+    if missing_fallback == 99 && mode_bonus == 3 {
+        passed += 1
+    }
+    return passed
+}
+
+pub fn main() -> i64 {
+    return run_sqlite_and_plan9_pipeline()
+}
+
+test "pure_tek_flagship_sqlite_9p_json_closures_defer_try_catch" {
+    assert_eq(run_sqlite_and_plan9_pipeline(), 5)
+}

@@ -1,0 +1,22 @@
+// Tektite Standard Library: std::sim (Deterministic Simulation Testing)
+// & std::trace (Lock-free Flight Recorder)
+
+pub effect Clock {
+    fn now_ns() -> u64
+    fn sleep_ns(duration_ns: u64) -> ()
+}
+
+pub effect Rand {
+    fn next_u64() -> u64
+    fn next_f64() -> f64
+}
+
+pub effect Trace {
+    fn begin_span(name: Str) -> u64
+    fn end_span(span_id: u64) -> ()
+    fn dump_perfetto(path: Path) -> () ! IoError
+}
+
+pub effect SysRaw {
+    fn raw_syscall(num: i64, arg0: i64) -> i64
+}

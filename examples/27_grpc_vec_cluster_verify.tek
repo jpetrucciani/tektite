@@ -1,0 +1,39 @@
+#!/usr/bin/env -S tektite run
+//! schema: schemas/kv_rpc.proto
+// Showcases:
+// 1. Transparent `.proto` gRPC/Connect `service KvStore` -> `pub effect KvStoreClient`
+// 2. Formal verification export (`tektite verify`) extracting `ReplicaState` + `where` invariants to TLA+
+// 3. Direct WebAssembly target compilation (`tektite build --target wasm32-wasip2`)
+
+pub enum ReplicaState {
+    Follower,
+    Candidate,
+    Leader,
+    Recovering,
+}
+
+pub fn quorum_size(cluster_nodes: i64) -> i64
+    where cluster_nodes >= 1
+{
+    return (cluster_nodes / 2) + 1
+}
+
+pub fn can_commit(acks: i64, cluster_nodes: i64) -> bool
+    where cluster_nodes >= 1 && acks >= 0
+{
+    return acks >= quorum_size(cluster_nodes)
+}
+
+pub fn main() -> i64 {
+    if can_commit(3, 5) {
+        return quorum_size(5)
+    }
+    return 0
+}
+
+test "quorum_invariants" {
+    assert_eq(quorum_size(3), 2)
+    assert_eq(quorum_size(5), 3)
+    assert(can_commit(3, 5))
+    assert(!can_commit(2, 5))
+}

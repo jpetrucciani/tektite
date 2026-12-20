@@ -1,0 +1,19 @@
+[package]
+name = "tektite-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tektite-syntax = { workspace = true }
+tektite-types = { workspace = true }
+thiserror = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+tektite-codegen-clif = { workspace = true }
+tektite-diag = { workspace = true }
+tektite-hir = { workspace = true }
+tektite-mir = { workspace = true }
+tektite-span = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,40 @@
+//! Multi-module workspace demonstrating:
+//! - Generic functions (`fn pick_max<T>`) & generic structs (`struct Pair<A, B>`)
+//! - Selective imports (`import math_a::{double_score}`) & qualified module calls (`math_b::triple_score`)
+//! - Complete private-helper isolation across sibling modules (`math_a` & `math_b` both define private `secret_scale`)
+
+import math_a::{double_score}
+import math_b
+
+pub struct Pair<A, B> {
+    pub left: A,
+    pub right: B,
+}
+
+pub fn pick_max<T>(a: T, b: T) -> T {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+pub fn main() -> i64 {
+    let a = double_score(10)
+    let b = math_b::triple_score(10)
+    let best = pick_max(a, b)
+    let p = Pair { left: a, right: b }
+    let _ = str_print(f"math_a={p.left}, math_b={p.right}, best={best}")
+    return 0
+}
+
+test "generics_and_isolated_modules" {
+    // math_a::double_score(10) = 10*2 + 1 = 21
+    // math_b::triple_score(10) = 10*3 + 2 = 32
+    assert_eq(double_score(10), 21)
+    assert_eq(math_b::triple_score(10), 32)
+    assert_eq(pick_max(21, 32), 32)
+    assert_eq(pick_max(99, 5), 99)
+
+    let pair = Pair { left: 21, right: 32 }
+    assert_eq(pair.left + pair.right, 53)
+}

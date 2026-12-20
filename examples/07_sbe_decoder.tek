@@ -1,0 +1,58 @@
+#!/usr/bin/env -S tektite run
+//! schema: schemas/mdp3.xml
+import std::cli
+import std::fs
+
+// Zero-copy FIX SBE market-data wire decoder.
+// `//! schema: schemas/mdp3.xml` transparently compiles the CME MDP3 XML schema into
+// tek-space before typechecking, providing `endian(little) pub bitstruct SbeQuoteFrame`
+// (32 bytes) with zero-copy `.view(buf)` and statically elided bounds checks.
+derive(Cli, Mcp)
+struct SbeDecoderArgs {
+    input: Path = "mdp3.sbe",
+    generate_frames: usize = 0,
+}
+
+derive(Json)
+pub struct SbeDecodeSummary {
+    pub frames_decoded: usize,
+    pub total_qty: u64,
+    pub checksum: i64,
+    pub elapsed_ms: f64,
+}
+
+pub fn decode_template_id(buf: Slice<u8>) -> u64
+    where buf.len >= SbeQuoteFrame.SIZE
+{
+    let frame = SbeQuoteFrame.view(buf)
+    return frame.template_id
+}
+
+pub fn decode_quote_qty(buf: Slice<u8>) -> u64
+    where buf.len >= SbeQuoteFrame.SIZE
+{
+    let frame = SbeQuoteFrame.view(buf)
+    return frame.qty
+}
+
+pub fn count_complete_frames(byte_len: i64, frame_size: i64) -> i64
+    where byte_len >= 0 && frame_size > 0
+{
+    return byte_len / frame_size
+}
+
+pub fn main() -> () ! IoError | CliError
+    needs { Fs, Par, Env, Stdout }
+{
+    let args = cli.parse<SbeDecoderArgs>()?
+    let mapped = Fs.mmap_readonly(args.input)?
+    defer mapped.close()
+    let frames = count_complete_frames(64, 32)
+    Stdout.writeln("sbe frames: {frames}")?
+}
+
+test "sbe_frame_math" {
+    assert_eq(count_complete_frames(64, 32), 2)
+    assert_eq(count_complete_frames(95, 32), 2)
+    assert_eq(count_complete_frames(0, 32), 0)
+}

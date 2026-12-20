@@ -1,0 +1,375 @@
+#!/usr/bin/env -S tektite run
+//! 45_bubbletea_tui — Pure-`.tek` Elm-Architecture (Bubbletea + Lipgloss + Bubbles) TUI App!
+//!
+//! Compile to a standalone native binary:
+//!   tektite build --release --static examples/45_bubbletea_tui.tek -o ./tek-dash
+//!
+//! Usage:
+//!   ./tek-dash          # Interactive TUI (arrows/j/k, / filter, Tab switch, mouse wheel, q quit)
+//!   ./tek-dash --once   # Render a single Lipgloss dashboard frame and exit (great for CI)
+//!   tektite test examples/45_bubbletea_tui.tek
+
+import std::tui
+
+// ============================================================================
+// Elm Model (pure state container backed by StrMap + Bubbles widgets)
+// ============================================================================
+
+fn app_model_new(cols: i64, rows: i64) -> StrMap {
+    let m = smap_new()
+    let items = svec_new()
+    let _ = svec_push(items, "tektite-syntax    — Lexer, CST/AST & Pratt parser")
+    let _ = svec_push(items, "tektite-types     — Type inference, effects & refinements")
+    let _ = svec_push(items, "tektite-mir       — SSA/CFG MIR, CoW & fusion")
+    let _ = svec_push(items, "tektite-codegen   — Cranelift JIT + C11 AOT + LLVM")
+    let _ = svec_push(items, "tektite-runtime   — Zero-GC core runtime & TUI engine")
+    let _ = svec_push(items, "std::tui          — Pure-.tek Elm TUI (Bubbletea + Lipgloss)")
+    let _ = svec_push(items, "std::web_http     — Zero-alloc HTTP/1.1 parser & server")
+    let _ = svec_push(items, "tekbox            — 130-applet static musl toolkit")
+
+    let tabs = svec_new()
+    let _ = svec_push(tabs, "Explorer")
+    let _ = svec_push(tabs, "Inspector")
+    let _ = svec_push(tabs, "Telemetry")
+
+    let list_h = if rows > 14 { rows - 13 } else { 6 }
+    let lst = tui_list_new(items, list_h)
+    let filter_inp = tui_input_new("Type to filter crates...", tui_fg(" / ", 81))
+    let _ = tui_input_focus(filter_inp, 0)
+
+    let details = "Tektite Elm-Architecture TUI (std::tui)\n\n• Model / Update / View / Cmd loop in 100% pure .tek\n• Zero-flicker DEC 2026 synchronized line-diff rendering\n• SIGWINCH live resize + SGR 1006 mouse wheel & clicks\n• Bracketed paste + full key parser (F1-F12, Ctrl/Alt)\n• Lipgloss layout engine: borders, hstack, vstack, badges\n• Bubbles components: List, TextInput, Viewport, Spinner,\n  ProgressBar, Tabs, KeyHelp, and ConfirmModal\n\nPress Tab to switch tabs, / to filter, d to test modal,\nor scroll with mouse wheel / j / k / PgUp / PgDn."
+    let left_w = if cols > 56 { 42 } else { cols / 2 }
+    let right_w = cols - left_w - 1
+    let vp = tui_viewport_new(details, right_w - 2, list_h)
+
+    let _ = smap_set_i64(m, "cols", cols)
+    let _ = smap_set_i64(m, "rows", rows)
+    let _ = smap_set_i64(m, "tabs_h", tabs)
+    let _ = smap_set_i64(m, "active_tab", 0)
+    let _ = smap_set_i64(m, "list_h", lst)
+    let _ = smap_set_i64(m, "input_h", filter_inp)
+    let _ = smap_set_i64(m, "vp_h", vp)
+    let _ = smap_set_i64(m, "filtering", 0)
+    let _ = smap_set_i64(m, "focus_pane", 0) // 0 = list, 1 = viewport
+    let _ = smap_set_i64(m, "tick", 0)
+    let _ = smap_set_i64(m, "confirm_quit", 0)
+    let _ = smap_set_i64(m, "confirm_yes", 1)
+    let _ = smap_set(m, "status", "Ready — pure .tek Bubbletea")
+    return m
+}
+
+// ============================================================================
+// Elm Update: (Model, Msg) -> Cmd
+// ============================================================================
+
+fn app_update(m: StrMap, msg: Str) -> Str {
+    if tui_msg_is_tick(msg) == 1 {
+        let t = smap_get_i64(m, "tick") + 1
+        let _ = smap_set_i64(m, "tick", t)
+        return tui_cmd_none()
+    }
+
+    if tui_msg_is_resize(msg) == 1 {
+        let cols = tui_msg_resize_cols(msg)
+        let rows = tui_msg_resize_rows(msg)
+        let _ = smap_set_i64(m, "cols", cols)
+        let _ = smap_set_i64(m, "rows", rows)
+        let list_h = if rows > 14 { rows - 13 } else { 6 }
+        let lst = smap_get_i64(m, "list_h")
+        let vp = smap_get_i64(m, "vp_h")
+        let _ = tui_list_set_height(lst, list_h)
+        let left_w = if cols > 56 { 42 } else { cols / 2 }
+        let right_w = cols - left_w - 1
+        let _ = tui_viewport_set_size(vp, right_w - 2, list_h)
+        let _ = smap_set(m, "status", f"Resized to {cols}x{rows}")
+        return tui_cmd_none()
+    }
+
+    // Confirm modal intercepts keys when open
+    if smap_get_i64(m, "confirm_quit") == 1 {
+        if msg.eq("left") == 1 || msg.eq("right") == 1 || msg.eq("tab") == 1 || msg.eq("h") == 1 || msg.eq("l") == 1 {
+            let cur = smap_get_i64(m, "confirm_yes")
+            let _ = smap_set_i64(m, "confirm_yes", if cur == 1 { 0 } else { 1 })
+            return tui_cmd_none()
+        }
+        if msg.eq("y") == 1 || (msg.eq("enter") == 1 && smap_get_i64(m, "confirm_yes") == 1) {
+            return tui_cmd_quit()
+        }
+        if msg.eq("n") == 1 || msg.eq("esc") == 1 || msg.eq("enter") == 1 {
+            let _ = smap_set_i64(m, "confirm_quit", 0)
+            let _ = smap_set(m, "status", "Cancelled quit")
+            return tui_cmd_none()
+        }
+        return tui_cmd_none()
+    }
+
+    if msg.eq("ctrl-c") == 1 {
+        return tui_cmd_quit()
+    }
+
+    let inp = smap_get_i64(m, "input_h")
+    let lst = smap_get_i64(m, "list_h")
+    let vp = smap_get_i64(m, "vp_h")
+
+    // Filter input mode
+    if smap_get_i64(m, "filtering") == 1 {
+        if msg.eq("esc") == 1 {
+            let _ = smap_set_i64(m, "filtering", 0)
+            let _ = tui_input_focus(inp, 0)
+            let _ = tui_input_set_value(inp, "")
+            let _ = tui_list_set_filter(lst, "")
+            let _ = smap_set(m, "status", "Filter cleared")
+            return tui_cmd_none()
+        }
+        if msg.eq("enter") == 1 {
+            let _ = smap_set_i64(m, "filtering", 0)
+            let _ = tui_input_focus(inp, 0)
+            let q = tui_input_value(inp)
+            let _ = smap_set(m, "status", f"Filter locked: '{q}'")
+            return tui_cmd_none()
+        }
+        if tui_input_update(inp, msg) == 1 {
+            let q = tui_input_value(inp)
+            let hits = tui_list_set_filter(lst, q)
+            let _ = smap_set(m, "status", f"Filter '{q}' ({hits} matches)")
+        }
+        return tui_cmd_none()
+    }
+
+    // Normal mode keybindings
+    if msg.eq("q") == 1 || msg.eq("esc") == 1 {
+        return tui_cmd_quit()
+    }
+    if msg.eq("d") == 1 {
+        let _ = smap_set_i64(m, "confirm_quit", 1)
+        let _ = smap_set_i64(m, "confirm_yes", 0)
+        return tui_cmd_none()
+    }
+    if msg.eq("/") == 1 {
+        let _ = smap_set_i64(m, "filtering", 1)
+        let _ = tui_input_focus(inp, 1)
+        let _ = smap_set(m, "status", "Filtering — Esc to clear, Enter to lock")
+        return tui_cmd_none()
+    }
+    if msg.eq("tab") == 1 {
+        let tab = (smap_get_i64(m, "active_tab") + 1) % 3
+        let _ = smap_set_i64(m, "active_tab", tab)
+        return tui_cmd_title(f"Tektite Bubbletea — Tab {tab + 1}")
+    }
+    if msg.eq("shift-tab") == 1 {
+        let tab = (smap_get_i64(m, "active_tab") + 2) % 3
+        let _ = smap_set_i64(m, "active_tab", tab)
+        return tui_cmd_none()
+    }
+    if msg.eq("right") == 1 || msg.eq("l") == 1 {
+        let _ = smap_set_i64(m, "focus_pane", 1)
+        return tui_cmd_none()
+    }
+    if msg.eq("left") == 1 || msg.eq("h") == 1 {
+        let _ = smap_set_i64(m, "focus_pane", 0)
+        return tui_cmd_none()
+    }
+
+    // Mouse click selects pane by X coordinate
+    if tui_msg_is_mouse(msg) == 1 && tui_msg_mouse_action(msg).eq("down") == 1 {
+        let mx = tui_msg_mouse_x(msg)
+        let cols = smap_get_i64(m, "cols")
+        let split_x = if cols > 48 { 42 } else { cols / 2 }
+        let _ = smap_set_i64(m, "focus_pane", if mx > split_x { 1 } else { 0 })
+        return tui_cmd_none()
+    }
+
+    // Route navigation & scroll events to the focused Bubbles widget
+    if smap_get_i64(m, "focus_pane") == 0 {
+        if tui_list_update(lst, msg) == 1 {
+            let sel = tui_list_selected_item(lst)
+            let _ = smap_set(m, "status", f"Selected: {sel}")
+        }
+    } else {
+        if tui_viewport_update(vp, msg) == 1 {
+            let pct = tui_viewport_scroll_pct(vp)
+            let _ = smap_set(m, "status", f"Inspector scroll: {pct}%")
+        }
+    }
+    return tui_cmd_none()
+}
+
+// ============================================================================
+// Elm View: Model -> Str (Lipgloss composition)
+// ============================================================================
+
+fn app_view(m: StrMap) -> Str {
+    let cols = smap_get_i64(m, "cols")
+    let rows = smap_get_i64(m, "rows")
+    let w = if cols < 40 { 40 } else { cols }
+
+    if smap_get_i64(m, "confirm_quit") == 1 {
+        let modal = tui_confirm_view(
+            tui_bold("Exit Tektite Studio?"),
+            "Are you sure you want to close the session?",
+            smap_get_i64(m, "confirm_yes"),
+            if w > 54 { 52 } else { w - 4 },
+        )
+        return tui_place_center(w, rows, modal)
+    }
+
+    let tabs = smap_get_i64(m, "tabs_h")
+    let active_tab = smap_get_i64(m, "active_tab")
+    let tick = smap_get_i64(m, "tick")
+    let lst = smap_get_i64(m, "list_h")
+    let inp = smap_get_i64(m, "input_h")
+    let vp = smap_get_i64(m, "vp_h")
+    let focus = smap_get_i64(m, "focus_pane")
+    let status = smap_get(m, "status")
+
+    // Top bar: brand badge + spinner + tabs
+    let spin = tui_fg(tui_spinner_frame(tick, 0), 81)
+    let title = tui_badge("TEKTITE BUBBLETEA", 62, 231)
+    let tab_bar = tui_tabs_view(tabs, active_tab, w - 24)
+    let header = f"{title} {spin} {tab_bar}"
+
+    // Search/filter input box
+    let inp_fg = if smap_get_i64(m, "filtering") == 1 { 81 } else { 240 }
+    let search_box = tui_border_colored("Filter", tui_input_view(inp, w - 4), w, 1, inp_fg)
+
+    // Main split body
+    var body = ""
+    if active_tab == 2 {
+        let telem = tui_sys_telemetry()
+        let pct = (tick * 7) % 101
+        let prog = tui_progress_view(pct, w - 16, 42)
+        let spark = tui_fg(tui_sparkline("12,19,24,18,35,42,38,51,48,60,55,72"), 214)
+        let content = f"{telem}\n\nPipeline: {prog}\nThroughput: {spark}"
+        body = tui_border_colored(tui_bold("Live Telemetry"), content, w, 1, 81)
+    } else {
+        let left_w = if w > 56 { 42 } else { w / 2 }
+        let right_w = w - left_w - 1
+        let left_fg = if focus == 0 { 81 } else { 240 }
+        let right_fg = if focus == 1 { 81 } else { 240 }
+        let left_title = f"Modules ({tui_list_count(lst)})"
+        let left_pane = tui_border_colored(left_title, tui_list_view(lst, left_w - 2, if focus == 0 { 1 } else { 0 }), left_w, 1, left_fg)
+        let right_title = f"Inspector ({tui_viewport_scroll_pct(vp)}%)"
+        let right_pane = tui_border_colored(right_title, tui_viewport_view(vp), right_w, 1, right_fg)
+        body = tui_hstack(left_pane, right_pane, 1)
+    }
+
+    // Status + Bubbletea key help footer
+    let status_line = tui_pad_right(tui_dim(f"  {status}"), w)
+    let help = tui_help_view("↑/↓=move,←/→=pane,/=filter,tab=tabs,d=modal,q=quit", w)
+    let footer = tui_vstack(status_line, help)
+
+    return tui_vstack(tui_vstack(header, search_box), tui_vstack(body, footer))
+}
+
+// ============================================================================
+// Entrypoint
+// ============================================================================
+
+pub fn main() -> i64 {
+    let app = cli_new("tek-dash", "0.1.0", "Pure-.tek Bubbletea Elm-Architecture TUI demo")
+    let _ = cli_flag(app, "once", "1", "Render a single frame to stdout and exit")
+    let m_cli = cli_parse(app)
+    if cli_handled(m_cli) != 0 {
+        return cli_exit_code(m_cli)
+    }
+
+    let model = app_model_new(tui_cols(), tui_rows())
+    if cli_has(m_cli, "once") == 1 {
+        let _ = stdout_write(app_view(model))
+        let _ = stdout_write("\n")
+        let _ = stdout_flush()
+        return 0
+    }
+
+    // Full Bubbletea callback runner with 120ms tick + SGR 1006 mouse enabled!
+    let prog = tui_prog_new(120, 1)
+    let upd = |p| {
+        let cmd = app_update(model, tui_prog_cur_msg(p))
+        let _ = tui_prog_set_cmd(p, cmd)
+        return 0
+    }
+    let vw = |p| {
+        let _ = tui_prog_set_view(p, app_view(model))
+        return 0
+    }
+    return tui_program_run(prog, upd, vw)
+}
+
+// ============================================================================
+// Headless Deterministic Tests (runs in `tektite test` with zero TTY!)
+// ============================================================================
+
+test "lipgloss ansi measurement and layout" {
+    let styled = tui_bold(tui_fg("Tektite", 81))
+    assert_eq(tui_ansi_len(styled), 7)
+    assert_eq(tui_ansi_len(tui_truncate(styled, 4)), 4)
+    assert_eq(tui_ansi_len(tui_pad_right(styled, 12)), 12)
+    assert_eq(tui_ansi_len(tui_pad_center("Hi", 6)), 6)
+
+    let b1 = tui_border("A", "hello\nworld", 16, 1)
+    let b2 = tui_border("B", "right", 14, 2)
+    let joined = tui_hstack(b1, b2, 2)
+    assert(joined.contains("╭") == 1)
+    assert(joined.contains("╔") == 1)
+    assert(joined.contains("hello") == 1)
+    assert(joined.contains("right") == 1)
+}
+
+test "bubbletea msg cmd and headless elm loop" {
+    // Msg parsers
+    assert_eq(tui_msg_is_resize("resize:120:40"), 1)
+    assert_eq(tui_msg_resize_cols("resize:120:40"), 120)
+    assert_eq(tui_msg_resize_rows("resize:120:40"), 40)
+    assert_eq(tui_msg_is_mouse("mouse:down:left:15:8"), 1)
+    assert(tui_msg_mouse_action("mouse:down:left:15:8").eq("down") == 1)
+    assert(tui_msg_mouse_button("mouse:down:left:15:8").eq("left") == 1)
+    assert_eq(tui_msg_mouse_x("mouse:down:left:15:8"), 15)
+    assert_eq(tui_msg_mouse_y("mouse:down:left:15:8"), 8)
+    assert(tui_msg_mouse_action("mouse:scroll_down:10:3").eq("scroll_down") == 1)
+    assert_eq(tui_msg_is_paste("paste:hello"), 1)
+    assert(tui_msg_paste_text("paste:hello").eq("hello") == 1)
+
+    // Headless Elm program execution (filter -> navigate -> switch tab -> modal -> quit)
+    let model = app_model_new(100, 30)
+    let prog = tui_prog_new(100, 0)
+    let upd = |p| {
+        let cmd = app_update(model, tui_prog_cur_msg(p))
+        let _ = tui_prog_set_cmd(p, cmd)
+        return 0
+    }
+    let vw = |p| {
+        let _ = tui_prog_set_view(p, app_view(model))
+        return 0
+    }
+
+    // Push synthetic keystrokes & mouse events
+    let _ = tui_prog_push_msg(prog, "resize:100:30")
+    let _ = tui_prog_push_msg(prog, "/")
+    let _ = tui_prog_push_msg(prog, "t")
+    let _ = tui_prog_push_msg(prog, "u")
+    let _ = tui_prog_push_msg(prog, "i")
+    let _ = tui_prog_push_msg(prog, "enter")
+    let _ = tui_prog_push_msg(prog, "tick")
+    let frame1 = tui_prog_step_headless(prog, upd, vw)
+    assert(frame1.contains("std::tui") == 1)
+    assert(frame1.contains("Modules (2)") == 1)
+    assert_eq(tui_list_count(smap_get_i64(model, "list_h")), 2)
+    assert_eq(smap_get_i64(model, "tick"), 1)
+
+    // Switch to Telemetry tab via Tab
+    let _ = tui_prog_push_msg(prog, "tab")
+    let _ = tui_prog_push_msg(prog, "tab")
+    let frame2 = tui_prog_step_headless(prog, upd, vw)
+    assert(frame2.contains("Live Telemetry") == 1)
+
+    // Open confirm modal with `d`, toggle Yes, confirm with `enter` -> quits cleanly!
+    let _ = tui_prog_push_msg(prog, "d")
+    let frame_modal = tui_prog_step_headless(prog, upd, vw)
+    assert(frame_modal.contains("Exit Tektite Studio?") == 1)
+    assert_eq(tui_prog_running(prog), 1)
+
+    let _ = tui_prog_push_msg(prog, "left")
+    let _ = tui_prog_push_msg(prog, "enter")
+    let _ = tui_prog_step_headless(prog, upd, vw)
+    assert_eq(tui_prog_running(prog), 0)
+}

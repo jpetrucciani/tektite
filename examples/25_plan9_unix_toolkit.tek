@@ -1,0 +1,52 @@
+#!/usr/bin/env -S tektite run
+import std::ns
+import std::ninep
+import std::rfork
+import std::pipe
+import std::net
+import std::plumber
+// First-class Plan 9 & Unix-philosophy toolkit showcase:
+// 1. `rfork` monotone capability attenuation + private namespace (RFNAMEG) + note-group isolation (RFNOTEG)
+// 2. Plan 9 `ctl`/`data` streams (live LZ4 switching) + RingPipe splice + parallel SIMD UnixPipeline
+// 3. Plan 9 dial strings (`9p!127.0.0.1!0`, `unix!/tmp/...`) serving live 9P2000 over real sockets
+// 4. Linear-time DFA Plan 9 `Plumber` typed message routing
+
+derive(Cli, Mcp, Json)
+pub struct Plan9ToolkitArgs {
+    /// Number of synthetic log lines to stream through the parallel SIMD UnixPipeline
+    pub pipe_lines: i64,
+    /// Service name exposed over live 9P2000 TCP + Unix sockets
+    pub service: Str,
+}
+
+pub fn cap_mask_has(held: i64, required: i64) -> bool
+    where held >= 0 && required >= 0
+{
+    return held >= required
+}
+
+pub fn ring_next_pow2_min64(n: i64) -> i64
+    where n >= 0
+{
+    if n <= 64 {
+        return 64
+    }
+    var p = 64
+    while p < n {
+        p = p * 2
+    }
+    return p
+}
+
+pub fn main() -> i64 {
+    return ring_next_pow2_min64(100)
+}
+
+test "rfork_and_ring_pipe_math" {
+    assert(cap_mask_has(255, 16))
+    assert(!cap_mask_has(4, 16))
+    assert_eq(ring_next_pow2_min64(1), 64)
+    assert_eq(ring_next_pow2_min64(64), 64)
+    assert_eq(ring_next_pow2_min64(100), 128)
+    assert_eq(ring_next_pow2_min64(4096), 4096)
+}

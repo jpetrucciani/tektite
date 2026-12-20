@@ -1,0 +1,21 @@
+//! std::net_l3 — Userspace IPv4/UDP packet engine, RFC 6455 WebSocket frames, and K8s helpers.
+
+pub fn build_udp(src_port: i64, dst_port: i64, payload: Str) -> i64 {
+    return l3_build_udp(src_port, dst_port, payload)
+}
+
+pub fn verify_ipv4(pkt: i64) -> i64 {
+    return l3_verify_ipv4(pkt)
+}
+
+pub fn udp_echo_roundtrip(payload: Str) -> i64 {
+    return l3_udp_echo_roundtrip(payload)
+}
+
+pub fn ws_encode(text: Str) -> i64 {
+    return ws_encode_text(text)
+}
+
+pub fn ws_decode(frame: i64) -> i64 {
+    return ws_decode_text(frame)
+}

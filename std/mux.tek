@@ -1,0 +1,21 @@
+//! std::mux — Credit-based multiplexed binary stream framing (`back9-mux`).
+
+pub fn session() -> i64 {
+    return mux_new()
+}
+
+pub fn open_stream(mux: i64, kind: i64, window: i64) -> i64 {
+    return mux_open(mux, kind, window)
+}
+
+pub fn send_bytes(mux: i64, stream_id: i64, buf: i64) -> i64 {
+    return mux_send_bytes(mux, stream_id, buf)
+}
+
+pub fn recv_bytes(mux: i64, stream_id: i64) -> i64 {
+    return mux_recv_bytes(mux, stream_id)
+}
+
+pub fn send_control(mux: i64, op: i64, a0: i64, a1: i64) -> i64 {
+    return mux_send_control(mux, op, a0, a1)
+}

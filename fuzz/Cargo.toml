@@ -1,0 +1,59 @@
+[package]
+name = "tektite-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tektite-codegen-clif = { path = "../crates/tektite-codegen-clif" }
+tektite-codegen-llvm = { path = "../crates/tektite-codegen-llvm" }
+tektite-diag = { path = "../crates/tektite-diag" }
+tektite-hir = { path = "../crates/tektite-hir" }
+tektite-mir = { path = "../crates/tektite-mir" }
+tektite-pkg = { path = "../crates/tektite-pkg" }
+tektite-runtime-core = { path = "../crates/tektite-runtime-core", features = ["toolbox", "web"] }
+tektite-span = { path = "../crates/tektite-span" }
+tektite-syntax = { path = "../crates/tektite-syntax" }
+tektite-types = { path = "../crates/tektite-types" }
+
+[[bin]]
+name = "fuzz_compiler_pipeline"
+path = "fuzz_targets/fuzz_compiler_pipeline.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_macho_signer"
+path = "fuzz_targets/fuzz_macho_signer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_tui_parser"
+path = "fuzz_targets/fuzz_tui_parser.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_gzip_archive"
+path = "fuzz_targets/fuzz_gzip_archive.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_pkg_manifest"
+path = "fuzz_targets/fuzz_pkg_manifest.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_mir_diff"
+path = "fuzz_targets/fuzz_mir_diff.rs"
+test = false
+doc = false

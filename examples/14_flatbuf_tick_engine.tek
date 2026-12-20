@@ -1,0 +1,53 @@
+#!/usr/bin/env -S tektite run
+//! schema: schemas/market_tick.fbs
+// Transparent FlatBuffers Market Tick Analytics Engine.
+// `//! schema: schemas/market_tick.fbs` compiles `Side` enum, zero-copy `bitstruct Vec3`,
+// and `struct MarketTick` directly into tek-space before typechecking.
+
+pub fn mid_price_ticks(bid: i64, ask: i64) -> i64
+    where bid > 0 && ask >= bid
+{
+    return (bid + ask) / 2
+}
+
+pub fn spread_bps(bid: i64, ask: i64) -> i64
+    where bid > 0 && ask >= bid
+{
+    return ((ask - bid) * 10000) / bid
+}
+
+pub fn rolling_vwap_ticks(n_ticks: i64, base_px: i64) -> i64
+    where n_ticks > 0 && base_px > 0
+{
+    var sum_notional = 0
+    var sum_qty = 0
+    for i in 0..n_ticks {
+        let px = base_px + (i % 7) * 5
+        let qty = 10 + (i % 5) * 10
+        sum_notional += px * qty
+        sum_qty += qty
+    }
+    return sum_notional / sum_qty
+}
+
+pub fn main() -> i64 {
+    let vwap = rolling_vwap_ticks(2000000, 10000)
+    var spread_acc = 0
+    for i in 0..2000000 {
+        let bid = 10000 + (i % 50) * 10
+        let ask = bid + 5 + (i % 20)
+        if bid > 0 && ask >= bid {
+            spread_acc += spread_bps(bid, ask) + (mid_price_ticks(bid, ask) % 17)
+        }
+    }
+    return (vwap + spread_acc) % 256
+}
+
+test "flatbuf_tick_spread_and_vwap" {
+    assert_eq(mid_price_ticks(10000, 10020), 10010)
+    assert_eq(spread_bps(10000, 10025), 25)
+    assert_eq(spread_bps(10000, 10000), 0)
+    let vwap = rolling_vwap_ticks(10, 10000)
+    assert(vwap >= 10000)
+    assert(vwap <= 10035)
+}

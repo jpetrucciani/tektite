@@ -1,0 +1,72 @@
+//! Zero-stat `d_type` directory walking (`buf_readdir_typed`) and capability-gated
+//! POSIX signal hook verification (`needs { SysRaw }` + `trusted { ... }`).
+
+/// Recursively count regular files under `root` using zero-stat `d_type` entries.
+pub fn scan_file_count(root: Str) -> i64 {
+    let queue = svec_new()
+    let _ = svec_push(queue, root)
+    let ent_buf = buf_new(4096)
+    var head = 0
+    var files = 0
+
+    while head < svec_len(queue) {
+        let cur = svec_get(queue, head)
+        head = head + 1
+
+        let dir_buf = buf_from_str(cur)
+        let _ = buf_clear(ent_buf)
+        let n_ent = buf_readdir_typed(dir_buf, ent_buf)
+        let _ = buf_free(dir_buf)
+        if n_ent <= 0 {
+            continue
+        }
+
+        let elen = buf_len(ent_buf)
+        var pos = 0
+        while pos < elen {
+            let kind = buf_get(ent_buf, pos) // 'd'=100, 'f'=102, 'l'=108
+            let name_off = pos + 1
+            let zpos = buf_find_byte(ent_buf, 0, name_off)
+            if zpos < 0 {
+                break
+            }
+            let name_len = zpos - name_off
+            pos = zpos + 1
+            if name_len <= 0 {
+                continue
+            }
+            let name = buf_to_str(ent_buf, name_off, name_len)
+            if name == "." || name == ".." {
+                continue
+            }
+            if kind == 100 {
+                let _ = svec_push(queue, path_join(cur, name))
+            } else if kind == 102 {
+                files = files + 1
+            }
+        }
+    }
+
+    let _ = buf_free(ent_buf)
+    let _ = svec_free(queue)
+    return files
+}
+
+pub fn toolkit_on_usr1(sig: i64) -> i64 {
+    let st = smap_named("tekhash_sig_state")
+    let _ = smap_inc(st, sys_signal_name(sig), 1)
+    return 0
+}
+
+/// Register a live `SIGUSR1` handler and deliver `SIGUSR1` to self via `trusted { sys_kill(...) }`.
+pub fn verify_sigusr1_roundtrip() -> i64 needs { SysRaw } {
+    let st = smap_named("tekhash_sig_state")
+    let _ = smap_set_i64(st, "SIGUSR1", 0)
+    let _ = sys_on_signal("SIGUSR1", toolkit_on_usr1)
+    let pid = sys_getpid()
+    trusted {
+        let _ = sys_kill(pid, "SIGUSR1")
+    }
+    let _ = time_sleep_ms(50)
+    return smap_get_i64(st, "SIGUSR1")
+}

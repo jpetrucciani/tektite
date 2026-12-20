@@ -1,0 +1,42 @@
+#!/usr/bin/env -S tektite run
+import std::crypto
+import std::bytes
+import std::regex
+import std::json
+import std::sim
+import std::trace
+// Batteries-included 3C runtime showcase:
+// - Hardware-accelerated Crypto: BLAKE3, SHA-256, HMAC-SHA256, ChaCha20-Poly1305, AES-256-GCM, Ed25519, CSPRNG
+// - Linear-time SIMD Search: memchr/memmem, Aho-Corasick multi-literal, DFA RegexSet (ReDoS-immune)
+// - Zero-copy SIMD structural JsonTape NDJSON filtering
+// - Deterministic Simulation Testing (std::sim) WAL crash-recovery fuzzing
+
+derive(Cli, Mcp, Json)
+pub struct CryptoSearchJsonArgs {
+    /// Deterministic simulation seed for WAL crash-recovery fuzzing
+    pub seed: i64,
+    /// Number of WAL operations to fuzz under injected partial-write faults
+    pub fuzz_ops: i64,
+}
+
+pub fn aead_ciphertext_len(plaintext_len: i64) -> i64
+    where plaintext_len >= 0
+{
+    // Both ChaCha20-Poly1305 and AES-256-GCM append a 16-byte authentication tag.
+    return plaintext_len + 16
+}
+
+pub fn is_valid_nonce(len: i64) -> bool {
+    return len == 12
+}
+
+pub fn main() -> i64 {
+    return aead_ciphertext_len(48)
+}
+
+test "crypto_aead_and_nonce_invariants" {
+    assert_eq(aead_ciphertext_len(0), 16)
+    assert_eq(aead_ciphertext_len(48), 64)
+    assert(is_valid_nonce(12))
+    assert(!is_valid_nonce(8))
+}

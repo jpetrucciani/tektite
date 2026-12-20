@@ -1,0 +1,32 @@
+// Tektite Standard Library: std::cli
+//
+// First-class, zero-dependency, clap-grade CLI framework compiled directly into
+// standalone native & static musl binaries (~530–650 KiB).
+//
+// Features:
+//   - Declarative `derive(Cli)` structs with `Args::parse()` / `Args::parse_argv(s)`
+//   - Builder API (`cli_new`, `cli_subcmd`, `cli_opt`, `cli_int_opt`, `cli_path_opt`,
+//     `cli_flag`, `cli_count_flag`, `cli_pos`, `cli_pos_multi`, `cli_env`,
+//     `cli_choices`, `cli_required`, `cli_multi`, `cli_allow_passthrough`)
+//   - Short flags (`-m`), flag clustering (`-vvv`), `--key=val`, env var fallbacks,
+//     possible-values validation, Levenshtein "did you mean" typo suggestions,
+//     and `--` passthrough arguments
+//   - Built-in `-h/--help`, `-V/--version`, `--completions <bash|zsh|fish|nushell|powershell>`,
+//     dynamic `COMPLETE=<shell>`, `--manpage` (roff), and `--mcp-serve` (JSON-RPC 2.0)
+
+pub struct CliError {
+    pub message: Str,
+}
+
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+    Nushell,
+    Powershell,
+}
+
+pub effect Env {
+    fn args() -> Vec<Str>
+    fn get_var(name: Str) -> Str?
+}

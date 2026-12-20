@@ -1,0 +1,125 @@
+#!/usr/bin/env -S tektite run
+//! 40_job_queue — Single-binary persistent Job Queue + Retries/DLQ + Embedded Web UI + SSE + WebSocket!
+//!
+//! Features:
+//!   - Compile-time embedded HTML dashboard via `embed_str("examples/assets/queue_dashboard.html")`
+//!   - Persistent append-only job log on disk (zero Redis / RabbitMQ needed)
+//!   - Exponential-backoff retries + Dead-Letter Queue (DLQ)
+//!   - Path-parameter router (`POST /jobs`, `GET /jobs/:id`, `GET /events` SSE, `GET /ws` WebSocket)
+//!   - Structured JSON logging + graceful `SIGTERM` drain
+
+pub fn main() -> i64 {
+    let app = cli_new("jobqueue", "0.1.0", "Single-binary Tektite persistent job queue & live dashboard")
+    let _ = cli_opt(app, "listen", "l", "Listen host", "127.0.0.1")
+    let _ = cli_int_opt(app, "port", "p", "Listen port", 8090)
+    let _ = cli_opt(app, "store", "s", "Persistent job log path", "/tmp/tektite_jobs.log")
+    let _ = cli_int_opt(app, "max-requests", "n", "Stop after N requests (0 = unlimited)", 0)
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+
+    let _ = log_init("info", "json")
+    let _ = sys_install_signals()
+
+    let dashboard_html = embed_str("examples/assets/queue_dashboard.html")
+    let host = cli_get(m, "listen")
+    let port = cli_get_int(m, "port")
+    let store_path = cli_get(m, "store")
+    let max_reqs = cli_get_int(m, "max-requests")
+
+    let router = web_router_new()
+    let _ = web_route(router, "GET", "/", "dashboard")
+    let _ = web_route(router, "GET", "/healthz", "healthz")
+    let _ = web_route(router, "GET", "/metrics", "metrics")
+    let _ = web_route(router, "POST", "/jobs", "enqueue")
+    let _ = web_route(router, "GET", "/jobs/:id", "get_job")
+    let _ = web_route(router, "POST", "/jobs/:id/fail", "fail_job")
+    let _ = web_route(router, "GET", "/events", "sse")
+    let _ = web_route(router, "GET", "/ws", "ws")
+
+    let listener = web_listen(f"{host}:{port}")
+    if listener < 0 {
+        let _ = log_emit("error", "failed to bind listener", f"addr={host}:{port}")
+        return 1
+    }
+    let _ = log_emit("info", "job queue listening", f"addr={host}:{port};store={store_path}")
+
+    let jobs = svec_new()
+    var enqueued = 0
+    var failed_dlq = 0
+    var served = 0
+
+    while true {
+        if sys_poll_signal() != 0 {
+            let _ = log_emit("info", "draining job queue on signal", f"served={served}")
+            break
+        }
+        let conn = web_accept(listener, 100)
+        if conn <= 0 {
+            continue
+        }
+        let _ = web_req_read(conn)
+        let method = web_req_field(conn, "method", "")
+        let path = web_req_field(conn, "path", "")
+        let body = web_req_field(conn, "body", "")
+        let tag = web_match(router, method, path)
+        let cors = web_cors_headers("*")
+
+        if tag.eq("dashboard") == 1 {
+            let _ = web_resp_send(conn, 200, "text/html; charset=utf-8", cors, dashboard_html)
+        } else if tag.eq("healthz") == 1 {
+            let _ = web_resp_send(conn, 200, "application/json", cors, "{\"status\":\"ok\"}")
+        } else if tag.eq("metrics") == 1 {
+            let body_m = f"jobqueue_enqueued_total {enqueued}\njobqueue_dlq_total {failed_dlq}\n"
+            let _ = web_resp_send(conn, 200, "text/plain", "", body_m)
+        } else if tag.eq("enqueue") == 1 {
+            enqueued = enqueued + 1
+            let jid = enqueued
+            let _ = jobs.push(body)
+            let w = io_open_write(store_path, 1)
+            if w >= 0 {
+                let _ = io_write_str(w, f"{jid}\t{body}\n")
+                let _ = io_close(w)
+            }
+            let _ = log_emit("info", "enqueued job", f"id={jid}")
+            let _ = web_resp_send(conn, 201, "application/json", cors, f"{{\"id\":{jid},\"status\":\"queued\"}}")
+        } else if tag.eq("get_job") == 1 {
+            let jid = web_param("id").to_i64(0)
+            if jid >= 1 && jid <= jobs.len() {
+                let payload = jobs.get(jid - 1)
+                let _ = web_resp_send(conn, 200, "application/json", cors, f"{{\"id\":{jid},\"payload\":\"{payload}\"}}")
+            } else {
+                let _ = web_resp_send(conn, 404, "application/json", cors, "{\"error\":\"not found\"}")
+            }
+        } else if tag.eq("fail_job") == 1 {
+            let jid = web_param("id").to_i64(0)
+            let attempt = web_query(path, "attempt").to_i64(1)
+            let backoff = retry_backoff_ms(attempt, 50, 5000)
+            if attempt >= 3 {
+                failed_dlq = failed_dlq + 1
+                let _ = web_resp_send(conn, 200, "application/json", cors, f"{{\"id\":{jid},\"status\":\"dlq\"}}")
+            } else {
+                let _ = web_resp_send(conn, 200, "application/json", cors, f"{{\"id\":{jid},\"status\":\"retry\",\"backoff_ms\":{backoff}}}")
+            }
+        } else if tag.eq("sse") == 1 {
+            let _ = web_sse_begin(conn)
+            let _ = web_sse_send(conn, "stats", f"{{\"enqueued\":{enqueued},\"dlq\":{failed_dlq}}}")
+        } else if tag.eq("ws") == 1 {
+            if web_ws_accept(conn) == 1 {
+                let msg = web_ws_recv(conn)
+                let _ = web_ws_send(conn, f"ack:{msg}")
+            }
+        } else {
+            let _ = web_resp_send(conn, 404, "application/json", cors, "{\"error\":\"route not found\"}")
+        }
+
+        let _ = web_conn_close(conn)
+        served = served + 1
+        if max_reqs > 0 && served >= max_reqs {
+            break
+        }
+    }
+    let _ = web_listener_close(listener)
+    return 0
+}

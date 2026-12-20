@@ -1,0 +1,150 @@
+#!/usr/bin/env -S tektite run
+//! Daily-driver CLI task manager backed by SQLite WAL (`TODO_DB` env var or `./todo.db`).
+//!
+//! Usage:
+//!   todo add <title>
+//!   todo list
+//!   todo done <id>
+//!   todo stats
+
+pub fn todo_db_path() -> Str {
+    if env_has("TODO_DB") == 1 {
+        let p = env_get("TODO_DB")
+        if p.len() > 0 {
+            return p
+        }
+    }
+    return "todo.db"
+}
+
+pub fn todo_init(db: i64) -> i64 {
+    return sqlite_exec_str(
+        db,
+        "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0);"
+    )
+}
+
+pub fn todo_add(db_path: Str, title: Str) -> Result<i64, Str> {
+    let clean = title.trim()
+    if clean.len() == 0 {
+        return Err("task title must not be empty")
+    }
+    let db = sqlite_open_str(db_path)
+    let _ = todo_init(db)
+    let escaped = clean.replace("'", "''")
+    let _ = sqlite_exec_str(db, f"INSERT INTO tasks (title, done) VALUES ('{escaped}', 0);")
+    let total = sqlite_query_i64_str(db, "SELECT COUNT(*) FROM tasks;")
+    let _ = sqlite_close(db)
+    return Ok(total)
+}
+
+pub fn todo_mark_done(db_path: Str, id_str: Str) -> Result<i64, Str> {
+    let id = id_str.to_i64(-1)
+    if id <= 0 {
+        return Err(f"invalid task id `{id_str}`")
+    }
+    let db = sqlite_open_str(db_path)
+    let _ = todo_init(db)
+    let _ = sqlite_exec_str(db, f"UPDATE tasks SET done = 1 WHERE id = {id};")
+    let done_count = sqlite_query_i64_str(db, "SELECT COUNT(*) FROM tasks WHERE done = 1;")
+    let _ = sqlite_close(db)
+    return Ok(done_count)
+}
+
+pub fn todo_list_rows(db_path: Str) -> Str {
+    let db = sqlite_open_str(db_path)
+    let _ = todo_init(db)
+    let rows = sqlite_query_rows_str(db, "SELECT id, done, title FROM tasks ORDER BY id;")
+    let _ = sqlite_close(db)
+    return rows
+}
+
+pub fn main() -> i64 {
+    let app = cli_new("todo", "0.1.0", "Tektite SQLite task manager")
+    let _ = cli_path_opt(app, "db", "d", "SQLite database path", "todo.db")
+    let _ = cli_env(app, "db", "TODO_DB")
+
+    let sub_add = cli_subcmd(app, "add", "Add a new task")
+    let _ = cli_pos_multi(sub_add, "title", "Task title", 1)
+
+    let _ = cli_subcmd(app, "list", "List all tasks")
+
+    let sub_done = cli_subcmd(app, "done", "Mark a task complete")
+    let _ = cli_pos(sub_done, "id", "Numeric task ID", 1)
+
+    let _ = cli_subcmd(app, "stats", "Show completion summary")
+
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+
+    let db_path = cli_get(m, "db")
+    let sub = cli_subcommand(m)
+    if sub.len() == 0 {
+        let _ = str_print("todo — Tektite SQLite CLI (add <title> | list | done <id> | stats)")
+        return 0
+    }
+    if sub.eq("add") == 1 {
+        let res = todo_add(db_path, cli_get(m, "title"))
+        if res.is_ok() {
+            let _ = str_print(f"added task #{res.unwrap()}")
+            return 0
+        }
+        let _ = eprint_str(f"error: {res.unwrap_err()}")
+        return 1
+    }
+    if sub.eq("done") == 1 {
+        let res = todo_mark_done(db_path, cli_get(m, "id"))
+        if res.is_ok() {
+            let _ = str_print(f"completed (total_done={res.unwrap()})")
+            return 0
+        }
+        let _ = eprint_str(f"error: {res.unwrap_err()}")
+        return 1
+    }
+    if sub.eq("list") == 1 {
+        let rows = todo_list_rows(db_path)
+        if rows.len() == 0 {
+            let _ = str_print("(no tasks)")
+        } else {
+            let _ = rows.print()
+        }
+        return 0
+    }
+    if sub.eq("stats") == 1 {
+        let db = sqlite_open_str(db_path)
+        let _ = todo_init(db)
+        let total = sqlite_query_i64_str(db, "SELECT COUNT(*) FROM tasks;")
+        let done = sqlite_query_i64_str(db, "SELECT COUNT(*) FROM tasks WHERE done = 1;")
+        let _ = sqlite_close(db)
+        let _ = str_print(f"tasks: {done}/{total} done")
+        return 0
+    }
+    return 2
+}
+
+test "daily_cli_todo_crud_and_error_handling" {
+    let dir = test_tempdir()
+    let db_path = test_path_join(dir, "tasks.db")
+
+    let r1 = todo_add(db_path, "Ship Tektite v0.2")
+    assert(r1.is_ok())
+    assert_eq(r1.unwrap(), 1)
+
+    let r2 = todo_add(db_path, "Dogfood fore/wedge/hook")
+    assert(r2.is_ok())
+    assert_eq(r2.unwrap(), 2)
+
+    let bad = todo_add(db_path, "   ")
+    assert(bad.is_err())
+    assert_contains(bad.unwrap_err(), "empty")
+
+    let done = todo_mark_done(db_path, "1")
+    assert(done.is_ok())
+    assert_eq(done.unwrap(), 1)
+
+    let rows = todo_list_rows(db_path)
+    assert_contains(rows, "1|1|Ship Tektite v0.2")
+    assert_contains(rows, "2|0|Dogfood fore/wedge/hook")
+}

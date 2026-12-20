@@ -1,0 +1,49 @@
+#!/usr/bin/env -S tektite run
+//! schema: schemas/api.openapi.json
+import std::cli
+import std::http
+
+// Typed remote REST / JSON API CLI — automatically exposes:
+//   • --help, --completions=bash|zsh|fish|nushell, --manpage
+//   • --mcp-serve (turns this API CLI into an AI-callable MCP tool server!)
+//   • Transparent OpenAPI 3.x schema types (`OrderResponse`) compiled into tek-space
+//   • HTTP/1.1 (zero-reactor) and HTTPS (pure-Rust rustls) with retries & dot-path extraction
+//
+// Example live usage:
+//   tektite run examples/12_remote_api_cli.tek -- --base-url=https://api.github.com --path=/repos/rust-lang/rust --field=stargazers_count
+//   tektite run examples/12_remote_api_cli.tek -- --base-url=http://127.0.0.1:8080 --path=/api/v1/items --method=POST --body='{"name":"bolt","qty":5,"price":4.25}'
+derive(Cli, Mcp)
+struct RemoteApiArgs {
+    base_url: Str = "https://api.github.com",
+    path: Str = "/repos/rust-lang/rust",
+    method: Str = "GET",
+    body: Str = "",
+    token: Str = "",
+    field: Str = "",
+    timeout_ms: u64 = 5000,
+    retries: u32 = 1,
+}
+
+fn build_target_url(base_url: Str, path: Str) -> Str {
+    return "{base_url}{path}"
+}
+
+pub fn is_retryable_status(status: u16) -> bool {
+    return status >= 500 || status == 429
+}
+
+pub fn main() -> () ! HttpError | CliError
+    needs { Net, Env, Stdout }
+{
+    let args = cli.parse<RemoteApiArgs>()?
+    let url = build_target_url(args.base_url, args.path)
+    let resp = Net.http_request(args.method, url, args.body, args.token)?
+    Stdout.writeln(resp.body)?
+}
+
+test "retryable_status_codes" {
+    assert(is_retryable_status(503))
+    assert(is_retryable_status(429))
+    assert(!is_retryable_status(200))
+    assert(!is_retryable_status(404))
+}

@@ -1,0 +1,137 @@
+// Tektite Standard Library: std::net
+// Zero-GC TCP, UDP, Unix sockets, DNS queries, and Plan 9 dial strings (`tcp!host!port`, `unix!/path`, `9p!host!port`).
+
+pub struct NetError {
+    pub code: i32,
+    pub message: Str,
+}
+
+pub enum DialProto {
+    Tcp,
+    Udp,
+    Tls,
+    Unix,
+    NineP,
+}
+
+pub linear struct TcpStream {
+    fd: i32,
+}
+
+pub linear struct UdpSocket {
+    fd: i32,
+}
+
+pub linear struct CtlDataConn {
+    fd: i32,
+}
+
+pub struct DnsAnswer {
+    pub name: Str,
+    pub rtype: u16,
+    pub ttl: u32,
+    pub rdata: Str,
+}
+
+pub effect Net {
+    fn dial(spec: Str) -> CtlDataConn ! NetError
+    fn tcp_connect(addr: Str) -> TcpStream ! NetError
+    fn udp_bind(addr: Str) -> UdpSocket ! NetError
+    fn dns_lookup(hostname: Str) -> Str ! NetError
+}
+
+// Buffer-native zero-lock TCP/UDP socket helpers (backed by inline C11 POSIX sockets + Cranelift JIT parity):
+pub fn tcp_connect_ms(host: Str, port: i64, timeout_ms: i64) -> i64 {
+    return net_tcp_connect(host, port, timeout_ms)
+}
+
+pub fn tcp_listen_on(host: Str, port: i64, backlog: i64) -> i64 {
+    return net_tcp_listen(host, port, backlog)
+}
+
+pub fn tcp_accept_ms(listen_fd: i64, timeout_ms: i64) -> i64 {
+    return net_tcp_accept(listen_fd, timeout_ms)
+}
+
+pub fn tcp_set_timeout_ms(fd: i64, timeout_ms: i64) -> i64 {
+    return net_tcp_set_timeout(fd, timeout_ms)
+}
+
+pub fn sock_read_buf(fd: i64, buf: i64, max_bytes: i64) -> i64 {
+    return net_read_buf(fd, buf, max_bytes)
+}
+
+pub fn sock_write_buf(fd: i64, buf: i64, off: i64, len: i64) -> i64 {
+    return net_write_buf(fd, buf, off, len)
+}
+
+pub fn sock_close(fd: i64) -> i64 {
+    return net_close(fd)
+}
+
+pub fn sock_shutdown_write(fd: i64) -> i64 {
+    return net_shutdown_write(fd)
+}
+
+pub fn udp_open(ipv6: i64) -> i64 {
+    return net_udp_socket(ipv6)
+}
+
+pub fn udp_bind_on(host: Str, port: i64) -> i64 {
+    return net_udp_bind(host, port)
+}
+
+pub fn udp_send_buf(fd: i64, host: Str, port: i64, buf: i64, off: i64, len: i64) -> i64 {
+    return net_udp_send_to(fd, host, port, buf, off, len)
+}
+
+pub fn udp_recv_buf(fd: i64, buf: i64, max_bytes: i64, timeout_ms: i64) -> i64 {
+    return net_udp_recv(fd, buf, max_bytes, timeout_ms)
+}
+
+pub fn poll_two(fd1: i64, fd2: i64, timeout_ms: i64) -> i64 {
+    return net_poll2(fd1, fd2, timeout_ms)
+}
+
+// Unix domain socket client (`SSH_AUTH_SOCK`, Docker/containerd CRI sockets; works with sock_read_buf/sock_write_buf/sock_close)
+pub fn unix_connect_ms(path: Str, timeout_ms: i64) -> i64 {
+    return net_unix_connect(path, timeout_ms)
+}
+
+// Persistent streaming TLS 1.3/1.2 client with Post-Quantum `X25519MLKEM768` KEX, custom CA bundles, and mTLS client certs
+// (designed for Kubernetes API `List`/`Watch` streams, in-cluster ServiceAccount CA, and `~/.kube/config` mTLS).
+pub fn tls_dial(host: Str, port: i64, timeout_ms: i64) -> i64 {
+    return tls_connect(host, port, "", "", "", timeout_ms)
+}
+
+pub fn tls_dial_ca(host: Str, port: i64, ca_pem: Str, timeout_ms: i64) -> i64 {
+    return tls_connect(host, port, ca_pem, "", "", timeout_ms)
+}
+
+pub fn tls_dial_mtls(host: Str, port: i64, ca_pem: Str, cert_pem: Str, key_pem: Str, timeout_ms: i64) -> i64 {
+    return tls_connect(host, port, ca_pem, cert_pem, key_pem, timeout_ms)
+}
+
+pub fn tls_timeout_ms(handle: i64, timeout_ms: i64) -> i64 {
+    return tls_set_timeout(handle, timeout_ms)
+}
+
+pub fn tls_send_buf(handle: i64, buf: i64, off: i64, len: i64) -> i64 {
+    return tls_write_buf(handle, buf, off, len)
+}
+
+pub fn tls_recv_buf(handle: i64, buf: i64, max_bytes: i64) -> i64 {
+    return tls_read_buf(handle, buf, max_bytes)
+}
+
+pub fn tls_kx(handle: i64) -> Str {
+    return tls_kx_group(handle)
+}
+
+pub fn tls_hangup(handle: i64) -> i64 {
+    return tls_close(handle)
+}
+
+pub fn tls_error() -> Str {
+    return tls_last_error()
+}

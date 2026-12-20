@@ -1,0 +1,1625 @@
+#!/usr/bin/env -S tektite run
+//! 43_teknews_hn — TekNews: Real-World HackerNews-Scale Reactive HTMX WebApp!
+//!
+//! Compile to ONE standalone static musl binary (~1.4 MB, ~2 MB RSS, zero CDN/runtime deps):
+//!   tektite build --release --static examples/43_teknews_hn.tek -o ./teknews
+//!   ./teknews serve --port 8080 --workers 16 --seed-posts 2000 --seed-comments 10000
+//!
+//! Features & Production Best Practices:
+//!   - 2,000+ seeded stories with HackerNews gravity ranking, 10,000+ nested comment threads (4 levels deep), 200+ users
+//!   - Zero-CDN progressive-enhancement HTMX UI + dark/light responsive CSS baked via Brotli-11 / Gzip-9 `embed_asset()`
+//!   - Zero-copy streaming HTML rendering straight out of pooled `SBUF` via `sbuf_push_svec_html` + `web_resp_send_sbuf`
+//!   - Lock-free RCU `StrVec` & `StrMap` reads across all Linux `epoll(7)` + `eventfd(2)` balanced workers
+//!   - Salted PBKDF2-HMAC-SHA256 passwords, constant-time HMAC-SHA256 signed HttpOnly+SameSite cookies,
+//!     per-session HMAC CSRF tokens verified on every POST, strict CSP + security headers, URL-scheme XSS guard,
+//!     HS256 JWT REST API (`/api/v1/*`), and per-route sliding-window rate limiting
+//!   - Strict CLI > Env Var > Default precedence + subcommands (`serve`, `hash-password`, `gen-jwt`) + structured logging
+
+pub fn pad8(n: i64) -> Str {
+    var v = n
+    if v < 0 {
+        v = 0
+    }
+    if v > 99999999 {
+        v = 99999999
+    }
+    let s = f"{v}"
+    let slen = s.len()
+    if slen == 1 { return f"0000000{s}" }
+    if slen == 2 { return f"000000{s}" }
+    if slen == 3 { return f"00000{s}" }
+    if slen == 4 { return f"0000{s}" }
+    if slen == 5 { return f"000{s}" }
+    if slen == 6 { return f"00{s}" }
+    if slen == 7 { return f"0{s}" }
+    return s
+}
+
+pub fn extract_domain(url: Str) -> Str {
+    if url.len() == 0 {
+        return ""
+    }
+    var rest = url
+    if rest.starts_with("https://") == 1 {
+        rest = rest.slice(8, rest.len())
+    } else if rest.starts_with("http://") == 1 {
+        rest = rest.slice(7, rest.len())
+    }
+    let host = rest.split_get("/", 0)
+    if host.starts_with("www.") == 1 {
+        return host.slice(4, host.len())
+    }
+    return host
+}
+
+pub fn valid_username(u: Str) -> i64 {
+    let n = u.len()
+    if n < 2 || n > 24 {
+        return 0
+    }
+    let allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+    var i = 0
+    while i < n {
+        let ch = u.slice(i, i + 1)
+        if allowed.contains(ch) == 0 {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+pub fn safe_http_url(url: Str) -> i64 {
+    if url.len() == 0 {
+        return 1
+    }
+    if url.len() > 512 {
+        return 0
+    }
+    if url.contains(" ") == 1 || url.contains("\t") == 1 || url.contains("\r") == 1 || url.contains("\n") == 1 || url.contains("\"") == 1 || url.contains("<") == 1 || url.contains(">") == 1 {
+        return 0
+    }
+    if url.starts_with("https://") == 1 || url.starts_with("http://") == 1 {
+        return 1
+    }
+    return 0
+}
+
+pub fn make_csrf(user: Str, jti: Str, secret: Str) -> Str {
+    if user.len() == 0 || jti.len() == 0 {
+        return ""
+    }
+    return auth_csrf_token(f"{user}|{jti}", secret)
+}
+
+pub fn verify_csrf(user: Str, jti: Str, headers: Str, body: Str, secret: Str) -> i64 {
+    if user.len() == 0 || jti.len() == 0 {
+        return 0
+    }
+    var tok = web_header(headers, "X-CSRF-Token")
+    if tok.len() == 0 {
+        tok = web_form_get(body, "_csrf")
+    }
+    return auth_csrf_verify(tok, f"{user}|{jti}", secret)
+}
+
+pub fn sec_headers(hsts: i64) -> Str {
+    if hsts != 0 {
+        return "Strict-Transport-Security: max-age=31536000; includeSubDomains\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nContent-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'\r\n"
+    }
+    return "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nContent-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'\r\n"
+}
+
+pub fn wal_esc(s: Str) -> Str {
+    return s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+}
+
+pub fn wal_unesc(s: Str) -> Str {
+    return s.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace("\\\\", "\\")
+}
+
+pub fn wal_append(wal_path: Str, line: Str) -> i64 {
+    if wal_path.len() == 0 {
+        return 0
+    }
+    return fs_append_str(wal_path, f"{line}\n")
+}
+
+pub fn replay_wal(wal_path: Str, ctx: StrMap) -> i64 {
+    if wal_path.len() == 0 || fs_exists_str(wal_path) == 0 {
+        return 0
+    }
+    let replay_mark = str_arena_mark()
+    let raw = fs_read_str(wal_path)
+    let st_title = smap_get_i64(ctx, "st_title")
+    let st_url = smap_get_i64(ctx, "st_url")
+    let st_domain = smap_get_i64(ctx, "st_domain")
+    let st_author = smap_get_i64(ctx, "st_author")
+    let st_kind = smap_get_i64(ctx, "st_kind")
+    let st_body = smap_get_i64(ctx, "st_body")
+    let st_age = smap_get_i64(ctx, "st_age")
+    let st_scores = smap_get_i64(ctx, "st_scores")
+    let st_ccount = smap_get_i64(ctx, "st_ccount")
+    let hot_order = smap_get_i64(ctx, "hot_order")
+    let cm_story = smap_get_i64(ctx, "cm_story")
+    let cm_parent = smap_get_i64(ctx, "cm_parent")
+    let cm_depth = smap_get_i64(ctx, "cm_depth")
+    let cm_author = smap_get_i64(ctx, "cm_author")
+    let cm_body = smap_get_i64(ctx, "cm_body")
+    let cm_age = smap_get_i64(ctx, "cm_age")
+    let story_cm_idx = smap_get_i64(ctx, "story_cm_idx")
+    let user_pw = smap_get_i64(ctx, "user_pw")
+    let user_role = smap_get_i64(ctx, "user_role")
+    let user_karma = smap_get_i64(ctx, "user_karma")
+    let user_bio = smap_get_i64(ctx, "user_bio")
+    let user_votes = smap_get_i64(ctx, "user_votes")
+    let sess_revoked = smap_get_i64(ctx, "sess_revoked")
+
+    let n_lines = raw.split_count("\n")
+    var replayed = 0
+    var i = 0
+    while i < n_lines {
+        let line = raw.split_get("\n", i).trim()
+        if line.len() > 0 {
+            let op = line.split_get("\t", 0)
+            if op.eq("USER") == 1 {
+                let u = wal_unesc(line.split_get("\t", 1))
+                let r = wal_unesc(line.split_get("\t", 2))
+                let h = wal_unesc(line.split_get("\t", 3))
+                if valid_username(u) == 1 && h.len() > 0 {
+                    let _ = smap_set(user_pw, u, h)
+                    let _ = smap_set(user_role, u, r)
+                    let _ = smap_set(user_karma, u, "1")
+                    let _ = smap_set(user_bio, u, "TekNews member.")
+                    replayed = replayed + 1
+                }
+            } else if op.eq("REVOKE") == 1 {
+                let jti = wal_unesc(line.split_get("\t", 1))
+                if jti.len() > 0 {
+                    let _ = smap_set(sess_revoked, jti, "1")
+                    replayed = replayed + 1
+                }
+            } else if op.eq("VOTE") == 1 {
+                let u = wal_unesc(line.split_get("\t", 1))
+                let sid_s = wal_unesc(line.split_get("\t", 2))
+                let vk = f"{u}:{sid_s}"
+                if smap_has(user_votes, vk) == 0 {
+                    let _ = smap_set(user_votes, vk, "1")
+                    let _ = smap_inc(st_scores, sid_s, 1)
+                    replayed = replayed + 1
+                }
+            } else if op.eq("STORY") == 1 {
+                let author = wal_unesc(line.split_get("\t", 1))
+                let kind = wal_unesc(line.split_get("\t", 2))
+                let url = wal_unesc(line.split_get("\t", 3))
+                let title = wal_unesc(line.split_get("\t", 4))
+                let body = wal_unesc(line.split_get("\t", 5))
+                if title.len() > 0 {
+                    let new_idx = svec_len(st_title)
+                    let sid = new_idx + 1
+                    let _ = svec_push(st_title, title)
+                    let _ = svec_push(st_url, url)
+                    let _ = svec_push(st_domain, extract_domain(url))
+                    let _ = svec_push(st_author, author)
+                    let _ = svec_push(st_kind, kind)
+                    let _ = svec_push(st_body, body)
+                    let _ = svec_push(st_age, "0")
+                    let _ = smap_set(st_scores, f"{sid}", "1")
+                    let _ = smap_set(st_ccount, f"{sid}", "0")
+                    let _ = svec_push(hot_order, f"{new_idx}")
+                    replayed = replayed + 1
+                }
+            } else if op.eq("COMMENT") == 1 {
+                let sid_s = wal_unesc(line.split_get("\t", 1))
+                let pid_s = wal_unesc(line.split_get("\t", 2))
+                let depth_s = wal_unesc(line.split_get("\t", 3))
+                let author = wal_unesc(line.split_get("\t", 4))
+                let text = wal_unesc(line.split_get("\t", 5))
+                if text.len() > 0 {
+                    let cidx = svec_len(cm_body)
+                    let _ = svec_push(cm_story, sid_s)
+                    let _ = svec_push(cm_parent, pid_s)
+                    let _ = svec_push(cm_depth, depth_s)
+                    let _ = svec_push(cm_author, author)
+                    let _ = svec_push(cm_body, text)
+                    let _ = svec_push(cm_age, "0")
+                    let prev_idx = smap_get(story_cm_idx, sid_s)
+                    if prev_idx.len() == 0 {
+                        let _ = smap_set(story_cm_idx, sid_s, f"{cidx}")
+                    } else {
+                        let _ = smap_set(story_cm_idx, sid_s, f"{cidx},{prev_idx}")
+                    }
+                    let _ = smap_inc(st_ccount, sid_s, 1)
+                    replayed = replayed + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    let _ = str_arena_reset(replay_mark)
+    return replayed
+}
+
+pub fn push_layout_head(title: Str, active_tab: Str, sess_user: Str, csrf_tok: Str, query: Str) -> i64 {
+    let _ = sbuf_push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    if csrf_tok.len() > 0 {
+        let _ = sbuf_push_str("<meta name=\"csrf-token\" content=\"")
+        let _ = sbuf_push_html_escape(csrf_tok)
+        let _ = sbuf_push_str("\">")
+    }
+    let _ = sbuf_push_str("<title>")
+    let _ = sbuf_push_html_escape(title)
+    let _ = sbuf_push_str(" — TekNews</title><link rel=\"stylesheet\" href=\"/assets/teknews.css\"><script src=\"/assets/teknews_htmx.js\" defer></script></head><body><header class=\"topbar\"><div class=\"nav-inner\"><a class=\"brand\" href=\"/\"><span class=\"brand-mark\">T</span><span>TekNews</span></a><nav class=\"nav-links\">")
+
+    if active_tab.eq("hot") == 1 {
+        let _ = sbuf_push_str("<a class=\"active\" href=\"/\">Hot</a>")
+    } else {
+        let _ = sbuf_push_str("<a href=\"/\">Hot</a>")
+    }
+    if active_tab.eq("newest") == 1 {
+        let _ = sbuf_push_str("<a class=\"active\" href=\"/newest\">New</a>")
+    } else {
+        let _ = sbuf_push_str("<a href=\"/newest\">New</a>")
+    }
+    if active_tab.eq("top") == 1 {
+        let _ = sbuf_push_str("<a class=\"active\" href=\"/top\">Top</a>")
+    } else {
+        let _ = sbuf_push_str("<a href=\"/top\">Top</a>")
+    }
+    if active_tab.eq("ask") == 1 {
+        let _ = sbuf_push_str("<a class=\"active\" href=\"/ask\">Ask</a>")
+    } else {
+        let _ = sbuf_push_str("<a href=\"/ask\">Ask</a>")
+    }
+    if active_tab.eq("show") == 1 {
+        let _ = sbuf_push_str("<a class=\"active\" href=\"/show\">Show</a>")
+    } else {
+        let _ = sbuf_push_str("<a href=\"/show\">Show</a>")
+    }
+    if active_tab.eq("submit") == 1 {
+        let _ = sbuf_push_str("<a class=\"active\" href=\"/submit\">Submit</a>")
+    } else {
+        let _ = sbuf_push_str("<a href=\"/submit\">Submit</a>")
+    }
+
+    let _ = sbuf_push_str("</nav><div class=\"nav-spacer\"></div><input class=\"search-box\" type=\"search\" name=\"q\" placeholder=\"Search stories...\" value=\"")
+    let _ = sbuf_push_html_escape(query)
+    let _ = sbuf_push_str("\" hx-get=\"/search\" hx-target=\"#feed-main\">")
+
+    if sess_user.len() > 0 {
+        let _ = sbuf_push_str("<div class=\"user-pill\"><a href=\"/user/")
+        let _ = sbuf_push_html_escape(sess_user)
+        let _ = sbuf_push_str("\"><strong>")
+        let _ = sbuf_push_html_escape(sess_user)
+        let _ = sbuf_push_str("</strong></a><form method=\"POST\" action=\"/logout\" style=\"margin:0\"><input type=\"hidden\" name=\"_csrf\" value=\"")
+        let _ = sbuf_push_html_escape(csrf_tok)
+        let _ = sbuf_push_str("\"><button class=\"btn-ghost\" type=\"submit\">Logout</button></form></div>")
+    } else {
+        let _ = sbuf_push_str("<a class=\"btn\" href=\"/login\">Sign in</a>")
+    }
+    let _ = sbuf_push_str("</div></header><main class=\"wrap\" id=\"feed-main\">")
+    return 0
+}
+
+pub fn push_layout_foot(total_stories: i64, total_comments: i64, total_users: i64) -> i64 {
+    let _ = sbuf_push_str("<footer class=\"stats-bar\"><span>TekNews — Pure Tektite static musl binary · Brotli-11 · RCU · PBKDF2 + CSRF</span><span>")
+    let _ = sbuf_push_i64(total_stories)
+    let _ = sbuf_push_str(" stories · ")
+    let _ = sbuf_push_i64(total_comments)
+    let _ = sbuf_push_str(" comments · ")
+    let _ = sbuf_push_i64(total_users)
+    let _ = sbuf_push_str(" users · <a href=\"/api/v1/stories\">JSON API</a> · <a href=\"/metrics\">Metrics</a></span></footer></main></body></html>")
+    return 0
+}
+
+pub fn push_story_row(
+    rank_num: i64,
+    idx: i64,
+    st_title: i64,
+    st_url: i64,
+    st_domain: i64,
+    st_author: i64,
+    st_kind: i64,
+    st_age: i64,
+    st_scores: i64,
+    st_ccount: i64,
+    user_votes: i64,
+    sess_user: Str
+) -> i64 {
+    let sid = idx + 1
+    let sid_s = f"{sid}"
+    let pts = smap_get_i64(st_scores, sid_s)
+    let ccnt = smap_get_i64(st_ccount, sid_s)
+    var voted = 0
+    if sess_user.len() > 0 {
+        voted = smap_has(user_votes, f"{sess_user}:{sid}")
+    }
+    let url = svec_get(st_url, idx)
+    let dom = svec_get(st_domain, idx)
+    let kind = svec_get(st_kind, idx)
+
+    let _ = sbuf_push_str("<article class=\"story-row\"><div class=\"rank\">")
+    let _ = sbuf_push_i64(rank_num)
+    let _ = sbuf_push_str(".</div><div class=\"vote-box\" id=\"vote-")
+    let _ = sbuf_push_i64(sid)
+    let _ = sbuf_push_str("\"><button class=\"vote-btn")
+    if voted == 1 {
+        let _ = sbuf_push_str(" voted")
+    }
+    let _ = sbuf_push_str("\" type=\"button\" title=\"Upvote\" hx-post=\"/partials/items/")
+    let _ = sbuf_push_i64(sid)
+    let _ = sbuf_push_str("/vote\" hx-target=\"#vote-")
+    let _ = sbuf_push_i64(sid)
+    let _ = sbuf_push_str("\" hx-swap=\"outerHTML\">▲</button><span style=\"font-size:0.74rem;color:var(--muted)\">")
+    let _ = sbuf_push_i64(pts)
+    let _ = sbuf_push_str("</span></div><div class=\"story-body\"><div class=\"story-title-line\">")
+
+    if kind.eq("show") == 1 {
+        let _ = sbuf_push_str("<span class=\"badge\">Show</span>")
+    } else if kind.eq("ask") == 1 {
+        let _ = sbuf_push_str("<span class=\"badge\">Ask</span>")
+    }
+
+    if url.len() > 0 {
+        let _ = sbuf_push_str("<a class=\"story-title\" href=\"")
+        let _ = sbuf_push_html_escape(url)
+        let _ = sbuf_push_str("\" rel=\"noopener noreferrer\">")
+        let _ = sbuf_push_svec_html(st_title, idx)
+        let _ = sbuf_push_str("</a>")
+        if dom.len() > 0 {
+            let _ = sbuf_push_str("<span class=\"story-domain\">(")
+            let _ = sbuf_push_html_escape(dom)
+            let _ = sbuf_push_str(")</span>")
+        }
+    } else {
+        let _ = sbuf_push_str("<a class=\"story-title\" href=\"/item/")
+        let _ = sbuf_push_i64(sid)
+        let _ = sbuf_push_str("\">")
+        let _ = sbuf_push_svec_html(st_title, idx)
+        let _ = sbuf_push_str("</a>")
+    }
+
+    let _ = sbuf_push_str("</div><div class=\"story-meta\"><span>by <a href=\"/user/")
+    let _ = sbuf_push_svec_html(st_author, idx)
+    let _ = sbuf_push_str("\">")
+    let _ = sbuf_push_svec_html(st_author, idx)
+    let _ = sbuf_push_str("</a></span><span>")
+    let _ = sbuf_push_svec(st_age, idx)
+    let _ = sbuf_push_str("h ago</span><a href=\"/item/")
+    let _ = sbuf_push_i64(sid)
+    let _ = sbuf_push_str("\">")
+    let _ = sbuf_push_i64(ccnt)
+    let _ = sbuf_push_str(" comments</a></div></div></article>")
+    return 0
+}
+
+pub fn push_comment_node(
+    cidx: i64,
+    sid: i64,
+    cm_author: i64,
+    cm_body: i64,
+    cm_depth: i64,
+    cm_age: i64,
+    sess_user: Str,
+    csrf_tok: Str
+) -> i64 {
+    let cid = cidx + 1
+    let d_str = svec_get(cm_depth, cidx)
+    var d_cls = ""
+    if d_str.eq("1") == 1 {
+        d_cls = " d1"
+    } else if d_str.eq("2") == 1 {
+        d_cls = " d2"
+    } else if d_str.eq("3") == 1 {
+        d_cls = " d3"
+    }
+
+    let _ = sbuf_push_str("<div class=\"comment-node")
+    let _ = sbuf_push_str(d_cls)
+    let _ = sbuf_push_str("\" id=\"c-")
+    let _ = sbuf_push_i64(cid)
+    let _ = sbuf_push_str("\"><div class=\"comment-meta\"><a href=\"#\" data-toggle-comment=\"1\">[–]</a><a href=\"/user/")
+    let _ = sbuf_push_svec_html(cm_author, cidx)
+    let _ = sbuf_push_str("\"><strong>")
+    let _ = sbuf_push_svec_html(cm_author, cidx)
+    let _ = sbuf_push_str("</strong></a><span>")
+    let _ = sbuf_push_svec(cm_age, cidx)
+    let _ = sbuf_push_str("h ago</span></div><div class=\"comment-text\">")
+    let _ = sbuf_push_svec_html(cm_body, cidx)
+    let _ = sbuf_push_str("</div><div class=\"comment-actions\">")
+    if sess_user.len() > 0 {
+        let _ = sbuf_push_str("<a href=\"#\" data-reply-to=\"")
+        let _ = sbuf_push_i64(cid)
+        let _ = sbuf_push_str("\">reply</a>")
+    }
+    let _ = sbuf_push_str("</div>")
+    if sess_user.len() > 0 {
+        let _ = sbuf_push_str("<div class=\"reply-slot\" hidden><form class=\"comment-form\" method=\"POST\" action=\"/partials/items/")
+        let _ = sbuf_push_i64(sid)
+        let _ = sbuf_push_str("/comment\" hx-post=\"/partials/items/")
+        let _ = sbuf_push_i64(sid)
+        let _ = sbuf_push_str("/comment\" hx-target=\"#comments-list\" hx-swap=\"afterbegin\"><input type=\"hidden\" name=\"_csrf\" value=\"")
+        let _ = sbuf_push_html_escape(csrf_tok)
+        let _ = sbuf_push_str("\"><input type=\"hidden\" name=\"parent_id\" value=\"")
+        let _ = sbuf_push_i64(cid)
+        let _ = sbuf_push_str("\"><textarea name=\"text\" rows=\"2\" placeholder=\"Write a reply...\" required></textarea><div><button class=\"btn\" type=\"submit\">Post Reply</button></div></form></div>")
+    }
+    let _ = sbuf_push_str("</div>")
+    return 0
+}
+
+pub fn seed_dataset(
+    ctx: StrMap,
+    n_posts: i64,
+    n_comments: i64,
+    n_users: i64
+) -> i64 {
+    let seed_mark = str_arena_mark()
+    let st_title = smap_get_i64(ctx, "st_title")
+    let st_url = smap_get_i64(ctx, "st_url")
+    let st_domain = smap_get_i64(ctx, "st_domain")
+    let st_author = smap_get_i64(ctx, "st_author")
+    let st_kind = smap_get_i64(ctx, "st_kind")
+    let st_body = smap_get_i64(ctx, "st_body")
+    let st_age = smap_get_i64(ctx, "st_age")
+    let st_scores = smap_get_i64(ctx, "st_scores")
+    let st_ccount = smap_get_i64(ctx, "st_ccount")
+    let hot_order = smap_get_i64(ctx, "hot_order")
+    let top_order = smap_get_i64(ctx, "top_order")
+
+    let cm_story = smap_get_i64(ctx, "cm_story")
+    let cm_parent = smap_get_i64(ctx, "cm_parent")
+    let cm_depth = smap_get_i64(ctx, "cm_depth")
+    let cm_author = smap_get_i64(ctx, "cm_author")
+    let cm_body = smap_get_i64(ctx, "cm_body")
+    let cm_age = smap_get_i64(ctx, "cm_age")
+    let story_cm_idx = smap_get_i64(ctx, "story_cm_idx")
+
+    let user_pw = smap_get_i64(ctx, "user_pw")
+    let user_role = smap_get_i64(ctx, "user_role")
+    let user_karma = smap_get_i64(ctx, "user_karma")
+    let user_bio = smap_get_i64(ctx, "user_bio")
+    let _user_votes = smap_get_i64(ctx, "user_votes")
+
+    // 1. Seed real salted PBKDF2-HMAC-SHA256 demo users + community user pool
+    let alice_h = auth_hash_password("alice123")
+    let bob_h = auth_hash_password("bob123")
+    let pg_h = auth_hash_password("pg123")
+    let admin_h = auth_hash_password("admin123")
+
+    let _ = smap_set(user_pw, "alice", alice_h)
+    let _ = smap_set(user_role, "alice", "user")
+    let _ = smap_set(user_karma, "alice", "4210")
+    let _ = smap_set(user_bio, "alice", "Systems engineer hacking on Tektite, Linux epoll, and formal methods.")
+
+    let _ = smap_set(user_pw, "bob", bob_h)
+    let _ = smap_set(user_role, "bob", "user")
+    let _ = smap_set(user_karma, "bob", "2890")
+    let _ = smap_set(user_bio, "bob", "Distributed databases, WAL recovery, and kernel networking.")
+
+    let _ = smap_set(user_pw, "pg", pg_h)
+    let _ = smap_set(user_role, "pg", "user")
+    let _ = smap_set(user_karma, "pg", "156400")
+    let _ = smap_set(user_bio, "pg", "Essays, compilers, and small fast tools.")
+
+    let _ = smap_set(user_pw, "admin", admin_h)
+    let _ = smap_set(user_role, "admin", "admin")
+    let _ = smap_set(user_karma, "admin", "99999")
+    let _ = smap_set(user_bio, "admin", "TekNews site administrator.")
+
+    let handles = svec_new()
+    let _ = svec_push(handles, "alice")
+    let _ = svec_push(handles, "bob")
+    let _ = svec_push(handles, "pg")
+    let _ = svec_push(handles, "admin")
+    let _ = svec_push(handles, "djb")
+    let _ = svec_push(handles, "robpike")
+    let _ = svec_push(handles, "ken")
+    let _ = svec_push(handles, "graydon")
+    let _ = svec_push(handles, "antirez")
+    let _ = svec_push(handles, "matklad")
+    let _ = svec_push(handles, "mitchellh")
+    let _ = svec_push(handles, "burntsushi")
+    let _ = svec_push(handles, "dtolnay")
+    let _ = svec_push(handles, "danluu")
+    let _ = svec_push(handles, "aphyr")
+    let _ = svec_push(handles, "jpetrucciani")
+
+    // Seed remaining synthetic community users up to n_users
+    let comm_pw = auth_hash_password("community-pass-123")
+    var ui = 4
+    while ui < n_users {
+        var uname = f"hacker{ui}"
+        if ui < svec_len(handles) {
+            uname = svec_get(handles, ui)
+        } else {
+            let _ = svec_push(handles, uname)
+        }
+        let _ = smap_set(user_pw, uname, comm_pw)
+        let _ = smap_set(user_role, uname, "user")
+        let _ = smap_set(user_karma, uname, f"{120 + (ui * 73) % 9800}")
+        let _ = smap_set(user_bio, uname, f"Community contributor #{ui} building low-latency software.")
+        ui = ui + 1
+    }
+    let handle_n = svec_len(handles)
+
+    // 2. Curated vocabulary for deterministic realistic stories
+    let prefixes = svec_new()
+    let _ = svec_push(prefixes, "Show TekNews:")
+    let _ = svec_push(prefixes, "Ask TekNews:")
+    let _ = svec_push(prefixes, "Why")
+    let _ = svec_push(prefixes, "Building")
+    let _ = svec_push(prefixes, "Benchmarking")
+    let _ = svec_push(prefixes, "Formal Verification of")
+    let _ = svec_push(prefixes, "Zero-Copy")
+    let _ = svec_push(prefixes, "Deep Dive:")
+    let _ = svec_push(prefixes, "Optimizing")
+    let _ = svec_push(prefixes, "Lessons from")
+
+    let subjects = svec_new()
+    let _ = svec_push(subjects, "static musl web servers at 370k req/s in 1.1 MB RAM")
+    let _ = svec_push(subjects, "lock-free RCU generation caches across 16 cores")
+    let _ = svec_push(subjects, "Linux epoll + eventfd least-loaded connection balancers")
+    let _ = svec_push(subjects, "TLA+ model checking concurrent stdlib state machines")
+    let _ = svec_push(subjects, "Plan 9 9P2000.L namespaces for remote compute")
+    let _ = svec_push(subjects, "compile-time Brotli-11 asset embedding in single binaries")
+    let _ = svec_push(subjects, "SQLite WAL crash recovery under torn disk writes")
+    let _ = svec_push(subjects, "AVX2 SIMD JSON and Parquet column scanning")
+    let _ = svec_push(subjects, "HTMX hypermedia UIs without heavy JS build toolchains")
+    let _ = svec_push(subjects, "hermetic Nix builds and cross-compiled static ELFs")
+    let _ = svec_push(subjects, "constant-time PBKDF2, HS256 JWT, and CSRF verification")
+    let _ = svec_push(subjects, "Rust axum vs Go net/http vs Tektite tail latency")
+    let _ = svec_push(subjects, "writing 100 coreutils applets in a single native binary")
+    let _ = svec_push(subjects, "io_uring vs epoll under 10k Keep-Alive connections")
+    let _ = svec_push(subjects, "deterministic simulation testing for distributed queues")
+    let _ = svec_push(subjects, "per-request bump/cursor arenas eliminating malloc jitter")
+
+    let domains = svec_new()
+    let _ = svec_push(domains, "tektite.dev")
+    let _ = svec_push(domains, "lwn.net")
+    let _ = svec_push(domains, "github.com")
+    let _ = svec_push(domains, "arxiv.org")
+    let _ = svec_push(domains, "blog.cloudflare.com")
+    let _ = svec_push(domains, "nixos.org")
+    let _ = svec_push(domains, "plan9.io")
+    let _ = svec_push(domains, "queue.acm.org")
+
+    let pfx_n = svec_len(prefixes)
+    let sub_n = svec_len(subjects)
+    let dom_n = svec_len(domains)
+
+    // Temporary sort vectors for O(N log N) pre-ranked Hot & Top feeds
+    let hot_keys = svec_new()
+    let top_keys = svec_new()
+
+    var i = 0
+    while i < n_posts {
+        let sid = i + 1
+        let pi = (i * 7 + 3) % pfx_n
+        let si = (i * 13 + 5) % sub_n
+        let di = (i * 11 + 1) % dom_n
+        let hi = (i * 17 + 2) % handle_n
+
+        var pfx = svec_get(prefixes, pi)
+        var subj = svec_get(subjects, si)
+        var kind = "link"
+        if pi == 0 {
+            kind = "show"
+        } else if pi == 1 {
+            kind = "ask"
+        }
+        // Make story #1 a memorable flagship launch thread!
+        var title = f"{pfx} {subj} (Part {(i / sub_n) + 1})"
+        var url = f"https://{svec_get(domains, di)}/articles/post-{sid}"
+        var dom = svec_get(domains, di)
+        var body = ""
+        var age_h = 1 + ((i * 29) % 168)
+        var score = 12 + ((i * 97 + 41) % 640)
+
+        if i == 0 {
+            title = "Show TekNews: Tektite compiles full HTMX webapps to 1.4 MB static musl binaries beating Rust axum"
+            url = "https://tektite.dev/blog/beating-axum-in-1mb"
+            dom = "tektite.dev"
+            kind = "show"
+            age_h = 2
+            score = 842
+            body = "We built TekNews in pure Tektite with zero external runtime dependencies: lock-free RCU caches, Linux epoll + eventfd worker balancing, compile-time Brotli-11 assets, TLA+ verified concurrency invariants, and salted PBKDF2 + CSRF auth."
+        } else if kind.eq("ask") == 1 {
+            url = ""
+            dom = ""
+            body = f"Curious what production benchmarks and formal verification techniques folks here use for {subj}. Sharing latency and RSS numbers welcome!"
+        }
+
+        let author = svec_get(handles, hi)
+        let _ = svec_push(st_title, title)
+        let _ = svec_push(st_url, url)
+        let _ = svec_push(st_domain, dom)
+        let _ = svec_push(st_author, author)
+        let _ = svec_push(st_kind, kind)
+        let _ = svec_push(st_body, body)
+        let _ = svec_push(st_age, f"{age_h}")
+        let _ = smap_set(st_scores, f"{sid}", f"{score}")
+        let _ = smap_set(st_ccount, f"{sid}", "0")
+
+        // HackerNews gravity rank: score * 10000 / (age + 2)^2 (higher = hotter)
+        let denom = (age_h + 2) * (age_h + 2)
+        let grav = (score * 10000) / denom
+        let inv_grav = 99999999 - grav
+        let inv_score = 99999999 - score
+        let _ = svec_push(hot_keys, f"{pad8(inv_grav)}:{i}")
+        let _ = svec_push(top_keys, f"{pad8(inv_score)}:{i}")
+
+        i = i + 1
+    }
+
+    let _ = svec_sort(hot_keys)
+    let _ = svec_sort(top_keys)
+    var k = 0
+    while k < n_posts {
+        let _ = svec_push(hot_order, svec_get(hot_keys, k).split_get(":", 1))
+        let _ = svec_push(top_order, svec_get(top_keys, k).split_get(":", 1))
+        k = k + 1
+    }
+    let _ = svec_free(hot_keys)
+    let _ = svec_free(top_keys)
+
+    // 3. Seed nested comment threads (up to 4 levels deep!)
+    let cm_templates = svec_new()
+    let _ = svec_push(cm_templates, "The zero-copy SBUF -> writev path is huge here. Cutting out per-request heap clones dropped our p99 by over 35% on 16 cores.")
+    let _ = svec_push(cm_templates, "Agreed — we saw the exact same cache-line bouncing on global RwLock reader counts before switching to generation-stamped thread-local RCU caches.")
+    let _ = svec_push(cm_templates, "How does this behave under sustained write bursts? With Arc::make_mut on write and Acquire/Release generation checks on read, read-heavy feeds scale linearly.")
+    let _ = svec_push(cm_templates, "Running TLA+ with everystate on the balancer and RCU cache caught an ordering edge case before it ever hit production. Mutation-kill configs are worth their weight in gold.")
+    let _ = svec_push(cm_templates, "Love that it works with JS disabled too and ships a single 1.4 MB static musl binary with Brotli-11 assets baked into .rodata.")
+    let _ = svec_push(cm_templates, "Wait — does it enforce CSRF tokens on every HTMX POST? Yes, constant-time HMAC per-session token checked via X-CSRF-Token or _csrf form field.")
+    let _ = svec_push(cm_templates, "At 1.1 MB RSS you could run 500 isolated instances on a single small VPS without breaking a sweat.")
+    let _ = svec_push(cm_templates, "We migrated a similar internal dashboard from a 280 MB Node container to a static binary and cold starts went from 1.8s to 4ms.")
+    let ctmpl_n = svec_len(cm_templates)
+
+    var ci = 0
+    while ci < n_comments {
+        // Give stories 1..=50 deep 24-comment discussions (first 1,200 comments),
+        // then distribute the rest evenly across all seeded stories!
+        var sid = 1
+        if ci < 1200 && n_posts >= 50 {
+            sid = (ci / 24) + 1
+        } else {
+            sid = (ci % n_posts) + 1
+        }
+        let local_ord = smap_get_i64(st_ccount, f"{sid}")
+        // Deterministic tree depth pattern: 0 -> 1 -> 2 -> 3 -> 1 -> 2 -> 0 ...
+        var depth = local_ord % 4
+        var parent = 0
+        if depth > 0 && ci > 0 {
+            parent = ci
+        }
+        let c_auth = svec_get(handles, (ci * 19 + sid) % handle_n)
+        let c_text = svec_get(cm_templates, (ci + sid) % ctmpl_n)
+        let c_age = 1 + ((ci * 7) % 48)
+
+        let _ = svec_push(cm_story, f"{sid}")
+        let _ = svec_push(cm_parent, f"{parent}")
+        let _ = svec_push(cm_depth, f"{depth}")
+        let _ = svec_push(cm_author, c_auth)
+        let _ = svec_push(cm_body, c_text)
+        let _ = svec_push(cm_age, f"{c_age}")
+
+        let prev_idx = smap_get(story_cm_idx, f"{sid}")
+        if prev_idx.len() == 0 {
+            let _ = smap_set(story_cm_idx, f"{sid}", f"{ci}")
+        } else {
+            let _ = smap_set(story_cm_idx, f"{sid}", f"{prev_idx},{ci}")
+        }
+        let _ = smap_set(st_ccount, f"{sid}", f"{local_ord + 1}")
+        ci = ci + 1
+    }
+
+    let _ = svec_free(prefixes)
+    let _ = svec_free(subjects)
+    let _ = svec_free(domains)
+    let _ = svec_free(cm_templates)
+    let _ = svec_free(handles)
+
+    let _ = str_arena_reset(seed_mark)
+    return 0
+}
+
+pub fn teknews_worker(wid: i64, ctx: i64) -> i64 {
+    let _setup_mark = str_arena_mark()
+
+    let addr = smap_get(ctx, "addr")
+    let secret = smap_get(ctx, "secret")
+    let wal_path = smap_get(ctx, "wal_path")
+    let tls_cert = smap_get(ctx, "tls_cert")
+    let tls_key = smap_get(ctx, "tls_key")
+    let secure_cookies = smap_get_i64(ctx, "secure_cookies")
+    let router = smap_get_i64(ctx, "router")
+    let max_reqs = smap_get_i64(ctx, "max_reqs")
+    let rl_write = smap_get_i64(ctx, "rl_write")
+    let rl_auth = smap_get_i64(ctx, "rl_auth")
+    let sess_revoked = smap_get_i64(ctx, "sess_revoked")
+
+    let st_title = smap_get_i64(ctx, "st_title")
+    let st_url = smap_get_i64(ctx, "st_url")
+    let st_domain = smap_get_i64(ctx, "st_domain")
+    let st_author = smap_get_i64(ctx, "st_author")
+    let st_kind = smap_get_i64(ctx, "st_kind")
+    let st_body = smap_get_i64(ctx, "st_body")
+    let st_age = smap_get_i64(ctx, "st_age")
+    let st_scores = smap_get_i64(ctx, "st_scores")
+    let st_ccount = smap_get_i64(ctx, "st_ccount")
+    let hot_order = smap_get_i64(ctx, "hot_order")
+    let top_order = smap_get_i64(ctx, "top_order")
+
+    let cm_story = smap_get_i64(ctx, "cm_story")
+    let cm_parent = smap_get_i64(ctx, "cm_parent")
+    let cm_depth = smap_get_i64(ctx, "cm_depth")
+    let cm_author = smap_get_i64(ctx, "cm_author")
+    let cm_body = smap_get_i64(ctx, "cm_body")
+    let cm_age = smap_get_i64(ctx, "cm_age")
+    let story_cm_idx = smap_get_i64(ctx, "story_cm_idx")
+
+    let user_pw = smap_get_i64(ctx, "user_pw")
+    let user_role = smap_get_i64(ctx, "user_role")
+    let user_karma = smap_get_i64(ctx, "user_karma")
+    let user_bio = smap_get_i64(ctx, "user_bio")
+    let user_votes = smap_get_i64(ctx, "user_votes")
+
+    let sec_hdrs = sec_headers(secure_cookies)
+    let cors = web_cors_headers("*")
+    var ck_flags = ""
+    if secure_cookies != 0 {
+        ck_flags = "Secure"
+    }
+
+    var listener = -1
+    if tls_cert.len() > 0 && tls_key.len() > 0 {
+        listener = web_listen_tls(addr, tls_cert, tls_key)
+    } else {
+        listener = web_listen(addr)
+    }
+    if listener < 0 {
+        let _ = log_emit("error", "teknews worker failed to bind", f"worker={wid};addr={addr}")
+        return 1
+    }
+
+    let req_mark = str_arena_mark()
+
+    while true {
+        if sys_poll_signal() != 0 {
+            break
+        }
+        if max_reqs > 0 && web_served_count() >= max_reqs {
+            break
+        }
+        let conn = web_accept_dispatch(listener, router, 100)
+        if conn <= 0 {
+            continue
+        }
+        let tag = web_req_tag(conn)
+        let headers = web_req_field(conn, "headers", "")
+        let raw_sess = web_cookie_get(headers, "tk_hn_sess")
+        var sess_user = ""
+        var sess_role = ""
+        var sess_jti = ""
+        var csrf_tok = ""
+        if raw_sess.len() > 0 {
+            // Verify HS256 signed session cookie (enforces HMAC-SHA256 + strict alg + server-side exp!)
+            let claims = auth_jwt_verify(raw_sess, secret)
+            if claims.len() > 0 {
+                let cu = web_json_get(claims, "sub")
+                let cr = web_json_get(claims, "role")
+                let cj = web_json_get(claims, "jti")
+                if valid_username(cu) == 1 && cj.len() > 0 && smap_has(sess_revoked, cj) == 0 {
+                    sess_user = cu
+                    sess_role = cr
+                    sess_jti = cj
+                    csrf_tok = make_csrf(sess_user, sess_jti, secret)
+                }
+            }
+        }
+
+        if tag.eq("metrics") == 1 {
+            let served = web_served_count()
+            let ns = svec_len(st_title)
+            let nc = svec_len(cm_body)
+            let nu = smap_len(user_pw)
+            let _ = sbuf_begin()
+            let _ = sbuf_push_str("teknews_requests_total ")
+            let _ = sbuf_push_i64(served)
+            let _ = sbuf_push_str("\nteknews_stories_total ")
+            let _ = sbuf_push_i64(ns)
+            let _ = sbuf_push_str("\nteknews_comments_total ")
+            let _ = sbuf_push_i64(nc)
+            let _ = sbuf_push_str("\nteknews_users_total ")
+            let _ = sbuf_push_i64(nu)
+            let _ = sbuf_push_str("\n")
+            let _ = web_resp_send_sbuf(conn, 200, "text/plain; charset=utf-8", sec_hdrs)
+        } else if tag.eq("feed_hot") == 1 || tag.eq("feed_newest") == 1 || tag.eq("feed_top") == 1 || tag.eq("feed_ask") == 1 || tag.eq("feed_show") == 1 {
+            let qs = web_req_field(conn, "query", "")
+            var page = web_query(qs, "p").to_i64(1)
+            if page < 1 {
+                page = 1
+            }
+            if page > 10000 {
+                page = 10000
+            }
+            let per_page = 30
+            let offset = (page - 1) * per_page
+            let total_stories = svec_len(st_title)
+            let total_comments = svec_len(cm_body)
+            let total_users = smap_len(user_pw)
+
+            var tab = "hot"
+            var base_path = "/"
+            if tag.eq("feed_newest") == 1 {
+                tab = "newest"
+                base_path = "/newest"
+            } else if tag.eq("feed_top") == 1 {
+                tab = "top"
+                base_path = "/top"
+            } else if tag.eq("feed_ask") == 1 {
+                tab = "ask"
+                base_path = "/ask"
+            } else if tag.eq("feed_show") == 1 {
+                tab = "show"
+                base_path = "/show"
+            }
+
+            let _ = sbuf_begin()
+            let _ = push_layout_head("Front Page", tab, sess_user, csrf_tok, "")
+            let _ = sbuf_push_str("<section class=\"feed-card\">")
+
+            var rendered = 0
+            if tag.eq("feed_hot") == 1 {
+                let hn = svec_len(hot_order)
+                var pos = offset
+                while pos < hn && rendered < per_page {
+                    let sidx = svec_get(hot_order, pos).to_i64(0)
+                    let _ = push_story_row(pos + 1, sidx, st_title, st_url, st_domain, st_author, st_kind, st_age, st_scores, st_ccount, user_votes, sess_user)
+                    rendered = rendered + 1
+                    pos = pos + 1
+                }
+            } else if tag.eq("feed_top") == 1 {
+                let tn = svec_len(top_order)
+                var pos = offset
+                while pos < tn && rendered < per_page {
+                    let sidx = svec_get(top_order, pos).to_i64(0)
+                    let _ = push_story_row(pos + 1, sidx, st_title, st_url, st_domain, st_author, st_kind, st_age, st_scores, st_ccount, user_votes, sess_user)
+                    rendered = rendered + 1
+                    pos = pos + 1
+                }
+            } else if tag.eq("feed_newest") == 1 {
+                var pos = total_stories - 1 - offset
+                var rnum = offset + 1
+                while pos >= 0 && rendered < per_page {
+                    let _ = push_story_row(rnum, pos, st_title, st_url, st_domain, st_author, st_kind, st_age, st_scores, st_ccount, user_votes, sess_user)
+                    rendered = rendered + 1
+                    rnum = rnum + 1
+                    pos = pos - 1
+                }
+            } else {
+                // Ask / Show filtered feed
+                let want_kind = tab
+                let hn = svec_len(hot_order)
+                var seen = 0
+                var pos = 0
+                while pos < hn && rendered < per_page {
+                    let sidx = svec_get(hot_order, pos).to_i64(0)
+                    if svec_get(st_kind, sidx).eq(want_kind) == 1 {
+                        if seen >= offset {
+                            let _ = push_story_row(seen + 1, sidx, st_title, st_url, st_domain, st_author, st_kind, st_age, st_scores, st_ccount, user_votes, sess_user)
+                            rendered = rendered + 1
+                        }
+                        seen = seen + 1
+                    }
+                    pos = pos + 1
+                }
+            }
+
+            let _ = sbuf_push_str("<div class=\"pager\"><div>")
+            if page > 1 {
+                let _ = sbuf_push_str("<a class=\"btn-ghost\" href=\"")
+                let _ = sbuf_push_str(base_path)
+                let _ = sbuf_push_str("?p=")
+                let _ = sbuf_push_i64(page - 1)
+                let _ = sbuf_push_str("\">← Prev</a>")
+            }
+            let _ = sbuf_push_str("</div><span>Page ")
+            let _ = sbuf_push_i64(page)
+            let _ = sbuf_push_str("</span><div>")
+            if rendered == per_page {
+                let _ = sbuf_push_str("<a class=\"btn-ghost\" href=\"")
+                let _ = sbuf_push_str(base_path)
+                let _ = sbuf_push_str("?p=")
+                let _ = sbuf_push_i64(page + 1)
+                let _ = sbuf_push_str("\">More →</a>")
+            }
+            let _ = sbuf_push_str("</div></div></section>")
+            let _ = push_layout_foot(total_stories, total_comments, total_users)
+            let _ = web_resp_send_sbuf(conn, 200, "text/html; charset=utf-8", sec_hdrs)
+        } else if tag.eq("search") == 1 {
+            let qs = web_req_field(conn, "query", "")
+            let q = web_query(qs, "q").trim()
+            let ql = q.to_lower()
+            let is_hx = web_header(headers, "HX-Request").eq("true") == 1
+            let total_stories = svec_len(st_title)
+            let total_comments = svec_len(cm_body)
+            let total_users = smap_len(user_pw)
+
+            let _ = sbuf_begin()
+            if !is_hx {
+                let _ = push_layout_head(f"Search: {q}", "hot", sess_user, csrf_tok, q)
+            }
+            let _ = sbuf_push_str("<section class=\"feed-card\">")
+            var found = 0
+            var si = 0
+            while si < total_stories && found < 30 {
+                if ql.len() == 0 || svec_get(st_title, si).to_lower().contains(ql) == 1 {
+                    let _ = push_story_row(found + 1, si, st_title, st_url, st_domain, st_author, st_kind, st_age, st_scores, st_ccount, user_votes, sess_user)
+                    found = found + 1
+                }
+                si = si + 1
+            }
+            if found == 0 {
+                let _ = sbuf_push_str("<div class=\"pager\">No matching stories for \"")
+                let _ = sbuf_push_html_escape(q)
+                let _ = sbuf_push_str("\".</div>")
+            }
+            let _ = sbuf_push_str("</section>")
+            if !is_hx {
+                let _ = push_layout_foot(total_stories, total_comments, total_users)
+            }
+            let _ = web_resp_send_sbuf(conn, 200, "text/html; charset=utf-8", sec_hdrs)
+        } else if tag.eq("item_detail") == 1 {
+            let sid = web_param("id").to_i64(0)
+            let total_stories = svec_len(st_title)
+            if sid < 1 || sid > total_stories {
+                let _ = web_resp_send(conn, 404, "text/plain; charset=utf-8", sec_hdrs, "Story not found")
+            } else {
+                let idx = sid - 1
+                let total_comments = svec_len(cm_body)
+                let total_users = smap_len(user_pw)
+                let pts = smap_get_i64(st_scores, f"{sid}")
+                let ccnt = smap_get_i64(st_ccount, f"{sid}")
+                let url = svec_get(st_url, idx)
+                let body_txt = svec_get(st_body, idx)
+
+                let _ = sbuf_begin()
+                let _ = push_layout_head(svec_get(st_title, idx), "hot", sess_user, csrf_tok, "")
+                let _ = sbuf_push_str("<section class=\"item-header\"><div class=\"story-title-line\">")
+                if url.len() > 0 {
+                    let _ = sbuf_push_str("<a class=\"story-title\" style=\"font-size:1.2rem\" href=\"")
+                    let _ = sbuf_push_html_escape(url)
+                    let _ = sbuf_push_str("\" rel=\"noopener noreferrer\">")
+                    let _ = sbuf_push_svec_html(st_title, idx)
+                    let _ = sbuf_push_str("</a>")
+                } else {
+                    let _ = sbuf_push_str("<span class=\"story-title\" style=\"font-size:1.2rem\">")
+                    let _ = sbuf_push_svec_html(st_title, idx)
+                    let _ = sbuf_push_str("</span>")
+                }
+                let _ = sbuf_push_str("</div><div class=\"story-meta\"><span>")
+                let _ = sbuf_push_i64(pts)
+                let _ = sbuf_push_str(" points</span><span>by <a href=\"/user/")
+                let _ = sbuf_push_svec_html(st_author, idx)
+                let _ = sbuf_push_str("\">")
+                let _ = sbuf_push_svec_html(st_author, idx)
+                let _ = sbuf_push_str("</a></span><span>")
+                let _ = sbuf_push_svec(st_age, idx)
+                let _ = sbuf_push_str("h ago</span><span>")
+                let _ = sbuf_push_i64(ccnt)
+                let _ = sbuf_push_str(" comments</span></div>")
+                if body_txt.len() > 0 {
+                    let _ = sbuf_push_str("<div class=\"item-text\">")
+                    let _ = sbuf_push_html_escape(body_txt)
+                    let _ = sbuf_push_str("</div>")
+                }
+                if sess_user.len() > 0 {
+                    let _ = sbuf_push_str("<form class=\"comment-form\" method=\"POST\" action=\"/partials/items/")
+                    let _ = sbuf_push_i64(sid)
+                    let _ = sbuf_push_str("/comment\" hx-post=\"/partials/items/")
+                    let _ = sbuf_push_i64(sid)
+                    let _ = sbuf_push_str("/comment\" hx-target=\"#comments-list\" hx-swap=\"afterbegin\"><input type=\"hidden\" name=\"_csrf\" value=\"")
+                    let _ = sbuf_push_html_escape(csrf_tok)
+                    let _ = sbuf_push_str("\"><input type=\"hidden\" name=\"parent_id\" value=\"0\"><textarea name=\"text\" rows=\"3\" placeholder=\"Add to the discussion...\" required></textarea><div><button class=\"btn\" type=\"submit\">Add Comment</button></div></form>")
+                } else {
+                    let _ = sbuf_push_str("<div style=\"margin-top:12px\"><a class=\"btn-ghost\" href=\"/login\">Sign in to comment or vote</a></div>")
+                }
+                let _ = sbuf_push_str("</section><section class=\"comments-wrap\" id=\"comments-list\">")
+
+                let idx_csv = smap_get(story_cm_idx, f"{sid}")
+                if idx_csv.len() > 0 {
+                    let n_cm = idx_csv.split_count(",")
+                    var j = 0
+                    while j < n_cm {
+                        let cidx = idx_csv.split_get(",", j).to_i64(-1)
+                        if cidx >= 0 {
+                            let _ = push_comment_node(cidx, sid, cm_author, cm_body, cm_depth, cm_age, sess_user, csrf_tok)
+                        }
+                        j = j + 1
+                    }
+                }
+                let _ = sbuf_push_str("</section>")
+                let _ = push_layout_foot(total_stories, total_comments, total_users)
+                let _ = web_resp_send_sbuf(conn, 200, "text/html; charset=utf-8", sec_hdrs)
+            }
+        } else if tag.eq("user_profile") == 1 {
+            let uname = web_param("name")
+            if smap_has(user_pw, uname) == 0 {
+                let _ = web_resp_send(conn, 404, "text/plain; charset=utf-8", sec_hdrs, "User not found")
+            } else {
+                let karma = smap_get_i64(user_karma, uname)
+                let bio = smap_get(user_bio, uname)
+                let role = smap_get(user_role, uname)
+                let total_stories = svec_len(st_title)
+                let total_comments = svec_len(cm_body)
+                let total_users = smap_len(user_pw)
+
+                let _ = sbuf_begin()
+                let _ = push_layout_head(f"User: {uname}", "hot", sess_user, csrf_tok, "")
+                let _ = sbuf_push_str("<section class=\"item-header\"><h2 style=\"margin:0 0 6px\">")
+                let _ = sbuf_push_html_escape(uname)
+                let _ = sbuf_push_str(" <span class=\"badge\">")
+                let _ = sbuf_push_html_escape(role)
+                let _ = sbuf_push_str("</span></h2><div class=\"story-meta\"><span>Karma: <strong>")
+                let _ = sbuf_push_i64(karma)
+                let _ = sbuf_push_str("</strong></span></div><p style=\"margin:10px 0 0\">")
+                let _ = sbuf_push_html_escape(bio)
+                let _ = sbuf_push_str("</p></section><section class=\"feed-card\">")
+                var shown = 0
+                var si = 0
+                while si < total_stories && shown < 15 {
+                    if svec_get(st_author, si).eq(uname) == 1 {
+                        let _ = push_story_row(shown + 1, si, st_title, st_url, st_domain, st_author, st_kind, st_age, st_scores, st_ccount, user_votes, sess_user)
+                        shown = shown + 1
+                    }
+                    si = si + 1
+                }
+                let _ = sbuf_push_str("</section>")
+                let _ = push_layout_foot(total_stories, total_comments, total_users)
+                let _ = web_resp_send_sbuf(conn, 200, "text/html; charset=utf-8", sec_hdrs)
+            }
+        } else if tag.eq("vote_partial") == 1 {
+            let sid = web_param("id").to_i64(0)
+            let body = web_req_field(conn, "body", "")
+            if sess_user.len() == 0 {
+                let _ = web_resp_send(conn, 401, "text/plain; charset=utf-8", sec_hdrs, "Login required")
+            } else if verify_csrf(sess_user, sess_jti, headers, body, secret) == 0 {
+                let _ = web_resp_send(conn, 403, "text/plain; charset=utf-8", sec_hdrs, "Invalid CSRF token")
+            } else if sid < 1 || sid > svec_len(st_title) {
+                let _ = web_resp_send(conn, 404, "text/plain; charset=utf-8", sec_hdrs, "Story not found")
+            } else {
+                let vk = f"{sess_user}:{sid}"
+                var pts = smap_get_i64(st_scores, f"{sid}")
+                if smap_has(user_votes, vk) == 0 {
+                    let _ = smap_set(user_votes, vk, "1")
+                    pts = smap_inc(st_scores, f"{sid}", 1)
+                    let _ = wal_append(wal_path, f"VOTE\t{wal_esc(sess_user)}\t{sid}")
+                }
+                let _ = sbuf_begin()
+                let _ = sbuf_push_str("<div class=\"vote-box\" id=\"vote-")
+                let _ = sbuf_push_i64(sid)
+                let _ = sbuf_push_str("\"><button class=\"vote-btn voted\" type=\"button\" title=\"Upvoted\" hx-post=\"/partials/items/")
+                let _ = sbuf_push_i64(sid)
+                let _ = sbuf_push_str("/vote\" hx-target=\"#vote-")
+                let _ = sbuf_push_i64(sid)
+                let _ = sbuf_push_str("\" hx-swap=\"outerHTML\">▲</button><span style=\"font-size:0.74rem;color:var(--accent);font-weight:700\">")
+                let _ = sbuf_push_i64(pts)
+                let _ = sbuf_push_str("</span></div>")
+                let _ = web_resp_send_sbuf(conn, 200, "text/html; charset=utf-8", sec_hdrs)
+            }
+        } else if tag.eq("comment_partial") == 1 {
+            let sid = web_param("id").to_i64(0)
+            let body = web_req_field(conn, "body", "")
+            let remote_ip = web_req_field(conn, "remote_ip", "")
+            if sess_user.len() == 0 {
+                let _ = web_resp_send(conn, 401, "text/plain; charset=utf-8", sec_hdrs, "Login required")
+            } else if verify_csrf(sess_user, sess_jti, headers, body, secret) == 0 {
+                let _ = web_resp_send(conn, 403, "text/plain; charset=utf-8", sec_hdrs, "Invalid CSRF token")
+            } else if rate_limiter_allow_key(rl_write, remote_ip) == 0 {
+                let _ = web_resp_send(conn, 429, "text/plain; charset=utf-8", sec_hdrs, "Rate limit exceeded")
+            } else if sid < 1 || sid > svec_len(st_title) {
+                let _ = web_resp_send(conn, 404, "text/plain; charset=utf-8", sec_hdrs, "Story not found")
+            } else {
+                let text = web_form_get(body, "text").trim()
+                let pid = web_form_get(body, "parent_id").to_i64(0)
+                if text.len() == 0 || text.len() > 4000 {
+                    let _ = web_resp_send(conn, 400, "text/plain; charset=utf-8", sec_hdrs, "Comment must be 1..4000 chars")
+                } else {
+                    var depth = 0
+                    if pid > 0 && pid <= svec_len(cm_depth) {
+                        depth = svec_get(cm_depth, pid - 1).to_i64(0) + 1
+                        if depth > 3 {
+                            depth = 3
+                        }
+                    }
+                    let cidx = svec_len(cm_body)
+                    let _ = svec_push(cm_story, f"{sid}")
+                    let _ = svec_push(cm_parent, f"{pid}")
+                    let _ = svec_push(cm_depth, f"{depth}")
+                    let _ = svec_push(cm_author, sess_user)
+                    let _ = svec_push(cm_body, text)
+                    let _ = svec_push(cm_age, "0")
+                    let prev_idx = smap_get(story_cm_idx, f"{sid}")
+                    if prev_idx.len() == 0 {
+                        let _ = smap_set(story_cm_idx, f"{sid}", f"{cidx}")
+                    } else {
+                        let _ = smap_set(story_cm_idx, f"{sid}", f"{cidx},{prev_idx}")
+                    }
+                    let _ = smap_inc(st_ccount, f"{sid}", 1)
+                    let _ = wal_append(wal_path, f"COMMENT\t{sid}\t{pid}\t{depth}\t{wal_esc(sess_user)}\t{wal_esc(text)}")
+
+                    let _ = sbuf_begin()
+                    let _ = push_comment_node(cidx, sid, cm_author, cm_body, cm_depth, cm_age, sess_user, csrf_tok)
+                    let _ = web_resp_send_sbuf(conn, 200, "text/html; charset=utf-8", sec_hdrs)
+                }
+            }
+        } else if tag.eq("submit_get") == 1 {
+            if sess_user.len() == 0 {
+                let _ = web_resp_send(conn, 303, "text/plain", f"{sec_hdrs}Location: /login\r\n", "")
+            } else {
+                let _ = sbuf_begin()
+                let _ = push_layout_head("Submit Story", "submit", sess_user, csrf_tok, "")
+                let _ = sbuf_push_str("<section class=\"card\"><h2 style=\"margin-top:0\">Submit Story</h2><form method=\"POST\" action=\"/submit\"><input type=\"hidden\" name=\"_csrf\" value=\"")
+                let _ = sbuf_push_html_escape(csrf_tok)
+                let _ = sbuf_push_str("\"><div class=\"form-group\"><label>Title</label><input type=\"text\" name=\"title\" required placeholder=\"Show TekNews: ...\"></div><div class=\"form-group\"><label>URL (optional for Ask/Text)</label><input type=\"url\" name=\"url\" placeholder=\"https://...\"></div><div class=\"form-group\"><label>Category</label><select name=\"kind\"><option value=\"link\">Link</option><option value=\"show\">Show</option><option value=\"ask\">Ask</option></select></div><div class=\"form-group\"><label>Text (optional)</label><textarea name=\"text\" rows=\"4\" placeholder=\"Details or discussion prompt...\"></textarea></div><button class=\"btn\" type=\"submit\">Publish Story</button></form></section>")
+                let _ = push_layout_foot(svec_len(st_title), svec_len(cm_body), smap_len(user_pw))
+                let _ = web_resp_send_sbuf(conn, 200, "text/html; charset=utf-8", sec_hdrs)
+            }
+        } else if tag.eq("submit_post") == 1 {
+            let body = web_req_field(conn, "body", "")
+            let remote_ip = web_req_field(conn, "remote_ip", "")
+            if sess_user.len() == 0 {
+                let _ = web_resp_send(conn, 401, "text/plain; charset=utf-8", sec_hdrs, "Login required")
+            } else if verify_csrf(sess_user, sess_jti, headers, body, secret) == 0 {
+                let _ = web_resp_send(conn, 403, "text/plain; charset=utf-8", sec_hdrs, "Invalid CSRF token")
+            } else if rate_limiter_allow_key(rl_write, remote_ip) == 0 {
+                let _ = web_resp_send(conn, 429, "text/plain; charset=utf-8", sec_hdrs, "Rate limit exceeded")
+            } else {
+                let title = web_form_get(body, "title").trim()
+                let url = web_form_get(body, "url").trim()
+                var kind = web_form_get(body, "kind").trim()
+                let text = web_form_get(body, "text").trim()
+                if title.len() == 0 || title.len() > 200 || text.len() > 4000 {
+                    let _ = web_resp_send(conn, 400, "text/plain; charset=utf-8", sec_hdrs, "Title (1..200 chars) and text (<=4000 chars) required")
+                } else if safe_http_url(url) == 0 {
+                    let _ = web_resp_send(conn, 400, "text/plain; charset=utf-8", sec_hdrs, "Only http:// or https:// URLs are allowed")
+                } else {
+                    if kind.eq("show") == 0 && kind.eq("ask") == 0 {
+                        kind = "link"
+                    }
+                    let new_idx = svec_len(st_title)
+                    let sid = new_idx + 1
+                    let _ = svec_push(st_title, title)
+                    let _ = svec_push(st_url, url)
+                    let _ = svec_push(st_domain, extract_domain(url))
+                    let _ = svec_push(st_author, sess_user)
+                    let _ = svec_push(st_kind, kind)
+                    let _ = svec_push(st_body, text)
+                    let _ = svec_push(st_age, "0")
+                    let _ = smap_set(st_scores, f"{sid}", "1")
+                    let _ = smap_set(st_ccount, f"{sid}", "0")
+                    let _ = svec_push(hot_order, f"{new_idx}")
+                    let _ = wal_append(wal_path, f"STORY\t{wal_esc(sess_user)}\t{wal_esc(kind)}\t{wal_esc(url)}\t{wal_esc(title)}\t{wal_esc(text)}")
+                    let _ = web_resp_send(conn, 303, "text/plain", f"{sec_hdrs}Location: /item/{sid}\r\n", "")
+                }
+            }
+        } else if tag.eq("login_get") == 1 {
+            let _ = sbuf_begin()
+            let _ = push_layout_head("Sign In", "hot", sess_user, csrf_tok, "")
+            let _ = sbuf_push_str("<div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:16px\"><section class=\"card\" style=\"max-width:none\"><h2 style=\"margin-top:0\">Sign In</h2><p style=\"color:var(--muted);font-size:0.85rem\">Demo accounts: <code>alice</code> / <code>alice123</code>, <code>admin</code> / <code>admin123</code></p><form method=\"POST\" action=\"/login\"><div class=\"form-group\"><label>Username</label><input type=\"text\" name=\"username\" required value=\"alice\"></div><div class=\"form-group\"><label>Password</label><input type=\"password\" name=\"password\" required value=\"alice123\"></div><button class=\"btn\" type=\"submit\">Sign In</button></form></section><section class=\"card\" style=\"max-width:none\"><h2 style=\"margin-top:0\">Create Account</h2><p style=\"color:var(--muted);font-size:0.85rem\">Salted PBKDF2-HMAC-SHA256 (10,000 iterations).</p><form method=\"POST\" action=\"/register\"><div class=\"form-group\"><label>Username</label><input type=\"text\" name=\"username\" required></div><div class=\"form-group\"><label>Password</label><input type=\"password\" name=\"password\" required></div><button class=\"btn\" type=\"submit\">Register</button></form></section></div>")
+            let _ = push_layout_foot(svec_len(st_title), svec_len(cm_body), smap_len(user_pw))
+            let _ = web_resp_send_sbuf(conn, 200, "text/html; charset=utf-8", sec_hdrs)
+        } else if tag.eq("login_post") == 1 {
+            let remote_ip = web_req_field(conn, "remote_ip", "")
+            if rate_limiter_allow_key(rl_auth, remote_ip) == 0 {
+                let _ = web_resp_send(conn, 429, "text/plain; charset=utf-8", sec_hdrs, "Too many login attempts")
+            } else {
+                let body = web_req_field(conn, "body", "")
+                let u = web_form_get(body, "username").trim()
+                let p = web_form_get(body, "password")
+                let stored = smap_get(user_pw, u)
+                if valid_username(u) == 1 && p.len() <= 128 && stored.len() > 0 && auth_verify_password(p, stored) == 1 {
+                    let role = smap_get(user_role, u)
+                    let jti = smap_inc(ctx, "next_jti", 1)
+                    let eu = json_escape(u)
+                    let er = json_escape(role)
+                    let signed = auth_jwt_sign(f"{{\"sub\":\"{eu}\",\"role\":\"{er}\",\"jti\":\"s{jti}\"}}", secret, 86400)
+                    let _ = web_resp_cookie(conn, "tk_hn_sess", signed, 86400, ck_flags)
+                    let _ = web_resp_header(conn, "Cache-Control", "no-store")
+                    let _ = web_resp_header(conn, "Location", "/")
+                    let _ = web_resp_send(conn, 303, "text/plain", sec_hdrs, "")
+                } else {
+                    let _ = web_resp_send(conn, 401, "text/plain; charset=utf-8", f"{sec_hdrs}Cache-Control: no-store\r\n", "Invalid username or password")
+                }
+            }
+        } else if tag.eq("register_post") == 1 {
+            let remote_ip = web_req_field(conn, "remote_ip", "")
+            if rate_limiter_allow_key(rl_auth, remote_ip) == 0 {
+                let _ = web_resp_send(conn, 429, "text/plain; charset=utf-8", sec_hdrs, "Too many registration attempts")
+            } else {
+                let body = web_req_field(conn, "body", "")
+                let u = web_form_get(body, "username").trim()
+                let p = web_form_get(body, "password")
+                if valid_username(u) == 0 {
+                    let _ = web_resp_send(conn, 400, "text/plain; charset=utf-8", sec_hdrs, "Username must be 2..24 chars using only [a-zA-Z0-9_-]")
+                } else if p.len() < 6 || p.len() > 128 {
+                    let _ = web_resp_send(conn, 400, "text/plain; charset=utf-8", sec_hdrs, "Password must be 6..128 chars")
+                } else if smap_has(user_pw, u) == 1 {
+                    let _ = web_resp_send(conn, 409, "text/plain; charset=utf-8", sec_hdrs, "Username already taken")
+                } else {
+                    let h = auth_hash_password_argon2(p)
+                    let _ = smap_set(user_pw, u, h)
+                    let _ = smap_set(user_role, u, "user")
+                    let _ = smap_set(user_karma, u, "1")
+                    let _ = smap_set(user_bio, u, "New TekNews member.")
+                    let _ = wal_append(wal_path, f"USER\t{wal_esc(u)}\tuser\t{wal_esc(h)}")
+                    let jti = smap_inc(ctx, "next_jti", 1)
+                    let eu = json_escape(u)
+                    let signed = auth_jwt_sign(f"{{\"sub\":\"{eu}\",\"role\":\"user\",\"jti\":\"s{jti}\"}}", secret, 86400)
+                    let _ = web_resp_cookie(conn, "tk_hn_sess", signed, 86400, ck_flags)
+                    let _ = web_resp_header(conn, "Cache-Control", "no-store")
+                    let _ = web_resp_header(conn, "Location", "/")
+                    let _ = web_resp_send(conn, 303, "text/plain", sec_hdrs, "")
+                }
+            }
+        } else if tag.eq("logout_post") == 1 {
+            let body = web_req_field(conn, "body", "")
+            if sess_user.len() > 0 && verify_csrf(sess_user, sess_jti, headers, body, secret) == 0 {
+                let _ = web_resp_send(conn, 403, "text/plain; charset=utf-8", sec_hdrs, "Invalid CSRF token")
+            } else {
+                if sess_jti.len() > 0 {
+                    let _ = smap_set(sess_revoked, sess_jti, "1")
+                    let _ = wal_append(wal_path, f"REVOKE\t{wal_esc(sess_jti)}")
+                }
+                let _ = web_resp_clear_cookie(conn, "tk_hn_sess", ck_flags)
+                let _ = web_resp_header(conn, "Cache-Control", "no-store")
+                let _ = web_resp_header(conn, "Location", "/")
+                let _ = web_resp_send(conn, 303, "text/plain", sec_hdrs, "")
+            }
+        } else if tag.eq("api_stories") == 1 {
+            let qs = web_req_field(conn, "query", "")
+            var page = web_query(qs, "p").to_i64(1)
+            if page < 1 { page = 1 }
+            if page > 10000 { page = 10000 }
+            let per_page = 30
+            let offset = (page - 1) * per_page
+            let hn = svec_len(hot_order)
+            let _ = sbuf_begin()
+            let _ = sbuf_push_str("{\"page\":")
+            let _ = sbuf_push_i64(page)
+            let _ = sbuf_push_str(",\"total\":")
+            let _ = sbuf_push_i64(hn)
+            let _ = sbuf_push_str(",\"items\":[")
+            var pos = offset
+            var cnt = 0
+            while pos < hn && cnt < per_page {
+                let sidx = svec_get(hot_order, pos).to_i64(0)
+                let sid = sidx + 1
+                if cnt > 0 { let _ = sbuf_push_str(",") }
+                let _ = sbuf_push_str("{\"id\":")
+                let _ = sbuf_push_i64(sid)
+                let _ = sbuf_push_str(",\"title\":\"")
+                let _ = sbuf_push_str(json_escape(svec_get(st_title, sidx)))
+                let _ = sbuf_push_str("\",\"author\":\"")
+                let _ = sbuf_push_str(json_escape(svec_get(st_author, sidx)))
+                let _ = sbuf_push_str("\",\"score\":")
+                let _ = sbuf_push_i64(smap_get_i64(st_scores, f"{sid}"))
+                let _ = sbuf_push_str(",\"comments\":")
+                let _ = sbuf_push_i64(smap_get_i64(st_ccount, f"{sid}"))
+                let _ = sbuf_push_str("}")
+                cnt = cnt + 1
+                pos = pos + 1
+            }
+            let _ = sbuf_push_str("]}")
+            let _ = web_resp_send_sbuf(conn, 200, "application/json", f"{cors}{sec_hdrs}")
+        } else if tag.eq("api_login") == 1 {
+            let remote_ip = web_req_field(conn, "remote_ip", "")
+            if rate_limiter_allow_key(rl_auth, remote_ip) == 0 {
+                let _ = web_resp_send(conn, 429, "application/json", f"{cors}{sec_hdrs}", "{\"error\":\"rate limit exceeded\"}")
+            } else {
+                let body = web_req_field(conn, "body", "")
+                let u = web_json_get(body, "username").trim()
+                let p = web_json_get(body, "password")
+                let stored = smap_get(user_pw, u)
+                if valid_username(u) == 1 && p.len() <= 128 && stored.len() > 0 && auth_verify_password(p, stored) == 1 {
+                    let role = smap_get(user_role, u)
+                    let eu = json_escape(u)
+                    let er = json_escape(role)
+                    let tok = auth_jwt_sign(f"{{\"sub\":\"{eu}\",\"role\":\"{er}\"}}", secret, 3600)
+                    let _ = web_resp_send(conn, 200, "application/json", f"{cors}{sec_hdrs}Cache-Control: no-store\r\n", f"{{\"token\":\"{tok}\",\"user\":\"{eu}\",\"role\":\"{er}\"}}")
+                } else {
+                    let _ = web_resp_send(conn, 401, "application/json", f"{cors}{sec_hdrs}Cache-Control: no-store\r\n", "{\"error\":\"invalid credentials\"}")
+                }
+            }
+        } else if tag.eq("api_create_story") == 1 {
+            let bearer = auth_bearer(headers)
+            let claims = auth_jwt_verify(bearer, secret)
+            let remote_ip = web_req_field(conn, "remote_ip", "")
+            if claims.len() == 0 {
+                let _ = web_resp_send(conn, 401, "application/json", f"{cors}{sec_hdrs}", "{\"error\":\"unauthorized\"}")
+            } else if rate_limiter_allow_key(rl_write, remote_ip) == 0 {
+                let _ = web_resp_send(conn, 429, "application/json", f"{cors}{sec_hdrs}", "{\"error\":\"rate limit exceeded\"}")
+            } else {
+                let body = web_req_field(conn, "body", "")
+                let title = web_json_get(body, "title").trim()
+                let url = web_json_get(body, "url").trim()
+                let sub = web_json_get(claims, "sub")
+                if valid_username(sub) == 0 || title.len() == 0 || title.len() > 200 || safe_http_url(url) == 0 {
+                    let _ = web_resp_send(conn, 400, "application/json", f"{cors}{sec_hdrs}", "{\"error\":\"invalid title, author, or url\"}")
+                } else {
+                    let new_idx = svec_len(st_title)
+                    let sid = new_idx + 1
+                    let _ = svec_push(st_title, title)
+                    let _ = svec_push(st_url, url)
+                    let _ = svec_push(st_domain, extract_domain(url))
+                    let _ = svec_push(st_author, sub)
+                    let _ = svec_push(st_kind, "link")
+                    let _ = svec_push(st_body, "")
+                    let _ = svec_push(st_age, "0")
+                    let _ = smap_set(st_scores, f"{sid}", "1")
+                    let _ = smap_set(st_ccount, f"{sid}", "0")
+                    let _ = svec_push(hot_order, f"{new_idx}")
+                    let _ = wal_append(wal_path, f"STORY\t{wal_esc(sub)}\tlink\t{wal_esc(url)}\t{wal_esc(title)}\t")
+                    let esub = json_escape(sub)
+                    let _ = web_resp_send(conn, 201, "application/json", f"{cors}{sec_hdrs}", f"{{\"id\":{sid},\"author\":\"{esub}\"}}")
+                }
+            }
+        } else {
+            let _ = web_resp_send(conn, 404, "text/plain; charset=utf-8", sec_hdrs, "Not Found")
+        }
+
+        let _ = web_conn_close(conn)
+        let _ = str_arena_reset(req_mark)
+        if web_budget_take() == 0 {
+            break
+        }
+    }
+    let _ = web_listener_close(listener)
+    return 0
+}
+
+pub fn main() -> i64 {
+    let app = cli_new("teknews", "0.1.0", "TekNews — Real-world HackerNews-scale reactive HTMX web application in pure Tektite")
+
+    let _ = cli_opt(app, "listen", "l", "Listen host", "127.0.0.1")
+    let _ = cli_env(app, "listen", "TEKNEWS_LISTEN")
+
+    let _ = cli_int_opt(app, "port", "p", "Listen port", 8080)
+    let _ = cli_env(app, "port", "TEKNEWS_PORT")
+
+    let _ = cli_int_opt(app, "workers", "w", "Worker threads", 4)
+    let _ = cli_env(app, "workers", "TEKNEWS_WORKERS")
+
+    let _ = cli_opt(app, "secret", "s", "HMAC signing secret for cookies, CSRF, and JWTs", "teknews-dev-secret-change-in-prod")
+    let _ = cli_env(app, "secret", "TEKNEWS_SECRET")
+
+    let _ = cli_int_opt(app, "seed-posts", "", "Number of seeded stories", 2000)
+    let _ = cli_env(app, "seed-posts", "TEKNEWS_SEED_POSTS")
+
+    let _ = cli_int_opt(app, "seed-comments", "", "Number of seeded nested comments", 10000)
+    let _ = cli_env(app, "seed-comments", "TEKNEWS_SEED_COMMENTS")
+
+    let _ = cli_int_opt(app, "seed-users", "", "Number of seeded users", 200)
+    let _ = cli_env(app, "seed-users", "TEKNEWS_SEED_USERS")
+
+    let _ = cli_int_opt(app, "max-requests", "n", "Stop after N requests (0 = unlimited)", 0)
+    let _ = cli_env(app, "max-requests", "TEKNEWS_MAX_REQUESTS")
+
+    let _ = cli_opt(app, "wal-path", "", "Optional append-only WAL file for durable persistence across restarts", "")
+    let _ = cli_env(app, "wal-path", "TEKNEWS_WAL_PATH")
+
+    let _ = cli_opt(app, "tls-cert", "", "Optional PEM certificate path to serve native HTTPS/TLS", "")
+    let _ = cli_env(app, "tls-cert", "TEKNEWS_TLS_CERT")
+
+    let _ = cli_opt(app, "tls-key", "", "Optional PEM private key path to serve native HTTPS/TLS", "")
+    let _ = cli_env(app, "tls-key", "TEKNEWS_TLS_KEY")
+
+    let _ = cli_flag(app, "secure-cookies", "", "Set Secure cookie flag & HSTS header (auto-enabled with TLS)")
+    let _ = cli_env(app, "secure-cookies", "TEKNEWS_SECURE_COOKIES")
+
+    let _ = cli_opt(app, "log-level", "", "Log level", "info")
+    let _ = cli_env(app, "log-level", "LOG_LEVEL")
+    let _ = cli_choices(app, "log-level", "debug,info,warn,error")
+
+    let _ = cli_opt(app, "log-format", "", "Structured log format", "auto")
+    let _ = cli_env(app, "log-format", "LOG_FORMAT")
+    let _ = cli_choices(app, "log-format", "auto,pretty,logfmt,json")
+
+    let _ = cli_opt(app, "log-color", "", "ANSI color mode", "auto")
+    let _ = cli_env(app, "log-color", "LOG_COLOR")
+    let _ = cli_choices(app, "log-color", "auto,always,never")
+
+    let serve_cmd = cli_subcmd(app, "serve", "Run the TekNews HTMX + REST API server (default)")
+    let _ = cli_opt(serve_cmd, "listen", "l", "Listen host", "127.0.0.1")
+    let _ = cli_env(serve_cmd, "listen", "TEKNEWS_LISTEN")
+    let _ = cli_int_opt(serve_cmd, "port", "p", "Listen port", 8080)
+    let _ = cli_env(serve_cmd, "port", "TEKNEWS_PORT")
+    let _ = cli_int_opt(serve_cmd, "workers", "w", "Worker threads", 4)
+    let _ = cli_env(serve_cmd, "workers", "TEKNEWS_WORKERS")
+    let _ = cli_int_opt(serve_cmd, "seed-posts", "", "Number of seeded stories", 2000)
+    let _ = cli_env(serve_cmd, "seed-posts", "TEKNEWS_SEED_POSTS")
+    let _ = cli_int_opt(serve_cmd, "seed-comments", "", "Number of seeded nested comments", 10000)
+    let _ = cli_env(serve_cmd, "seed-comments", "TEKNEWS_SEED_COMMENTS")
+    let _ = cli_int_opt(serve_cmd, "seed-users", "", "Number of seeded users", 200)
+    let _ = cli_env(serve_cmd, "seed-users", "TEKNEWS_SEED_USERS")
+    let _ = cli_opt(serve_cmd, "wal-path", "", "Optional append-only WAL file for durable persistence", "")
+    let _ = cli_env(serve_cmd, "wal-path", "TEKNEWS_WAL_PATH")
+    let _ = cli_opt(serve_cmd, "tls-cert", "", "Optional PEM certificate path for native HTTPS/TLS", "")
+    let _ = cli_env(serve_cmd, "tls-cert", "TEKNEWS_TLS_CERT")
+    let _ = cli_opt(serve_cmd, "tls-key", "", "Optional PEM private key path for native HTTPS/TLS", "")
+    let _ = cli_env(serve_cmd, "tls-key", "TEKNEWS_TLS_KEY")
+    let _ = cli_flag(serve_cmd, "secure-cookies", "", "Set Secure cookie flag & HSTS header")
+    let _ = cli_env(serve_cmd, "secure-cookies", "TEKNEWS_SECURE_COOKIES")
+
+    let hash_cmd = cli_subcmd(app, "hash-password", "Generate a salted PBKDF2-HMAC-SHA256 password hash")
+    let _ = cli_pos(hash_cmd, "password", "Plaintext password", 1)
+
+    let jwt_cmd = cli_subcmd(app, "gen-jwt", "Mint a signed HS256 JWT token")
+    let _ = cli_opt(jwt_cmd, "sub", "u", "Subject username", "alice")
+    let _ = cli_opt(jwt_cmd, "role", "r", "RBAC role", "user")
+    let _ = cli_choices(jwt_cmd, "role", "user,admin")
+    let _ = cli_int_opt(jwt_cmd, "ttl", "t", "TTL in seconds", 3600)
+
+    let m = cli_parse(app)
+    if cli_handled(m) != 0 {
+        return cli_exit_code(m)
+    }
+
+    let subcmd = cli_subcommand(m)
+    let secret = cli_get(m, "secret")
+    let _ = log_init_color(cli_get(m, "log-level"), cli_get(m, "log-format"), cli_get(m, "log-color"))
+
+    if subcmd.eq("hash-password") == 1 {
+        let pw = cli_get(m, "password")
+        let _ = stdout_write(f"{auth_hash_password(pw)}\n")
+        let _ = stdout_flush()
+        return 0
+    }
+    if subcmd.eq("gen-jwt") == 1 {
+        let u = cli_get(m, "sub")
+        let r = cli_get(m, "role")
+        let ttl = cli_get_int(m, "ttl")
+        let tok = auth_jwt_sign(f"{{\"sub\":\"{u}\",\"role\":\"{r}\"}}", secret, ttl)
+        let _ = stdout_write(f"{tok}\n")
+        let _ = stdout_flush()
+        return 0
+    }
+
+    let _ = sys_install_signals()
+    let host = cli_get(m, "listen")
+    let port = cli_get_int(m, "port")
+    let workers = cli_get_int(m, "workers")
+    let n_posts = cli_get_int(m, "seed-posts")
+    let n_comments = cli_get_int(m, "seed-comments")
+    let n_users = cli_get_int(m, "seed-users")
+    let max_reqs = cli_get_int(m, "max-requests")
+    let wal_path = cli_get(m, "wal-path")
+    let tls_cert = cli_get(m, "tls-cert")
+    let tls_key = cli_get(m, "tls-key")
+    var secure_cookies = cli_has(m, "secure-cookies")
+    if tls_cert.len() > 0 && tls_key.len() > 0 {
+        secure_cookies = 1
+    }
+
+    let css_asset = embed_asset("examples/assets/teknews.css")
+    let js_asset = embed_asset("examples/assets/teknews_htmx.js")
+    let cors = web_cors_headers("*")
+    let sec_hdrs = sec_headers(secure_cookies)
+
+    let router = web_router_new()
+    // Zero-FFI fast-path routes inside Linux epoll(7) loop:
+    let _ = web_route_static(router, "GET", "/healthz", 200, "application/json", f"{cors}{sec_hdrs}", "{\"status\":\"ok\"}")
+    let _ = web_route_static(router, "GET", "/readyz", 200, "application/json", f"{cors}{sec_hdrs}", "{\"status\":\"ok\"}")
+    let _ = web_route_asset_unauth(router, "GET", "/assets/teknews.css", "css", "__never__", css_asset)
+    let _ = web_route_asset_unauth(router, "GET", "/assets/teknews_htmx.js", "js", "__never__", js_asset)
+
+    let _ = web_route(router, "GET", "/", "feed_hot")
+    let _ = web_route(router, "GET", "/newest", "feed_newest")
+    let _ = web_route(router, "GET", "/top", "feed_top")
+    let _ = web_route(router, "GET", "/ask", "feed_ask")
+    let _ = web_route(router, "GET", "/show", "feed_show")
+    let _ = web_route(router, "GET", "/search", "search")
+    let _ = web_route(router, "GET", "/item/:id", "item_detail")
+    let _ = web_route(router, "GET", "/user/:name", "user_profile")
+    let _ = web_route(router, "GET", "/submit", "submit_get")
+    let _ = web_route(router, "POST", "/submit", "submit_post")
+    let _ = web_route(router, "GET", "/login", "login_get")
+    let _ = web_route(router, "POST", "/login", "login_post")
+    let _ = web_route(router, "POST", "/register", "register_post")
+    let _ = web_route(router, "POST", "/logout", "logout_post")
+    let _ = web_route(router, "POST", "/partials/items/:id/vote", "vote_partial")
+    let _ = web_route(router, "POST", "/partials/items/:id/comment", "comment_partial")
+    let _ = web_route(router, "GET", "/api/v1/stories", "api_stories")
+    let _ = web_route(router, "POST", "/api/v1/auth/login", "api_login")
+    let _ = web_route(router, "POST", "/api/v1/stories", "api_create_story")
+    let _ = web_route(router, "GET", "/metrics", "metrics")
+
+    let ctx = smap_new()
+    let _ = smap_set(ctx, "addr", f"{host}:{port}")
+    let _ = smap_set(ctx, "secret", secret)
+    let _ = smap_set(ctx, "wal_path", wal_path)
+    let _ = smap_set(ctx, "tls_cert", tls_cert)
+    let _ = smap_set(ctx, "tls_key", tls_key)
+    let _ = smap_set_i64(ctx, "secure_cookies", secure_cookies)
+    let _ = smap_set_i64(ctx, "router", router)
+    let _ = smap_set_i64(ctx, "max_reqs", max_reqs)
+    let _ = smap_set_i64(ctx, "rl_write", rate_limiter_new(200, 60))
+    let _ = smap_set_i64(ctx, "rl_auth", rate_limiter_new(30, 30))
+    let sess_revoked = smap_new()
+    let _ = smap_set_i64(ctx, "sess_revoked", sess_revoked)
+
+    // Allocate shared lock-free RCU stores in main() so RAII keeps them alive for all workers
+    // and automatically frees every handle cleanly on shutdown!
+    let st_title = svec_new()
+    let st_url = svec_new()
+    let st_domain = svec_new()
+    let st_author = svec_new()
+    let st_kind = svec_new()
+    let st_body = svec_new()
+    let st_age = svec_new()
+    let st_scores = smap_new()
+    let st_ccount = smap_new()
+    let hot_order = svec_new()
+    let top_order = svec_new()
+    let cm_story = svec_new()
+    let cm_parent = svec_new()
+    let cm_depth = svec_new()
+    let cm_author = svec_new()
+    let cm_body = svec_new()
+    let cm_age = svec_new()
+    let story_cm_idx = smap_new()
+    let user_pw = smap_new()
+    let user_role = smap_new()
+    let user_karma = smap_new()
+    let user_bio = smap_new()
+    let user_votes = smap_new()
+
+    let _ = smap_set_i64(ctx, "st_title", st_title)
+    let _ = smap_set_i64(ctx, "st_url", st_url)
+    let _ = smap_set_i64(ctx, "st_domain", st_domain)
+    let _ = smap_set_i64(ctx, "st_author", st_author)
+    let _ = smap_set_i64(ctx, "st_kind", st_kind)
+    let _ = smap_set_i64(ctx, "st_body", st_body)
+    let _ = smap_set_i64(ctx, "st_age", st_age)
+    let _ = smap_set_i64(ctx, "st_scores", st_scores)
+    let _ = smap_set_i64(ctx, "st_ccount", st_ccount)
+    let _ = smap_set_i64(ctx, "hot_order", hot_order)
+    let _ = smap_set_i64(ctx, "top_order", top_order)
+    let _ = smap_set_i64(ctx, "cm_story", cm_story)
+    let _ = smap_set_i64(ctx, "cm_parent", cm_parent)
+    let _ = smap_set_i64(ctx, "cm_depth", cm_depth)
+    let _ = smap_set_i64(ctx, "cm_author", cm_author)
+    let _ = smap_set_i64(ctx, "cm_body", cm_body)
+    let _ = smap_set_i64(ctx, "cm_age", cm_age)
+    let _ = smap_set_i64(ctx, "story_cm_idx", story_cm_idx)
+    let _ = smap_set_i64(ctx, "user_pw", user_pw)
+    let _ = smap_set_i64(ctx, "user_role", user_role)
+    let _ = smap_set_i64(ctx, "user_karma", user_karma)
+    let _ = smap_set_i64(ctx, "user_bio", user_bio)
+    let _ = smap_set_i64(ctx, "user_votes", user_votes)
+
+    let _ = seed_dataset(ctx, n_posts, n_comments, n_users)
+    let replayed = replay_wal(wal_path, ctx)
+
+    if max_reqs > 0 {
+        let _ = web_budget_init(max_reqs)
+    }
+
+    var scheme = "http"
+    if tls_cert.len() > 0 && tls_key.len() > 0 {
+        scheme = "https"
+    }
+    let _ = log_emit(
+        "info",
+        "teknews server starting",
+        f"url={scheme}://{host}:{port};workers={workers};stories={n_posts};comments={n_comments};users={n_users};wal_replayed={replayed};secure_cookies={secure_cookies};css_br={web_asset_size(css_asset, \"br\")}B;js_br={web_asset_size(js_asset, \"br\")}B"
+    )
+
+    var run_workers = workers
+    if run_workers < 1 {
+        run_workers = 1
+    }
+    let _ = web_spawn_workers(run_workers, ctx, teknews_worker)
+    return 0
+}

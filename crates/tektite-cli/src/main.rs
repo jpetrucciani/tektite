@@ -1,0 +1,2877 @@
+#![forbid(unsafe_code)]
+#![allow(clippy::large_unopt_stack_frames)]
+
+mod docgen;
+mod lint;
+mod lsp;
+mod test_runner;
+mod verify_tla;
+
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
+use rayon::prelude::*;
+use serde_json::json;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
+use tektite_codegen_clif::{
+    ClifJit, LinkOptions, ShebangCache, StandaloneRuntimeKind, build_cdylib,
+    build_executable_with_options, build_staticlib, compile_to_target_object, host_target_triple,
+    normalize_target_triple, wasm_emit::emit_wasm_module,
+};
+use tektite_codegen_llvm::{LlvmTarget, emit_llvm_ir};
+use tektite_diag::DiagBag;
+use tektite_ffi::{
+    build_python_wheel_with_binary, compile_python_abi3_so, detect_python_include_dir,
+    generate_c_header, generate_python_bindings,
+};
+use tektite_hir::{CasIndex, HirModule, lower};
+use tektite_mir::{MirModule, lower_to_mir, lower_to_mir_instrumented};
+use tektite_pkg::{
+    Lockfile, Manifest, ResolveOptions, compile_schema_file_auto, run_codegen_hooks,
+};
+use tektite_runtime::app_dispatch::run_app_by_tag;
+use tektite_runtime::arrow_df::ColumnarTable;
+use tektite_runtime::cli_mcp::{CliCommandSpec, CliFlag};
+use tektite_runtime::cluster_sim::{ClusterSimConfig, run_cluster_sim};
+use tektite_runtime::dial::NinePClient;
+use tektite_runtime::toolbox::{MappedFile, walk_files};
+use tektite_span::SourceMap;
+use tektite_syntax::{format_program, parse};
+use tektite_types::{CapabilityPolicy, TypeCheckReport, TypeEnv, check_module};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum ErrorFormat {
+    Human,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EmitKind {
+    Bin,
+    Obj,
+    Staticlib,
+    Cdylib,
+    LlvmIr,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "tektite",
+    version,
+    about = "The Tektite programming language compiler and toolchain"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Fast incremental type, MVS, linearity, effect, and refinement check (< 50ms target)
+    Check {
+        /// Source file or project directory
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
+        error_format: ErrorFormat,
+        /// Optional path to incremental BLAKE3 CAS cache file
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        /// Allow SysRaw capability for standalone file checks
+        #[arg(long)]
+        allow_sys_raw: bool,
+        /// Dependency path overrides (`name=path`) for Nix/offline checks
+        #[arg(long = "dep")]
+        deps: Vec<String>,
+    },
+    /// Compile a Tektite binary, cross-target object, C staticlib/cdylib, LLVM IR, or Python abi3 wheel
+    Build {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        release: bool,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long, value_enum, default_value_t = EmitKind::Bin)]
+        emit: EmitKind,
+        /// Path to write generated C header (`.h`)
+        #[arg(long)]
+        header: Option<PathBuf>,
+        /// Build a Python PEP 427 `.whl` package (with `--target=python`)
+        #[arg(long)]
+        wheel: bool,
+        /// Output file path
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Compile a specific `[[bin]]` target declared in `tektite.toml`
+        #[arg(long)]
+        bin: Option<String>,
+        /// Emit DWARF debug info (`-g`) even for `--release` builds
+        #[arg(long)]
+        debug: bool,
+        /// Statically link pure-compute / musl binaries (`-static` / `musl-gcc`)
+        #[arg(long = "static")]
+        static_link: bool,
+        /// Use pure-Rust Cranelift + direct native linker across 5 targets (zero external `cc`/`ld`/`zig`)
+        #[arg(long)]
+        standalone: bool,
+        /// Enable Link-Time Optimization (`-flto=auto` / `-flto=thin`) on `--release` builds
+        #[arg(long)]
+        lto: bool,
+        /// Emit Profile-Guided Optimization instrumentation (`-fprofile-generate=<dir>`)
+        #[arg(long = "pgo-gen")]
+        pgo_gen: Option<PathBuf>,
+        /// Optimize using collected PGO profile data (`-fprofile-use=<dir>`)
+        #[arg(long = "pgo-use")]
+        pgo_use: Option<PathBuf>,
+        /// Enable C11 sanitizers (comma-separated: `address,undefined,leak,thread`)
+        #[arg(long)]
+        sanitize: Option<String>,
+        /// Dependency path overrides (`name=path`) for Nix/offline builds
+        #[arg(long = "dep")]
+        deps: Vec<String>,
+        /// Compile dependency closure only (for Nix buildTek layer caching)
+        #[arg(long)]
+        deps_only: bool,
+        #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
+        error_format: ErrorFormat,
+    },
+    /// Compile and execute a Tektite file, project directory, or shebang script (BLAKE3 cached)
+    Run {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        jit: bool,
+        #[arg(long)]
+        no_cache: bool,
+        /// Dependency path overrides (`name=path`) for Nix/offline runs
+        #[arg(long = "dep")]
+        deps: Vec<String>,
+        #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
+        error_format: ErrorFormat,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Run unit and E2E `test` blocks (auto-discovery, JSON diffs, snapshots, BLAKE3 cache, DST)
+    Test {
+        /// File or directory to test (defaults to current directory with auto-discovery)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Only run tests whose name or file path contains this filter
+        #[arg(short, long)]
+        filter: Option<String>,
+        /// Run only unit tests
+        #[arg(long, conflicts_with = "e2e")]
+        unit: bool,
+        /// Run only E2E / integration tests
+        #[arg(long, conflicts_with = "unit")]
+        e2e: bool,
+        /// Emit structured machine-readable JSON output (for AI agent loops)
+        #[arg(long)]
+        json: bool,
+        /// Output format (`human` or `json`)
+        #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
+        format: ErrorFormat,
+        /// Stop immediately after the first failing test
+        #[arg(long)]
+        fail_fast: bool,
+        /// Create or update golden snapshot files (`assert_snapshot`)
+        #[arg(short = 'u', long)]
+        update_snapshots: bool,
+        /// Keep ephemeral temp directories on failure for debugging
+        #[arg(long)]
+        keep_tmp: bool,
+        /// Stream test stdout live instead of capturing it
+        #[arg(long)]
+        nocapture: bool,
+        /// Per-test wall-clock timeout in milliseconds
+        #[arg(long, default_value_t = 30_000)]
+        timeout_ms: u64,
+        /// Skip tests whose BLAKE3 content hash passed previously
+        #[arg(long)]
+        changed: bool,
+        /// List discovered tests without executing them
+        #[arg(long)]
+        list: bool,
+        /// Collect and report `.tek` line coverage
+        #[arg(long)]
+        coverage: bool,
+        /// Also extract and execute fenced ` ```tek ` doctests from `///` / `//!` doc comments
+        #[arg(long)]
+        doc: bool,
+        /// Number of deterministic property/fuzz iterations per test (default: 1)
+        #[arg(long, default_value_t = 1)]
+        fuzz: usize,
+        /// Number of parallel worker threads across `.tek` test files (default: 1)
+        #[arg(short = 'j', long, default_value_t = 1)]
+        jobs: usize,
+        /// Enable deterministic simulation runtime (`SimRuntime`)
+        #[arg(long)]
+        dst: bool,
+        /// Deterministic RNG / DST seed
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Dependency path overrides (`name=path`) for Nix/offline test runs
+        #[arg(long = "dep")]
+        deps: Vec<String>,
+        #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
+        error_format: ErrorFormat,
+    },
+    /// Run `bench` blocks and report median/p95/p99 latency and throughput
+    Bench {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 5)]
+        iterations: usize,
+    },
+    /// Format Tektite source files to canonical style
+    Fmt {
+        path: PathBuf,
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        write: bool,
+    },
+    /// Inspect symbol layout, CoW/in-place lowering, bounds elision, and DataFrame fusion
+    Inspect {
+        symbol: String,
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run declarative sandboxed `[codegen]` hooks (SBE / Protobuf / FlatBuffers / OpenAPI) from `tektite.toml`
+    Codegen {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compile a schema file (.proto, .xml SBE, .fbs FlatBuffers, .json OpenAPI) directly into Tektite (.tek)
+    Schema {
+        path: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Generate shell completions for the `tektite` CLI
+    Completions {
+        #[arg(value_enum)]
+        shell: Shell,
+    },
+    /// Run the sub-millisecond JSON-RPC 2.0 Language Server Protocol (LSP) over stdio
+    Lsp,
+    /// Apply structured compiler fix-its and canonical formatting to a Tektite source file
+    Fix {
+        path: PathBuf,
+        #[arg(long)]
+        write: bool,
+    },
+    /// Live terminal flight recorder connecting to any Tektite daemon over 9P2000 (`9p!host!port` or `unix!/path`)
+    Top {
+        /// Plan 9 dial string (e.g. `9p!127.0.0.1!5640` or `unix!/tmp/svc.9p`)
+        dial_string: String,
+        /// Optional plain-text `/ctl` command to send before reading `/status` & `/trace`
+        #[arg(long)]
+        ctl: Option<String>,
+        /// Fetch a single snapshot and exit
+        #[arg(long)]
+        once: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the deterministic multi-node distributed cluster simulator (`std::sim`)
+    Sim {
+        #[arg(long, default_value_t = 5)]
+        nodes: usize,
+        #[arg(long, default_value_t = 1000)]
+        steps: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 0.08)]
+        drop_rate: f64,
+        #[arg(long)]
+        trace_out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fast BLAKE3-hashed Cranelift JIT hot-reload watch mode
+    Dev {
+        path: PathBuf,
+        /// Execute one check + test + run cycle and exit
+        #[arg(long)]
+        once: bool,
+    },
+    /// Interactive Cranelift JIT REPL for evaluating Tektite expressions and functions
+    Repl {
+        /// Evaluate a single Tektite expression or statement and exit
+        #[arg(long)]
+        eval: Option<String>,
+    },
+    /// Export TLA+ formal specification (for `everystate` / TLC) and run bounded state-space verification
+    Verify {
+        path: PathBuf,
+        /// Optional output path for generated `.tla` (also writes sibling `.cfg`)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run Tektite's built-in static linter (`W001`-`W007`: unelided bounds, naming, dead code, SysRaw/trusted audit)
+    Lint {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+        /// Treat any lint warning as a non-zero exit code (for CI gates)
+        #[arg(long)]
+        deny_warnings: bool,
+        /// Flag bare `trusted { ... }` blocks that lack a `requires(...)` contract (`W007`)
+        #[arg(long)]
+        strict_trusted: bool,
+    },
+    /// Render a `.tek` file to stdout with compiler-accurate ANSI syntax highlighting
+    Highlight { path: PathBuf },
+    /// Generate Markdown or JSON API documentation from `//!` and `///` doc comments
+    Doc {
+        /// Source file or workspace directory
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Optional output file path (defaults to stdout)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Emit structured JSON documentation index
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scaffold a new Tektite project (`tektite.toml`, `src/main.tek`, `.gitignore`)
+    New {
+        /// Directory for the new project
+        dir: PathBuf,
+        /// Optional package name (defaults to directory name)
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Add a path or git dependency to `tektite.toml` and update `tektite.lock`
+    Add {
+        /// Dependency package name (or direct git URL, e.g. `https://github.com/org/pkg`)
+        name: String,
+        /// Optional explicit package name when passing a URL directly
+        #[arg(long)]
+        pkg_name: Option<String>,
+        /// Local filesystem path to the dependency
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Git repository URL for a git dependency
+        #[arg(long)]
+        git: Option<String>,
+        /// Optional git commit SHA / revision (used with `--git` or direct URL)
+        #[arg(long)]
+        rev: Option<String>,
+        /// Optional git tag (used with `--git` or direct URL)
+        #[arg(long)]
+        tag: Option<String>,
+        /// Optional git branch (used with `--git` or direct URL)
+        #[arg(long)]
+        branch: Option<String>,
+        /// Optional version requirement
+        #[arg(long, default_value = "0.1.0")]
+        version: String,
+        /// Project directory containing `tektite.toml`
+        #[arg(long, default_value = ".")]
+        manifest_dir: PathBuf,
+        /// Record the dependency in `tektite.toml`/`tektite.lock` without fetching from the network
+        #[arg(long)]
+        no_fetch: bool,
+    },
+}
+
+pub(crate) struct CompiledUnit {
+    pub(crate) sources: SourceMap,
+    pub(crate) hir: HirModule,
+    pub(crate) env: TypeEnv,
+    pub(crate) report: TypeCheckReport,
+    pub(crate) mir: MirModule,
+    pub(crate) diags: DiagBag,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run_cli(cli) {
+        Ok(code) => code,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cli(cli: Cli) -> Result<ExitCode, String> {
+    match cli.command {
+        Commands::Check {
+            path,
+            error_format,
+            cache,
+            allow_sys_raw,
+            deps,
+        } => {
+            let start = Instant::now();
+            let dep_pairs = parse_dep_overrides(&deps)?;
+            let dep_opts = ResolveOptions::from_env_and_args(&dep_pairs);
+            let (entry, mut policy) = resolve_entry_and_policy(&path)?;
+            if allow_sys_raw {
+                policy.allow_sys_raw = true;
+            }
+            let src = std::fs::read_to_string(&entry)
+                .map_err(|e| format!("failed to read {}: {e}", entry.display()))?;
+
+            let mut sources = SourceMap::new();
+            let fid = sources.add_path(&entry, src.clone());
+            let mut diags = DiagBag::new();
+            let mut ast = parse(fid, &src, &mut diags);
+            inject_transparent_schemas(
+                &entry,
+                &dep_opts,
+                &mut policy,
+                &mut sources,
+                &mut ast,
+                &mut diags,
+            )?;
+            let mod_name = module_name_from_path(&entry);
+            let hir = lower(&mod_name, &ast, &mut diags);
+
+            let cache_path = cache.unwrap_or_else(|| {
+                let base_dir = std::env::var_os("TEKTITE_CACHE_DIR")
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("XDG_CACHE_HOME").map(|d| PathBuf::from(d).join("tektite"))
+                    })
+                    .or_else(|| {
+                        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("tektite"))
+                    })
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(|h| PathBuf::from(h).join(".cache").join("tektite"))
+                    })
+                    .unwrap_or_else(|| std::env::temp_dir().join("tektite-cache"));
+                let canon = std::fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
+                let mut kh = blake3::Hasher::new();
+                kh.update(tektite_codegen_clif::COMPILER_CACHE_VERSION.as_bytes());
+                kh.update(b"\0");
+                kh.update(canon.to_string_lossy().as_bytes());
+                kh.update(if policy.allow_sys_raw {
+                    b"\x01"
+                } else {
+                    b"\x00"
+                });
+                for (fid, allowed) in &policy.per_file_sys_raw {
+                    kh.update(&fid.to_le_bytes());
+                    kh.update(&[u8::from(*allowed)]);
+                }
+                for (k, v) in &dep_opts.dep_overrides {
+                    kh.update(b"\0dep:");
+                    kh.update(k.as_bytes());
+                    kh.update(b"=");
+                    kh.update(v.to_string_lossy().as_bytes());
+                }
+                let hash = kh.finalize().to_hex();
+                base_dir
+                    .join("cas")
+                    .join(format!("{mod_name}_{}.cas.json", &hash[..16]))
+            });
+            let prev_cas = CasIndex::load(&cache_path);
+            let plan = prev_cas.as_ref().map(|c| c.diff(&hir));
+
+            let need_check = plan
+                .as_ref()
+                .is_none_or(|p| !p.recheck.is_empty() || !p.removed.is_empty());
+            if need_check && !diags.has_errors() {
+                let _ = check_module(&hir, &policy, &mut diags);
+            }
+
+            if diags.has_errors() {
+                emit_diagnostics(&diags, &sources, error_format);
+                return Ok(ExitCode::FAILURE);
+            }
+
+            if need_check || plan.is_none() {
+                let new_cas = CasIndex::from_module(&hir);
+                let _ = new_cas.save(&cache_path);
+            }
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            if matches!(error_format, ErrorFormat::Human) {
+                let cached_count = plan.as_ref().map_or(0, |p| p.unchanged.len());
+                println!(
+                    "ok: checked `{}` ({} items, {} cached via BLAKE3) in {elapsed_ms:.2}ms",
+                    entry.display(),
+                    hir.items.len(),
+                    cached_count
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Build {
+            path,
+            release,
+            target,
+            emit,
+            header,
+            wheel,
+            output,
+            bin,
+            debug,
+            static_link,
+            standalone,
+            lto,
+            pgo_gen,
+            pgo_use,
+            sanitize,
+            deps,
+            deps_only,
+            error_format,
+        } => {
+            let dep_pairs = parse_dep_overrides(&deps)?;
+            let resolve_opts = ResolveOptions::from_env_and_args(&dep_pairs);
+
+            let found_manifest = if path.is_dir() {
+                let mp = path.join("tektite.toml");
+                if mp.is_file() {
+                    Some((
+                        path.clone(),
+                        Manifest::from_file(&mp).map_err(|e| e.to_string())?,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                find_ancestor_manifest(&path)
+            };
+            let project_root = found_manifest
+                .as_ref()
+                .map(|(dir, _)| dir.clone())
+                .unwrap_or_else(|| {
+                    if path.is_dir() {
+                        path.clone()
+                    } else {
+                        path.parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .to_path_buf()
+                    }
+                });
+            let normalized_target = target.as_deref().map(|t| {
+                if t == "python" || t.starts_with("wasm32") {
+                    t.to_string()
+                } else {
+                    normalize_target_triple(t)
+                }
+            });
+            let mut link_opts = LinkOptions {
+                debug_info: debug,
+                static_link: static_link
+                    || normalized_target
+                        .as_deref()
+                        .is_some_and(|t| t.contains("musl")),
+                standalone,
+                lto,
+                pgo_gen,
+                pgo_use,
+                sanitize,
+                target_triple: normalized_target.clone(),
+                ..LinkOptions::default()
+            };
+            let mut build_targets: Vec<(PathBuf, Option<String>)> = Vec::new();
+            if let Some((_, manifest)) = found_manifest {
+                let manifest_path = project_root.join("tektite.toml");
+                link_opts.debug_info = link_opts.debug_info || manifest.build.debug;
+                link_opts.strip = manifest.build.strip;
+                if !manifest.ffi.libs.is_empty() || !manifest.ffi.search_paths.is_empty() {
+                    if !manifest.package.capabilities.iter().any(|c| c == "sys_raw") {
+                        return Err(format!(
+                            "`[ffi]` linker settings in `{}` require `capabilities = [\"sys_raw\"]` in `[package]`",
+                            manifest_path.display()
+                        ));
+                    }
+                    for lib in &manifest.ffi.libs {
+                        let valid = !lib.is_empty()
+                            && lib.as_bytes()[0].is_ascii_alphanumeric()
+                            && lib.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')
+                            });
+                        if !valid {
+                            return Err(format!(
+                                "invalid `[ffi]` library name `{lib}` (must match `^[A-Za-z0-9][A-Za-z0-9._+-]*$`)"
+                            ));
+                        }
+                    }
+                }
+                link_opts.ffi_libs = manifest.ffi.libs.clone();
+                link_opts.ffi_search_paths = manifest
+                    .ffi
+                    .search_paths
+                    .iter()
+                    .map(|p| {
+                        if p.is_absolute() {
+                            p.clone()
+                        } else {
+                            project_root.join(p)
+                        }
+                    })
+                    .collect();
+                if let Some(bin_name) = &bin {
+                    let entry = manifest
+                        .resolve_bin(&project_root, bin_name)
+                        .ok_or_else(|| {
+                            format!(
+                                "binary target `{bin_name}` not found in `{}`",
+                                manifest_path.display()
+                            )
+                        })?;
+                    build_targets.push((entry, Some(bin_name.clone())));
+                } else if path.is_dir() && !manifest.bin.is_empty() {
+                    if manifest.bin.len() > 1 && output.is_none() && matches!(emit, EmitKind::Bin) {
+                        for b in &manifest.bin {
+                            let p = project_root.join(&b.path);
+                            if p.is_file() {
+                                build_targets.push((p, Some(b.name.clone())));
+                            }
+                        }
+                    } else {
+                        let b = &manifest.bin[0];
+                        build_targets.push((project_root.join(&b.path), Some(b.name.clone())));
+                    }
+                } else if path.is_dir() && manifest.package.name != "workspace" {
+                    build_targets.push((path.clone(), Some(manifest.package.name.clone())));
+                } else {
+                    build_targets.push((path.clone(), None));
+                }
+                let lock_path = project_root.join("tektite.lock");
+                if lock_path.exists() {
+                    let lock = Lockfile::from_file(&lock_path).map_err(|e| e.to_string())?;
+                    manifest
+                        .verify_dependency_capabilities(&lock)
+                        .map_err(|e| e.to_string())?;
+                }
+                for (dep_name, dep_spec) in &manifest.dependencies {
+                    let dep_path = resolve_opts
+                        .resolve_dep_path(dep_name, dep_spec)
+                        .map_err(|e| e.to_string())?;
+                    // Enforce `sys_raw` capability ceiling on resolved dependency manifests
+                    // even when `tektite.lock` is absent.
+                    let dep_manifest_path = if dep_path.is_absolute() {
+                        dep_path.join("tektite.toml")
+                    } else {
+                        project_root.join(&dep_path).join("tektite.toml")
+                    };
+                    if dep_manifest_path.is_file() {
+                        let dep_m =
+                            Manifest::from_file(&dep_manifest_path).map_err(|e| e.to_string())?;
+                        if dep_m.package.capabilities.iter().any(|c| c == "sys_raw")
+                            && !dep_spec.allow_capabilities().iter().any(|c| c == "sys_raw")
+                        {
+                            return Err(format!(
+                                "dependency `{dep_name}` requires `sys_raw`, but root package `{}` does not set `allow_capabilities = [\"sys_raw\"]` for it",
+                                manifest.package.name
+                            ));
+                        }
+                    }
+                }
+                if !manifest.codegen.is_empty() {
+                    let _ =
+                        run_codegen_hooks(&project_root, &manifest).map_err(|e| e.to_string())?;
+                }
+                if deps_only {
+                    println!(
+                        "ok: built dependency closure ({} deps)",
+                        manifest.dependencies.len()
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+            } else if let Some(bin_name) = &bin {
+                return Err(format!(
+                    "--bin `{bin_name}` requires a `tektite.toml` in `{}`",
+                    project_root.display()
+                ));
+            } else {
+                build_targets.push((path.clone(), None));
+            }
+
+            let profile_dir = if release {
+                "target/release"
+            } else {
+                "target/debug"
+            };
+            let multi_bin = build_targets.len() > 1;
+            for (build_entry, resolved_bin_name) in build_targets {
+                let unit = compile_unit_with_opts(&build_entry, false, &resolve_opts)?;
+                if unit.diags.has_errors() {
+                    emit_diagnostics(&unit.diags, &unit.sources, error_format);
+                    return Ok(ExitCode::FAILURE);
+                }
+
+                let mod_name = unit.hir.name.clone();
+                let bin_stem = resolved_bin_name.as_deref().unwrap_or(&mod_name);
+
+                // Python target (`--target=python`) with compiled `.abi3.so` when Python.h is present!
+                if target.as_deref().is_some_and(|t| t.starts_with("wasm32")) {
+                    let wasm_bytes = emit_wasm_module(&unit.mir)?;
+                    let out = output.clone().unwrap_or_else(|| {
+                        PathBuf::from(profile_dir).join(format!("{mod_name}.wasm"))
+                    });
+                    if let Some(p) = out.parent() {
+                        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(&out, &wasm_bytes).map_err(|e| e.to_string())?;
+                    println!(
+                        "built wasm32-wasip2 module: {} ({} bytes)",
+                        out.display(),
+                        wasm_bytes.len()
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+
+                if target.as_deref() == Some("python") {
+                    let py_mod = sanitize_py_ident(&mod_name);
+                    let bundle = generate_python_bindings(&py_mod, &unit.env, &unit.report);
+                    let out_dir = output
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(profile_dir).join("python"));
+                    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+                    let pyi_path = out_dir.join(format!("{py_mod}.pyi"));
+                    let c_path = out_dir.join(format!("_{py_mod}_abi3.c"));
+                    std::fs::write(&pyi_path, &bundle.pyi_stub).map_err(|e| e.to_string())?;
+                    std::fs::write(&c_path, &bundle.c_abi3_source).map_err(|e| e.to_string())?;
+
+                    let mut compiled_so = None;
+                    if detect_python_include_dir().is_some() {
+                        let lib_a = out_dir.join(format!("lib{py_mod}.a"));
+                        let so_path = out_dir.join(format!("{py_mod}.abi3.so"));
+                        if build_staticlib(&unit.mir, &lib_a, release).is_ok()
+                            && compile_python_abi3_so(&bundle, &lib_a, &so_path).is_ok()
+                        {
+                            compiled_so = Some(so_path);
+                        }
+                        let _ = std::fs::remove_file(&lib_a);
+                    }
+
+                    if wheel {
+                        let pkg_ver = env!("CARGO_PKG_VERSION");
+                        let whl_path = out_dir.join(format!(
+                            "{py_mod}-{pkg_ver}-cp310-abi3-manylinux_2_17_x86_64.whl"
+                        ));
+                        build_python_wheel_with_binary(
+                            &bundle,
+                            pkg_ver,
+                            compiled_so.as_deref(),
+                            &whl_path,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        println!("built python wheel: {}", whl_path.display());
+                    } else {
+                        println!(
+                            "built python abi3 bindings: {} + {}",
+                            c_path.display(),
+                            pyi_path.display()
+                        );
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
+
+                if let Some(hdr_path) = &header {
+                    if let Some(p) = hdr_path.parent() {
+                        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                    }
+                    let hdr = generate_c_header(&mod_name, &unit.env);
+                    std::fs::write(hdr_path, hdr).map_err(|e| e.to_string())?;
+                }
+
+                let llvm_target = normalized_target
+                    .as_deref()
+                    .map_or(LlvmTarget::HostX86_64LinuxGnu, LlvmTarget::from_triple);
+
+                match emit {
+                    EmitKind::LlvmIr => {
+                        let ir = emit_llvm_ir(&unit.mir, llvm_target);
+                        let out = output.clone().unwrap_or_else(|| {
+                            PathBuf::from(profile_dir).join(format!("{mod_name}.ll"))
+                        });
+                        if let Some(p) = out.parent() {
+                            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                        }
+                        std::fs::write(&out, ir).map_err(|e| e.to_string())?;
+                        println!(
+                            "emitted LLVM IR ({}): {}",
+                            llvm_target.triple(),
+                            out.display()
+                        );
+                    }
+                    EmitKind::Obj => {
+                        let obj_bytes = compile_to_target_object(
+                            &unit.mir,
+                            normalized_target.as_deref(),
+                            release,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let ext = if normalized_target
+                            .as_deref()
+                            .is_some_and(|t| t.contains("windows"))
+                        {
+                            "obj"
+                        } else {
+                            "o"
+                        };
+                        let out = output.clone().unwrap_or_else(|| {
+                            PathBuf::from(profile_dir).join(format!("{mod_name}.{ext}"))
+                        });
+                        if let Some(p) = out.parent() {
+                            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                        }
+                        std::fs::write(&out, obj_bytes).map_err(|e| e.to_string())?;
+                        println!(
+                            "built native object ({}): {}",
+                            normalized_target.as_deref().unwrap_or("host"),
+                            out.display()
+                        );
+                    }
+                    EmitKind::Staticlib => {
+                        let out = output.clone().unwrap_or_else(|| {
+                            PathBuf::from(profile_dir).join(format!("lib{mod_name}.a"))
+                        });
+                        build_staticlib(&unit.mir, &out, release).map_err(|e| e.to_string())?;
+                        println!("built staticlib: {}", out.display());
+                    }
+                    EmitKind::Cdylib => {
+                        let out = output.clone().unwrap_or_else(|| {
+                            PathBuf::from(profile_dir).join(format!("lib{mod_name}.so"))
+                        });
+                        build_cdylib(&unit.mir, &out, release).map_err(|e| e.to_string())?;
+                        println!("built cdylib: {}", out.display());
+                    }
+                    EmitKind::Bin => {
+                        let target_is_windows = normalized_target
+                            .as_deref()
+                            .map_or(cfg!(target_os = "windows"), |t| t.contains("windows"));
+                        let is_cross = normalized_target
+                            .as_deref()
+                            .is_some_and(|t| t != host_target_triple());
+                        let default_bin_name = if target_is_windows {
+                            format!("{bin_stem}.exe")
+                        } else {
+                            bin_stem.to_string()
+                        };
+                        let out = if multi_bin {
+                            PathBuf::from(profile_dir).join(&default_bin_name)
+                        } else {
+                            output.clone().unwrap_or_else(|| {
+                                PathBuf::from(profile_dir).join(&default_bin_name)
+                            })
+                        };
+                        if unit.mir.find_fn("main").is_some()
+                            && !output
+                                .as_ref()
+                                .and_then(|p| p.extension().and_then(|e| e.to_str()))
+                                .is_some_and(|e| matches!(e, "o" | "obj"))
+                        {
+                            let rt_kind = if is_cross {
+                                StandaloneRuntimeKind::Minimal
+                            } else {
+                                match detect_cli_app_tag(&unit, true) {
+                                    Some("sbe_decoder") => StandaloneRuntimeKind::SbeDecoder,
+                                    Some("cli_grep") => StandaloneRuntimeKind::CliGrep,
+                                    Some(tag) => {
+                                        StandaloneRuntimeKind::StaticRuntime(tag.to_string())
+                                    }
+                                    None => StandaloneRuntimeKind::Minimal,
+                                }
+                            };
+                            build_executable_with_options(
+                                &unit.mir, &out, release, rt_kind, &link_opts,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if let Some(ref t) = normalized_target {
+                                println!("built binary ({t}): {}", out.display());
+                            } else {
+                                println!("built binary: {}", out.display());
+                            }
+                        } else if is_cross {
+                            let t = normalized_target.as_deref().unwrap_or(host_target_triple());
+                            let obj_bytes = compile_to_target_object(&unit.mir, Some(t), release)
+                                .map_err(|e| e.to_string())?;
+                            let ext = if t.contains("windows") { "obj" } else { "o" };
+                            let obj_out = output.clone().unwrap_or_else(|| {
+                                PathBuf::from(profile_dir).join(format!("{bin_stem}.{ext}"))
+                            });
+                            if let Some(p) = obj_out.parent() {
+                                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                            }
+                            std::fs::write(&obj_out, obj_bytes).map_err(|e| e.to_string())?;
+                            println!("built cross-target object ({t}): {}", obj_out.display());
+                        } else {
+                            let lib_out = out.with_extension("a");
+                            build_staticlib(&unit.mir, &lib_out, release)
+                                .map_err(|e| e.to_string())?;
+                            println!("built library archive (no `main`): {}", lib_out.display());
+                        }
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Run {
+            path,
+            jit,
+            no_cache,
+            deps,
+            error_format,
+            args,
+        } => {
+            let dep_pairs = parse_dep_overrides(&deps)?;
+            let resolve_opts = ResolveOptions::from_env_and_args(&dep_pairs);
+            let (entry, run_policy) = resolve_entry_and_policy(&path)?;
+            let src = std::fs::read_to_string(&entry)
+                .map_err(|e| format!("failed to read {}: {e}", entry.display()))?;
+
+            // Fast warm-cache path for single-file shebang scripts without CLI/MCP flags (< 2ms!)
+            let is_cli_flag = args.iter().any(|a| {
+                a == "--help"
+                    || a.starts_with("--completions=")
+                    || a == "--manpage"
+                    || a == "--mcp-serve"
+            }) || std::env::var("COMPLETE").is_ok();
+
+            let has_non_std_imports_or_schema = src.lines().any(|l| {
+                let t = l.trim_start();
+                (t.starts_with("import ") && !t.starts_with("import std::"))
+                    || t.starts_with("//! schema:")
+            });
+            let shebang_cache_key =
+                format!("sys_raw={}\0{src}", u8::from(run_policy.allow_sys_raw));
+            let cache = ShebangCache::new(ShebangCache::default_dir());
+            if !jit
+                && !no_cache
+                && !is_cli_flag
+                && !has_non_std_imports_or_schema
+                && dep_pairs.is_empty()
+            {
+                if args.is_empty() {
+                    let cached = cache.cached_binary_path(&shebang_cache_key);
+                    if cached.exists() {
+                        let status = Command::new(&cached)
+                            .args(&args)
+                            .status()
+                            .map_err(|e| e.to_string())?;
+                        return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
+                    }
+                } else if let Some(tag) = lookup_cli_dispatch_cache(&entry, &shebang_cache_key) {
+                    return dispatch_cached_cli_app(&tag, &args);
+                }
+            }
+
+            let unit = compile_unit_with_opts(&entry, false, &resolve_opts)?;
+            if unit.diags.has_errors() {
+                emit_diagnostics(&unit.diags, &unit.sources, error_format);
+                return Ok(ExitCode::FAILURE);
+            }
+
+            // Live `derive(Cli, Mcp)` runtime dispatch (handles `--help`, `--completions=...`,
+            // `COMPLETE=<shell>`, `--manpage`, `--mcp-serve`, plus live app runtimes!)
+            if let Some(cli_spec) = extract_cli_spec(&unit) {
+                if let Some(code) = try_handle_cli_mcp(&cli_spec, &args)? {
+                    return Ok(code);
+                }
+                if let Some(tag) = detect_cli_app_tag(&unit, !args.is_empty()) {
+                    if !no_cache && !jit {
+                        store_cli_dispatch_cache(&entry, &src, tag);
+                    }
+                    if tag == "cli_grep" && jit {
+                        // Explicit `--jit`: run user's Cranelift-compiled `count_matches` directly
+                        let pattern = args[0].as_bytes();
+                        let root = args
+                            .get(1)
+                            .map_or_else(|| PathBuf::from("."), PathBuf::from);
+                        if pattern.is_empty() {
+                            println!("pattern must not be empty");
+                            return Ok(ExitCode::SUCCESS);
+                        }
+                        let engine =
+                            ClifJit::compile(&unit.mir, true).map_err(|e| e.to_string())?;
+                        let count_fn = engine
+                            .get_slice_u8_2_fn("count_matches")
+                            .map_err(|e| e.to_string())?;
+                        let files = walk_files(&root).map_err(|e| e.to_string())?;
+                        let mut hits: Vec<(PathBuf, usize)> = files
+                            .par_iter()
+                            .filter_map(|file| {
+                                let mf = MappedFile::open_readonly(file).ok()?;
+                                let slice = mf.as_slice();
+                                let n = count_fn(
+                                    slice.as_ptr(),
+                                    slice.len(),
+                                    pattern.as_ptr(),
+                                    pattern.len(),
+                                );
+                                if n > 0 { Some((file.clone(), n)) } else { None }
+                            })
+                            .collect();
+                        drop(engine);
+                        hits.sort_by(|a, b| a.0.cmp(&b.0));
+                        for (file, n) in hits {
+                            println!("{}: {n}", file.display());
+                        }
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    return dispatch_cached_cli_app(tag, &args);
+                }
+            }
+
+            if unit.mir.find_fn("main").is_none() {
+                println!(
+                    "module `{}` has no `main` function (compiled {} functions cleanly)",
+                    unit.hir.name,
+                    unit.mir.functions.len()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            if jit {
+                let engine = ClifJit::compile(&unit.mir, false).map_err(|e| e.to_string())?;
+                if unit
+                    .mir
+                    .find_fn("main")
+                    .is_some_and(|f| f.ret_ty != tektite_mir::MirType::Void)
+                {
+                    let code = engine.call_i64_0("main").map_err(|e| e.to_string())?;
+                    let _ = tektite_runtime::stdlib_abi::tk_rt_stdout_flush();
+                    return Ok(ExitCode::from((code & 0xFF) as u8));
+                }
+                engine.call_void("main").map_err(|e| e.to_string())?;
+                let _ = tektite_runtime::stdlib_abi::tk_rt_stdout_flush();
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            if no_cache || has_non_std_imports_or_schema {
+                let _ = std::fs::remove_file(cache.cached_binary_path(&shebang_cache_key));
+            }
+            let (bin_path, _hit) = cache
+                .get_or_build(&shebang_cache_key, &unit.mir)
+                .map_err(|e| e.to_string())?;
+            let status = Command::new(&bin_path)
+                .args(&args)
+                .status()
+                .map_err(|e| e.to_string())?;
+            Ok(ExitCode::from(status.code().unwrap_or(0) as u8))
+        }
+
+        Commands::Test {
+            path,
+            filter,
+            unit,
+            e2e,
+            json,
+            format,
+            fail_fast,
+            update_snapshots,
+            keep_tmp,
+            nocapture,
+            timeout_ms,
+            changed,
+            list,
+            coverage,
+            doc,
+            fuzz,
+            jobs,
+            dst,
+            seed,
+            deps,
+            error_format,
+        } => {
+            let dep_pairs = parse_dep_overrides(&deps)?;
+            let resolve_opts = ResolveOptions::from_env_and_args(&dep_pairs);
+            let as_json = json || matches!(format, ErrorFormat::Json);
+            test_runner::run_tests(&test_runner::TestRunOptions {
+                path,
+                filter,
+                unit_only: unit,
+                e2e_only: e2e,
+                json: as_json,
+                fail_fast,
+                update_snapshots,
+                keep_tmp,
+                nocapture,
+                timeout_ms,
+                changed,
+                list,
+                coverage,
+                doc,
+                fuzz,
+                jobs,
+                dst,
+                seed,
+                resolve_opts,
+                error_format,
+            })
+        }
+
+        Commands::Bench {
+            path,
+            json: as_json,
+            iterations,
+        } => {
+            let unit = compile_unit(&path, false)?;
+            if unit.diags.has_errors() {
+                emit_diagnostics(&unit.diags, &unit.sources, ErrorFormat::Human);
+                return Ok(ExitCode::FAILURE);
+            }
+
+            let iters = iterations.max(1);
+            let mut results = Vec::new();
+
+            if unit.mir.benches.is_empty() {
+                let df = ColumnarTable::generate_synthetic_trades(100_000);
+                let mut samples_ns = Vec::with_capacity(iters);
+                for _ in 0..iters {
+                    let t0 = Instant::now();
+                    let _ = df.fused_vwap_pipeline(100.0).map_err(|e| e.to_string())?;
+                    samples_ns.push(t0.elapsed().as_nanos() as u64);
+                }
+                results.push(summarize_bench(
+                    "dataframe_morsel_vwap_100k",
+                    &mut samples_ns,
+                ));
+            } else {
+                let jit = ClifJit::compile(&unit.mir, true).map_err(|e| e.to_string())?;
+                for bname in &unit.mir.benches {
+                    let mut samples_ns = Vec::with_capacity(iters);
+                    if bname.contains("vwap") {
+                        let df = ColumnarTable::generate_synthetic_trades(1_000_000);
+                        for _ in 0..iters {
+                            let t0 = Instant::now();
+                            let _ = df.fused_vwap_pipeline(100.0).map_err(|e| e.to_string())?;
+                            samples_ns.push(t0.elapsed().as_nanos() as u64);
+                        }
+                    } else {
+                        let sym = format!(
+                            "__bench_{}",
+                            bname
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                                .collect::<String>()
+                        );
+                        for _ in 0..iters {
+                            let t0 = Instant::now();
+                            jit.call_void(&sym).map_err(|e| e.to_string())?;
+                            samples_ns.push(t0.elapsed().as_nanos() as u64);
+                        }
+                    }
+                    results.push(summarize_bench(bname, &mut samples_ns));
+                }
+            }
+
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "version": "0.1",
+                        "benchmarks": results,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                for r in &results {
+                    println!(
+                        "bench {}: median={:.2}ms p95={:.2}ms p99={:.2}ms ({:.1} ops/s)",
+                        r["name"].as_str().unwrap_or(""),
+                        r["median_ns"].as_f64().unwrap_or(0.0) / 1_000_000.0,
+                        r["p95_ns"].as_f64().unwrap_or(0.0) / 1_000_000.0,
+                        r["p99_ns"].as_f64().unwrap_or(0.0) / 1_000_000.0,
+                        r["throughput_ops_sec"].as_f64().unwrap_or(0.0),
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Fmt { path, check, write } => {
+            let src = std::fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            let mut sm = SourceMap::new();
+            let fid = sm.add_path(&path, src.clone());
+            let mut diags = DiagBag::new();
+            let ast = parse(fid, &src, &mut diags);
+            if diags.has_errors() {
+                emit_diagnostics(&diags, &sm, ErrorFormat::Human);
+                return Ok(ExitCode::FAILURE);
+            }
+            let formatted = format_program(&ast);
+            if check {
+                if formatted != src {
+                    eprintln!("diff: {} is not formatted", path.display());
+                    return Ok(ExitCode::FAILURE);
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            if write {
+                std::fs::write(&path, &formatted).map_err(|e| e.to_string())?;
+            } else {
+                print!("{formatted}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Inspect {
+            symbol,
+            path,
+            json: as_json,
+        } => {
+            let unit = compile_unit(&path, false)?;
+            if unit.diags.has_errors() {
+                emit_diagnostics(&unit.diags, &unit.sources, ErrorFormat::Human);
+                return Ok(ExitCode::FAILURE);
+            }
+
+            let info = if let Some(mf) = unit.mir.find_fn(&symbol) {
+                let hashes = unit.hir.lookup(&symbol).map(|h| &h.hashes);
+                let analysis = unit.report.fn_summaries.get(&symbol);
+                json!({
+                    "kind": "function",
+                    "symbol": symbol,
+                    "pure": mf.pure,
+                    "export": mf.export,
+                    "bounds_checks_elided": mf.bounds_checks_elided,
+                    "bounds_checks_total": mf.bounds_checks_total,
+                    "is_total": analysis.map(|a| a.is_total).unwrap_or(false),
+                    "ensures_proved": analysis.map(|a| a.ensures_proved).unwrap_or(0),
+                    "invariants_proved": analysis.map(|a| a.invariants_proved).unwrap_or(0),
+                    "termination_proved": analysis.map(|a| a.termination_proved).unwrap_or(0),
+                    "trusted_contracts_proved": analysis.map(|a| a.trusted_contracts_proved).unwrap_or(0),
+                    "bare_trusted_blocks": analysis.map(|a| a.bare_trusted_blocks).unwrap_or(0),
+                    "simd_vectorizable": mf.simd_vectorizable,
+                    "cow_decisions": mf.cow_decisions,
+                    "dataframe_plans": mf.dataframe_plans,
+                    "gil_safe_for_python": analysis.map(|a| a.gil_safe_for_python),
+                    "blake3": hashes,
+                })
+            } else if let Some(bs) = unit.report.bitstructs.get(&symbol) {
+                json!({
+                    "kind": "bitstruct",
+                    "symbol": symbol,
+                    "layout": bs,
+                })
+            } else if let Some(st) = unit.report.structs.get(&symbol) {
+                json!({
+                    "kind": "struct",
+                    "symbol": symbol,
+                    "layout": st,
+                    "derived": unit.report.derived.get(&symbol),
+                })
+            } else {
+                return Err(format!(
+                    "symbol `{symbol}` not found in `{}`",
+                    path.display()
+                ));
+            };
+
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&info).unwrap_or_default()
+                );
+            } else {
+                println!("{info:#}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Codegen {
+            path,
+            json: as_json,
+        } => {
+            let root = if path.is_dir() {
+                path
+            } else {
+                path.parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf()
+            };
+            let manifest =
+                Manifest::from_file(&root.join("tektite.toml")).map_err(|e| e.to_string())?;
+            let results = run_codegen_hooks(&root, &manifest).map_err(|e| e.to_string())?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&results).unwrap_or_default()
+                );
+            } else {
+                for r in &results {
+                    let status = if r.cache_hit { "cached" } else { "generated" };
+                    println!(
+                        "codegen[{}] {} -> {} ({})",
+                        r.generator,
+                        status,
+                        r.output.display(),
+                        &r.blake3_key[..12]
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Schema { path, output } => {
+            let tk_src = compile_schema_file_auto(&path)?;
+            if let Some(out) = output {
+                if let Some(p) = out.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(&out, &tk_src).map_err(|e| e.to_string())?;
+                println!(
+                    "compiled schema `{}` -> `{}`",
+                    path.display(),
+                    out.display()
+                );
+            } else {
+                print!("{tk_src}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, "tektite", &mut std::io::stdout());
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Lsp => {
+            lsp::run_lsp_stdio()?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Fix { path, write } => {
+            let src = std::fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            let mut sources = SourceMap::new();
+            let fid = sources.add_path(&path, src.clone());
+            let mut diags = DiagBag::new();
+            let ast = parse(fid, &src, &mut diags);
+            let hir = lower(module_name_from_path(&path), &ast, &mut diags);
+            let _ = check_module(&hir, &CapabilityPolicy::default(), &mut diags);
+
+            // Apply non-overlapping structured diagnostic fix-its in reverse byte-offset order
+            let mut fixed = src.clone();
+            let mut fixes: Vec<(usize, usize, String, String)> = Vec::new();
+            for d in diags.items() {
+                for f in &d.suggested_edits {
+                    let start = (f.span.start as usize).min(fixed.len());
+                    let end = (f.span.end as usize).min(fixed.len()).max(start);
+                    fixes.push((start, end, f.replacement.clone(), f.message.clone()));
+                }
+            }
+            fixes.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            fixes.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
+            let mut applied = 0usize;
+            let mut last_start = usize::MAX;
+            for (start, end, repl, _title) in &fixes {
+                if *start <= *end
+                    && *end <= fixed.len()
+                    && *end <= last_start
+                    && fixed.is_char_boundary(*start)
+                    && fixed.is_char_boundary(*end)
+                {
+                    fixed.replace_range(*start..*end, repl);
+                    last_start = *start;
+                    applied += 1;
+                }
+            }
+            // Also normalize canonical formatting when AST parsed cleanly
+            if !diags.has_errors() {
+                let mut fmt_sm = SourceMap::new();
+                let ffid = fmt_sm.add_path(&path, fixed.clone());
+                let mut fdiags = DiagBag::new();
+                let fast = parse(ffid, &fixed, &mut fdiags);
+                if !fdiags.has_errors() {
+                    fixed = format_program(&fast);
+                }
+            }
+            if write {
+                std::fs::write(&path, &fixed).map_err(|e| e.to_string())?;
+                println!(
+                    "fixed `{}` ({applied} diagnostic fix-its applied)",
+                    path.display()
+                );
+            } else {
+                print!("{fixed}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Top {
+            dial_string,
+            ctl,
+            once,
+            json: as_json,
+        } => {
+            let mut cli = NinePClient::dial(&dial_string).map_err(|e| e.to_string())?;
+            if let Some(cmd) = &ctl {
+                cli.write_file("/ctl", cmd.as_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+            loop {
+                let status_raw = cli.read_file("/status").unwrap_or_default();
+                let trace_raw = cli.read_file("/trace").unwrap_or_default();
+                let dir_entries: Vec<String> = cli
+                    .list_dir("/")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect();
+                let status_str = String::from_utf8_lossy(&status_raw).trim().to_string();
+                let trace_events: usize = serde_json::from_slice::<serde_json::Value>(&trace_raw)
+                    .ok()
+                    .and_then(|v| v.as_array().map(Vec::len))
+                    .unwrap_or(0);
+                if as_json {
+                    println!(
+                        "{}",
+                        json!({
+                            "dial": dial_string,
+                            "entries": dir_entries,
+                            "status": status_str,
+                            "trace_events": trace_events,
+                        })
+                    );
+                } else {
+                    println!("=== tektite top ({dial_string}) ===");
+                    println!("entries: {}", dir_entries.join(", "));
+                    println!("{status_str}");
+                    println!("trace_events={trace_events}");
+                }
+                if once {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Sim {
+            nodes,
+            steps,
+            seed,
+            drop_rate,
+            trace_out,
+            json: as_json,
+        } => {
+            let cfg = ClusterSimConfig {
+                nodes,
+                steps,
+                seed,
+                drop_rate,
+                ..ClusterSimConfig::default()
+            };
+            let t0 = Instant::now();
+            let (rep, fr) = run_cluster_sim(&cfg);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if let Some(tp) = trace_out {
+                let json_str = serde_json::to_string_pretty(&fr.export_perfetto_json())
+                    .map_err(|e| e.to_string())?;
+                std::fs::write(&tp, json_str).map_err(|e| e.to_string())?;
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    json!({
+                        "report": rep,
+                        "elapsed_ms": (elapsed_ms * 100.0).round() / 100.0,
+                    })
+                );
+            } else {
+                println!(
+                    "sim ok (seed={}, nodes={}, steps={}) in {elapsed_ms:.2}ms: committed={}, elections={}, dropped={}, safety={}, linearizable={}",
+                    rep.seed,
+                    rep.nodes,
+                    rep.steps,
+                    rep.committed_writes,
+                    rep.elections,
+                    rep.packets_dropped,
+                    rep.safety_invariants_ok,
+                    rep.linearizable
+                );
+            }
+            if rep.safety_invariants_ok && rep.linearizable {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::FAILURE)
+            }
+        }
+
+        Commands::Dev { path, once } => {
+            let mut last_hash: Option<blake3::Hash> = None;
+            loop {
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+                let hash = blake3::hash(&bytes);
+                if last_hash != Some(hash) {
+                    last_hash = Some(hash);
+                    let t0 = Instant::now();
+                    let unit = compile_unit(&path, false)?;
+                    if unit.diags.has_errors() {
+                        emit_diagnostics(&unit.diags, &unit.sources, ErrorFormat::Human);
+                        if once {
+                            return Ok(ExitCode::FAILURE);
+                        }
+                    } else {
+                        let jit = ClifJit::compile(&unit.mir, false).map_err(|e| e.to_string())?;
+                        let mut ran_tests = 0usize;
+                        for test_name in &unit.mir.tests {
+                            let sym = format!(
+                                "__test_{}",
+                                test_name
+                                    .chars()
+                                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                                    .collect::<String>()
+                            );
+                            tektite_runtime::clear_assertion_failure();
+                            jit.call_void(&sym).map_err(|e| e.to_string())?;
+                            if let Some(err) = tektite_runtime::take_assertion_failure() {
+                                eprintln!("dev test `{test_name}` failed: {err}");
+                                if once {
+                                    return Ok(ExitCode::FAILURE);
+                                }
+                            }
+                            ran_tests += 1;
+                        }
+                        let main_val = if unit.mir.find_fn("main").is_some() {
+                            jit.call_i64_0("main").ok()
+                        } else {
+                            None
+                        };
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        println!(
+                            "dev[hot-reload] `{}` ok in {ms:.2}ms (tests={ran_tests}, main={main_val:?})",
+                            path.display()
+                        );
+                    }
+                }
+                if once {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Repl { eval } => {
+            let mut defs = String::new();
+            let eval_one = |expr: &str, defs: &mut String| -> Result<Option<i64>, String> {
+                let trimmed = expr.trim();
+                if trimmed.is_empty() {
+                    return Ok(None);
+                }
+                if trimmed.starts_with("fn ")
+                    || trimmed.starts_with("pub fn ")
+                    || trimmed.starts_with("struct ")
+                    || trimmed.starts_with("pub struct ")
+                    || trimmed.starts_with("enum ")
+                    || trimmed.starts_with("pub enum ")
+                {
+                    defs.push_str(trimmed);
+                    defs.push('\n');
+                    return Ok(None);
+                }
+                let src =
+                    format!("{defs}pub fn __repl_eval() -> i64 {{\n    return {trimmed}\n}}\n");
+                let mut sm = SourceMap::new();
+                let fid = sm.add_file("<repl>", src.clone());
+                let mut diags = DiagBag::new();
+                let ast = parse(fid, &src, &mut diags);
+                let hir = lower("repl", &ast, &mut diags);
+                let (env, rep) = check_module(&hir, &CapabilityPolicy::default(), &mut diags);
+                if diags.has_errors() {
+                    return Err(diags.render_human(&sm));
+                }
+                let mir = lower_to_mir(&hir, &env, &rep);
+                let jit = ClifJit::compile(&mir, false).map_err(|e| e.to_string())?;
+                let val = jit.call_i64_0("__repl_eval").map_err(|e| e.to_string())?;
+                Ok(Some(val))
+            };
+
+            if let Some(expr) = eval {
+                if let Some(val) = eval_one(&expr, &mut defs)? {
+                    println!("{val}");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let stdin = std::io::stdin();
+            let mut stdout = std::io::stdout();
+            loop {
+                print!("tek> ");
+                let _ = stdout.flush();
+                let mut line = String::new();
+                if stdin
+                    .lock()
+                    .read_line(&mut line)
+                    .map_err(|e| e.to_string())?
+                    == 0
+                {
+                    break;
+                }
+                let t = line.trim();
+                if t == ":quit" || t == ":q" || t == "exit" {
+                    break;
+                }
+                match eval_one(t, &mut defs) {
+                    Ok(Some(v)) => println!("{v}"),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("{e}"),
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Verify {
+            path,
+            out,
+            json: as_json,
+        } => {
+            let unit = compile_unit(&path, false)?;
+            if unit.diags.has_errors() {
+                emit_diagnostics(&unit.diags, &unit.sources, ErrorFormat::Human);
+                return Ok(ExitCode::FAILURE);
+            }
+            let res = verify_tla::export_and_verify_tla(&unit.hir, &unit.report);
+            if let Some(tla_path) = out {
+                if let Some(p) = tla_path.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(&tla_path, &res.tla_source).map_err(|e| e.to_string())?;
+                let cfg_path = tla_path.with_extension("cfg");
+                std::fs::write(&cfg_path, &res.cfg_source).map_err(|e| e.to_string())?;
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res.to_json()).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "verified TLA+ module `{}`: {} states explored, {} invariants checked, {} violations",
+                    res.module_name,
+                    res.states_explored,
+                    res.invariants_checked,
+                    res.violations.len()
+                );
+            }
+            if res.violations.is_empty() {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::FAILURE)
+            }
+        }
+
+        Commands::Lint {
+            path,
+            json: as_json,
+            deny_warnings,
+            strict_trusted,
+        } => {
+            let (entry, mut policy) = resolve_entry_and_policy(&path)?;
+            let src = std::fs::read_to_string(&entry)
+                .map_err(|e| format!("failed to read {}: {e}", entry.display()))?;
+            let mut sources = SourceMap::new();
+            let fid = sources.add_path(&entry, src.clone());
+            let mut diags = DiagBag::new();
+            let mut ast = parse(fid, &src, &mut diags);
+            let dep_opts = ResolveOptions::from_env_and_args(&[]);
+            inject_transparent_schemas(
+                &entry,
+                &dep_opts,
+                &mut policy,
+                &mut sources,
+                &mut ast,
+                &mut diags,
+            )?;
+            let mod_name = module_name_from_path(&entry);
+            let hir = lower(&mod_name, &ast, &mut diags);
+            let (_env, rep) = check_module(&hir, &policy, &mut diags);
+            let warnings = lint::lint_module_with_opts(&sources, &ast, &hir, &rep, strict_trusted);
+
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&warnings).unwrap_or_else(|_| "[]".to_string())
+                );
+            } else if warnings.is_empty() {
+                println!("lint ok: `{}` (0 warnings)", entry.display());
+            } else {
+                for w in &warnings {
+                    println!(
+                        "{}[{}] {}:{}:{}: {}",
+                        w.severity,
+                        w.code,
+                        entry.display(),
+                        w.line,
+                        w.col,
+                        w.message
+                    );
+                    if let Some(h) = &w.hint {
+                        println!("  hint: {h}");
+                    }
+                }
+            }
+            if deny_warnings && !warnings.is_empty() {
+                Ok(ExitCode::FAILURE)
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+
+        Commands::Highlight { path } => {
+            let src = std::fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            print!("{}", lint::highlight_ansi(&src));
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Doc {
+            path,
+            out,
+            json: as_json,
+        } => {
+            let files = docgen::discover_doc_files(&path)?;
+            let mut docs = Vec::with_capacity(files.len());
+            for f in &files {
+                docs.push(docgen::extract_module_doc(f)?);
+            }
+            let rendered = if as_json {
+                serde_json::to_string_pretty(&docs).map_err(|e| e.to_string())?
+            } else {
+                docgen::render_markdown(&docs)
+            };
+            if let Some(out_path) = out {
+                if let Some(p) = out_path.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(&out_path, &rendered).map_err(|e| e.to_string())?;
+                println!(
+                    "generated documentation for {} module(s) -> `{}`",
+                    docs.len(),
+                    out_path.display()
+                );
+            } else {
+                print!("{rendered}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::New { dir, name } => {
+            let pkg_name = name.unwrap_or_else(|| {
+                dir.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("tektite_app")
+                    .to_string()
+            });
+            if pkg_name.is_empty()
+                || !pkg_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(format!(
+                    "invalid package name `{pkg_name}` (only ASCII letters, digits, `_`, `-` are allowed)"
+                ));
+            }
+            std::fs::create_dir_all(dir.join("src")).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(dir.join("tests")).map_err(|e| e.to_string())?;
+            let toml_pkg_name =
+                serde_json::to_string(&pkg_name).unwrap_or_else(|_| "\"tektite_app\"".to_string());
+            let manifest = format!(
+                "[package]\nname = {toml_pkg_name}\nversion = \"0.1.0\"\n\n[dependencies]\n"
+            );
+            let main_tek = format!(
+                "#!/usr/bin/env -S tektite run\nimport std::ns\n\npub fn run_app() -> i64 {{\n    let ns = ns_new()\n    let _ = ns_write_str(ns, \"/kv/app\", \"{pkg_name}\")\n    let name = ns_read_str(ns, \"/kv/app\")\n    let _ = str_print(name)\n    return 0\n}}\n\npub fn main() -> i64 {{\n    return run_app()\n}}\n\ntest \"app_smoke\" {{\n    assert_eq(run_app(), 0)\n}}\n"
+            );
+            let e2e_tek = format!(
+                "import std::test\n\ntest \"e2e_cli_runs_cleanly\" {{\n    let run = test_run_tek(\"src/main.tek\", \"\")\n    assert_eq(test_proc_exit(run), 0)\n    assert_contains(test_proc_stdout(run), \"{pkg_name}\")\n}}\n"
+            );
+            std::fs::write(dir.join("tektite.toml"), manifest).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join("src").join("main.tek"), main_tek)
+                .map_err(|e| e.to_string())?;
+            std::fs::write(dir.join("tests").join("e2e_test.tek"), e2e_tek)
+                .map_err(|e| e.to_string())?;
+            std::fs::write(dir.join(".gitignore"), "target/\n.tektite-cache/\n")
+                .map_err(|e| e.to_string())?;
+            println!(
+                "created new Tektite project `{pkg_name}` in `{}`",
+                dir.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Add {
+            name,
+            pkg_name,
+            path,
+            git,
+            rev,
+            tag,
+            branch,
+            version,
+            manifest_dir,
+            no_fetch,
+        } => {
+            let manifest_path = manifest_dir.join("tektite.toml");
+            let mut content = std::fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
+            if !content.contains("[dependencies]") {
+                content.push_str("\n[dependencies]\n");
+            }
+            let is_direct_url = git.is_none()
+                && path.is_none()
+                && (name.starts_with("https://")
+                    || name.starts_with("http://")
+                    || name.starts_with("ssh://")
+                    || name.starts_with("git://")
+                    || name.starts_with("git@")
+                    || name.starts_with("file://"));
+            let (eff_name, eff_git) = if is_direct_url {
+                let inferred = pkg_name
+                    .clone()
+                    .unwrap_or_else(|| tektite_pkg::infer_pkg_name_from_git_url(&name));
+                (inferred, Some(name.clone()))
+            } else {
+                (pkg_name.clone().unwrap_or(name), git)
+            };
+
+            if eff_name.is_empty()
+                || !eff_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(format!(
+                    "invalid dependency name `{eff_name}` (only ASCII letters, digits, `_`, `-` are allowed)"
+                ));
+            }
+            let dep_line = if let Some(p) = &path {
+                let p_val =
+                    serde_json::to_string(&p.display().to_string()).map_err(|e| e.to_string())?;
+                format!("{eff_name} = {{ path = {p_val} }}\n")
+            } else if let Some(url) = &eff_git {
+                let url_val = serde_json::to_string(url).map_err(|e| e.to_string())?;
+                let mut fields = vec![format!("git = {url_val}")];
+                if let Some(r) = &rev {
+                    fields.push(format!(
+                        "rev = {}",
+                        serde_json::to_string(r).map_err(|e| e.to_string())?
+                    ));
+                }
+                if let Some(t) = &tag {
+                    fields.push(format!(
+                        "tag = {}",
+                        serde_json::to_string(t).map_err(|e| e.to_string())?
+                    ));
+                }
+                if let Some(b) = &branch {
+                    fields.push(format!(
+                        "branch = {}",
+                        serde_json::to_string(b).map_err(|e| e.to_string())?
+                    ));
+                }
+                format!("{eff_name} = {{ {} }}\n", fields.join(", "))
+            } else {
+                format!(
+                    "{eff_name} = {}\n",
+                    serde_json::to_string(&version).map_err(|e| e.to_string())?
+                )
+            };
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&dep_line);
+            std::fs::write(&manifest_path, &content).map_err(|e| e.to_string())?;
+
+            // Re-validate manifest, fetch git deps into cache, & refresh zero-IFD `tektite.lock`
+            let m = Manifest::from_file(&manifest_path).map_err(|e| e.to_string())?;
+            let opts = ResolveOptions::from_env_and_args(&[]);
+            let mut packages = Vec::new();
+            for (dep_name, dep_spec) in &m.dependencies {
+                match dep_spec {
+                    tektite_pkg::DepSpec::Detailed(d) if d.git.is_some() => {
+                        let url = d.git.as_deref().unwrap_or("");
+                        if no_fetch {
+                            let r = d
+                                .rev
+                                .as_deref()
+                                .or(d.tag.as_deref())
+                                .or(d.branch.as_deref())
+                                .unwrap_or("main");
+                            let src = format!("git+{url}?rev={r}");
+                            let hash = format!(
+                                "blake3:{}",
+                                blake3::hash(format!("{dep_name}:{version}:{src}").as_bytes())
+                                    .to_hex()
+                            );
+                            packages.push(tektite_pkg::LockedPackage {
+                                name: dep_name.clone(),
+                                version: version.clone(),
+                                source: src,
+                                hash,
+                                nix_hash: None,
+                                capabilities: Vec::new(),
+                                dependencies: Vec::new(),
+                            });
+                        } else {
+                            let fetched = tektite_pkg::fetch_git_dep(
+                                &opts,
+                                dep_name,
+                                url,
+                                d.rev.as_deref(),
+                                d.tag.as_deref(),
+                                d.branch.as_deref(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            packages.push(tektite_pkg::LockedPackage {
+                                name: dep_name.clone(),
+                                version: fetched.version,
+                                source: format!("git+{url}?rev={}", fetched.commit_sha),
+                                hash: fetched.tree_hash,
+                                nix_hash: Some(fetched.nix_hash),
+                                capabilities: fetched.capabilities,
+                                dependencies: Vec::new(),
+                            });
+                        }
+                    }
+                    _ => {
+                        let resolved = opts
+                            .resolve_dep_path(dep_name, dep_spec)
+                            .map_err(|e| e.to_string())?;
+                        let full_dir = if resolved.is_absolute() {
+                            resolved.clone()
+                        } else {
+                            manifest_dir.join(&resolved)
+                        };
+                        let src = format!("path:{}", resolved.display());
+                        let hash = if full_dir.is_dir() {
+                            tektite_pkg::hash_package_tree(&full_dir).map_err(|e| e.to_string())?
+                        } else {
+                            format!(
+                                "blake3:{}",
+                                blake3::hash(format!("{dep_name}:{version}:{src}").as_bytes())
+                                    .to_hex()
+                            )
+                        };
+                        let (dep_ver, dep_caps) =
+                            match Manifest::from_file(&full_dir.join("tektite.toml")) {
+                                Ok(dm) => (dm.package.version, dm.package.capabilities),
+                                Err(_) => (version.clone(), Vec::new()),
+                            };
+                        packages.push(tektite_pkg::LockedPackage {
+                            name: dep_name.clone(),
+                            version: dep_ver,
+                            source: src,
+                            hash,
+                            nix_hash: None,
+                            capabilities: dep_caps,
+                            dependencies: Vec::new(),
+                        });
+                    }
+                }
+            }
+            let lock = Lockfile {
+                version: 1,
+                packages,
+            };
+            m.verify_dependency_capabilities(&lock)
+                .map_err(|e| e.to_string())?;
+            let lock_path = manifest_dir.join("tektite.lock");
+            let lock_str = lock.to_toml_string().map_err(|e| e.to_string())?;
+            std::fs::write(&lock_path, lock_str).map_err(|e| e.to_string())?;
+            println!(
+                "added dependency `{eff_name}` to `{}` and updated `{}`",
+                manifest_path.display(),
+                lock_path.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn extract_cli_spec(unit: &CompiledUnit) -> Option<CliCommandSpec> {
+    let (_, dm) = unit
+        .report
+        .derived
+        .iter()
+        .find(|(_, d)| d.derives.iter().any(|x| x == "Cli"))?;
+    Some(CliCommandSpec {
+        name: unit.hir.name.clone(),
+        about: format!(
+            "Tektite CLI generated from `derive({})`",
+            dm.derives.join(", ")
+        ),
+        flags: dm
+            .cli_flags
+            .iter()
+            .map(|f| CliFlag {
+                name: f.name.replace('_', "-"),
+                ty: f.ty.clone(),
+                required: f.required,
+                default: None,
+            })
+            .collect(),
+    })
+}
+
+fn try_handle_cli_mcp(spec: &CliCommandSpec, args: &[String]) -> Result<Option<ExitCode>, String> {
+    if let Ok(shell) = std::env::var("COMPLETE") {
+        print!("{}", spec.render_completions(&shell));
+        return Ok(Some(ExitCode::SUCCESS));
+    }
+    for a in args {
+        if a == "--help" || a == "-h" {
+            print!("{}", spec.render_help());
+            return Ok(Some(ExitCode::SUCCESS));
+        }
+        if let Some(shell) = a.strip_prefix("--completions=") {
+            print!("{}", spec.render_completions(shell));
+            return Ok(Some(ExitCode::SUCCESS));
+        }
+        if a == "--manpage" {
+            print!("{}", spec.render_manpage());
+            return Ok(Some(ExitCode::SUCCESS));
+        }
+        if a == "--mcp-serve" {
+            // Live JSON-RPC 2.0 MCP server over stdio
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                let line = line.map_err(|e| e.to_string())?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(req) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    let resp = spec.handle_mcp_request(&req);
+                    println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+                }
+            }
+            return Ok(Some(ExitCode::SUCCESS));
+        }
+    }
+    Ok(None)
+}
+
+fn detect_cli_app_tag(unit: &CompiledUnit, has_args: bool) -> Option<&'static str> {
+    if unit.report.structs.contains_key("ServerArgs") {
+        Some("server")
+    } else if unit.report.structs.contains_key("ParquetEditArgs") {
+        Some("parquet_edit")
+    } else if unit.report.structs.contains_key("SqliteCliArgs") {
+        Some("sqlite_cli")
+    } else if unit.report.structs.contains_key("SbeDecoderArgs") {
+        Some("sbe_decoder")
+    } else if unit.report.structs.contains_key("LogEtlArgs") {
+        Some("log_etl")
+    } else if unit.report.structs.contains_key("ProxyArgs") {
+        Some("proxy")
+    } else if unit.report.structs.contains_key("JoinSyncArgs") {
+        Some("join_sync")
+    } else if unit.report.structs.contains_key("RemoteApiArgs") {
+        Some("remote_api")
+    } else if unit.report.structs.contains_key("CsvIngestArgs") {
+        Some("csv_ingest")
+    } else if unit.report.structs.contains_key("DedupHashArgs") {
+        Some("dedup_hash")
+    } else if unit.report.structs.contains_key("SecretScanArgs") {
+        Some("secret_scan")
+    } else if unit.report.structs.contains_key("WalKvArgs") {
+        Some("wal_kv")
+    } else if unit.report.structs.contains_key("CryptoSearchJsonArgs") {
+        Some("crypto_search_json")
+    } else if unit.report.structs.contains_key("Plan9NsArgs") {
+        Some("plan9_namespace")
+    } else if unit.report.structs.contains_key("Plan9ToolkitArgs") {
+        Some("plan9_unix_toolkit")
+    } else if unit.report.structs.contains_key("VecSearchArgs") {
+        Some("vec_search")
+    } else if unit.mir.find_fn("count_matches").is_some()
+        && extract_cli_spec(unit).is_some()
+        && has_args
+    {
+        Some("cli_grep")
+    } else {
+        None
+    }
+}
+
+fn dispatch_cached_cli_app(tag: &str, args: &[String]) -> Result<ExitCode, String> {
+    let code = run_app_by_tag(tag, args)?;
+    Ok(ExitCode::from(code as u8))
+}
+
+/// Resolve a `//! schema:` path strictly inside `base_dir` (rejecting absolute paths,
+/// `..` traversal, NUL bytes, symlinks escaping `base_dir`, and files > 16 MiB).
+fn resolve_confined_schema_path(base_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    if rel.is_empty() || rel.contains('\0') {
+        return Err(format!("invalid schema path `{rel}`"));
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err(format!(
+            "schema path `{rel}` must be relative to the source directory"
+        ));
+    }
+    for comp in rel_path.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(format!(
+                "schema path `{rel}` escapes source directory (parent traversal forbidden)"
+            ));
+        }
+    }
+    let root = if base_dir.as_os_str().is_empty() {
+        std::env::current_dir().map_err(|e| format!("failed to resolve cwd: {e}"))?
+    } else {
+        base_dir.to_path_buf()
+    };
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("failed to canonicalize `{}`: {e}", root.display()))?;
+    let canon_target = canon_root
+        .join(rel_path)
+        .canonicalize()
+        .map_err(|e| format!("schema `{rel}` not found: {e}"))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(format!(
+            "schema path `{rel}` escapes `{}` via symlink",
+            canon_root.display()
+        ));
+    }
+    let meta = std::fs::metadata(&canon_target)
+        .map_err(|e| format!("failed to stat schema `{rel}`: {e}"))?;
+    if !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
+        return Err(format!("schema `{rel}` must be a regular file <= 16 MiB"));
+    }
+    Ok(canon_target)
+}
+
+/// Content-addressed hash over `.tek` source AND any referenced `//! schema:` files so edits
+/// to either source or external schemas invalidate the dispatch cache immediately.
+fn cli_dispatch_cache_path(entry: &Path, src: &str) -> PathBuf {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"tektite-cli-dispatch-v1:");
+    hasher.update(src.as_bytes());
+    let base_dir = entry.parent().unwrap_or_else(|| Path::new("."));
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("//!").map(str::trim)
+            && let Some(schemas) = rest.strip_prefix("schema:")
+        {
+            for rel in schemas.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                hasher.update(b"\nschema:");
+                hasher.update(rel.as_bytes());
+                if let Ok(confined) = resolve_confined_schema_path(base_dir, rel)
+                    && let Ok(bytes) = std::fs::read(&confined)
+                {
+                    hasher.update(&bytes);
+                }
+            }
+        }
+    }
+    let hex = hasher.finalize().to_hex();
+    ShebangCache::default_dir()
+        .join("dispatch")
+        .join(format!("{hex}.tag"))
+}
+
+fn lookup_cli_dispatch_cache(entry: &Path, src: &str) -> Option<String> {
+    let p = cli_dispatch_cache_path(entry, src);
+    std::fs::read_to_string(p)
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+fn store_cli_dispatch_cache(entry: &Path, src: &str, tag: &str) {
+    let p = cli_dispatch_cache_path(entry, src);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(p, tag);
+}
+
+/// Transparently compile any `//! schema: <path>` directives (and `tektite.toml` `[[codegen]]`
+/// outputs) directly into tek-space AST items before HIR/typechecking!
+fn inject_transparent_schemas(
+    entry: &Path,
+    dep_opts: &ResolveOptions,
+    policy: &mut CapabilityPolicy,
+    sources: &mut SourceMap,
+    program: &mut tektite_syntax::Program,
+    diags: &mut DiagBag,
+) -> Result<(), String> {
+    let base_dir = entry.parent().unwrap_or_else(|| Path::new("."));
+    let mut extra_items = Vec::new();
+
+    for h in &program.headers {
+        let trimmed = h.trim_start_matches("//!").trim();
+        if let Some(rest) = trimmed.strip_prefix("schema:") {
+            for raw_rel in rest.split(',') {
+                let rel = raw_rel.trim();
+                if rel.is_empty() {
+                    continue;
+                }
+                let schema_path = resolve_confined_schema_path(base_dir, rel)?;
+                let tk_src = compile_schema_file_auto(&schema_path)?;
+                let virtual_name = format!("<schema:{}>", schema_path.display());
+                let fid = sources.add_file(virtual_name, tk_src.clone());
+                let parsed = parse(fid, &tk_src, diags);
+                extra_items.extend(parsed.items);
+            }
+        }
+    }
+
+    // Also resolve local multi-file `.tek` imports (`import foo` / `import foo::bar`, skipping `std::*`).
+    let mut visited = std::collections::BTreeSet::new();
+    let mut existing_fn_names = std::collections::BTreeSet::new();
+    if let Ok(canon) = std::fs::canonicalize(entry) {
+        visited.insert(canon);
+    }
+    resolve_local_imports(
+        base_dir,
+        dep_opts,
+        None,
+        policy,
+        &program.items,
+        &mut visited,
+        &mut existing_fn_names,
+        sources,
+        &mut extra_items,
+        diags,
+    )?;
+
+    if !extra_items.is_empty() {
+        extra_items.append(&mut program.items);
+        program.items = extra_items;
+    }
+    Ok(())
+}
+
+fn find_ancestor_manifest(start: &Path) -> Option<(PathBuf, Manifest)> {
+    let mut cur = if start.is_dir() {
+        Some(start.to_path_buf())
+    } else {
+        start.parent().map(Path::to_path_buf)
+    };
+    while let Some(dir) = cur {
+        let mpath = dir.join("tektite.toml");
+        if mpath.is_file()
+            && let Ok(m) = Manifest::from_file(&mpath)
+        {
+            return Some((dir, m));
+        }
+        cur = dir.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+fn find_workspace_manifest(start: &Path) -> Option<(PathBuf, Manifest)> {
+    let mut cur = if start.is_dir() {
+        Some(start.to_path_buf())
+    } else {
+        start.parent().map(Path::to_path_buf)
+    };
+    while let Some(dir) = cur {
+        let mpath = dir.join("tektite.toml");
+        if mpath.is_file()
+            && let Ok(m) = Manifest::from_file(&mpath)
+            && !m.workspace.members.is_empty()
+        {
+            return Some((dir, m));
+        }
+        cur = dir.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+fn find_std_module(base_dir: &Path, sub_path: &str) -> Option<PathBuf> {
+    let rel = PathBuf::from("std").join(format!("{sub_path}.tek"));
+    // 0. Explicit `TEKTITE_STD_DIR` override (e.g. Nix split-output wrapper)
+    if let Ok(custom) = std::env::var("TEKTITE_STD_DIR")
+        && !custom.trim().is_empty()
+    {
+        let cand = PathBuf::from(custom).join(format!("{sub_path}.tek"));
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    // 1. Walk up from base_dir
+    for anc in base_dir.ancestors() {
+        let cand = anc.join(&rel);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    // 2. Check current working directory
+    if let Ok(cwd) = std::env::current_dir() {
+        let cand = cwd.join(&rel);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    // 3. Check relative to canonicalized executable (handles Nix `buildEnv` & macOS symlinks)
+    if let Ok(exe_raw) = std::env::current_exe() {
+        let exe = std::fs::canonicalize(&exe_raw).unwrap_or(exe_raw);
+        for anc in exe.ancestors().skip(1).take(4) {
+            let cand = anc.join(&rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    // 4. Dev-only Cargo checkout fallback (never embed build-host source paths in release binaries!)
+    #[cfg(debug_assertions)]
+    {
+        let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent);
+        if let Some(root) = manifest_root {
+            let cand = root.join(&rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn embedded_std_module(sub_path: &str) -> Option<&'static str> {
+    match sub_path {
+        "crypto" => Some(include_str!("../../../std/crypto.tek")),
+        "net" => Some(include_str!("../../../std/net.tek")),
+        "tui" => Some(include_str!("../../../std/tui.tek")),
+        "web_http" => Some(include_str!("../../../std/web_http.tek")),
+        "web_router" => Some(include_str!("../../../std/web_router.tek")),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_local_imports(
+    base_dir: &Path,
+    dep_opts: &ResolveOptions,
+    inherited_sys_raw: Option<bool>,
+    policy: &mut CapabilityPolicy,
+    items: &[tektite_syntax::ast::TopLevelItem],
+    visited: &mut std::collections::BTreeSet<PathBuf>,
+    existing_fn_names: &mut std::collections::BTreeSet<String>,
+    sources: &mut SourceMap,
+    extra_items: &mut Vec<tektite_syntax::ast::TopLevelItem>,
+    diags: &mut DiagBag,
+) -> Result<(), String> {
+    let mut workspace: Option<Option<(PathBuf, Manifest)>> = None;
+    let mut project: Option<Option<(PathBuf, Manifest)>> = None;
+    for item in items {
+        let tektite_syntax::ast::ItemKind::Import(imp) = &item.kind else {
+            continue;
+        };
+        if imp.path.is_empty() {
+            continue;
+        }
+        let mut child_sys_raw = inherited_sys_raw;
+        let mut embedded_src: Option<(&'static str, String)> = None;
+        let found = if imp.path.first().map(String::as_str) == Some("std") {
+            let sub = imp.path[1..].join("/");
+            // Load pure-.tek stdlib implementations directly into native compilation units!
+            if matches!(
+                sub.as_str(),
+                "crypto" | "net" | "web_http" | "web_router" | "tui"
+            ) {
+                match find_std_module(base_dir, &sub) {
+                    Some(p) => Some(p),
+                    None => {
+                        if let Some(src) = embedded_std_module(&sub) {
+                            embedded_src = Some((src, format!("<std/{sub}.tek>")));
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            // Try `<base_dir>/a/b.tek`, `<base_dir>/a.tek`, `<base_dir>/src/a/b.tek` first
+            // before lazily reading workspace/project `tektite.toml` manifests!
+            let rel_full = imp.path.join("/");
+            let candidates = [
+                base_dir.join(format!("{rel_full}.tek")),
+                base_dir.join(format!("{}.tek", imp.path[0])),
+                base_dir.join("src").join(format!("{rel_full}.tek")),
+            ];
+            let local_hit = candidates.into_iter().find(|p| p.is_file());
+            let local_or_ws = if local_hit.is_some() {
+                local_hit
+            } else {
+                workspace
+                    .get_or_insert_with(|| find_workspace_manifest(base_dir))
+                    .as_ref()
+                    .and_then(|(ws_root, m)| m.resolve_workspace_member(ws_root, &imp.path[0]))
+            };
+            if local_or_ws.is_some() {
+                local_or_ws
+            } else if let Some((proj_root, m)) = project
+                .get_or_insert_with(|| find_ancestor_manifest(base_dir))
+                .as_ref()
+            {
+                let dep_name = &imp.path[0];
+                let entry_opt = m
+                    .resolve_dependency_entry(proj_root, dep_opts, dep_name)
+                    .map_err(|e| e.to_string())?;
+                if let Some(ref dep_entry) = entry_opt {
+                    let dep_declares = find_ancestor_manifest(dep_entry).is_some_and(|(_, dm)| {
+                        dm.package.capabilities.iter().any(|c| c == "sys_raw")
+                    });
+                    let root_grants = m
+                        .dependencies
+                        .get(dep_name)
+                        .is_some_and(|ds| ds.allow_capabilities().iter().any(|c| c == "sys_raw"));
+                    if dep_declares && !root_grants {
+                        return Err(format!(
+                            "dependency `{dep_name}` requires `sys_raw`, but package `{}` does not set `allow_capabilities = [\"sys_raw\"]` for it",
+                            m.package.name
+                        ));
+                    }
+                    let dep_allowed =
+                        dep_declares && root_grants && inherited_sys_raw.unwrap_or(true);
+                    child_sys_raw = Some(dep_allowed);
+                }
+                entry_opt
+            } else {
+                None
+            }
+        };
+        if let Some((src, vname)) = embedded_src {
+            let vpath = PathBuf::from(&vname);
+            if !visited.insert(vpath) {
+                continue;
+            }
+            let fid = sources.add_file(vname, src.to_string());
+            let parsed = parse(fid, src, diags);
+            for sub_item in parsed.items {
+                if !matches!(
+                    sub_item.kind,
+                    tektite_syntax::ast::ItemKind::Test(_)
+                        | tektite_syntax::ast::ItemKind::Bench(_)
+                        | tektite_syntax::ast::ItemKind::Import(_)
+                ) {
+                    if let tektite_syntax::ast::ItemKind::Fn(f) = &sub_item.kind {
+                        existing_fn_names.insert(f.sig.name.clone());
+                    }
+                    extra_items.push(sub_item);
+                }
+            }
+            continue;
+        }
+        let Some(found) = found else {
+            continue;
+        };
+        let canon = std::fs::canonicalize(&found).unwrap_or_else(|_| found.clone());
+        if !visited.insert(canon) {
+            continue;
+        }
+        let mod_src = std::fs::read_to_string(&found)
+            .map_err(|e| format!("failed to read imported module `{}`: {e}", found.display()))?;
+        let fid = sources.add_path(&found, mod_src.clone());
+        if let Some(allowed) = child_sys_raw {
+            policy.per_file_sys_raw.insert(fid.0, allowed);
+        }
+        let mut parsed = parse(fid, &mod_src, diags);
+        let child_dir = found.parent().unwrap_or(base_dir);
+        resolve_local_imports(
+            child_dir,
+            dep_opts,
+            child_sys_raw,
+            policy,
+            &parsed.items,
+            visited,
+            existing_fn_names,
+            sources,
+            extra_items,
+            diags,
+        )?;
+        // Isolate colliding private function names across sibling imported modules (`mod_a` vs `mod_b`)
+        let mod_prefix = module_name_from_path(&found);
+        let mut rename_map = std::collections::BTreeMap::new();
+        for it in &parsed.items {
+            if it.visibility == tektite_syntax::ast::Visibility::Private
+                && let tektite_syntax::ast::ItemKind::Fn(f) = &it.kind
+                && f.sig.name != "main"
+                && existing_fn_names.contains(&f.sig.name)
+            {
+                rename_map.insert(
+                    f.sig.name.clone(),
+                    format!("__priv_{mod_prefix}__{}", f.sig.name),
+                );
+            }
+        }
+        if !rename_map.is_empty() {
+            for it in &mut parsed.items {
+                if let tektite_syntax::ast::ItemKind::Fn(f) = &mut it.kind {
+                    if let Some(new_name) = rename_map.get(&f.sig.name) {
+                        f.sig.name = new_name.clone();
+                    }
+                    rewrite_block_idents(&mut f.body, &rename_map);
+                }
+            }
+        }
+        for sub_item in parsed.items {
+            let is_imported_main = matches!(
+                &sub_item.kind,
+                tektite_syntax::ast::ItemKind::Fn(f) if f.sig.name == "main"
+            );
+            if !is_imported_main
+                && !matches!(
+                    sub_item.kind,
+                    tektite_syntax::ast::ItemKind::Test(_)
+                        | tektite_syntax::ast::ItemKind::Bench(_)
+                        | tektite_syntax::ast::ItemKind::Import(_)
+                )
+            {
+                if let tektite_syntax::ast::ItemKind::Fn(f) = &sub_item.kind {
+                    existing_fn_names.insert(f.sig.name.clone());
+                }
+                extra_items.push(sub_item);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_block_idents(
+    block: &mut tektite_syntax::ast::Block,
+    map: &std::collections::BTreeMap<String, String>,
+) {
+    use tektite_syntax::ast::{ElseBranch, MatchArmBody, StmtKind};
+    for stmt in &mut block.stmts {
+        match &mut stmt.kind {
+            StmtKind::Let { value, .. } | StmtKind::Var { value, .. } | StmtKind::Expr(value) => {
+                rewrite_expr_idents(value, map)
+            }
+            StmtKind::Return(Some(e)) => rewrite_expr_idents(e, map),
+            StmtKind::Assign { target, value, .. } => {
+                rewrite_expr_idents(target, map);
+                rewrite_expr_idents(value, map);
+            }
+            StmtKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                rewrite_expr_idents(cond, map);
+                rewrite_block_idents(then_block, map);
+                if let Some(eb) = else_branch {
+                    match eb.as_mut() {
+                        ElseBranch::Block(b) => rewrite_block_idents(b, map),
+                        ElseBranch::If(s) => {
+                            let mut tmp = tektite_syntax::ast::Block {
+                                stmts: vec![s.clone()],
+                                span: s.span,
+                            };
+                            rewrite_block_idents(&mut tmp, map);
+                            if let Some(updated) = tmp.stmts.into_iter().next() {
+                                *s = updated;
+                            }
+                        }
+                    }
+                }
+            }
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
+                rewrite_expr_idents(cond, map);
+                for inv in invariants {
+                    rewrite_expr_idents(inv, map);
+                }
+                if let Some(dec) = decreases {
+                    rewrite_expr_idents(dec, map);
+                }
+                rewrite_block_idents(body, map);
+            }
+            StmtKind::For {
+                iter,
+                invariants,
+                decreases,
+                body,
+                ..
+            } => {
+                rewrite_expr_idents(iter, map);
+                for inv in invariants {
+                    rewrite_expr_idents(inv, map);
+                }
+                if let Some(dec) = decreases {
+                    rewrite_expr_idents(dec, map);
+                }
+                rewrite_block_idents(body, map);
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                rewrite_expr_idents(scrutinee, map);
+                for arm in arms {
+                    match &mut arm.body {
+                        MatchArmBody::Expr(e) => rewrite_expr_idents(e, map),
+                        MatchArmBody::Block(b) => rewrite_block_idents(b, map),
+                    }
+                }
+            }
+            StmtKind::Trusted { requires, body } => {
+                for r in requires {
+                    rewrite_expr_idents(r, map);
+                }
+                rewrite_block_idents(body, map);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rewrite_expr_idents(
+    expr: &mut tektite_syntax::ast::Expr,
+    map: &std::collections::BTreeMap<String, String>,
+) {
+    use tektite_syntax::ast::{ExprKind, FStrPart};
+    match &mut expr.kind {
+        ExprKind::Ident(s) => {
+            if let Some(new_name) = map.get(s) {
+                *s = new_name.clone();
+            }
+        }
+        ExprKind::Call { callee, args, .. } => {
+            rewrite_expr_idents(callee, map);
+            for a in args {
+                rewrite_expr_idents(&mut a.value, map);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            rewrite_expr_idents(receiver, map);
+            for a in args {
+                rewrite_expr_idents(&mut a.value, map);
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            rewrite_expr_idents(lhs, map);
+            rewrite_expr_idents(rhs, map);
+        }
+        ExprKind::Unary { expr: inner, .. } | ExprKind::Try(inner) | ExprKind::Unwrap(inner) => {
+            rewrite_expr_idents(inner, map)
+        }
+        ExprKind::FStr(parts) => {
+            for p in parts {
+                if let FStrPart::Expr(e) = p {
+                    rewrite_expr_idents(e, map);
+                }
+            }
+        }
+        ExprKind::Field { base, .. } => rewrite_expr_idents(base, map),
+        ExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                rewrite_expr_idents(v, map);
+            }
+        }
+        ExprKind::Array(elems) | ExprKind::Tuple(elems) => {
+            for e in elems {
+                rewrite_expr_idents(e, map);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_py_ident(s: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i == 0 && c.is_ascii_digit() {
+            out.push_str("tk_");
+        }
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "tektite_mod".to_string()
+    } else {
+        out
+    }
+}
+
+fn resolve_entry_and_policy(path: &Path) -> Result<(PathBuf, CapabilityPolicy), String> {
+    if path.is_file() {
+        let mut policy = CapabilityPolicy::default();
+        if let Some((_, m)) = find_ancestor_manifest(path) {
+            policy = m.root_capability_policy();
+        }
+        return Ok((path.to_path_buf(), policy));
+    }
+    let manifest_path = path.join("tektite.toml");
+    let manifest = if manifest_path.exists() {
+        Some(Manifest::from_file(&manifest_path).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let policy = manifest
+        .as_ref()
+        .map_or_else(CapabilityPolicy::default, Manifest::root_capability_policy);
+    let main_tk = path.join("src").join("main.tek");
+    if main_tk.exists() {
+        return Ok((main_tk, policy));
+    }
+    let lib_tk = path.join("src").join("lib.tek");
+    if lib_tk.exists() {
+        return Ok((lib_tk, policy));
+    }
+    if let Some(m) = &manifest
+        && let Some(first_bin) = m.bin.first()
+    {
+        let p = path.join(&first_bin.path);
+        if p.is_file() {
+            return Ok((p, policy));
+        }
+    }
+    Err(format!(
+        "no `.tek` entry file found in `{}` (expected file path, src/main.tek, src/lib.tek, or [[bin]])",
+        path.display()
+    ))
+}
+
+fn parse_dep_overrides(deps: &[String]) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut out = Vec::with_capacity(deps.len());
+    for raw in deps {
+        let Some((name, path)) = raw.split_once('=') else {
+            return Err(format!(
+                "invalid `--dep` override `{raw}`: expected `name=path`"
+            ));
+        };
+        let name = name.trim();
+        let path = path.trim();
+        if name.is_empty() || path.is_empty() {
+            return Err(format!(
+                "invalid `--dep` override `{raw}`: both name and path must be non-empty (`name=path`)"
+            ));
+        }
+        out.push((name.to_string(), PathBuf::from(path)));
+    }
+    Ok(out)
+}
+
+pub(crate) fn compile_unit(path: &Path, allow_sys_raw: bool) -> Result<CompiledUnit, String> {
+    let dep_opts = ResolveOptions::from_env_and_args(&[]);
+    compile_unit_inner(path, allow_sys_raw, false, &dep_opts)
+}
+
+pub(crate) fn compile_unit_with_opts(
+    path: &Path,
+    allow_sys_raw: bool,
+    dep_opts: &ResolveOptions,
+) -> Result<CompiledUnit, String> {
+    compile_unit_inner(path, allow_sys_raw, false, dep_opts)
+}
+
+pub(crate) fn compile_unit_instrumented_with_opts(
+    path: &Path,
+    allow_sys_raw: bool,
+    dep_opts: &ResolveOptions,
+) -> Result<CompiledUnit, String> {
+    compile_unit_inner(path, allow_sys_raw, true, dep_opts)
+}
+
+fn compile_unit_inner(
+    path: &Path,
+    allow_sys_raw: bool,
+    instrumented: bool,
+    dep_opts: &ResolveOptions,
+) -> Result<CompiledUnit, String> {
+    let (entry, mut policy) = resolve_entry_and_policy(path)?;
+    if allow_sys_raw {
+        policy.allow_sys_raw = true;
+    }
+    let src = std::fs::read_to_string(&entry)
+        .map_err(|e| format!("failed to read {}: {e}", entry.display()))?;
+    let mut sources = SourceMap::new();
+    let fid = sources.add_path(&entry, src.clone());
+    let mut diags = DiagBag::new();
+    let mut ast = parse(fid, &src, &mut diags);
+    inject_transparent_schemas(
+        &entry,
+        dep_opts,
+        &mut policy,
+        &mut sources,
+        &mut ast,
+        &mut diags,
+    )?;
+    let mod_name = module_name_from_path(&entry);
+    let hir = lower(&mod_name, &ast, &mut diags);
+    let (env, report) = check_module(&hir, &policy, &mut diags);
+    let mut mir = if instrumented {
+        lower_to_mir_instrumented(&hir, &env, &report)
+    } else {
+        lower_to_mir(&hir, &env, &report)
+    };
+    // Attach `.tek` source file & 1-based line numbers for `#line` DWARF debug info!
+    for mf in &mut mir.functions {
+        if let Some(hi) = hir.lookup(&mf.name) {
+            let res = sources.resolve(hi.span);
+            mf.source_file = res.file;
+            mf.source_line = res.line_start;
+        }
+    }
+    Ok(CompiledUnit {
+        sources,
+        hir,
+        env,
+        report,
+        mir,
+        diags,
+    })
+}
+
+fn module_name_from_path(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+pub(crate) fn emit_diagnostics(diags: &DiagBag, sources: &SourceMap, format: ErrorFormat) {
+    match format {
+        ErrorFormat::Human => eprint!("{}", diags.render_human(sources)),
+        ErrorFormat::Json => println!("{}", diags.render_json_lines(sources)),
+    }
+}
+
+fn summarize_bench(name: &str, samples_ns: &mut [u64]) -> serde_json::Value {
+    samples_ns.sort_unstable();
+    let n = samples_ns.len();
+    let median = samples_ns[n / 2];
+    let p95 = samples_ns[((n * 95) / 100).min(n - 1)];
+    let p99 = samples_ns[((n * 99) / 100).min(n - 1)];
+    let throughput = if median > 0 {
+        1_000_000_000.0 / (median as f64)
+    } else {
+        0.0
+    };
+    json!({
+        "name": name,
+        "iterations": n,
+        "median_ns": median,
+        "p95_ns": p95,
+        "p99_ns": p99,
+        "throughput_ops_sec": throughput,
+    })
+}

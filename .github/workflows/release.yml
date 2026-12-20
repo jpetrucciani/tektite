@@ -1,0 +1,490 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild and update release even if tag already exists'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Check Cargo.toml version & CHANGELOG.md
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        name: Resolve version, tag existence, and changelog entry
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c '
+          import tomllib, pathlib
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ver = data.get("workspace", {}).get("package", {}).get("version") or data.get("package", {}).get("version")
+          if not ver:
+              raise SystemExit("error: could not find version in Cargo.toml")
+          print(ver)
+          ')"
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          TAG_EXISTS=false
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            TAG_EXISTS=true
+          fi
+
+          if [[ "${TAG_EXISTS}" == "true" && "${{ inputs.force }}" != "true" ]]; then
+            echo "Tag ${TAG} already exists on origin; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          python3 - "${VERSION}" <<'PY'
+          import pathlib, re, sys
+          version = sys.argv[1]
+          p = pathlib.Path("CHANGELOG.md")
+          if not p.is_file():
+              sys.exit("error: CHANGELOG.md not found")
+          text = p.read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              sys.exit(f"error: CHANGELOG.md is missing a non-empty '## [{version}]' section for release {version}")
+          print(f"Verified CHANGELOG.md section for {version}.")
+          PY
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "Ready to build and release ${TAG}."
+
+  verify:
+    name: Release Verification Gate (fmt, clippy, tests, TLA+)
+    needs: check
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-verify
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Format, Clippy, Workspace Tests & TLA+
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p tektite-runtime-core --features "c_abi,tls" --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          ./scripts/verify-tla.sh
+
+  cross-sysroots:
+    name: Build Cross-Target Runtime Sysroot (${{ matrix.target }})
+    needs: [check, verify]
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            features: c_abi,tls
+            slim: false
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            features: c_abi,tls
+            slim: false
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            features: c_abi,tls
+            slim: false
+          - target: x86_64-pc-windows-gnu
+            os: ubuntu-latest
+            features: c_abi
+            slim: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross linker helpers (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          if [[ "${{ matrix.target }}" == *"musl"* ]]; then
+            sudo apt-get install -y --no-install-recommends musl-tools
+          elif [[ "${{ matrix.target }}" == *"windows-gnu"* ]]; then
+            sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sysroot-${{ matrix.target }}
+
+      - name: Build libtektite_runtime_core.a
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          FEATURES: ${{ matrix.features }}
+          SLIM: ${{ matrix.slim }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          set -euo pipefail
+          mkdir -p "sysroot/${TARGET}"
+          # Build split slim (no web/toolbox) and web (no toolbox) archives so non-toolbox
+          # binaries (especially Windows PE `.exe`s where `lld-link` retains unused exports)
+          # stay minimal while keeping the full `libtektite_runtime_core.a` for `tekbox`.
+          if [[ "${SLIM}" == "true" ]]; then
+            cargo build --release --locked --no-default-features \
+              --features "c_abi" --target "${TARGET}" -p tektite-runtime-core
+            cp "target/${TARGET}/release/libtektite_runtime_core.a" \
+               "sysroot/${TARGET}/libtektite_runtime_core_slim.a"
+            cargo build --release --locked --no-default-features \
+              --features "c_abi,web" --target "${TARGET}" -p tektite-runtime-core
+            cp "target/${TARGET}/release/libtektite_runtime_core.a" \
+               "sysroot/${TARGET}/libtektite_runtime_core_web.a"
+            cargo build --release --locked \
+              --features "${FEATURES}" --target "${TARGET}" -p tektite-runtime-core
+            cp "target/${TARGET}/release/libtektite_runtime_core.a" \
+               "sysroot/${TARGET}/libtektite_runtime_core.a"
+          else
+            cargo build --release --locked \
+              --features "${FEATURES}" --target "${TARGET}" -p tektite-runtime-core
+            cp "target/${TARGET}/release/libtektite_runtime_core.a" \
+               "sysroot/${TARGET}/libtektite_runtime_core.a"
+          fi
+          ls -lh "sysroot/${TARGET}/"
+
+      - name: Upload cross-target runtime sysroot
+        uses: actions/upload-artifact@v4
+        with:
+          name: sysroot-${{ matrix.target }}
+          path: sysroot/${{ matrix.target }}
+          if-no-files-found: error
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: [check, verify, cross-sysroots]
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            nix_system: x86_64-linux
+            os: ubuntu-latest
+            is_musl: true
+            is_windows: false
+          - target: aarch64-unknown-linux-musl
+            nix_system: aarch64-linux
+            os: ubuntu-24.04-arm
+            is_musl: true
+            is_windows: false
+          - target: aarch64-apple-darwin
+            nix_system: aarch64-darwin
+            os: macos-latest
+            is_musl: false
+            is_windows: false
+          - target: x86_64-pc-windows-msvc
+            nix_system: x86_64-windows
+            os: windows-latest
+            is_musl: false
+            is_windows: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        if: matrix.is_musl
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Download bundled cross-target runtime sysroots
+        uses: actions/download-artifact@v4
+        with:
+          path: bundled-sysroots
+          pattern: sysroot-*
+
+      - name: Build release binary & runtime staticlib
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          IS_MUSL: ${{ matrix.is_musl }}
+          IS_WINDOWS: ${{ matrix.is_windows }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          set -euo pipefail
+          EXTRA_FLAGS=""
+          if [[ "${IS_MUSL}" == "true" ]]; then
+            EXTRA_FLAGS="-C target-feature=+crt-static"
+          fi
+          RUSTFLAGS="${EXTRA_FLAGS}" \
+            cargo build --release --locked --target "${TARGET}" -p tektite-runtime -p tektite-cli
+          # Also build host `tektite-runtime-core` with `c_abi` (plus `tls` on Unix)
+          CORE_FEATURES="c_abi,tls"
+          if [[ "${IS_WINDOWS}" == "true" ]]; then
+            CORE_FEATURES="c_abi"
+          fi
+          RUSTFLAGS="${EXTRA_FLAGS}" \
+            cargo build --release --locked --features "${CORE_FEATURES}" --target "${TARGET}" -p tektite-runtime-core
+
+      - name: Verify and package release archive
+        shell: bash
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          NIX_SYSTEM: ${{ matrix.nix_system }}
+          IS_MUSL: ${{ matrix.is_musl }}
+          IS_WINDOWS: ${{ matrix.is_windows }}
+        run: |
+          set -euo pipefail
+          EXE_EXT=""
+          if [[ "${IS_WINDOWS}" == "true" ]]; then
+            EXE_EXT=".exe"
+          fi
+          BIN="target/${TARGET}/release/tektite${EXE_EXT}"
+          RTLIB="target/${TARGET}/release/libtektite_runtime.a"
+          CORELIB="target/${TARGET}/release/libtektite_runtime_core.a"
+          ARCHIVE="tektite-${TAG}-${TARGET}"
+          STAGE="dist/${ARCHIVE}"
+
+          mkdir -p \
+            "${STAGE}/bin" \
+            "${STAGE}/lib" \
+            "${STAGE}/share/bash-completion/completions" \
+            "${STAGE}/share/fish/vendor_completions.d" \
+            "${STAGE}/share/zsh/site-functions" \
+            "dist/static/${NIX_SYSTEM}"
+
+          cp "${BIN}" "${STAGE}/bin/tektite${EXE_EXT}"
+          if [[ "${IS_WINDOWS}" != "true" ]]; then
+            chmod +x "${STAGE}/bin/tektite${EXE_EXT}"
+          fi
+          if [[ -f "${RTLIB}" ]]; then
+            cp "${RTLIB}" "${STAGE}/lib/libtektite_runtime.a"
+          elif [[ -f "target/${TARGET}/release/tektite_runtime.lib" ]]; then
+            cp "target/${TARGET}/release/tektite_runtime.lib" "${STAGE}/lib/tektite_runtime.lib"
+          fi
+          if [[ -f "${CORELIB}" ]]; then
+            cp "${CORELIB}" "${STAGE}/lib/libtektite_runtime_core.a"
+          elif [[ -f "target/${TARGET}/release/tektite_runtime_core.lib" ]]; then
+            cp "target/${TARGET}/release/tektite_runtime_core.lib" "${STAGE}/lib/tektite_runtime_core.lib"
+          fi
+
+          # Copy standard library `.tek` sources into the release stage so `import std::*` works offline.
+          if [[ -d std ]]; then
+            cp -r std "${STAGE}/std"
+          fi
+
+          # Bundle prebuilt cross-target runtime sysroots (`lib/<triple>/libtektite_runtime_core*.a`)
+          # so `tektite build --release --target <any>` works out of the box from downloaded archives.
+          for sdir in bundled-sysroots/sysroot-*; do
+            if [[ -d "${sdir}" ]]; then
+              triple="${sdir##*/sysroot-}"
+              mkdir -p "${STAGE}/lib/${triple}"
+              for arc in "${sdir}"/libtektite_runtime_core*.a; do
+                if [[ -f "${arc}" ]]; then
+                  cp "${arc}" "${STAGE}/lib/${triple}/$(basename "${arc}")"
+                fi
+              done
+            fi
+          done
+
+          # Smoke-test relocated `${STAGE}/bin/tektite` from `/tmp` (verifying `${STAGE}/lib` & `${STAGE}/std`)
+          if [[ "${IS_MUSL}" == "true" ]]; then
+            ABS_STAGE="$(pwd)/${STAGE}"
+            ABS_TOOLKIT="$(pwd)/examples/47_static_toolkit_cli"
+            (cd /tmp && "${ABS_STAGE}/bin/tektite" build --release --static --bin tekhash "${ABS_TOOLKIT}" -o /tmp/tekhash_smoke)
+            if [[ ! -f /tmp/tekhash_smoke ]]; then
+              echo "error: expected relocated static build at /tmp/tekhash_smoke" >&2
+              exit 1
+            fi
+            if ldd /tmp/tekhash_smoke 2>&1 | grep -q '=>'; then
+              echo "error: expected statically linked musl binary, got dynamic dependencies:" >&2
+              ldd /tmp/tekhash_smoke >&2
+              exit 1
+            fi
+            CRC_OUT="$(printf '123456789' | /tmp/tekhash_smoke crc32)"
+            if [[ "${CRC_OUT}" != "cbf43926" ]]; then
+              echo "error: relocated smoke test mismatch: got '${CRC_OUT}'" >&2
+              exit 1
+            fi
+            rm -f /tmp/tekhash_smoke
+          fi
+
+          if command -v file >/dev/null 2>&1; then
+            file "${STAGE}/bin/tektite${EXE_EXT}"
+          fi
+          if [[ "${IS_MUSL}" == "true" ]]; then
+            if ldd "${STAGE}/bin/tektite" 2>&1 | grep -q '=>'; then
+              echo "error: expected statically linked musl binary, got dynamic dependencies:" >&2
+              ldd "${STAGE}/bin/tektite" >&2
+              exit 1
+            fi
+          fi
+
+          # Smoke-test version & generate shell completions
+          "${STAGE}/bin/tektite${EXE_EXT}" --version
+          "${STAGE}/bin/tektite${EXE_EXT}" completions bash > "${STAGE}/share/bash-completion/completions/tektite"
+          "${STAGE}/bin/tektite${EXE_EXT}" completions fish > "${STAGE}/share/fish/vendor_completions.d/tektite.fish"
+          "${STAGE}/bin/tektite${EXE_EXT}" completions zsh > "${STAGE}/share/zsh/site-functions/_tektite"
+
+          for doc in LICENSE README.md CHANGELOG.md; do
+            if [[ -f "${doc}" ]]; then
+              cp "${doc}" "${STAGE}/"
+            fi
+          done
+
+          if [[ "${IS_WINDOWS}" == "true" ]]; then
+            (cd dist && 7z a -tzip "${ARCHIVE}.zip" "${ARCHIVE}")
+          else
+            tar -C dist -czf "dist/${ARCHIVE}.tar.gz" "${ARCHIVE}"
+          fi
+
+          cp "${BIN}" "dist/static/${NIX_SYSTEM}/tektite${EXE_EXT}"
+          if [[ "${IS_WINDOWS}" != "true" ]]; then
+            chmod +x "dist/static/${NIX_SYSTEM}/tektite${EXE_EXT}"
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "dist/static/${NIX_SYSTEM}" && sha256sum "tektite${EXE_EXT}" > tektite.sha256)
+          else
+            (cd "dist/static/${NIX_SYSTEM}" && shasum -a 256 "tektite${EXE_EXT}" > tektite.sha256)
+          fi
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/tektite-*.tar.gz
+            dist/tektite-*.zip
+          if-no-files-found: error
+
+      - name: Upload static binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-${{ matrix.nix_system }}
+          path: dist/static/${{ matrix.nix_system }}
+          if-no-files-found: error
+
+  release:
+    name: Create Tag & GitHub Release
+    needs: [check, build]
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Download standalone static binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: static
+          pattern: static-*
+
+      - name: Stage standalone binaries and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sys in x86_64-linux aarch64-linux aarch64-darwin; do
+            cp "static/static-${sys}/tektite" "artifacts/tektite-${sys}"
+            chmod +x "artifacts/tektite-${sys}"
+          done
+          cp "static/static-x86_64-windows/tektite.exe" "artifacts/tektite-x86_64-windows.exe"
+          cd artifacts
+          sha256sum \
+            tektite-*.tar.gz \
+            tektite-*.zip \
+            tektite-x86_64-linux \
+            tektite-aarch64-linux \
+            tektite-aarch64-darwin \
+            tektite-x86_64-windows.exe \
+            | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          version = os.environ["VERSION"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              raise SystemExit(f"error: missing CHANGELOG.md section for {version}")
+          pathlib.Path("release-notes.md").write_text(m.group(1).strip() + "\n", encoding="utf-8")
+          PY
+          cat release-notes.md
+
+      - name: Create Tag & Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: tektite ${{ needs.check.outputs.tag }}
+          body_path: release-notes.md
+          generate_release_notes: false
+          files: |
+            artifacts/tektite-*.tar.gz
+            artifacts/tektite-*.zip
+            artifacts/tektite-x86_64-linux
+            artifacts/tektite-aarch64-linux
+            artifacts/tektite-aarch64-darwin
+            artifacts/tektite-x86_64-windows.exe
+            artifacts/SHA256SUMS.txt

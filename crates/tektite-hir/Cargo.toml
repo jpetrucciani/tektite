@@ -1,0 +1,13 @@
+[package]
+name = "tektite-hir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tektite-diag = { workspace = true }
+tektite-span = { workspace = true }
+tektite-syntax = { workspace = true }

@@ -1,0 +1,18 @@
+[package]
+name = "tektite-mir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3 = { workspace = true }
+brotli = { workspace = true }
+flate2 = { workspace = true }
+serde = { workspace = true }
+tektite-hir = { workspace = true }
+tektite-span = { workspace = true }
+tektite-syntax = { workspace = true }
+tektite-types = { workspace = true }
+
+[dev-dependencies]
+tektite-diag = { workspace = true }
