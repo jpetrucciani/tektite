@@ -1589,6 +1589,12 @@ static TK_NOINLINE uint64_t tk_c11_rand_u64(void) {
     } else {
         out.push_str("#ifndef TK_TLS\n#define TK_TLS\n#endif\n");
     }
+    if !library_mode {
+        // Ubuntu/Debian `musl-gcc` wraps a glibc-built GCC whose `libgcc_eh.a` calls glibc 2.35+'s
+        // `_dl_find_object` (falling back to `dl_iterate_phdr` whenever it returns -1). Providing a
+        // weak musl-only fallback lets static musl binaries link cleanly with `apt install musl-tools`.
+        out.push_str("#if defined(__linux__) && !defined(__GLIBC__)\n__attribute__((weak, used)) int _dl_find_object(void* addr, void* result) { (void)addr; (void)result; return -1; }\n#endif\n");
+    }
 
     // Emit repr(C) value-struct definitions used by exported functions
     for sname in &used_value_structs {

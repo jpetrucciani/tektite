@@ -19,7 +19,13 @@ use std::io::{self, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
 use std::os::fd::FromRawFd;
 #[cfg(target_os = "windows")]
 use std::os::windows::io::AsRawSocket;
@@ -897,7 +903,26 @@ const KQ_MSG_DONTWAIT: i32 = 0x80;
     target_os = "openbsd",
     target_os = "netbsd"
 ))]
+#[repr(C)]
+struct BsdSockAddrIn {
+    sin_len: u8,
+    sin_family: u8,
+    sin_port: u16,
+    sin_addr: u32,
+    sin_zero: [u8; 8],
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
 unsafe extern "C" {
+    fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+    fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const i32, optlen: u32) -> i32;
+    fn bind(fd: i32, addr: *const BsdSockAddrIn, addrlen: u32) -> i32;
+    fn listen(fd: i32, backlog: i32) -> i32;
     fn kqueue() -> i32;
     fn kevent(
         kq: i32,
@@ -1237,6 +1262,51 @@ fn bind_tcp_fast(addr: &str) -> io::Result<TcpListener> {
                 };
                 let ok_bind = unsafe {
                     bind(fd, &sa, std::mem::size_of::<SockAddrIn>() as u32) == 0
+                        && listen(fd, 4096) == 0
+                };
+                if ok_bind {
+                    // SAFETY: `fd` is an open, bound, listening TCP socket owned exclusively here.
+                    return Ok(unsafe { TcpListener::from_raw_fd(fd) });
+                }
+                unsafe {
+                    close(fd);
+                }
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        if let Ok(mut addrs) = addr.to_socket_addrs()
+            && let Some(SocketAddr::V4(v4)) = addrs.next()
+        {
+            const AF_INET: i32 = 2;
+            const SOCK_STREAM: i32 = 1;
+            const SOL_SOCKET: i32 = 0xffff;
+            const SO_REUSEADDR: i32 = 0x0004;
+            const SO_REUSEPORT: i32 = 0x0200;
+            // SAFETY: Standard BSD/macOS POSIX socket setup with valid stack `BsdSockAddrIn`.
+            let fd = unsafe { socket(AF_INET, SOCK_STREAM, 0) };
+            if fd >= 0 {
+                let one: i32 = 1;
+                unsafe {
+                    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, 4);
+                    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, 4);
+                }
+                let sa = BsdSockAddrIn {
+                    sin_len: std::mem::size_of::<BsdSockAddrIn>() as u8,
+                    sin_family: AF_INET as u8,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: u32::from_ne_bytes(v4.ip().octets()),
+                    sin_zero: [0; 8],
+                };
+                let ok_bind = unsafe {
+                    bind(fd, &sa, std::mem::size_of::<BsdSockAddrIn>() as u32) == 0
                         && listen(fd, 4096) == 0
                 };
                 if ok_bind {
@@ -1720,6 +1790,64 @@ impl TlWebState {
         target_os = "openbsd",
         target_os = "netbsd"
     ))]
+    fn park_partial_or_drop_kq(&mut self, mut c: ActiveConn) {
+        let lid = c.listener_id;
+        let fd = c.stream.raw_fd();
+        if fd >= 0
+            && let Some(&kqfd) = self.kqfds.get(&lid)
+        {
+            let map = self.idle_maps.entry(lid).or_default();
+            if map.len() < 4096 {
+                if !c.in_epoll {
+                    let ev = KEvent {
+                        ident: fd as usize,
+                        filter: EVFILT_READ,
+                        flags: EV_ADD,
+                        fflags: 0,
+                        data: 0,
+                        udata: std::ptr::null_mut(),
+                    };
+                    let rc =
+                        unsafe { kevent(kqfd, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+                    if rc >= 0 {
+                        c.in_epoll = true;
+                    }
+                }
+                if c.in_epoll {
+                    map.insert(
+                        fd,
+                        IdleConn {
+                            conn: c,
+                            idle_since: Instant::now(),
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+        if c.in_epoll
+            && let Some(&kqfd) = self.kqfds.get(&lid)
+        {
+            let ev = KEvent {
+                ident: c.stream.raw_fd() as usize,
+                filter: EVFILT_READ,
+                flags: EV_DELETE,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            unsafe {
+                kevent(kqfd, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null());
+            }
+        }
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
     fn sweep_stale_conns_kq(&mut self, listener_id: i64, kqfd: i32, force: bool) {
         let now = Instant::now();
         if !force && now.duration_since(self.last_sweep) < Duration::from_millis(500) {
@@ -1756,7 +1884,6 @@ impl Drop for TlWebState {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::io::FromRawFd;
             for (_, epfd) in self.epfds.drain() {
                 if epfd >= 0 {
                     // SAFETY: `epfd` was created by `epoll_create1` and owned exclusively by `TlWebState`.
@@ -1771,7 +1898,6 @@ impl Drop for TlWebState {
             target_os = "netbsd"
         ))]
         {
-            use std::os::unix::io::FromRawFd;
             for (_, kqfd) in self.kqfds.drain() {
                 if kqfd >= 0 {
                     // SAFETY: `kqfd` was created by `kqueue()` and owned exclusively by `TlWebState`.
@@ -3587,7 +3713,13 @@ pub fn web_multipart_filename(raw_headers: &str, body: &str, name: &str) -> Stri
 enum ParseOutcome {
     Ok,
     Eof,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
     WouldBlock,
     Error(u16, &'static str),
 }
@@ -3659,8 +3791,18 @@ fn parse_req_in_place(conn: &mut ActiveConn, nonblocking_plain: bool) -> ParseOu
         if now.duration_since(started) >= Duration::from_secs(5) {
             return ParseOutcome::Error(408, "Request Timeout");
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
         let read_res = if nonblocking_plain {
+            #[cfg(target_os = "linux")]
+            let nb_flag = MSG_DONTWAIT;
+            #[cfg(not(target_os = "linux"))]
+            let nb_flag = KQ_MSG_DONTWAIT;
             match conn.stream {
                 ConnStream::Plain(ref s) => {
                     // SAFETY: Non-blocking `recv(MSG_DONTWAIT)` into valid stack buffer `tmp`.
@@ -3669,7 +3811,7 @@ fn parse_req_in_place(conn: &mut ActiveConn, nonblocking_plain: bool) -> ParseOu
                             s.as_raw_fd(),
                             tmp.as_mut_ptr().cast::<std::ffi::c_void>(),
                             tmp.len(),
-                            MSG_DONTWAIT,
+                            nb_flag,
                         )
                     };
                     if r < 0 {
@@ -3681,7 +3823,7 @@ fn parse_req_in_place(conn: &mut ActiveConn, nonblocking_plain: bool) -> ParseOu
                 #[cfg(feature = "tls")]
                 ConnStream::Tls(ref mut t) => {
                     // Drive TLS handshake & application-data reads non-blockingly so slow TLS peers
-                    // park in epoll(7) instead of stalling worker threads!
+                    // park in epoll(7)/kqueue(2) instead of stalling worker threads!
                     let _ = t.sock.set_nonblocking(true);
                     let r = t.read(&mut tmp);
                     let _ = t.sock.set_nonblocking(false);
@@ -3691,7 +3833,13 @@ fn parse_req_in_place(conn: &mut ActiveConn, nonblocking_plain: bool) -> ParseOu
         } else {
             conn.stream.read(&mut tmp)
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        )))]
         let read_res = {
             let _ = nonblocking_plain;
             conn.stream.read(&mut tmp)
@@ -3704,7 +3852,13 @@ fn parse_req_in_place(conn: &mut ActiveConn, nonblocking_plain: bool) -> ParseOu
                 }
                 return ParseOutcome::Error(400, "Bad Request");
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
             Err(e) if nonblocking_plain && e.kind() == io::ErrorKind::WouldBlock => {
                 let now = Instant::now();
                 let started = *conn.req_started.get_or_insert(now);
@@ -3840,6 +3994,16 @@ pub fn web_accept_dispatch(listener_id: i64, router_id: i64, timeout_ms: i64) ->
             #[cfg(target_os = "linux")]
             ParseOutcome::WouldBlock => {
                 TL_WEB.with(|cell| cell.borrow_mut().park_partial_or_drop(conn));
+                continue;
+            }
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            ParseOutcome::WouldBlock => {
+                TL_WEB.with(|cell| cell.borrow_mut().park_partial_or_drop_kq(conn));
                 continue;
             }
             ParseOutcome::Error(code, reason) => {
