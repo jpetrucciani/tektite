@@ -119,7 +119,7 @@ pub fn compile_to_target_object(
         .enumerate()
         .map(|(fn_idx, f)| {
             let mut ctx = Context::new();
-            ctx.func.signature = build_signature(mir, f, isa.default_call_conv());
+            ctx.func.signature = build_signature(mir, f, isa.as_ref());
             let mut fb_ctx = FunctionBuilderContext::new();
             let mut callees = BTreeMap::new();
             let mut ext_names: Vec<String> = Vec::new();
@@ -129,9 +129,9 @@ pub fn compile_to_target_object(
                 let name_ref = ctx
                     .func
                     .declare_imported_user_function(UserExternalName::new(0, idx));
-                let sig_ref =
-                    ctx.func
-                        .import_signature(build_signature(mir, other, isa.default_call_conv()));
+                let sig_ref = ctx
+                    .func
+                    .import_signature(build_signature(mir, other, isa.as_ref()));
                 let fref = ctx.func.import_function(ExtFuncData {
                     name: ExternalName::user(name_ref),
                     signature: sig_ref,

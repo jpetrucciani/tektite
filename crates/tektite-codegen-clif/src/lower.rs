@@ -90,7 +90,16 @@ fn uses_struct_sret(mir: &MirModule, f: &MirFunction, call_conv: CallConv) -> bo
     )
 }
 
-pub(crate) fn build_signature(mir: &MirModule, f: &MirFunction, call_conv: CallConv) -> Signature {
+pub(crate) fn build_signature(
+    mir: &MirModule,
+    f: &MirFunction,
+    isa: &dyn cranelift_codegen::isa::TargetIsa,
+) -> Signature {
+    let call_conv = isa.default_call_conv();
+    let is_aarch64 = matches!(
+        isa.triple().architecture,
+        target_lexicon::Architecture::Aarch64(_)
+    );
     let mut sig = Signature::new(call_conv);
     let use_sret = uses_struct_sret(mir, f, call_conv);
     if use_sret {
@@ -123,9 +132,19 @@ pub(crate) fn build_signature(mir: &MirModule, f: &MirFunction, call_conv: CallC
         }
         MirType::Struct(sname) if f.export.is_some() => {
             if let Some(sinfo) = mir.structs.get(sname) {
+                // Under AAPCS64 (Linux & Apple Silicon AArch64), a <=16B composite struct is only
+                // returned in floating-point registers (`d0`, `d1`) if it is a Homogeneous
+                // Floating-Point Aggregate (all fields floating-point). Mixed structs like
+                // `{ f64, u64 }` are returned in general-purpose registers `(x0, x1)` as `[I64, I64]`.
+                let all_floats = sinfo.fields.iter().all(|(_, fty, _)| fty.is_float());
+                let aarch64_gp_struct = is_aarch64 && !all_floats;
                 for (_, fty, _) in &sinfo.fields {
-                    sig.returns
-                        .push(AbiParam::new(mir_scalar_to_clif(&MirType::from_ty(fty))));
+                    let rty = if aarch64_gp_struct {
+                        types::I64
+                    } else {
+                        mir_scalar_to_clif(&MirType::from_ty(fty))
+                    };
+                    sig.returns.push(AbiParam::new(rty));
                 }
             } else {
                 sig.returns.push(AbiParam::new(types::I64));
@@ -1190,8 +1209,30 @@ pub(crate) fn lower_mir_fn_to_clif_with_sink(
                                 }
                                 struct_vregs.insert(*d, vals);
                             } else {
-                                let results = fb.inst_results(call).to_vec();
+                                let mut results = fb.inst_results(call).to_vec();
                                 if results.len() > 1 {
+                                    if let Some(sinfo) = mir.find_fn(callee).and_then(|cf| {
+                                        if let MirType::Struct(sname) = &cf.ret_ty {
+                                            mir.structs.get(sname)
+                                        } else {
+                                            None
+                                        }
+                                    }) {
+                                        for (idx, rval) in results.iter_mut().enumerate() {
+                                            if let Some((_, fty, _)) = sinfo.fields.get(idx) {
+                                                let want =
+                                                    mir_scalar_to_clif(&MirType::from_ty(fty));
+                                                let got = fb.func.dfg.value_type(*rval);
+                                                if got == types::I64 && want == types::F64 {
+                                                    *rval = fb.ins().bitcast(
+                                                        types::F64,
+                                                        MemFlags::new(),
+                                                        *rval,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
                                     struct_vregs.insert(*d, results);
                                 } else if let Some(&ret) = results.first() {
                                     vregs.insert(*d, ret);
@@ -1334,7 +1375,24 @@ pub(crate) fn lower_mir_fn_to_clif_with_sink(
                         }
                         fb.ins().return_(&[]);
                     } else if let Some(vals) = struct_vregs.get(vr) {
-                        fb.ins().return_(vals);
+                        let sig_rets: Vec<types::Type> = fb
+                            .func
+                            .signature
+                            .returns
+                            .iter()
+                            .map(|r| r.value_type)
+                            .collect();
+                        let mut adapted = Vec::with_capacity(vals.len());
+                        for (idx, &val) in vals.iter().enumerate() {
+                            let val_ty = fb.func.dfg.value_type(val);
+                            let want_ty = sig_rets.get(idx).copied().unwrap_or(val_ty);
+                            if val_ty == types::F64 && want_ty == types::I64 {
+                                adapted.push(fb.ins().bitcast(types::I64, MemFlags::new(), val));
+                            } else {
+                                adapted.push(val);
+                            }
+                        }
+                        fb.ins().return_(&adapted);
                     } else {
                         let zeros = zero_return_values(&mut fb);
                         fb.ins().return_(&zeros);

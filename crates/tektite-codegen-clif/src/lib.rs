@@ -2718,7 +2718,7 @@ impl ClifJit {
         // Declare all MIR functions first so mutual/recursive calls work
         let mut funcs = BTreeMap::new();
         for f in &mir.functions {
-            let sig = build_signature(mir, f, module.isa().default_call_conv());
+            let sig = build_signature(mir, f, module.isa());
             let fid = module
                 .declare_function(&f.name, Linkage::Export, &sig)
                 .map_err(|e| CodegenError::Module(e.to_string()))?;
@@ -4717,7 +4717,7 @@ impl ClifJit {
         let mut fb_ctx = FunctionBuilderContext::new();
 
         for f in &mir.functions {
-            ctx.func.signature = build_signature(mir, f, module.isa().default_call_conv());
+            ctx.func.signature = build_signature(mir, f, module.isa());
             let mut local_callees = BTreeMap::new();
             for (name, &fid) in &funcs {
                 local_callees.insert(
@@ -4900,7 +4900,8 @@ impl ClifJit {
             sample_count: u64,
         }
         let ptr = self.get_fn_ptr(name)?;
-        // SAFETY: Cranelift returns `[F64, I64]` in `(xmm0, rax)`, matching C `struct { double; uint64_t; }`.
+        // SAFETY: Matches C `struct { double; uint64_t; }` across x86_64 SysV (`(xmm0, rax)`),
+        // AArch64 AAPCS64 (`(x0, x1)`), and Win64 (`sret` in `rcx`).
         let f: extern "C" fn(*const f64, usize) -> RawVol = unsafe { std::mem::transmute(ptr) };
         let res = f(returns.as_ptr(), returns.len());
         Ok((res.realized_vol, res.sample_count))
@@ -5180,5 +5181,56 @@ pub fn main() -> i64 {
                 );
             }
         }
+    }
+
+    #[test]
+    fn aarch64_mixed_struct_return_abi_uses_gp_regs() {
+        let vol_src = include_str!("../../../examples/03_ffi_and_python.tek");
+        let mir = compile_src_to_mir(vol_src);
+        let f = mir
+            .find_fn("realized_volatility")
+            .expect("realized_volatility fn");
+
+        let make_isa = |triple_str: &str| {
+            let triple: target_lexicon::Triple = triple_str.parse().expect("parse triple");
+            let flags = settings::Flags::new(settings::builder());
+            cranelift_codegen::isa::lookup(triple)
+                .expect("lookup isa")
+                .finish(flags)
+                .expect("finish isa")
+        };
+
+        let x64_sig = build_signature(&mir, f, make_isa("x86_64-unknown-linux-gnu").as_ref());
+        assert_eq!(
+            x64_sig
+                .returns
+                .iter()
+                .map(|r| r.value_type)
+                .collect::<Vec<_>>(),
+            vec![types::F64, types::I64]
+        );
+
+        for arm_triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-musl"] {
+            let arm_sig = build_signature(&mir, f, make_isa(arm_triple).as_ref());
+            assert_eq!(
+                arm_sig
+                    .returns
+                    .iter()
+                    .map(|r| r.value_type)
+                    .collect::<Vec<_>>(),
+                vec![types::I64, types::I64],
+                "expected AAPCS64 GP regs for mixed {{f64, u64}} on {arm_triple}"
+            );
+            let obj = compile_to_target_object(&mir, Some(arm_triple), true)
+                .expect("compile 03_ffi_and_python for aarch64");
+            assert!(!obj.is_empty());
+        }
+
+        let win_sig = build_signature(&mir, f, make_isa("x86_64-pc-windows-msvc").as_ref());
+        assert!(win_sig.returns.is_empty());
+        assert_eq!(
+            win_sig.params[0].purpose,
+            cranelift_codegen::ir::ArgumentPurpose::StructReturn
+        );
     }
 }

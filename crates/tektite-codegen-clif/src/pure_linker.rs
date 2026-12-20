@@ -1173,7 +1173,7 @@ fn compile_user_and_helpers_for_target(
         .map(|f| {
             let mut ctx = Context::new();
             let cc = isa.default_call_conv();
-            ctx.func.signature = build_signature(mir, f, cc);
+            ctx.func.signature = build_signature(mir, f, isa.as_ref());
             let mut fb_ctx = FunctionBuilderContext::new();
             let mut callees = BTreeMap::new();
             let mut ext_names: Vec<String> = Vec::new();
@@ -1183,7 +1183,9 @@ fn compile_user_and_helpers_for_target(
                 let nr = ctx
                     .func
                     .declare_imported_user_function(UserExternalName::new(0, idx));
-                let sig_ref = ctx.func.import_signature(build_signature(mir, other, cc));
+                let sig_ref = ctx
+                    .func
+                    .import_signature(build_signature(mir, other, isa.as_ref()));
                 let fref = ctx.func.import_function(ExtFuncData {
                     name: ExternalName::user(nr),
                     signature: sig_ref,
