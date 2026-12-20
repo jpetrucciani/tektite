@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![allow(unknown_lints)]
 #![allow(clippy::large_unopt_stack_frames)]
 
 mod docgen;
@@ -399,6 +400,25 @@ pub(crate) struct CompiledUnit {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    {
+        // Windows MSVC defaults the main thread to a 1 MiB stack, which unoptimized Cranelift
+        // + MIR lowering frames can exceed; run the CLI on a 16 MiB stack.
+        std::thread::Builder::new()
+            .name("tektite-main".to_string())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(main_impl)
+            .expect("spawn tektite main thread")
+            .join()
+            .unwrap_or(ExitCode::FAILURE)
+    }
+    #[cfg(not(windows))]
+    {
+        main_impl()
+    }
+}
+
+fn main_impl() -> ExitCode {
     let cli = Cli::parse();
     match run_cli(cli) {
         Ok(code) => code,
