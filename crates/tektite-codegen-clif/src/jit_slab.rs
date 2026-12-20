@@ -634,10 +634,13 @@ pub(crate) fn apply_relocation(
 /// macOS ARM64 Hardened Runtime fallback: allocate a `MAP_JIT` slab and toggle
 /// `pthread_jit_write_protect_np(0)` during code write + relocation, restoring `(1)` via RAII.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-fn finalize_map_jit_macos(
+fn finalize_map_jit_macos<F>(
     total_size: usize,
-    populate_and_relocate: &dyn Fn(&mut [u8], *const u8) -> Result<(), CodegenError>,
-) -> Result<ExecutableSlab, CodegenError> {
+    populate_and_relocate: F,
+) -> Result<ExecutableSlab, CodegenError>
+where
+    F: Fn(&mut [u8], *const u8) -> Result<(), CodegenError>,
+{
     use std::ffi::c_void;
 
     const PROT_READ: i32 = 0x01;
