@@ -3,13 +3,7 @@
   "$id": "https://gemologic.dev/schemas/tektite-diagnostics-v0.1.json",
   "title": "Tektite Compiler Diagnostic",
   "type": "object",
-  "required": [
-    "version",
-    "code",
-    "severity",
-    "message",
-    "primary_span"
-  ],
+  "required": ["version", "code", "severity", "message", "primary_span"],
   "properties": {
     "version": {
       "type": "string",
@@ -21,12 +15,7 @@
     },
     "severity": {
       "type": "string",
-      "enum": [
-        "error",
-        "warning",
-        "note",
-        "help"
-      ]
+      "enum": ["error", "warning", "note", "help"]
     },
     "category": {
       "type": "string",
@@ -54,10 +43,7 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": [
-          "span",
-          "label"
-        ],
+        "required": ["span", "label"],
         "properties": {
           "span": {
             "$ref": "#/$defs/Span"
@@ -71,34 +57,21 @@
     "counterexample": {
       "type": "object",
       "additionalProperties": {
-        "type": [
-          "integer",
-          "number",
-          "string",
-          "boolean"
-        ]
+        "type": ["integer", "number", "string", "boolean"]
       }
     },
     "suggested_edits": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": [
-          "message",
-          "applicability",
-          "span",
-          "replacement"
-        ],
+        "required": ["message", "applicability", "span", "replacement"],
         "properties": {
           "message": {
             "type": "string"
           },
           "applicability": {
             "type": "string",
-            "enum": [
-              "machine_applicable",
-              "maybe_incorrect"
-            ]
+            "enum": ["machine_applicable", "maybe_incorrect"]
           },
           "span": {
             "$ref": "#/$defs/Span"
@@ -113,15 +86,7 @@
   "$defs": {
     "Span": {
       "type": "object",
-      "required": [
-        "file",
-        "byte_start",
-        "byte_end",
-        "line_start",
-        "col_start",
-        "line_end",
-        "col_end"
-      ],
+      "required": ["file", "byte_start", "byte_end", "line_start", "col_start", "line_end", "col_end"],
       "properties": {
         "file": {
           "type": "string"

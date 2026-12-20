@@ -16,6 +16,7 @@ rayon = { workspace = true }
 target-lexicon = { workspace = true }
 tektite-mir = { workspace = true }
 tektite-runtime = { workspace = true }
+tektite-types = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

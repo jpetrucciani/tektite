@@ -13,6 +13,7 @@ Every Tektite process or task can construct an isolated virtual filesystem tree 
 - `MAFTER` — fall through after existing union entries
 
 Built-in synthetic filesystems mount cleanly into the same namespace:
+
 - **`MemTreeFs`** — in-memory hierarchical directory & file tree
 - **`CtlStatusFs`** — Plan 9-style `/ctl` + `/status` + `/trace` control endpoints for live service introspection
 - **Live 9P2000 client mounts** — mount remote TCP/Unix 9P2000 servers directly under `/srv/...`

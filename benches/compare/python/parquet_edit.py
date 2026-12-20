@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Python (Polars) counterpart for examples/05_parquet_edit.tek."""
+
 import argparse, json, time
 import polars as pl
 

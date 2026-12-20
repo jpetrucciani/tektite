@@ -5,6 +5,7 @@
 Tektite aims for **Python-level readability** paired with **C++/Rust-beating performance** and **capability-gated safety**.
 
 Key design bets:
+
 - **Mutable Value Semantics (MVS):** Values are logically unaliased. No `&'a mut` lifetime annotations, no reference cycles, no data races.
 - **Linear Resource Types:** OS handles (`File`, `Socket`, `Arena`, `ParquetWriter`) must be consumed exactly once along every control-flow path.
 - **Decidable Refinement Types:** Compile-time numeric and structural invariants (`i < arr.len`, `len > 0`) eliminate bounds checks and enable safe SIMD.
@@ -28,6 +29,7 @@ fn dot_product(a: Slice<f64>, b: Slice<f64>) -> f64
 ```
 
 ### Nullability (`T` vs `T?`) & Error Handling (`T ! E`)
+
 - Every type `T` is **strictly non-null** by default; nullable values are `T?` with flow-sensitive narrowing.
 - Fallible functions return `T ! E` (no exceptions, no unwinding); `?` propagates errors, `catch` handles them inline.
 
@@ -49,6 +51,7 @@ fn dot_product(a: Slice<f64>, b: Slice<f64>) -> f64
 type NonEmpty<T> = Slice<T> where self.len > 0
 type Port = u16 where self >= 1 && self <= 65535
 ```
+
 Restricted to linear integer arithmetic / difference constraints, intervals, and length facts. Runs in microseconds per function—never invokes an unbounded SMT solver—and emits concrete counterexamples on failure.
 
 ---
@@ -65,8 +68,10 @@ fn process_file(path: Path) -> usize ! IoError
 ```
 
 ### Capability-Gated `SysRaw` & `trusted` Boundaries
+
 - Raw pointers, unchecked casts, and direct OS syscalls require the `SysRaw` effect.
 - A library encapsulates `SysRaw` behind a safe, linear-typed API using a `trusted` block:
+
 ```tektite
 pub fn unshare_user_ns() -> NamespaceHandle ! OsError
     needs { SysRaw }
@@ -78,6 +83,7 @@ pub fn unshare_user_ns() -> NamespaceHandle ! OsError
     }
 }
 ```
+
 - **Manifest Enforcement:** The compiler rejects `SysRaw` or `trusted` in any package that does not declare `capabilities = ["sys_raw"]` in `tektite.toml`, and rejects building any application whose root `tektite.toml` does not explicitly grant `sys_raw` to that dependency.
 
 ---
@@ -85,7 +91,9 @@ pub fn unshare_user_ns() -> NamespaceHandle ! OsError
 ## 6. Zero-Copy Wire Structs (`bitstruct`) & Compile-Time Assets (`embed`)
 
 ### Endian-Aware `bitstruct` (For SBE, `pgwire`, 9P, HTTP/2, Binary Protocols)
+
 `bitstruct` defines exact wire-layout views directly over `Slice<u8>` with zero copies, explicit endianness, and refinement-checked bounds:
+
 ```tektite
 endian(little)
 bitstruct SbeMessageHeader {
@@ -104,6 +112,7 @@ fn parse_header(buf: Slice<u8>) -> SbeMessageHeader
 ```
 
 ### Compile-Time Asset Embedding
+
 Built-in `embed_str("path")` and `embed_asset("path")` (Brotli-11 + Gzip-9 pre-compressed with BLAKE3 `ETag` and MIME header) embed static files directly into the binary's read-only data section for single-binary web UIs, SQL migrations, and templates (strictly confined inside the project root).
 
 ---

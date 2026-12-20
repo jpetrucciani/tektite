@@ -215,21 +215,55 @@ pub fn parse_signal_num(name: &str) -> i32 {
 
 #[must_use]
 pub fn signal_name(sig: i64) -> &'static str {
-    match sig {
-        1 => "SIGHUP",
-        2 => "SIGINT",
-        3 => "SIGQUIT",
-        9 => "SIGKILL",
-        10 => "SIGUSR1",
-        12 => "SIGUSR2",
-        13 => "SIGPIPE",
-        14 => "SIGALRM",
-        15 => "SIGTERM",
-        17 => "SIGCHLD",
-        18 => "SIGCONT",
-        20 => "SIGTSTP",
-        28 => "SIGWINCH",
-        _ => "UNKNOWN",
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        match sig {
+            1 => "SIGHUP",
+            2 => "SIGINT",
+            3 => "SIGQUIT",
+            9 => "SIGKILL",
+            10 => "SIGBUS",
+            13 => "SIGPIPE",
+            14 => "SIGALRM",
+            15 => "SIGTERM",
+            17 => "SIGSTOP",
+            18 => "SIGTSTP",
+            19 => "SIGCONT",
+            20 => "SIGCHLD",
+            28 => "SIGWINCH",
+            30 => "SIGUSR1",
+            31 => "SIGUSR2",
+            _ => "UNKNOWN",
+        }
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        match sig {
+            1 => "SIGHUP",
+            2 => "SIGINT",
+            3 => "SIGQUIT",
+            9 => "SIGKILL",
+            10 => "SIGUSR1",
+            12 => "SIGUSR2",
+            13 => "SIGPIPE",
+            14 => "SIGALRM",
+            15 => "SIGTERM",
+            17 => "SIGCHLD",
+            18 => "SIGCONT",
+            20 => "SIGTSTP",
+            28 => "SIGWINCH",
+            _ => "UNKNOWN",
+        }
     }
 }
 

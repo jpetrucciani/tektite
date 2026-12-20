@@ -75,22 +75,27 @@ pub(crate) fn mir_scalar_to_clif(ty: &MirType) -> types::Type {
     }
 }
 
-fn uses_win64_sret(mir: &MirModule, f: &MirFunction, call_conv: CallConv) -> bool {
-    if call_conv != CallConv::WindowsFastcall || f.export.is_none() {
+fn uses_struct_sret(mir: &MirModule, f: &MirFunction, call_conv: CallConv) -> bool {
+    if f.export.is_none() {
         return false;
     }
+    let max_reg_fields = if call_conv == CallConv::WindowsFastcall {
+        1
+    } else {
+        2
+    };
     matches!(
         &f.ret_ty,
-        MirType::Struct(sname) if mir.structs.get(sname).is_some_and(|s| s.fields.len() > 1)
+        MirType::Struct(sname) if mir.structs.get(sname).is_some_and(|s| s.fields.len() > max_reg_fields)
     )
 }
 
 pub(crate) fn build_signature(mir: &MirModule, f: &MirFunction, call_conv: CallConv) -> Signature {
     let mut sig = Signature::new(call_conv);
-    let win64_sret = uses_win64_sret(mir, f, call_conv);
-    if win64_sret {
-        // Win64 C ABI returns structs > 8 bytes via a caller-allocated hidden `sret` pointer in rcx
-        // and returns that pointer in rax.
+    let use_sret = uses_struct_sret(mir, f, call_conv);
+    if use_sret {
+        // C ABI returns large structs (> 8B on Win64, > 16B on SysV/AArch64) via a caller-allocated
+        // hidden `sret` pointer parameter.
         sig.params
             .push(AbiParam::special(types::I64, ArgumentPurpose::StructReturn));
     }
@@ -112,7 +117,7 @@ pub(crate) fn build_signature(mir: &MirModule, f: &MirFunction, call_conv: CallC
     }
     match &f.ret_ty {
         MirType::Void => {}
-        MirType::Struct(_) if win64_sret => {
+        MirType::Struct(_) if use_sret => {
             // Cranelift handles `StructReturn` return-register convention automatically and
             // requires `sig.returns` to be empty.
         }
@@ -286,10 +291,10 @@ pub(crate) fn lower_mir_fn_to_clif_with_sink(
     }
 
     // Bind incoming function parameters
-    let win64_sret = uses_win64_sret(mir, f, fb.func.signature.call_conv);
+    let use_sret = uses_struct_sret(mir, f, fb.func.signature.call_conv);
     let entry_params: Vec<Value> = fb.block_params(entry).to_vec();
-    let sret_ptr = win64_sret.then(|| entry_params[0]);
-    let mut pidx = usize::from(win64_sret);
+    let sret_ptr = use_sret.then(|| entry_params[0]);
+    let mut pidx = usize::from(use_sret);
     for p in &f.params {
         if p.mode == tektite_mir::ParamModeAlias::Inout {
             if let Some(&v) = local_vars.get(&p.local) {
@@ -525,7 +530,9 @@ pub(crate) fn lower_mir_fn_to_clif_with_sink(
                     slice_vregs.insert(*dst, (val, lv));
                 }
                 MirInst::LoadLocal(dst, lid) => {
-                    if let Some(&slot) = stack_slots.get(lid) {
+                    if let Some(svals) = struct_locals.get(lid) {
+                        struct_vregs.insert(*dst, svals.clone());
+                    } else if let Some(&slot) = stack_slots.get(lid) {
                         let ty = mir_scalar_to_clif(&f.locals[lid.0 as usize].ty);
                         let val = fb.ins().stack_load(ty, slot, 0);
                         vregs.insert(*dst, val);
@@ -536,8 +543,6 @@ pub(crate) fn lower_mir_fn_to_clif_with_sink(
                             let len_val = fb.use_var(len_var);
                             slice_vregs.insert(*dst, (val, len_val));
                         }
-                    } else if let Some(svals) = struct_locals.get(lid) {
-                        struct_vregs.insert(*dst, svals.clone());
                     }
                 }
                 MirInst::StoreLocal(lid, src) => {
@@ -1121,12 +1126,36 @@ pub(crate) fn lower_mir_fn_to_clif_with_sink(
                         }
                     } else if let Some(&fref) = callees.get(callee) {
                         let sig_ref = fb.func.dfg.ext_funcs[fref].signature;
+                        let has_sret = fb.func.dfg.signatures[sig_ref]
+                            .params
+                            .first()
+                            .is_some_and(|p| p.purpose == ArgumentPurpose::StructReturn);
                         let expected_params: Vec<types::Type> = fb.func.dfg.signatures[sig_ref]
                             .params
                             .iter()
                             .map(|p| p.value_type)
                             .collect();
                         let mut arg_vals: Vec<Value> = Vec::with_capacity(expected_params.len());
+                        let sret_call_info = if has_sret {
+                            let sinfo = mir.find_fn(callee).and_then(|cf| {
+                                if let MirType::Struct(sname) = &cf.ret_ty {
+                                    mir.structs.get(sname)
+                                } else {
+                                    None
+                                }
+                            });
+                            let nfields = sinfo.map_or(1, |s| s.fields.len().max(1));
+                            let slot = fb.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                (nfields * 8) as u32,
+                                3,
+                            ));
+                            let addr = fb.ins().stack_addr(types::I64, slot, 0);
+                            arg_vals.push(addr);
+                            Some((addr, sinfo))
+                        } else {
+                            None
+                        };
                         for a in args {
                             if let Some(&(pv, lv)) = slice_vregs.get(a) {
                                 arg_vals.push(pv);
@@ -1147,11 +1176,26 @@ pub(crate) fn lower_mir_fn_to_clif_with_sink(
                         arg_vals.truncate(expected_params.len());
                         let call = fb.ins().call(fref, &arg_vals);
                         if let Some(d) = dst {
-                            let results = fb.inst_results(call).to_vec();
-                            if results.len() > 1 {
-                                struct_vregs.insert(*d, results);
-                            } else if let Some(&ret) = results.first() {
-                                vregs.insert(*d, ret);
+                            if let Some((addr, Some(sinfo))) = sret_call_info {
+                                let mut vals = Vec::with_capacity(sinfo.fields.len());
+                                for (idx, (_, fty, _)) in sinfo.fields.iter().enumerate() {
+                                    let cty = mir_scalar_to_clif(&MirType::from_ty(fty));
+                                    let v = fb.ins().load(
+                                        cty,
+                                        MemFlags::trusted(),
+                                        addr,
+                                        (idx * 8) as i32,
+                                    );
+                                    vals.push(v);
+                                }
+                                struct_vregs.insert(*d, vals);
+                            } else {
+                                let results = fb.inst_results(call).to_vec();
+                                if results.len() > 1 {
+                                    struct_vregs.insert(*d, results);
+                                } else if let Some(&ret) = results.first() {
+                                    vregs.insert(*d, ret);
+                                }
                             }
                         }
                     }

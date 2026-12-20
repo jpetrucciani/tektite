@@ -6,6 +6,7 @@ Verifies identical outputs across all three languages and reports:
   - Build time (ms)
   - Binary size (KB)
 """
+
 from __future__ import annotations
 
 import pathlib
@@ -26,11 +27,15 @@ def build_timed(cmd: list[str]) -> float:
     r = subprocess.run(cmd, capture_output=True, text=True)
     dt = (time.perf_counter() - t0) * 1000.0
     if r.returncode != 0:
-        raise RuntimeError(f"Build failed: {' '.join(cmd)}\nstdout: {r.stdout}\nstderr: {r.stderr}")
+        raise RuntimeError(
+            f"Build failed: {' '.join(cmd)}\nstdout: {r.stdout}\nstderr: {r.stderr}"
+        )
     return dt
 
 
-def bench_bin(path: pathlib.Path, runs: int = 5, expected_rc: int | None = 0) -> tuple[float, str, int]:
+def bench_bin(
+    path: pathlib.Path, runs: int = 5, expected_rc: int | None = 0
+) -> tuple[float, str, int]:
     # Warmup
     r0 = subprocess.run([str(path)], capture_output=True, text=True)
     if expected_rc is not None and r0.returncode != expected_rc:
@@ -51,8 +56,12 @@ for i in range(256):
         c = (c >> 1) ^ 0xEDB88320 if (c & 1) else (c >> 1)
     CRC_TBL.append(c)
 
-CRC_TEK_TBL = "const CRC32_TBL: [i64; 256] = [" + ", ".join(str(x) for x in CRC_TBL) + "]\n"
-CRC_RS_TBL = "const CRC32_TBL: [u32; 256] = [" + ", ".join(str(x) for x in CRC_TBL) + "];\n"
+CRC_TEK_TBL = (
+    "const CRC32_TBL: [i64; 256] = [" + ", ".join(str(x) for x in CRC_TBL) + "]\n"
+)
+CRC_RS_TBL = (
+    "const CRC32_TBL: [u32; 256] = [" + ", ".join(str(x) for x in CRC_TBL) + "];\n"
+)
 CRC_GO_TBL = "var crc32Tbl = [256]uint32{" + ", ".join(str(x) for x in CRC_TBL) + "}\n"
 
 
@@ -393,7 +402,8 @@ func main() {
     },
     {
         "name": "ByteBuf CRC32 (16MB)",
-        "tek": CRC_TEK_TBL + """fn main() -> i64 needs { Stdout } {
+        "tek": CRC_TEK_TBL
+        + """fn main() -> i64 needs { Stdout } {
     let n: i64 = 16000000
     let buf = ByteBuf::new(n)
     let _ = buf.resize(n)
@@ -415,7 +425,8 @@ func main() {
     return 0
 }
 """,
-        "rs": CRC_RS_TBL + """fn main() {
+        "rs": CRC_RS_TBL
+        + """fn main() {
     let n: usize = 16_000_000;
     let mut buf = vec![0u8; n];
     for i in 0..n {
@@ -432,7 +443,9 @@ func main() {
 """,
         "go": """package main
 import "fmt"
-""" + CRC_GO_TBL + """func main() {
+"""
+        + CRC_GO_TBL
+        + """func main() {
     const n = 16000000
     buf := make([]byte, n)
     for i := 0; i < n; i++ {
@@ -673,7 +686,8 @@ func main() {
     return 0
 }
 """,
-        "rs": CRC_RS_TBL + """fn main() {
+        "rs": CRC_RS_TBL
+        + """fn main() {
     let n: usize = 16_000_000;
     let mut buf = vec![0u8; n];
     for i in 0..n {
@@ -959,7 +973,9 @@ def main() -> None:
         rs_src.write_text(w["rs"])
         go_src.write_text(w["go"])
 
-        b_tk = build_timed([str(TEK), "build", "--release", str(tk_src), "-o", str(tk_bin)])
+        b_tk = build_timed(
+            [str(TEK), "build", "--release", str(tk_src), "-o", str(tk_bin)]
+        )
         b_rs = build_timed(["rustc", "-O", str(rs_src), "-o", str(rs_bin)])
         b_go = build_timed(["go", "build", "-o", str(go_bin), str(go_src)])
 
@@ -967,7 +983,9 @@ def main() -> None:
         t_rs, o_rs, _ = bench_bin(rs_bin)
         t_go, o_go, _ = bench_bin(go_bin)
 
-        assert o_tk == o_rs == o_go, f"MISMATCH on {w['name']}: tek={o_tk!r}, rs={o_rs!r}, go={o_go!r}"
+        assert (
+            o_tk == o_rs == o_go
+        ), f"MISMATCH on {w['name']}: tek={o_tk!r}, rs={o_rs!r}, go={o_go!r}"
 
         sz_tk = tk_bin.stat().st_size / 1024.0
         sz_rs = rs_bin.stat().st_size / 1024.0

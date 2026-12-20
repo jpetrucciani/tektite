@@ -49,7 +49,7 @@ pub fn bump(inout x: i64)
 - **`ensures`**: callee-proved postconditions (`E0703`), supporting `result` and `old(param)` for `inout` params. Automatically propagated into callers!
 - **`invariant`**: loop base-case + inductive preservation (`E0704`), assumed after loop exit alongside negated loop guard.
 - **`decreases` + `total`**: termination proofs (`E0705`) for `while` loops and recursive functions (including Euclidean `a % b` remainder bounds `0 <= a % b < b`).
-- **`trusted requires(...)` & `extern "C"` contracts**: discharge safety preconditions *at the entry* of `trusted` blocks (`E0706`) and C FFI calls (`E0701`).
+- **`trusted requires(...)` & `extern "C"` contracts**: discharge safety preconditions _at the entry_ of `trusted` blocks (`E0706`) and C FFI calls (`E0701`).
 
 See [references/contracts-and-effects.md](references/contracts-and-effects.md) for all diagnostic codes (`E02xx`–`E07xx`, `W001`–`W007`) and `BitStruct` patterns, and [references/syntax-and-stdlib.md](references/syntax-and-stdlib.md) for surface syntax, builtin container/string APIs, the 41 `std::*` modules, `tektite.toml` manifests, and representative examples.
 
@@ -91,9 +91,9 @@ Run these commands after every edit — never guess when the compiler gives exac
 
 ## 5. Choosing Build Modes & 5-Target Cross-Compilation
 
-| Mode | Command | When to Use |
-| :--- | :--- | :--- |
+| Mode                          | Command                                                                 | When to Use                                                                                                                                                                                                                                                                                                           |
+| :---------------------------- | :---------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Zero-toolchain standalone** | `tektite build --standalone [--release] [--target <t>] file.tek -o out` | Pure compute + `Stdout` + zero-libc heap containers (`Vec`, `Map`, `ByteBuf`, `IntArr`, `Str`, `f"..."`, `Slice`, `ConstArray`). Works with `PATH=""` (no `cc`/`ld`/`zig`/`libc`) across all 5 targets (`linux-x86_64`, `linux-arm64`, `macos-arm64`, `windows-x86_64`, `windows-arm64`). Tiny binaries (~2.5–17 KB). |
-| **Optimizing AOT (`-O3`)** | `tektite build --release [--static] [--target <t>] file.tek -o out` | Maximum throughput (128-bit SIMD / C11 `-O3` / LLVM) or apps using full `std::*` modules (HTTP, TLS, SQLite, Parquet, TUI, CLI, crypto, threads). Auto-links cross-target sysroots and ad-hoc signs Apple Silicon Mach-O binaries. |
-| **WebAssembly** | `tektite build --target wasm32-wasip2 file.tek -o out.wasm` | Sandboxed WASI Preview 2 modules (< 2 ms emit). |
-| **C / Python Libraries** | `tektite build --emit=staticlib` / `--emit=cdylib` | Embeddable `export(c)` libraries with auto `.h` headers or zero-copy `export(python)` `abi3`/PyCapsule extensions. |
+| **Optimizing AOT (`-O3`)**    | `tektite build --release [--static] [--target <t>] file.tek -o out`     | Maximum throughput (128-bit SIMD / C11 `-O3` / LLVM) or apps using full `std::*` modules (HTTP, TLS, SQLite, Parquet, TUI, CLI, crypto, threads). Auto-links cross-target sysroots and ad-hoc signs Apple Silicon Mach-O binaries.                                                                                    |
+| **WebAssembly**               | `tektite build --target wasm32-wasip2 file.tek -o out.wasm`             | Sandboxed WASI Preview 2 modules (< 2 ms emit).                                                                                                                                                                                                                                                                       |
+| **C / Python Libraries**      | `tektite build --emit=staticlib` / `--emit=cdylib`                      | Embeddable `export(c)` libraries with auto `.h` headers or zero-copy `export(python)` `abi3`/PyCapsule extensions.                                                                                                                                                                                                    |

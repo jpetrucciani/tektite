@@ -10,7 +10,7 @@ run_pass() {
   local spec="$1"
   local cfg="${2:-}"
   echo "==> PASS check: ${spec} ${cfg}"
-  if [[ -n "${cfg}" ]]; then
+  if [[ -n ${cfg} ]]; then
     ${EVERYSTATE} -workers auto -config "${cfg}" "${spec}"
   else
     ${EVERYSTATE} -workers auto "${spec}"
@@ -26,7 +26,7 @@ run_expect_fail() {
   ${EVERYSTATE} -config "${cfg}" "${spec}"
   local rc=$?
   set -e
-  if [[ "${rc}" -ne "${expected_exit}" ]]; then
+  if [[ ${rc} -ne ${expected_exit} ]]; then
     echo "error: expected exit ${expected_exit} for ${cfg}, got ${rc}" >&2
     exit 1
   fi

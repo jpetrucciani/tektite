@@ -33,23 +33,23 @@
 
 Measured on `x86_64-linux` (AMD Ryzen Threadripper 9960X, `tektite 0.1.0` vs `rustc 1.102.0-nightly`, `go 1.27.4`, `Python 3.14.10` / `Polars 1.42.1` / `NumPy 2.5.4`) — every workload asserts identical output across all languages:
 
-| Workload | **Tektite (`v0.1.0`)** | Rust (`-O` / `--release`) | Go (`1.27`) | Python (`3.14`) | Tektite Advantage |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| Hybrid Vector Search (50k × 128d, 20q, IVF-Flat) | **0.72 ms** | 13.86 ms | — | 36.26 ms _(NumPy)_ | **19.3×** vs Rust / **50.4×** vs NumPy |
-| Hybrid Vector Search (50k × 128d, 20q, Exact) | **6.11 ms** | 13.86 ms | — | 36.26 ms _(NumPy)_ | **2.27×** vs Rust / **5.93×** vs NumPy |
-| Plan 9 / Unix SIMD Pipeline (1M lines / 52.8 MB) | **11.46 ms** _(4.35 GB/s)_ | — | — | 237.82 ms | **20.8×** vs Python |
-| Messy CSV → ZSTD Parquet (500k rows) | **40.81 ms** | 87.08 ms | — | 189.83 ms _(Polars)_ | **2.13×** vs Rust / **4.65×** vs Polars |
-| Parquet Filter & Edit (500k rows) | **41.32 ms** | 81.91 ms | — | 175.60 ms _(Polars)_ | **1.98×** vs Rust / **4.25×** vs Polars |
-| SBE Wire Decode (2M binary frames) | **3.73 ms** _(536M/s)_ | 9.77 ms | 25.40 ms | 261.96 ms | **2.62×** vs Rust / **6.81×** vs Go |
-| Parallel Grep (16 MB corpus) | **2.81 ms** | 9.73 ms | 8.12 ms | 34.23 ms | **2.89×** vs Go / **3.46×** vs Rust |
-| Multi-Rule Secret Scanner (32 MB, 5 rules) | **10.90 ms** | 30.15 ms | 17.77 ms | 135.54 ms | **1.63×** vs Go / **2.77×** vs Rust |
-| Parallel BLAKE3 Dedup Hasher (64 MB) | **13.02 ms** | 33.56 ms | 15.98 ms | 120.06 ms | **1.23×** vs Go / **2.58×** vs Rust |
-| Framed WAL KV Store (50k ops) | **13.89 ms** | 15.33 ms | 18.00 ms | 152.05 ms | **1.10×** vs Rust / **1.30×** vs Go |
-| Concurrent Reverse Proxy (16 clients) | **4,693 req/s** | 4,494 req/s | 4,301 req/s | — | **1.04×** vs Rust / **1.09×** vs Go |
-| Pure `.tek` SQLite + 9P2000 AOT (`30`) | **0.74 ms** _(256 ms build)_ | — | — | — | Standalone AOT ELF, zero C/Rust glue |
-| Incremental Check (`tektite check` vs `cargo`) | **1.35 ms** | 42.54 ms | — | — | **31.5×** faster |
-| Minimal Standalone Native ELF Size | **15.6 KB** | 4,413.4 KB | 2,299.9 KB | — | **147×** smaller than Go / **283×** smaller than Rust |
-| Pure Compute & Systems Micro-Suite (16 workloads) | **16 / 16 wins** | 0 / 16 | 0 / 16 | — | **1.11×–9.03×** vs Rust / **1.37×–19.82×** vs Go |
+| Workload                                          |       **Tektite (`v0.1.0`)** | Rust (`-O` / `--release`) | Go (`1.27`) |      Python (`3.14`) | Tektite Advantage                                     |
+| :------------------------------------------------ | ---------------------------: | ------------------------: | ----------: | -------------------: | :---------------------------------------------------- |
+| Hybrid Vector Search (50k × 128d, 20q, IVF-Flat)  |                  **0.72 ms** |                  13.86 ms |           — |   36.26 ms _(NumPy)_ | **19.3×** vs Rust / **50.4×** vs NumPy                |
+| Hybrid Vector Search (50k × 128d, 20q, Exact)     |                  **6.11 ms** |                  13.86 ms |           — |   36.26 ms _(NumPy)_ | **2.27×** vs Rust / **5.93×** vs NumPy                |
+| Plan 9 / Unix SIMD Pipeline (1M lines / 52.8 MB)  |   **11.46 ms** _(4.35 GB/s)_ |                         — |           — |            237.82 ms | **20.8×** vs Python                                   |
+| Messy CSV → ZSTD Parquet (500k rows)              |                 **40.81 ms** |                  87.08 ms |           — | 189.83 ms _(Polars)_ | **2.13×** vs Rust / **4.65×** vs Polars               |
+| Parquet Filter & Edit (500k rows)                 |                 **41.32 ms** |                  81.91 ms |           — | 175.60 ms _(Polars)_ | **1.98×** vs Rust / **4.25×** vs Polars               |
+| SBE Wire Decode (2M binary frames)                |       **3.73 ms** _(536M/s)_ |                   9.77 ms |    25.40 ms |            261.96 ms | **2.62×** vs Rust / **6.81×** vs Go                   |
+| Parallel Grep (16 MB corpus)                      |                  **2.81 ms** |                   9.73 ms |     8.12 ms |             34.23 ms | **2.89×** vs Go / **3.46×** vs Rust                   |
+| Multi-Rule Secret Scanner (32 MB, 5 rules)        |                 **10.90 ms** |                  30.15 ms |    17.77 ms |            135.54 ms | **1.63×** vs Go / **2.77×** vs Rust                   |
+| Parallel BLAKE3 Dedup Hasher (64 MB)              |                 **13.02 ms** |                  33.56 ms |    15.98 ms |            120.06 ms | **1.23×** vs Go / **2.58×** vs Rust                   |
+| Framed WAL KV Store (50k ops)                     |                 **13.89 ms** |                  15.33 ms |    18.00 ms |            152.05 ms | **1.10×** vs Rust / **1.30×** vs Go                   |
+| Concurrent Reverse Proxy (16 clients)             |              **4,693 req/s** |               4,494 req/s | 4,301 req/s |                    — | **1.04×** vs Rust / **1.09×** vs Go                   |
+| Pure `.tek` SQLite + 9P2000 AOT (`30`)            | **0.74 ms** _(256 ms build)_ |                         — |           — |                    — | Standalone AOT ELF, zero C/Rust glue                  |
+| Incremental Check (`tektite check` vs `cargo`)    |                  **1.35 ms** |                  42.54 ms |           — |                    — | **31.5×** faster                                      |
+| Minimal Standalone Native ELF Size                |                  **15.6 KB** |                4,413.4 KB |  2,299.9 KB |                    — | **147×** smaller than Go / **283×** smaller than Rust |
+| Pure Compute & Systems Micro-Suite (16 workloads) |             **16 / 16 wins** |                    0 / 16 |      0 / 16 |                    — | **1.11×–9.03×** vs Rust / **1.37×–19.82×** vs Go      |
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for all 6 benchmark suites (including the 16-workload head-to-head pure-compute sweep), compile-time tables, and reproducibility commands.
 
@@ -81,21 +81,22 @@ cd ..
 
 ## Documentation Map
 
-| Path | Description |
-| :--- | :--- |
-| [docs/getting-started.md](docs/getting-started.md) | Installation, project scaffolding, AOT/WASM builds, and shebang scripts |
-| [docs/LANGUAGE.md](docs/LANGUAGE.md) | Surface syntax, MVS, closures, `?`/`catch`, `enum`/`match`, `defer`, refinements, effects |
-| [docs/STDLIB.md](docs/STDLIB.md) | Complete reference across all 41 `std/*.tek` modules |
-| [docs/app-platform.md](docs/app-platform.md) | HTTP/1.1 + TLS web framework, auth stack, SSE/WS, reverse proxy, and TUI/MCP |
-| [docs/plan9-and-unix.md](docs/plan9-and-unix.md) | Union namespaces, 9P2000, monotone `rfork`, `dial`, `plumb`, and SIMD pipelines |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full 6-suite benchmark report & compile-time tables vs Rust, Go, and Python |
-| [docs/testing.md](docs/testing.md) | Built-in unit & E2E testing, snapshots, effect mocks, fuzzing, coverage & DST |
-| [docs/tooling-and-lsp.md](docs/tooling-and-lsp.md) | CLI commands, `tektite lsp`, `fmt`, `lint`, `repl`, `top`, and editor setup |
-| [docs/VERIFICATION.md](docs/VERIFICATION.md) | Formal TLA+ verification ledger (9 specs + 10 mutation kills via `everystate`) & [`fuzz/`](fuzz/README.md) |
-| [docs/examples.md](docs/examples.md) | Complete gallery of examples `01`–`49` (including verified contracts, multi-bin workspaces, pure-`.tek` static CLI toolkits, post-quantum SSH/mTLS primitives, Elm-architecture TUI `std/tui.tek`, and external schemas) |
-| [docs/01-language-spec.md](docs/01-language-spec.md) – [07](docs/07-packages-and-nix.md) | Deep architecture specs (compiler, Arrow/Parquet, FFI/Python, AI-DX, packages/Nix) |
-| [skills/tektite/SKILL.md](skills/tektite/SKILL.md) | Drop-in AI coding-agent skill (`~/.agents/skills/tektite`) covering MVS, contracts, builtins, stdlib, and JSON-first verification |
-| [CHANGELOG.md](CHANGELOG.md) | Release history |
+| Path                                                                                     | Description                                                                                                                                                                                                              |
+| :--------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [docs/getting-started.md](docs/getting-started.md)                                       | Installation, project scaffolding, AOT/WASM builds, and shebang scripts                                                                                                                                                  |
+| [docs/python-libraries.md](docs/python-libraries.md)                                     | Building, testing & benchmarking fast zero-copy Python `abi3` libraries & `.whl` packages                                                                                                                                |
+| [docs/LANGUAGE.md](docs/LANGUAGE.md)                                                     | Surface syntax, MVS, closures, `?`/`catch`, `enum`/`match`, `defer`, refinements, effects                                                                                                                                |
+| [docs/STDLIB.md](docs/STDLIB.md)                                                         | Complete reference across all 41 `std/*.tek` modules                                                                                                                                                                     |
+| [docs/app-platform.md](docs/app-platform.md)                                             | HTTP/1.1 + TLS web framework, auth stack, SSE/WS, reverse proxy, and TUI/MCP                                                                                                                                             |
+| [docs/plan9-and-unix.md](docs/plan9-and-unix.md)                                         | Union namespaces, 9P2000, monotone `rfork`, `dial`, `plumb`, and SIMD pipelines                                                                                                                                          |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md)                                                 | Full 6-suite benchmark report & compile-time tables vs Rust, Go, and Python                                                                                                                                              |
+| [docs/testing.md](docs/testing.md)                                                       | Built-in unit & E2E testing, snapshots, effect mocks, fuzzing, coverage & DST                                                                                                                                            |
+| [docs/tooling-and-lsp.md](docs/tooling-and-lsp.md)                                       | CLI commands, `tektite lsp`, `fmt`, `lint`, `repl`, `top`, and editor setup                                                                                                                                              |
+| [docs/VERIFICATION.md](docs/VERIFICATION.md)                                             | Formal TLA+ verification ledger (9 specs + 10 mutation kills via `everystate`) & [`fuzz/`](fuzz/README.md)                                                                                                               |
+| [docs/examples.md](docs/examples.md)                                                     | Complete gallery of examples `01`–`49` (including verified contracts, multi-bin workspaces, pure-`.tek` static CLI toolkits, post-quantum SSH/mTLS primitives, Elm-architecture TUI `std/tui.tek`, and external schemas) |
+| [docs/01-language-spec.md](docs/01-language-spec.md) – [07](docs/07-packages-and-nix.md) | Deep architecture specs (compiler, Arrow/Parquet, FFI/Python, AI-DX, packages/Nix)                                                                                                                                       |
+| [skills/tektite/SKILL.md](skills/tektite/SKILL.md)                                       | Drop-in AI coding-agent skill (`~/.agents/skills/tektite`) covering MVS, contracts, builtins, stdlib, and JSON-first verification                                                                                        |
+| [CHANGELOG.md](CHANGELOG.md)                                                             | Release history                                                                                                                                                                                                          |
 
 ## License
 

@@ -1,0 +1,156 @@
+//! High-throughput zero-copy Python extension (`abi3`) example.
+//!
+//! Build a release Python extension + PEP 427 wheel:
+//!   tektite build --release --target=python --wheel examples/50_python_fast_stats.tek -o target/release/python
+//!
+//! Run inline unit tests & microbenchmarks:
+//!   tektite test examples/50_python_fast_stats.tek
+//!   tektite bench examples/50_python_fast_stats.tek --json
+//!
+//! Inspect GIL-safety & bounds-check elision:
+//!   tektite inspect dot_f64 examples/50_python_fast_stats.tek --json
+
+repr(C)
+pub struct WelfordStats {
+    pub mean: f64,
+    pub variance: f64,
+    pub std_dev: f64,
+    pub count: u64,
+}
+
+/// Zero-copy dot product over two contiguous float64 buffers (`memoryview`, `array('d')`, `np.ndarray`).
+/// Statically bounds-check elided (`where a.len == b.len`) and GIL-released (`Py_BEGIN_ALLOW_THREADS`).
+export(python)
+pub fn dot_f64(a: Slice<f64>, b: Slice<f64>) -> f64
+    where a.len == b.len
+{
+    var acc = 0.0
+    var i: usize = 0
+    while i < a.len {
+        acc = acc + a[i] * b[i]
+        i = i + 1
+    }
+    return acc
+}
+
+/// Single-pass numerically stable Welford mean, sample variance, and standard deviation.
+export(python)
+pub fn welford_stats(xs: Slice<f64>) -> WelfordStats
+    where xs.len > 1
+{
+    var mean = 0.0
+    var m2 = 0.0
+    var i: usize = 0
+    while i < xs.len {
+        let x = xs[i]
+        let k = f64(i + 1)
+        let delta = x - mean
+        mean = mean + delta / k
+        let delta2 = x - mean
+        m2 = m2 + delta * delta2
+        i = i + 1
+    }
+    let variance = m2 / f64(xs.len - 1)
+    return WelfordStats {
+        mean: mean,
+        variance: variance,
+        std_dev: variance.sqrt(),
+        count: u64(xs.len),
+    }
+}
+
+/// Zero-copy byte frequency scan over Python `bytes`, `bytearray`, or `memoryview`.
+export(python)
+pub fn count_byte(data: Slice<u8>, target: u8) -> u64 {
+    var count: u64 = 0
+    var i: usize = 0
+    while i < data.len {
+        if data[i] == target {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    return count
+}
+
+/// O(N) sliding-window sum over a contiguous `int64` buffer, returning a Python `list[int]`.
+export(python)
+pub fn rolling_sum_i64(xs: Slice<i64>, window: i64) -> Vec<i64>
+    where window > 0
+{
+    let n = i64(xs.len)
+    if n < window {
+        return vec_new()
+    }
+    let out_len = n - window + 1
+    let out = vec_with_capacity(out_len)
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < window {
+        acc = acc + xs[usize(i)]
+        i = i + 1
+    }
+    vec_push(out, acc)
+    while i < n {
+        acc = acc + xs[usize(i)] - xs[usize(i - window)]
+        vec_push(out, acc)
+        i = i + 1
+    }
+    return out
+}
+
+/// Compute annualized Sharpe ratio, raising Python `ValueError` if volatility is zero.
+export(python)
+pub fn safe_sharpe(xs: Slice<f64>, risk_free: f64) -> Result<f64, Str>
+    where xs.len > 1
+{
+    let st = welford_stats(xs)
+    if st.std_dev == 0.0 {
+        return Err("zero volatility: standard deviation must be > 0")
+    }
+    return Ok((st.mean - risk_free) / st.std_dev)
+}
+
+/// Thread-local zero-leak string formatting helper.
+export(python)
+pub fn format_summary(label: Str, count: u64) -> Str {
+    return f"{label} (n={count})"
+}
+
+/// Pure scalar helper tested both inline in `.tek` and from Python.
+export(python)
+pub fn fib_iter(n: i64) -> i64
+    where n >= 0 && n <= 92
+{
+    var a: i64 = 0
+    var b: i64 = 1
+    var i: i64 = 0
+    while i < n {
+        let next = a + b
+        a = b
+        b = next
+        i = i + 1
+    }
+    return a
+}
+
+test "unit_fib_iter" {
+    assert_eq(fib_iter(0), 0)
+    assert_eq(fib_iter(1), 1)
+    assert_eq(fib_iter(10), 55)
+    assert_eq(fib_iter(40), 102334155)
+}
+
+test "unit_format_summary" {
+    assert_str_eq(format_summary("returns", 252), "returns (n=252)")
+}
+
+bench "fib_iter_80" {
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < 1000 {
+        acc = acc + fib_iter(80)
+        i = i + 1
+    }
+    assert(acc > 0)
+}

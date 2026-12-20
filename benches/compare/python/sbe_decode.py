@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Python counterpart for examples/07_sbe_decoder.tek (struct.iter_unpack)."""
+
 import json, mmap, struct, sys, time
 
 FMT = "<HHHHQIIq"
@@ -21,7 +22,16 @@ def main() -> None:
             if checksum >= (1 << 63):
                 checksum -= 1 << 64
     ms = (time.perf_counter() - t0) * 1000.0
-    print(json.dumps({"frames_decoded": frames, "total_qty": total_qty, "checksum": checksum, "elapsed_ms": round(ms, 2)}))
+    print(
+        json.dumps(
+            {
+                "frames_decoded": frames,
+                "total_qty": total_qty,
+                "checksum": checksum,
+                "elapsed_ms": round(ms, 2),
+            }
+        )
+    )
 
 
 if __name__ == "__main__":

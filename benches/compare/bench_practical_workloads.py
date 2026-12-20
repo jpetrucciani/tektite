@@ -26,7 +26,9 @@ TEKTITE_BIN = ROOT / "target/release/tektite"
 RUST_REF_DIR = ROOT / "benches/compare/rust"
 
 
-def bench_cmd(cmd: list[str], runs: int = 5, expected_rc: int | None = 0) -> tuple[float, str, int]:
+def bench_cmd(
+    cmd: list[str], runs: int = 5, expected_rc: int | None = 0
+) -> tuple[float, str, int]:
     times = []
     last_out = ""
     last_rc = -1
@@ -35,9 +37,9 @@ def bench_cmd(cmd: list[str], runs: int = 5, expected_rc: int | None = 0) -> tup
         r = subprocess.run(cmd, capture_output=True, text=True)
         dt = (time.perf_counter() - t0) * 1000.0
         if expected_rc is not None:
-            assert r.returncode == expected_rc, (
-                f"cmd {cmd} exited {r.returncode} (expected {expected_rc}): {r.stderr}"
-            )
+            assert (
+                r.returncode == expected_rc
+            ), f"cmd {cmd} exited {r.returncode} (expected {expected_rc}): {r.stderr}"
         times.append(dt)
         last_out = r.stdout
         last_rc = r.returncode
@@ -329,7 +331,14 @@ def main() -> None:
         ]:
             out = tmp / f"{name}_tek"
             subprocess.run(
-                [str(TEKTITE_BIN), "build", "--release", str(ROOT / f"examples/{name}.tek"), "-o", str(out)],
+                [
+                    str(TEKTITE_BIN),
+                    "build",
+                    "--release",
+                    str(ROOT / f"examples/{name}.tek"),
+                    "-o",
+                    str(out),
+                ],
                 check=True,
                 capture_output=True,
             )
@@ -348,38 +357,83 @@ def main() -> None:
         ]:
             p = out.with_suffix(".go")
             p.write_text(src)
-            subprocess.run(["go", "build", "-o", str(out), str(p)], check=True, capture_output=True)
+            subprocess.run(
+                ["go", "build", "-o", str(out), str(p)], check=True, capture_output=True
+            )
 
         rs_dns = tmp / "rs_dns_mqtt"
         rs_dns.with_suffix(".rs").write_text(RUST_DNS_MQTT)
-        subprocess.run(["rustc", "-O", str(rs_dns.with_suffix(".rs")), "-o", str(rs_dns)], check=True, capture_output=True)
+        subprocess.run(
+            ["rustc", "-O", str(rs_dns.with_suffix(".rs")), "-o", str(rs_dns)],
+            check=True,
+            capture_output=True,
+        )
 
         # Build Rust cargo benchmarks (using existing Cargo.toml in benches/compare/rust)
         subprocess.run(
-            ["cargo", "build", "--release", "--manifest-path", str(RUST_REF_DIR / "Cargo.toml")],
+            [
+                "cargo",
+                "build",
+                "--release",
+                "--manifest-path",
+                str(RUST_REF_DIR / "Cargo.toml"),
+            ],
             check=True,
             capture_output=True,
         )
         rust_bin_dir = RUST_REF_DIR / "target/release"
 
-        py_csv = tmp / "csv.py"; py_csv.write_text(PY_CSV)
-        py_ded = tmp / "dedup.py"; py_ded.write_text(PY_DEDUP)
-        py_sec = tmp / "secret.py"; py_sec.write_text(PY_SECRET)
-        py_wal = tmp / "wal.py"; py_wal.write_text(PY_WAL)
-        py_dns = tmp / "dns.py"; py_dns.write_text(PY_DNS_MQTT)
+        py_csv = tmp / "csv.py"
+        py_csv.write_text(PY_CSV)
+        py_ded = tmp / "dedup.py"
+        py_ded.write_text(PY_DEDUP)
+        py_sec = tmp / "secret.py"
+        py_sec.write_text(PY_SECRET)
+        py_wal = tmp / "wal.py"
+        py_wal.write_text(PY_WAL)
+        py_dns = tmp / "dns.py"
+        py_dns.write_text(PY_DNS_MQTT)
 
         results = {}
 
         # -------- 18. Messy CSV -> ZSTD Parquet (500k rows) --------
         dirty_csv = tmp / "dirty_500k.csv"
-        subprocess.run([str(tk_bins["18_csv_to_parquet"]), "--generate-rows=500000", f"--output={dirty_csv}"], check=True, capture_output=True)
-        tk_ms, tk_out, _ = bench_cmd([str(tk_bins["18_csv_to_parquet"]), f"--input={dirty_csv}", f"--output={tmp}/tk.pq", "--min-px=100.0"], runs=3)
+        subprocess.run(
+            [
+                str(tk_bins["18_csv_to_parquet"]),
+                "--generate-rows=500000",
+                f"--output={dirty_csv}",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        tk_ms, tk_out, _ = bench_cmd(
+            [
+                str(tk_bins["18_csv_to_parquet"]),
+                f"--input={dirty_csv}",
+                f"--output={tmp}/tk.pq",
+                "--min-px=100.0",
+            ],
+            runs=3,
+        )
         tk_rows = json.loads(tk_out.strip())["rows_valid"]
-        py_ms, py_out, _ = bench_cmd(["python3", str(py_csv), str(dirty_csv), f"{tmp}/py.pq", "100.0"], runs=3)
+        py_ms, py_out, _ = bench_cmd(
+            ["python3", str(py_csv), str(dirty_csv), f"{tmp}/py.pq", "100.0"], runs=3
+        )
         py_rows = json.loads(py_out.strip())["rows_valid"]
-        rs_ms, rs_out, _ = bench_cmd([str(rust_bin_dir / "rust_csv_ingest"), str(dirty_csv), f"{tmp}/rs.pq", "100.0"], runs=3)
+        rs_ms, rs_out, _ = bench_cmd(
+            [
+                str(rust_bin_dir / "rust_csv_ingest"),
+                str(dirty_csv),
+                f"{tmp}/rs.pq",
+                "100.0",
+            ],
+            runs=3,
+        )
         rs_rows = json.loads(rs_out.strip())["rows_valid"]
-        assert tk_rows == py_rows == rs_rows, f"CSV rows mismatch: tk={tk_rows}, rs={rs_rows}, py={py_rows}"
+        assert (
+            tk_rows == py_rows == rs_rows
+        ), f"CSV rows mismatch: tk={tk_rows}, rs={rs_rows}, py={py_rows}"
         results["18_messy_csv_to_parquet_500k"] = {
             "Tektite (AOT)": {"median_ms": tk_ms, "rows_valid": tk_rows},
             "Rust": {"median_ms": rs_ms, "rows_valid": rs_rows},
@@ -388,13 +442,31 @@ def main() -> None:
 
         # -------- 19. Parallel BLAKE3 File-Tree Hasher & Dedup (64 MB / 64 files) --------
         dedup_dir = tmp / "dedup_64m"
-        subprocess.run([str(tk_bins["19_blake3_dedup_hasher"]), f"--root={dedup_dir}", "--generate-files=64", "--bytes-each=1048576"], check=True, capture_output=True)
-        tk_ms, tk_out, _ = bench_cmd([str(tk_bins["19_blake3_dedup_hasher"]), f"--root={dedup_dir}"], runs=3)
-        rs_ms, rs_out, _ = bench_cmd([str(rust_bin_dir / "rust_dedup_hash"), str(dedup_dir)], runs=3)
+        subprocess.run(
+            [
+                str(tk_bins["19_blake3_dedup_hasher"]),
+                f"--root={dedup_dir}",
+                "--generate-files=64",
+                "--bytes-each=1048576",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        tk_ms, tk_out, _ = bench_cmd(
+            [str(tk_bins["19_blake3_dedup_hasher"]), f"--root={dedup_dir}"], runs=3
+        )
+        rs_ms, rs_out, _ = bench_cmd(
+            [str(rust_bin_dir / "rust_dedup_hash"), str(dedup_dir)], runs=3
+        )
         go_ms, go_out, _ = bench_cmd([str(go_ded), str(dedup_dir)], runs=3)
         py_ms, py_out, _ = bench_cmd(["python3", str(py_ded), str(dedup_dir)], runs=3)
         tk_d = json.loads(tk_out.strip())["duplicate_files"]
-        assert tk_d == json.loads(rs_out.strip())["duplicate_files"] == json.loads(go_out.strip())["duplicate_files"] == json.loads(py_out.strip())["duplicate_files"]
+        assert (
+            tk_d
+            == json.loads(rs_out.strip())["duplicate_files"]
+            == json.loads(go_out.strip())["duplicate_files"]
+            == json.loads(py_out.strip())["duplicate_files"]
+        )
         results["19_blake3_dedup_hasher_64mb"] = {
             "Tektite (AOT)": {"median_ms": tk_ms, "duplicates": tk_d},
             "Rust": {"median_ms": rs_ms, "duplicates": tk_d},
@@ -404,13 +476,31 @@ def main() -> None:
 
         # -------- 20. Multi-Pattern Secret Scanner (32 MB / 32 files, 5 rules) --------
         sec_dir = tmp / "secrets_32m"
-        subprocess.run([str(tk_bins["20_secret_scanner"]), f"--root={sec_dir}", "--generate-files=32", "--bytes-each=1048576"], check=True, capture_output=True)
-        tk_ms, tk_out, _ = bench_cmd([str(tk_bins["20_secret_scanner"]), f"--root={sec_dir}"], runs=3)
-        rs_ms, rs_out, _ = bench_cmd([str(rust_bin_dir / "rust_secret_scan"), str(sec_dir)], runs=3)
+        subprocess.run(
+            [
+                str(tk_bins["20_secret_scanner"]),
+                f"--root={sec_dir}",
+                "--generate-files=32",
+                "--bytes-each=1048576",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        tk_ms, tk_out, _ = bench_cmd(
+            [str(tk_bins["20_secret_scanner"]), f"--root={sec_dir}"], runs=3
+        )
+        rs_ms, rs_out, _ = bench_cmd(
+            [str(rust_bin_dir / "rust_secret_scan"), str(sec_dir)], runs=3
+        )
         go_ms, go_out, _ = bench_cmd([str(go_sec), str(sec_dir)], runs=3)
         py_ms, py_out, _ = bench_cmd(["python3", str(py_sec), str(sec_dir)], runs=3)
         tk_f = json.loads(tk_out.strip())["total_findings"]
-        assert tk_f == json.loads(rs_out.strip())["total_findings"] == json.loads(go_out.strip())["total_findings"] == json.loads(py_out.strip())["total_findings"]
+        assert (
+            tk_f
+            == json.loads(rs_out.strip())["total_findings"]
+            == json.loads(go_out.strip())["total_findings"]
+            == json.loads(py_out.strip())["total_findings"]
+        )
         results["20_secret_scanner_32mb"] = {
             "Tektite (AOT)": {"median_ms": tk_ms, "findings": tk_f},
             "Rust": {"median_ms": rs_ms, "findings": tk_f},
@@ -419,12 +509,24 @@ def main() -> None:
         }
 
         # -------- 21. Crash-Safe Framed WAL KV Cycle (50,000 ops + checksum verify) --------
-        tk_ms, tk_out, _ = bench_cmd([str(tk_bins["21_wal_kv_dst"]), f"--wal={tmp}/tk.wal", "--ops=50000"], runs=3)
-        rs_ms, rs_out, _ = bench_cmd([str(rust_bin_dir / "rust_wal_kv"), f"{tmp}/rs.wal", "50000"], runs=3)
+        tk_ms, tk_out, _ = bench_cmd(
+            [str(tk_bins["21_wal_kv_dst"]), f"--wal={tmp}/tk.wal", "--ops=50000"],
+            runs=3,
+        )
+        rs_ms, rs_out, _ = bench_cmd(
+            [str(rust_bin_dir / "rust_wal_kv"), f"{tmp}/rs.wal", "50000"], runs=3
+        )
         go_ms, go_out, _ = bench_cmd([str(go_wal), f"{tmp}/go.wal", "50000"], runs=3)
-        py_ms, py_out, _ = bench_cmd(["python3", str(py_wal), f"{tmp}/py.wal", "50000"], runs=3)
+        py_ms, py_out, _ = bench_cmd(
+            ["python3", str(py_wal), f"{tmp}/py.wal", "50000"], runs=3
+        )
         tk_k = json.loads(tk_out.strip())["live_keys"]
-        assert tk_k == json.loads(rs_out.strip())["live_keys"] == json.loads(go_out.strip())["live_keys"] == json.loads(py_out.strip())["live_keys"]
+        assert (
+            tk_k
+            == json.loads(rs_out.strip())["live_keys"]
+            == json.loads(go_out.strip())["live_keys"]
+            == json.loads(py_out.strip())["live_keys"]
+        )
         results["21_wal_kv_50k_ops"] = {
             "Tektite (AOT)": {"median_ms": tk_ms, "live_keys": tk_k},
             "Rust": {"median_ms": rs_ms, "live_keys": tk_k},
@@ -433,11 +535,15 @@ def main() -> None:
         }
 
         # -------- 22. Zero-Copy DNS + MQTT Wire Header Classifier (5M packets) --------
-        tk_ms, _, tk_rc = bench_cmd([str(tk_bins["22_dns_mqtt_wire"])], runs=9, expected_rc=None)
+        tk_ms, _, tk_rc = bench_cmd(
+            [str(tk_bins["22_dns_mqtt_wire"])], runs=9, expected_rc=None
+        )
         rs_ms, _, rs_rc = bench_cmd([str(rs_dns)], runs=9, expected_rc=None)
         go_ms, _, go_rc = bench_cmd([str(go_dns)], runs=9, expected_rc=None)
         py_ms, _, py_rc = bench_cmd(["python3", str(py_dns)], runs=3, expected_rc=None)
-        assert tk_rc == rs_rc == go_rc == py_rc, f"DNS/MQTT rc mismatch: {tk_rc} {rs_rc} {go_rc} {py_rc}"
+        assert (
+            tk_rc == rs_rc == go_rc == py_rc
+        ), f"DNS/MQTT rc mismatch: {tk_rc} {rs_rc} {go_rc} {py_rc}"
         results["22_dns_mqtt_wire_5m"] = {
             "exit_code": tk_rc,
             "Tektite (15.5 KB AOT)": {"median_ms": tk_ms},

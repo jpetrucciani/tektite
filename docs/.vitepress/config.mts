@@ -47,8 +47,9 @@ export default defineConfig({
         text: 'Introduction',
         items: [
           { text: 'Getting Started', link: '/getting-started' },
+          { text: 'Python Libraries (abi3)', link: '/python-libraries' },
           { text: 'App Platform (Web, TUI, DB, MCP)', link: '/app-platform' },
-          { text: 'Examples Gallery (01–49)', link: '/examples' },
+          { text: 'Examples Gallery (01–50)', link: '/examples' },
           { text: 'Benchmarks', link: '/BENCHMARKS' },
         ],
       },

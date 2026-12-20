@@ -94,6 +94,11 @@
     var inp = e.target.closest('input[hx-get]');
     if (!inp) return;
     clearTimeout(timers.get(inp));
-    timers.set(inp, setTimeout(function () { fire(inp, null); }, 140));
+    timers.set(
+      inp,
+      setTimeout(function () {
+        fire(inp, null);
+      }, 140),
+    );
   });
 })();

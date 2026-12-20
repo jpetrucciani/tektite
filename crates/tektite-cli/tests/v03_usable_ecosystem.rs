@@ -318,11 +318,15 @@ fn workspace_static_musl_standalone_binaries_and_live_stdio_mux() {
         ("mux-client", "mux_client_static"),
         ("mux-server", "mux_server_static"),
     ];
+    let musl_lib =
+        repo_root().join("target/x86_64-unknown-linux-musl/release/libtektite_runtime_core.a");
+    let use_explicit_musl_target =
+        musl_lib.exists() && cfg!(all(target_os = "linux", target_arch = "x86_64"));
     for (bin_name, out_name) in bins {
         let out_path = tmp.join(out_name);
         let mut cmd = Command::new(tektite_bin());
         cmd.args(["build", "--release"]);
-        if bin_name == "mux-server" {
+        if bin_name == "mux-server" && use_explicit_musl_target {
             // Also verify `--target x86_64-unknown-linux-musl` implies static musl linking.
             cmd.args(["--target", "x86_64-unknown-linux-musl"]);
         } else {
@@ -352,9 +356,7 @@ fn workspace_static_musl_standalone_binaries_and_live_stdio_mux() {
             meta.len()
         );
 
-        let musl_lib =
-            repo_root().join("target/x86_64-unknown-linux-musl/release/libtektite_runtime_core.a");
-        if musl_lib.exists() {
+        if use_explicit_musl_target {
             let file_out = Command::new("file")
                 .arg(&out_path)
                 .output()

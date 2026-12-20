@@ -17,8 +17,8 @@ capabilities = ["net", "fs"]
 
 [dependencies]
 tektite-proto = { version = "0.1.0" }
-tektite-sbe   = { version = "0.1.0" }
-sys-linux     = { version = "0.1.0", allow_capabilities = ["sys_raw"] }
+tektite-sbe = { version = "0.1.0" }
+sys-linux = { version = "0.1.0", allow_capabilities = ["sys_raw"] }
 
 # Declarative, sandboxed schema codegen (no build.rs, 100% cacheable by BLAKE3):
 # Generators are pure Tektite packages (no Net/Fs/Process effects) that read
@@ -26,16 +26,17 @@ sys-linux     = { version = "0.1.0", allow_capabilities = ["sys_raw"] }
 # zero-copy SBE and zero-allocation varint decoders for Protobuf).
 [[codegen]]
 generator = "tektite-sbe"
-inputs    = ["schemas/cme_mdp3.xml"]
-output    = "gen/mdp3.tek"
+inputs = ["schemas/cme_mdp3.xml"]
+output = "gen/mdp3.tek"
 
 [[codegen]]
 generator = "tektite-proto"
-inputs    = ["schemas/orders.proto"]
-output    = "gen/orders.tek"
+inputs = ["schemas/orders.proto"]
+output = "gen/orders.tek"
 ```
 
 ### Why This Beats `build.rs` for Protobuf & SBE
+
 - **Pure & Cacheable:** Because `[codegen]` generators have no `Net` or `Process` effects, `tektite` hashes `(generator_hash, input_file_hashes)` with BLAKE3 and skips regeneration completely unless a `.proto` or `.xml` schema actually changes.
 - **Zero-Copy SBE:** `tektite-sbe` emits `endian(little) bitstruct` definitions directly from FIX SBE XML schemas—giving you zero-copy, bounds-check-elided market data decoding with zero `unsafe`.
 - **Works Offline & Cross-Platform:** Never depends on a host `protoc` binary or Java SBE jar inside CI or Nix sandboxes.

@@ -18,7 +18,7 @@ test "posix_signal_callbacks_sighup_and_sigusr1" {
     let _ = st.set_i64("SIGUSR1", 0)
 
     assert_eq(sys_on_signal("SIGHUP", on_hup_cb), 1)
-    assert_eq(sys_on_signal("SIGUSR1", on_usr1_cb), 10)
+    assert_str_eq(sys_signal_name(sys_on_signal("SIGUSR1", on_usr1_cb)), "SIGUSR1")
 
     let pid = sys_getpid()
     trusted {

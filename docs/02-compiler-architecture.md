@@ -35,6 +35,7 @@ Source (.tek) -> Lexer/Parser (tektite-syntax) -> HIR + BLAKE3 CAS (tektite-hir)
 ## 4. Batteries-Included, Tree-Shaken Stdlib
 
 Ships with the compiler across **41 `std/*.tek` modules** (see [Standard Library](/STDLIB)):
+
 - **CLI & MCP:** `std::cli` (subcommands, env precedence, bash/zsh/fish completions, manpages) and `std::mcp` (JSON-RPC 2.0 MCP server).
 - **Core, Systems & Plan 9:** `std::fs`, `std::io`, `std::sys`, `std::sys_raw`, `std::bytes`, `std::regex`, `std::log`, `std::config`, `std::compress`, `std::crypto`, `std::auth`, `std::ns`, `std::ninep`, `std::ninep_l`, `std::rfork`, `std::pipe`, `std::plumber`, `std::nursery`, `std::chan`, `std::mux`, `std::sim`, `std::trace`, `std::test`.
 - **Networking, Web, TUI & Formats:** `std::net`, `std::net_l3`, `std::http`, `std::web`, `std::web_http`, `std::web_router`, `std::tui`, `std::db`, `std::json`, `std::toml`.
@@ -48,9 +49,9 @@ Zero-runtime binaries compile to **~15.6 KB** (`< 1 KB` with `--standalone`).
 
 Prebuilt cross-target runtime sysroots (`lib/<triple>/libtektite_runtime_core*.a`) + `musl-gcc` / `zig cc` (or pure-Rust `--standalone` across all 5 targets) work identically on standalone hosts AND inside Nix `buildTek`:
 
-| Target Triple | Linking Strategy | External Runtime Deps |
-| :--- | :--- | :--- |
-| `x86_64-unknown-linux-musl` | 100% static (`musl-gcc` / `zig cc` / `--standalone`) | **None** |
-| `aarch64-unknown-linux-musl` | 100% static (`musl-gcc` / `zig cc` / `--standalone`) | **None** |
-| `aarch64-apple-darwin` | Self-contained Mach-O + pure-Rust `LC_CODE_SIGNATURE` ad-hoc signer (`--standalone` or `zig cc`) | **OS only** |
-| `x86_64-pc-windows-gnu` / `aarch64-pc-windows-gnullvm` | Split slim/web/full MinGW/LLVM archives via `zig cc`, `mingw-w64`, or `--standalone` | **OS only** |
+| Target Triple                                          | Linking Strategy                                                                                 | External Runtime Deps |
+| :----------------------------------------------------- | :----------------------------------------------------------------------------------------------- | :-------------------- |
+| `x86_64-unknown-linux-musl`                            | 100% static (`musl-gcc` / `zig cc` / `--standalone`)                                             | **None**              |
+| `aarch64-unknown-linux-musl`                           | 100% static (`musl-gcc` / `zig cc` / `--standalone`)                                             | **None**              |
+| `aarch64-apple-darwin`                                 | Self-contained Mach-O + pure-Rust `LC_CODE_SIGNATURE` ad-hoc signer (`--standalone` or `zig cc`) | **OS only**           |
+| `x86_64-pc-windows-gnu` / `aarch64-pc-windows-gnullvm` | Split slim/web/full MinGW/LLVM archives via `zig cc`, `mingw-w64`, or `--standalone`             | **OS only**           |

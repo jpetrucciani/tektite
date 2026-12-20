@@ -2170,6 +2170,7 @@ fn cross_compile_linux_macos_windows_executables_e2e() {
         ("aarch64-apple-darwin", "macho-aarch64", ""),
         ("x86_64-pc-windows-gnu", "pe-x86_64", ".exe"),
     ];
+    let mut available_web_targets = 0usize;
     let mut linked_web_targets = 0usize;
     for (triple, fmt_kind, ext) in web_targets {
         let rt_a = repo_root()
@@ -2180,6 +2181,7 @@ fn cross_compile_linux_macos_windows_executables_e2e() {
         if !rt_a.is_file() {
             continue;
         }
+        available_web_targets += 1;
         let out = tmp.join(format!("web_{triple}{ext}"));
         let st = Command::new(tektite_bin())
             .args([
@@ -2205,10 +2207,12 @@ fn cross_compile_linux_macos_windows_executables_e2e() {
         }
         linked_web_targets += 1;
     }
-    assert!(
-        linked_web_targets >= 1,
-        "expected at least 1 cross-compiled web server target"
-    );
+    if available_web_targets > 0 {
+        assert_eq!(
+            linked_web_targets, available_web_targets,
+            "expected all available cross-compiled web server targets to succeed"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

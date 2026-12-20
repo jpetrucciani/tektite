@@ -1,19 +1,23 @@
 
+#ifndef TK_TLS
+#define TK_TLS
+#endif
+
 typedef struct {
     const uint8_t* ro_ptr; // non-NULL for .rodata literals; NULL => tk_cstr_bytes + byte_off
     int64_t len;
     size_t byte_off;
 } TkCStr;
 
-static TkCStr* tk_cstr_slots = NULL;
-static size_t tk_cstr_cap = 0;
-static size_t tk_cstr_used = 1; // 0 reserved as invalid/empty
-static uint8_t* tk_cstr_bytes = NULL;
-static size_t tk_cstr_bcap = 0;
-static size_t tk_cstr_bused = 0;
-static uint8_t* tk_csbuf_data = NULL;
-static size_t tk_csbuf_cap = 0;
-static size_t tk_csbuf_len = 0;
+static TK_TLS TkCStr* tk_cstr_slots = NULL;
+static TK_TLS size_t tk_cstr_cap = 0;
+static TK_TLS size_t tk_cstr_used = 1; // 0 reserved as invalid/empty
+static TK_TLS uint8_t* tk_cstr_bytes = NULL;
+static TK_TLS size_t tk_cstr_bcap = 0;
+static TK_TLS size_t tk_cstr_bused = 0;
+static TK_TLS uint8_t* tk_csbuf_data = NULL;
+static TK_TLS size_t tk_csbuf_cap = 0;
+static TK_TLS size_t tk_csbuf_len = 0;
 
 #define TK_CSTR_MAX_SLOTS (1ULL << 26)
 #define TK_CSTR_MAX_BYTES (1ULL << 34)

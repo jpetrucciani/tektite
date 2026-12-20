@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 use tektite_mir::{
     LocalId, MirBinOp, MirFunction, MirInst, MirModule, MirType, MirUnaryOp, Terminator, VReg,
 };
+use tektite_types::{StructInfo, Ty};
 
 fn is_c_scalar(ty: &MirType) -> bool {
     matches!(
@@ -68,6 +69,75 @@ fn c_ty(ty: &MirType, is_inout_ptr: bool) -> &'static str {
         | MirType::U64 => "int64_t",
         _ => "int64_t",
     }
+}
+
+fn is_repr_c_scalar_ty(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Bool
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::Isize
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::Usize
+            | Ty::F32
+            | Ty::F64
+    )
+}
+
+fn c_repr_c_field_ty(ty: &Ty) -> &'static str {
+    match ty {
+        Ty::Bool => "bool",
+        Ty::I8 => "int8_t",
+        Ty::I16 => "int16_t",
+        Ty::I32 => "int32_t",
+        Ty::I64 => "int64_t",
+        Ty::Isize => "ptrdiff_t",
+        Ty::U8 => "uint8_t",
+        Ty::U16 => "uint16_t",
+        Ty::U32 => "uint32_t",
+        Ty::U64 => "uint64_t",
+        Ty::Usize => "size_t",
+        Ty::F32 => "float",
+        Ty::F64 => "double",
+        _ => "int64_t",
+    }
+}
+
+fn is_repr_c_value_struct(sname: &str, structs: &BTreeMap<String, StructInfo>) -> bool {
+    structs.get(sname).is_some_and(|s| {
+        s.is_repr_c
+            && !s.is_linear
+            && !s.fields.is_empty()
+            && s.fields.iter().all(|(_, fty, _)| is_repr_c_scalar_ty(fty))
+    })
+}
+
+fn c_ty_for_fn(
+    ty: &MirType,
+    is_inout_ptr: bool,
+    is_export_fn: bool,
+    structs: &BTreeMap<String, StructInfo>,
+) -> String {
+    if !is_inout_ptr
+        && is_export_fn
+        && let MirType::Struct(sname) = ty
+        && is_repr_c_value_struct(sname, structs)
+    {
+        return sname.clone();
+    }
+    c_ty(ty, is_inout_ptr).to_string()
+}
+
+/// Return the internal C11 function symbol name emitted by `c_release` for a Tektite function.
+#[must_use]
+pub fn c_symbol_name(name: &str) -> String {
+    c_fn_name(name)
 }
 
 fn c_fn_name(name: &str) -> String {
@@ -881,6 +951,18 @@ fn is_heavy_runtime_sym(c_sym: &str) -> bool {
         || c_sym.starts_with("tk_rt_assert_")
 }
 
+/// Output of emitting a C11 library (used for single-TU Python `abi3` extensions and `-O3` C libs).
+#[derive(Debug, Clone)]
+pub struct C11LibraryOutput {
+    pub c_source: String,
+    pub tier: RuntimeTier,
+    pub compiled_roots: BTreeSet<String>,
+    pub uses_native_str_arena: bool,
+    pub uses_native_composite: bool,
+    pub uses_native_buf_arr: bool,
+    pub has_lits: bool,
+}
+
 /// Attempt to emit a complete, self-contained C11 source file for `mir` (containing `main`).
 /// Returns `(c_source, RuntimeTier)`.
 #[must_use]
@@ -892,8 +974,49 @@ pub fn try_emit_c11_executable(mir: &MirModule) -> Option<(String, RuntimeTier)>
     {
         return None;
     }
+    let out = emit_c11_unit(mir, &["main".to_string()], false, false, false, false)?;
+    Some((out.c_source, out.tier))
+}
 
-    // Collect reachable local functions starting from `main`
+/// Attempt to emit an optimizing C11 library unit containing the requested `roots`
+/// (and all transitive callees). When `emit_public_c_exports` is true, also emits
+/// public C-ABI entry points matching `tektite-ffi`'s `.h` header.
+#[must_use]
+pub fn try_emit_c11_library(
+    mir: &MirModule,
+    roots: &[String],
+    emit_public_c_exports: bool,
+    force_native_str: bool,
+    force_native_composite: bool,
+) -> Option<C11LibraryOutput> {
+    if roots.is_empty() {
+        return None;
+    }
+    emit_c11_unit(
+        mir,
+        roots,
+        true,
+        emit_public_c_exports,
+        force_native_str,
+        force_native_composite,
+    )
+}
+
+fn emit_c11_unit(
+    mir: &MirModule,
+    roots: &[String],
+    library_mode: bool,
+    emit_public_c_exports: bool,
+    force_native_str: bool,
+    force_native_composite: bool,
+) -> Option<C11LibraryOutput> {
+    let main_fn = if library_mode {
+        None
+    } else {
+        Some(mir.find_fn("main")?)
+    };
+
+    // Collect reachable local functions starting from `roots`
     let mut fn_map: BTreeMap<&str, &MirFunction> = BTreeMap::new();
     for f in &mir.functions {
         fn_map.insert(f.name.as_str(), f);
@@ -902,10 +1025,10 @@ pub fn try_emit_c11_executable(mir: &MirModule) -> Option<(String, RuntimeTier)>
     let mut reachable: Vec<&MirFunction> = Vec::new();
     let mut visited: BTreeSet<&str> = BTreeSet::new();
     let mut used_intrinsics: BTreeSet<(&'static str, usize)> = BTreeSet::new();
-    let mut uses_str_intern = false;
+    let mut uses_str_intern = force_native_str;
     let mut uses_assets = false;
-    let mut uses_native_buf_arr = false;
-    let mut uses_native_composite = false;
+    let mut uses_native_buf_arr = force_native_composite;
+    let mut uses_native_composite = force_native_composite;
     let mut uses_native_sync = false;
     let mut uses_simd = false;
     let mut uses_net = false;
@@ -914,7 +1037,18 @@ pub fn try_emit_c11_executable(mir: &MirModule) -> Option<(String, RuntimeTier)>
     let mut uses_tls_client = false;
     let mut used_const_arrays: BTreeSet<&str> = BTreeSet::new();
     let mut fn_addr_targets: BTreeSet<&str> = BTreeSet::new();
-    let mut stack = vec!["main"];
+    let mut used_value_structs: BTreeSet<String> = BTreeSet::new();
+    let mut compiled_roots: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<&str> = Vec::new();
+    for r in roots {
+        if fn_map.contains_key(r.as_str()) {
+            stack.push(r.as_str());
+            compiled_roots.insert(r.clone());
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
     while let Some(name) = stack.pop() {
         if !visited.insert(name) {
             continue;
@@ -926,9 +1060,37 @@ pub fn try_emit_c11_executable(mir: &MirModule) -> Option<(String, RuntimeTier)>
         {
             return None;
         }
+        if f.export.is_some() {
+            if let MirType::Struct(sname) = &f.ret_ty
+                && is_repr_c_value_struct(sname, &mir.structs)
+            {
+                used_value_structs.insert(sname.clone());
+            }
+            for p in &f.params {
+                if let MirType::Struct(sname) = &p.ty
+                    && is_repr_c_value_struct(sname, &mir.structs)
+                {
+                    used_value_structs.insert(sname.clone());
+                }
+            }
+            for l in &f.locals {
+                if let MirType::Struct(sname) = &l.ty
+                    && is_repr_c_value_struct(sname, &mir.structs)
+                {
+                    used_value_structs.insert(sname.clone());
+                }
+            }
+        }
         for bb in &f.blocks {
             for inst in &bb.insts {
                 match inst {
+                    MirInst::StructConstruct { struct_name, .. }
+                    | MirInst::StructField { struct_name, .. } => {
+                        if !is_repr_c_value_struct(struct_name, &mir.structs) {
+                            return None;
+                        }
+                        used_value_structs.insert(struct_name.clone());
+                    }
                     MirInst::ConstInt(..)
                     | MirInst::ConstFloat(..)
                     | MirInst::ConstBool(..)
@@ -1156,16 +1318,21 @@ pub fn try_emit_c11_executable(mir: &MirModule) -> Option<(String, RuntimeTier)>
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
+#ifndef TK_SLICE_DEFINED
+#define TK_SLICE_DEFINED
 typedef struct {
     const uint8_t* ptr;
     int64_t len;
 } TkSlice;
+#endif
 
 typedef struct {
     double lo;
@@ -1406,6 +1573,40 @@ static TK_NOINLINE uint64_t tk_c11_rand_u64(void) {
             .iter()
             .all(|&(sym, _)| is_native_c11_str_sym(sym));
 
+    let is_multithreaded = library_mode
+        || uses_native_sync
+        || used_intrinsics.iter().any(|&(sym, _)| {
+            matches!(
+                sym,
+                "tk_rt_web_spawn_workers"
+                    | "tk_rt_http_serve_fn"
+                    | "tk_rt_bg_interval_start"
+                    | "tk_rt_sys_on_signal"
+            )
+        });
+    if is_multithreaded {
+        out.push_str("#ifndef TK_MT\n#define TK_MT 1\n#endif\n#include <stdatomic.h>\n#ifndef TK_TLS\n#define TK_TLS _Thread_local\n#endif\n");
+    } else {
+        out.push_str("#ifndef TK_TLS\n#define TK_TLS\n#endif\n");
+    }
+
+    // Emit repr(C) value-struct definitions used by exported functions
+    for sname in &used_value_structs {
+        if let Some(sinfo) = mir.structs.get(sname) {
+            let _ = writeln!(out, "#ifndef TK_STRUCT_DEFINED_{sname}");
+            let _ = writeln!(out, "#define TK_STRUCT_DEFINED_{sname}");
+            let _ = writeln!(out, "typedef struct {sname} {{");
+            for (fname, fty, _) in &sinfo.fields {
+                let _ = writeln!(out, "    {} {fname};", c_repr_c_field_ty(fty));
+            }
+            let _ = writeln!(out, "}} {sname};");
+            let _ = writeln!(out, "#endif");
+        }
+    }
+    if !used_value_structs.is_empty() {
+        out.push('\n');
+    }
+
     // Emit `extern` declarations for any direct stdlib C-ABI intrinsics called by user code.
     if !use_native_str_arena {
         for &(c_sym, arity) in &used_intrinsics {
@@ -1478,21 +1679,6 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
     if uses_native_buf_arr {
         if !uses_str_intern && !use_native_str_arena && tier != RuntimeTier::None {
             out.push_str("extern int64_t tk_rt_str_intern(const uint8_t* ptr, size_t len);\n");
-        }
-        let is_multithreaded = uses_native_sync
-            || used_intrinsics.iter().any(|&(sym, _)| {
-                matches!(
-                    sym,
-                    "tk_rt_web_spawn_workers"
-                        | "tk_rt_http_serve_fn"
-                        | "tk_rt_bg_interval_start"
-                        | "tk_rt_sys_on_signal"
-                )
-            });
-        if is_multithreaded {
-            out.push_str("#define TK_MT 1\n#include <stdatomic.h>\n#define TK_TLS _Thread_local\n");
-        } else {
-            out.push_str("#define TK_TLS\n");
         }
         if tier != RuntimeTier::None {
             out.push_str("#define TK_HAS_RT_DROP 1\n");
@@ -1668,8 +1854,13 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
         }
     }
     if !lit_list.is_empty() {
+        let lit_qual = if library_mode {
+            "static TK_TLS int64_t"
+        } else {
+            "static int64_t"
+        };
         for idx in 0..lit_list.len() {
-            let _ = writeln!(out, "static int64_t tk_lit_{idx};");
+            let _ = writeln!(out, "{lit_qual} tk_lit_{idx};");
         }
         out.push_str("static void tk_init_lits(void) {\n");
         for (idx, s) in lit_list.iter().enumerate() {
@@ -1680,7 +1871,14 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
                 s.len()
             );
         }
-        out.push_str("}\n\n");
+        out.push_str("}\n");
+        if library_mode {
+            out.push_str("static TK_TLS int tk_lits_ready = 0;\n");
+            out.push_str("static inline void tk_ensure_lits(void) {\n    if (__builtin_expect(!tk_lits_ready, 0)) { tk_init_lits(); tk_lits_ready = 1; }\n}\n");
+        }
+        out.push('\n');
+    } else if library_mode {
+        out.push_str("static inline void tk_ensure_lits(void) {}\n\n");
     }
 
     // Deduplicate compile-time embedded bytes (`embed_file!`) into `.rodata`
@@ -1719,10 +1917,11 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
 
     // Forward declarations
     for f in &reachable {
+        let is_exp = f.export.is_some();
         let _ = write!(
             out,
             "static {} {}(",
-            c_ty(&f.ret_ty, false),
+            c_ty_for_fn(&f.ret_ty, false, is_exp, &mir.structs),
             c_fn_name(&f.name)
         );
         for (i, p) in f.params.iter().enumerate() {
@@ -1733,7 +1932,12 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
                 .locals
                 .get(p.local.0 as usize)
                 .is_some_and(|l| l.is_inout_ptr);
-            let _ = write!(out, "{} p_{}", c_ty(&p.ty, is_ptr), p.local.0);
+            let _ = write!(
+                out,
+                "{} p_{}",
+                c_ty_for_fn(&p.ty, is_ptr, is_exp, &mir.structs),
+                p.local.0
+            );
         }
         if f.params.is_empty() {
             out.push_str("void");
@@ -1822,11 +2026,68 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
             &lit_ids,
             &asset_ids,
             &mir.const_arrays,
+            &mir.structs,
             &bitstruct_sizes,
             &embed_ids,
             &mut out,
         )?;
     }
+
+    if library_mode {
+        if emit_public_c_exports {
+            for r in roots {
+                let Some(f) = fn_map.get(r.as_str()) else {
+                    continue;
+                };
+                let is_exp = f.export.is_some();
+                let ret_c = c_ty_for_fn(&f.ret_ty, false, is_exp, &mir.structs);
+                let _ = write!(out, "{ret_c} {}(", f.name);
+                if f.params.is_empty() {
+                    out.push_str("void");
+                } else {
+                    for (i, p) in f.params.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        let is_ptr = f
+                            .locals
+                            .get(p.local.0 as usize)
+                            .is_some_and(|l| l.is_inout_ptr);
+                        let p_ty = c_ty_for_fn(&p.ty, is_ptr, is_exp, &mir.structs);
+                        let _ = write!(out, "{p_ty} p_{i}");
+                    }
+                }
+                out.push_str(") {\n");
+                if !lit_list.is_empty() {
+                    out.push_str("    tk_ensure_lits();\n");
+                }
+                let call_args: Vec<String> =
+                    (0..f.params.len()).map(|i| format!("p_{i}")).collect();
+                if f.ret_ty == MirType::Void {
+                    let _ = writeln!(out, "    {}({});", c_fn_name(&f.name), call_args.join(", "));
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    return {}({});",
+                        c_fn_name(&f.name),
+                        call_args.join(", ")
+                    );
+                }
+                out.push_str("}\n\n");
+            }
+        }
+        return Some(C11LibraryOutput {
+            c_source: out,
+            tier,
+            compiled_roots,
+            uses_native_str_arena: use_native_str_arena,
+            uses_native_composite,
+            uses_native_buf_arr,
+            has_lits: !lit_list.is_empty(),
+        });
+    }
+
+    let main_fn = main_fn?;
 
     // Emit runtime CFI callback registration initializer for Rust runtime callback targets
     if needs_rt_callback_reg {
@@ -1911,17 +2172,44 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
             "int main(void) {{\n{init_lits_call}    return (int)(tk_fn_main() & 255LL);\n}}\n"
         );
     }
-    Some((out, tier))
+    Some(C11LibraryOutput {
+        c_source: out,
+        tier,
+        compiled_roots,
+        uses_native_str_arena: use_native_str_arena,
+        uses_native_composite,
+        uses_native_buf_arr,
+        has_lits: !lit_list.is_empty(),
+    })
 }
 
 fn infer_vreg_types(
     f: &MirFunction,
     fn_map: &BTreeMap<&str, &MirFunction>,
+    structs: &BTreeMap<String, StructInfo>,
 ) -> BTreeMap<VReg, (MirType, bool)> {
     let mut map: BTreeMap<VReg, (MirType, bool)> = BTreeMap::new();
     for bb in &f.blocks {
         for inst in &bb.insts {
             match inst {
+                MirInst::StructConstruct {
+                    dst, struct_name, ..
+                } => {
+                    map.insert(*dst, (MirType::Struct(struct_name.clone()), false));
+                }
+                MirInst::StructField {
+                    dst,
+                    struct_name,
+                    field,
+                    ..
+                } => {
+                    let fty = structs
+                        .get(struct_name)
+                        .and_then(|s| s.fields.iter().find(|(n, _, _)| n == field))
+                        .map(|(_, t, _)| MirType::from_ty(t))
+                        .unwrap_or(MirType::I64);
+                    map.insert(*dst, (fty, false));
+                }
                 MirInst::ConstInt(d, _)
                 | MirInst::ConstBool(d, _)
                 | MirInst::ConstStr(d, _)
@@ -2036,6 +2324,7 @@ fn emit_fn(
     lit_ids: &BTreeMap<String, usize>,
     asset_ids: &BTreeMap<(String, String), usize>,
     const_arrays: &BTreeMap<String, Vec<i64>>,
+    structs: &BTreeMap<String, StructInfo>,
     bitstruct_sizes: &BTreeMap<String, usize>,
     embed_ids: &BTreeMap<Vec<u8>, usize>,
     out: &mut String,
@@ -2045,6 +2334,7 @@ fn emit_fn(
         let _ = writeln!(out, "#line {} \"{escaped_file}\"", f.source_line);
     }
     let is_main = f.name == "main";
+    let is_exp = f.export.is_some();
     let qual = if !is_main && f.blocks.len() <= 8 {
         "static inline"
     } else {
@@ -2053,7 +2343,7 @@ fn emit_fn(
     let _ = write!(
         out,
         "{qual} {} {}(",
-        c_ty(&f.ret_ty, false),
+        c_ty_for_fn(&f.ret_ty, false, is_exp, structs),
         c_fn_name(&f.name)
     );
     for (i, p) in f.params.iter().enumerate() {
@@ -2064,7 +2354,12 @@ fn emit_fn(
             .locals
             .get(p.local.0 as usize)
             .is_some_and(|l| l.is_inout_ptr);
-        let _ = write!(out, "{} p_{}", c_ty(&p.ty, is_ptr), p.local.0);
+        let _ = write!(
+            out,
+            "{} p_{}",
+            c_ty_for_fn(&p.ty, is_ptr, is_exp, structs),
+            p.local.0
+        );
     }
     if f.params.is_empty() {
         out.push_str("void");
@@ -2076,8 +2371,13 @@ fn emit_fn(
         if l.ty == MirType::Void {
             continue;
         }
+        let is_val_struct = !l.is_inout_ptr
+            && is_exp
+            && matches!(&l.ty, MirType::Struct(sn) if is_repr_c_value_struct(sn, structs));
         let init = if param_set.contains(&l.id.0) {
             format!("p_{}", l.id.0)
+        } else if is_val_struct {
+            "{0}".to_string()
         } else if l.is_inout_ptr || matches!(l.ty, MirType::BitStruct(_) | MirType::Ptr) {
             "NULL".to_string()
         } else if matches!(l.ty, MirType::Slice(_)) {
@@ -2094,7 +2394,7 @@ fn emit_fn(
         let _ = writeln!(
             out,
             "    {} l_{} = {init};",
-            c_ty(&l.ty, l.is_inout_ptr),
+            c_ty_for_fn(&l.ty, l.is_inout_ptr, is_exp, structs),
             l.id.0
         );
     }
@@ -2120,12 +2420,17 @@ fn emit_fn(
         }
     }
 
-    let vtypes = infer_vreg_types(f, fn_map);
+    let vtypes = infer_vreg_types(f, fn_map, structs);
     for (vr, (ty, is_ptr)) in &vtypes {
         if *ty == MirType::Void {
             continue;
         }
-        let init = if *is_ptr || matches!(ty, MirType::BitStruct(_) | MirType::Ptr) {
+        let is_val_struct = !*is_ptr
+            && is_exp
+            && matches!(ty, MirType::Struct(sn) if is_repr_c_value_struct(sn, structs));
+        let init = if is_val_struct {
+            "{0}"
+        } else if *is_ptr || matches!(ty, MirType::BitStruct(_) | MirType::Ptr) {
             "NULL"
         } else if matches!(ty, MirType::Slice(_)) {
             "{NULL, 0}"
@@ -2138,7 +2443,12 @@ fn emit_fn(
         } else {
             "0"
         };
-        let _ = writeln!(out, "    {} v_{} = {init};", c_ty(ty, *is_ptr), vr.0);
+        let _ = writeln!(
+            out,
+            "    {} v_{} = {init};",
+            c_ty_for_fn(ty, *is_ptr, is_exp, structs),
+            vr.0
+        );
     }
 
     // Collect compile-time integer/string constants, address-taken locals, LoadLocal origins,
@@ -3189,6 +3499,42 @@ fn emit_fn(
                         dst.0, base_ptr.0
                     );
                 }
+                MirInst::StructConstruct {
+                    dst,
+                    struct_name,
+                    fields,
+                } => {
+                    let sinfo = structs.get(struct_name)?;
+                    let mut inits = Vec::with_capacity(fields.len());
+                    for (fname, fty, _) in &sinfo.fields {
+                        if let Some((_, vr)) = fields.iter().find(|(k, _)| k == fname) {
+                            let cft = c_repr_c_field_ty(fty);
+                            inits.push(format!(".{fname} = ({cft})v_{}", vr.0));
+                        }
+                    }
+                    let _ = writeln!(
+                        out,
+                        "    v_{} = ({struct_name}){{ {} }};",
+                        dst.0,
+                        inits.join(", ")
+                    );
+                }
+                MirInst::StructField {
+                    dst,
+                    base,
+                    struct_name,
+                    field,
+                    ..
+                } => {
+                    let sinfo = structs.get(struct_name)?;
+                    let fty = sinfo
+                        .fields
+                        .iter()
+                        .find(|(n, _, _)| n == field)
+                        .map(|(_, t, _)| t)?;
+                    let cast = if fty.is_float() { "double" } else { "int64_t" };
+                    let _ = writeln!(out, "    v_{} = ({cast})v_{}.{field};", dst.0, base.0);
+                }
                 MirInst::EmbedBytes { dst, bytes } => {
                     if let Some(&idx) = embed_ids.get(bytes) {
                         let _ = writeln!(
@@ -3918,6 +4264,11 @@ fn emit_fn(
                     out.push_str("    return;\n");
                 } else if let Some(v) = opt {
                     let _ = writeln!(out, "    return v_{};", v.0);
+                } else if is_exp
+                    && let MirType::Struct(sn) = &f.ret_ty
+                    && is_repr_c_value_struct(sn, structs)
+                {
+                    let _ = writeln!(out, "    return ({sn}){{0}};");
                 } else if matches!(f.ret_ty, MirType::Slice(_)) {
                     out.push_str("    return (TkSlice){NULL, 0};\n");
                 } else if matches!(f.ret_ty, MirType::Ptr | MirType::BitStruct(_)) {

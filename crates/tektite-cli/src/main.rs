@@ -24,8 +24,9 @@ use tektite_codegen_clif::{
 use tektite_codegen_llvm::{LlvmTarget, emit_llvm_ir};
 use tektite_diag::DiagBag;
 use tektite_ffi::{
-    build_python_wheel_with_binary, compile_python_abi3_so, detect_python_include_dir,
-    generate_c_header, generate_python_bindings,
+    build_python_wheel_with_binary, compile_python_abi3_extension, detect_python_include_dir,
+    generate_c_header, generate_python_bindings_with_mir, host_wheel_platform_tag,
+    python_abi3_ext_filename,
 };
 use tektite_hir::{CasIndex, HirModule, lower};
 use tektite_mir::{MirModule, lower_to_mir, lower_to_mir_instrumented};
@@ -603,6 +604,9 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                 target_triple: normalized_target.clone(),
                 ..LinkOptions::default()
             };
+            let manifest_pkg_info = found_manifest
+                .as_ref()
+                .map(|(_, m)| (m.package.name.clone(), m.package.version.clone()));
             let mut build_targets: Vec<(PathBuf, Option<String>)> = Vec::new();
             if let Some((_, manifest)) = found_manifest {
                 let manifest_path = project_root.join("tektite.toml");
@@ -754,8 +758,21 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                 }
 
                 if target.as_deref() == Some("python") {
-                    let py_mod = sanitize_py_ident(&mod_name);
-                    let bundle = generate_python_bindings(&py_mod, &unit.env, &unit.report);
+                    let raw_py_name = if path.is_dir() {
+                        manifest_pkg_info
+                            .as_ref()
+                            .filter(|(n, _)| n != "workspace")
+                            .map_or(mod_name.as_str(), |(n, _)| n.as_str())
+                    } else {
+                        mod_name.as_str()
+                    };
+                    let py_mod = sanitize_py_ident(raw_py_name);
+                    let bundle = generate_python_bindings_with_mir(
+                        &py_mod,
+                        &unit.env,
+                        &unit.report,
+                        &unit.mir,
+                    );
                     let out_dir = output
                         .clone()
                         .unwrap_or_else(|| PathBuf::from(profile_dir).join("python"));
@@ -767,21 +784,19 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
 
                     let mut compiled_so = None;
                     if detect_python_include_dir().is_some() {
-                        let lib_a = out_dir.join(format!("lib{py_mod}.a"));
-                        let so_path = out_dir.join(format!("{py_mod}.abi3.so"));
-                        if build_staticlib(&unit.mir, &lib_a, release).is_ok()
-                            && compile_python_abi3_so(&bundle, &lib_a, &so_path).is_ok()
-                        {
-                            compiled_so = Some(so_path);
-                        }
-                        let _ = std::fs::remove_file(&lib_a);
+                        let so_path = out_dir.join(python_abi3_ext_filename(&py_mod));
+                        compile_python_abi3_extension(&bundle, &unit.mir, &so_path, release)
+                            .map_err(|e| e.to_string())?;
+                        compiled_so = Some(so_path);
                     }
 
                     if wheel {
-                        let pkg_ver = env!("CARGO_PKG_VERSION");
-                        let whl_path = out_dir.join(format!(
-                            "{py_mod}-{pkg_ver}-cp310-abi3-manylinux_2_17_x86_64.whl"
-                        ));
+                        let pkg_ver = manifest_pkg_info
+                            .as_ref()
+                            .map_or(env!("CARGO_PKG_VERSION"), |(_, v)| v.as_str());
+                        let plat_tag = host_wheel_platform_tag();
+                        let whl_path =
+                            out_dir.join(format!("{py_mod}-{pkg_ver}-cp311-abi3-{plat_tag}.whl"));
                         build_python_wheel_with_binary(
                             &bundle,
                             pkg_ver,
@@ -790,6 +805,17 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                         )
                         .map_err(|e| e.to_string())?;
                         println!("built python wheel: {}", whl_path.display());
+                    } else if let Some(so) = &compiled_so {
+                        let backend = if bundle.embedded_c11 {
+                            if release { "C11 -O3" } else { "C11 -O1" }
+                        } else {
+                            "Cranelift"
+                        };
+                        println!(
+                            "built python abi3 extension ({backend}): {} + {}",
+                            so.display(),
+                            pyi_path.display()
+                        );
                     } else {
                         println!(
                             "built python abi3 bindings: {} + {}",

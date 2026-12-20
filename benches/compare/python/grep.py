@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Python counterpart for examples/01_cli_grep.tek."""
+
 import mmap, os, sys
 
 

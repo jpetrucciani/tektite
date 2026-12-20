@@ -24,7 +24,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 TEKTITE_BIN = ROOT / "target/release/tektite"
 
 
-def timed_median_ms(cmd: list[str], runs: int = 3, cwd: pathlib.Path | None = None) -> float:
+def timed_median_ms(
+    cmd: list[str], runs: int = 3, cwd: pathlib.Path | None = None
+) -> float:
     times = []
     for _ in range(runs):
         t0 = time.perf_counter()
@@ -69,11 +71,14 @@ def main() -> None:
             # Release build (Cranelift opt + LLVM IR emit)
             rel_out = tmp / f"{ex.stem}_rel"
             rel_build_ms = timed_median_ms(
-                [str(TEKTITE_BIN), "build", "--release", str(ex), "-o", str(rel_out)], runs=3
+                [str(TEKTITE_BIN), "build", "--release", str(ex), "-o", str(rel_out)],
+                runs=3,
             )
 
             artifact = rel_out if rel_out.exists() else rel_out.with_suffix(".a")
-            size_kb = round(artifact.stat().st_size / 1024.0, 1) if artifact.exists() else 0.0
+            size_kb = (
+                round(artifact.stat().st_size / 1024.0, 1) if artifact.exists() else 0.0
+            )
 
             per_example.append(
                 {
@@ -99,7 +104,9 @@ def main() -> None:
         for name, path in go_files:
             out_bin = tmp / f"go_{name}.bin"
             # Warm GOCACHE build
-            build_ms = timed_median_ms(["go", "build", "-o", str(out_bin), str(path)], runs=3)
+            build_ms = timed_median_ms(
+                ["go", "build", "-o", str(out_bin), str(path)], runs=3
+            )
             # Cold GOCACHE build (single file with fresh cache)
             cold_cache = tmp / f"gocache_{name}"
             t0 = time.perf_counter()
@@ -129,7 +136,9 @@ def main() -> None:
         )
         rs_dev_bin = tmp / "rs_startup_dev"
         rs_rel_bin = tmp / "rs_startup_rel"
-        rustc_dev_ms = timed_median_ms(["rustc", str(rs_startup), "-o", str(rs_dev_bin)], runs=3)
+        rustc_dev_ms = timed_median_ms(
+            ["rustc", str(rs_startup), "-o", str(rs_dev_bin)], runs=3
+        )
         rustc_rel_ms = timed_median_ms(
             ["rustc", "-O", str(rs_startup), "-o", str(rs_rel_bin)], runs=3
         )
@@ -157,7 +166,14 @@ def main() -> None:
             src_f.touch()
             t0 = time.perf_counter()
             subprocess.run(
-                ["cargo", "check", "--manifest-path", str(rust_manifest), "--bin", bname],
+                [
+                    "cargo",
+                    "check",
+                    "--manifest-path",
+                    str(rust_manifest),
+                    "--bin",
+                    bname,
+                ],
                 check=True,
                 capture_output=True,
             )
@@ -167,7 +183,14 @@ def main() -> None:
             src_f.touch()
             t0 = time.perf_counter()
             subprocess.run(
-                ["cargo", "build", "--manifest-path", str(rust_manifest), "--bin", bname],
+                [
+                    "cargo",
+                    "build",
+                    "--manifest-path",
+                    str(rust_manifest),
+                    "--bin",
+                    bname,
+                ],
                 check=True,
                 capture_output=True,
             )

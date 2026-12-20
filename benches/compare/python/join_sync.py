@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Python (Polars + sqlite3) counterpart for examples/10_sqlite_parquet_join.tek."""
+
 import json, sqlite3, sys, time
 import polars as pl
 
@@ -10,7 +11,9 @@ def main() -> None:
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA journal_mode=WAL;")
     rows = conn.execute("SELECT symbol, sector FROM symbols").fetchall()
-    dim_df = pl.DataFrame({"symbol": [r[0] for r in rows], "sector": [r[1] for r in rows]})
+    dim_df = pl.DataFrame(
+        {"symbol": [r[0] for r in rows], "sector": [r[1] for r in rows]}
+    )
 
     fact_df = pl.read_parquet(trades_pq, columns=["symbol", "px", "qty"])
     joined = (

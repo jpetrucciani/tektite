@@ -529,17 +529,52 @@ pub fn compile_to_elf_object(mir: &MirModule, opt_speed: bool) -> Result<Vec<u8>
 }
 
 /// Emit a linkable static library (`.a`) from a [`MirModule`].
+/// When `opt_speed` is true and all exported functions lower cleanly to zero-runtime C11,
+/// compiles via `cc -O3 -fPIC -fwrapv` (with automatic fallback to Cranelift).
 pub fn build_staticlib(
     mir: &MirModule,
     out_path: &Path,
     opt_speed: bool,
 ) -> Result<(), CodegenError> {
-    let obj_bytes = compile_to_elf_object(mir, opt_speed)?;
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let obj_path = out_path.with_extension("o");
-    std::fs::write(&obj_path, obj_bytes)?;
+    let mut built_c11_obj = false;
+    if opt_speed && host_cc_available() {
+        let roots: Vec<String> = mir
+            .functions
+            .iter()
+            .filter(|f| f.export.is_some() && f.dataframe_plans.is_empty())
+            .map(|f| f.name.clone())
+            .collect();
+        if let Some(lib) = c_release::try_emit_c11_library(mir, &roots, true, false, false)
+            && lib.tier == c_release::RuntimeTier::None
+        {
+            let c_path = out_path.with_extension("lib.c");
+            std::fs::write(&c_path, &lib.c_source)?;
+            let mut cmd = Command::new("cc");
+            cmd.args(["-O3", "-fPIC", "-fwrapv", "-c"]);
+            if should_use_march_native(false, false) {
+                cmd.arg("-march=native");
+            }
+            let status = cmd
+                .args([
+                    &c_path.display().to_string(),
+                    "-o",
+                    &obj_path.display().to_string(),
+                ])
+                .status();
+            let _ = std::fs::remove_file(&c_path);
+            if status.is_ok_and(|s| s.success()) {
+                built_c11_obj = true;
+            }
+        }
+    }
+    if !built_c11_obj {
+        let obj_bytes = compile_to_elf_object(mir, opt_speed)?;
+        std::fs::write(&obj_path, obj_bytes)?;
+    }
     let _ = std::fs::remove_file(out_path);
     let status = Command::new("ar")
         .args([
@@ -557,12 +592,45 @@ pub fn build_staticlib(
     Ok(())
 }
 
-/// Emit a shared library (`.so`) from a [`MirModule`].
+/// Emit a shared library (`.so` / `.dylib`) from a [`MirModule`].
+/// When `opt_speed` is true and all exported functions lower cleanly to zero-runtime C11,
+/// compiles via `cc -O3 -shared -fPIC -fwrapv` (with automatic fallback to Cranelift).
 pub fn build_cdylib(mir: &MirModule, out_path: &Path, opt_speed: bool) -> Result<(), CodegenError> {
-    let obj_bytes = compile_to_elf_object(mir, opt_speed)?;
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    if opt_speed && host_cc_available() {
+        let roots: Vec<String> = mir
+            .functions
+            .iter()
+            .filter(|f| f.export.is_some() && f.dataframe_plans.is_empty())
+            .map(|f| f.name.clone())
+            .collect();
+        if let Some(lib) = c_release::try_emit_c11_library(mir, &roots, true, false, false)
+            && lib.tier == c_release::RuntimeTier::None
+        {
+            let c_path = out_path.with_extension("cdylib.c");
+            std::fs::write(&c_path, &lib.c_source)?;
+            let mut cmd = Command::new("cc");
+            cmd.args(["-O3", "-shared", "-fPIC", "-fwrapv"]);
+            if should_use_march_native(false, false) {
+                cmd.arg("-march=native");
+            }
+            let status = cmd
+                .args([
+                    &c_path.display().to_string(),
+                    "-o",
+                    &out_path.display().to_string(),
+                    "-lm",
+                ])
+                .status();
+            let _ = std::fs::remove_file(&c_path);
+            if status.is_ok_and(|s| s.success()) {
+                return Ok(());
+            }
+        }
+    }
+    let obj_bytes = compile_to_elf_object(mir, opt_speed)?;
     let obj_path = out_path.with_extension("o");
     std::fs::write(&obj_path, obj_bytes)?;
     let status = Command::new("cc")
@@ -668,6 +736,13 @@ pub fn host_target_triple() -> &'static str {
     }
 }
 
+/// Public helper exposing whether host `-march=native` is appropriate
+/// (respects `TEKTITE_CPU=generic|portable|native` and `NIX_BUILD_TOP`).
+#[must_use]
+pub fn should_use_march_native_for_host() -> bool {
+    should_use_march_native(false, false)
+}
+
 /// Decide whether `-march=native` should be emitted for host release builds.
 /// Automatically disabled for cross-targets, static musl binaries, Nix builds (`NIX_BUILD_TOP`),
 /// or when `TEKTITE_CPU=generic` so portable/cached builds never emit builder-only ISA instructions.
@@ -685,6 +760,50 @@ fn should_use_march_native(is_cross_target: bool, is_true_static_musl: bool) -> 
         }
     }
     std::env::var_os("NIX_BUILD_TOP").is_none()
+}
+
+/// Prepare a `--pgo-use` path for either GCC (`.gcda` directory) or Clang/Apple Clang (`.profraw`
+/// files that must be merged into `default.profdata` via `llvm-profdata`).
+fn prepare_pgo_use_path(pgo_dir: &Path) -> PathBuf {
+    if pgo_dir.is_file() {
+        return pgo_dir.to_path_buf();
+    }
+    let mut profraws: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(pgo_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("profraw") {
+                profraws.push(p);
+            }
+        }
+    }
+    if profraws.is_empty() {
+        return pgo_dir.to_path_buf();
+    }
+    profraws.sort();
+    let merged = pgo_dir.join("default.profdata");
+    let try_merge = |prog: &str, prefix_args: &[&str]| -> bool {
+        let mut c = Command::new(prog);
+        c.args(prefix_args);
+        c.arg("merge").arg("-output").arg(&merged);
+        for raw in &profraws {
+            c.arg(raw);
+        }
+        c.status().is_ok_and(|s| s.success()) && merged.is_file()
+    };
+    #[cfg(target_os = "macos")]
+    {
+        if try_merge("xcrun", &["llvm-profdata"]) || try_merge("llvm-profdata", &[]) {
+            return merged;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if try_merge("llvm-profdata", &[]) {
+            return merged;
+        }
+    }
+    pgo_dir.to_path_buf()
 }
 
 /// Extra native linking and debug-info options passed from `tektite.toml` / CLI flags.
@@ -1045,8 +1164,9 @@ int main(int argc, char** argv) {{
                         let _ = std::fs::create_dir_all(pgo_dir);
                         cmd.arg(format!("-fprofile-generate={}", pgo_dir.display()));
                     } else if let Some(ref pgo_dir) = link_opts.pgo_use {
-                        cmd.arg(format!("-fprofile-use={}", pgo_dir.display()));
-                        if !used_zig && !target_is_macos {
+                        let effective_pgo = prepare_pgo_use_path(pgo_dir);
+                        cmd.arg(format!("-fprofile-use={}", effective_pgo.display()));
+                        if !used_zig && !target_is_macos && !effective_pgo.is_file() {
                             cmd.arg("-fprofile-correction");
                         }
                     }
@@ -1068,7 +1188,7 @@ int main(int argc, char** argv) {{
                     && !force_debug
                 {
                     if target_is_macos {
-                        cmd.arg("-s");
+                        cmd.arg("-Wl,-S");
                     } else {
                         cmd.arg("-Wl,--strip-all");
                     }

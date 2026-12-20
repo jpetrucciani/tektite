@@ -2200,3 +2200,176 @@ fn main() -> i64 {
         "expected zero-runtime C11 ELF (< 64 KB) for typed Vec/Map, got {sz} bytes"
     );
 }
+
+#[test]
+fn python_library_project_build_test_and_wheel_e2e() {
+    let bin = tektite_bin();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let proj = tmp.path().join("fast_stats");
+    std::fs::create_dir_all(proj.join("src")).expect("mkdir src");
+    std::fs::write(
+        proj.join("tektite.toml"),
+        "[package]\nname = \"fast_stats\"\nversion = \"0.2.0\"\n",
+    )
+    .expect("write tektite.toml");
+    std::fs::write(
+        proj.join("src/lib.tek"),
+        r#"
+repr(C)
+pub struct Summary {
+    pub mean: f64,
+    pub std_dev: f64,
+    pub count: u64,
+}
+
+export(python)
+pub fn dot(a: Slice<f64>, b: Slice<f64>) -> f64
+    where a.len == b.len
+{
+    var acc = 0.0
+    var i: usize = 0
+    while i < a.len {
+        acc = acc + a[i] * b[i]
+        i = i + 1
+    }
+    return acc
+}
+
+export(python)
+pub fn summarize(xs: Slice<f64>) -> Summary
+    where xs.len > 1
+{
+    var mean = 0.0
+    var m2 = 0.0
+    var i: usize = 0
+    while i < xs.len {
+        let x = xs[i]
+        let k = f64(i + 1)
+        let delta = x - mean
+        mean = mean + delta / k
+        let delta2 = x - mean
+        m2 = m2 + delta * delta2
+        i = i + 1
+    }
+    let std_dev = (m2 / f64(xs.len - 1)).sqrt()
+    return Summary { mean: mean, std_dev: std_dev, count: u64(xs.len) }
+}
+
+export(python)
+pub fn safe_ratio(num: f64, den: f64) -> Result<f64, Str> {
+    if den == 0.0 {
+        return Err("denominator must be non-zero")
+    }
+    return Ok(num / den)
+}
+
+test "unit_safe_ratio_ok" {
+    let r = safe_ratio(10.0, 2.0)
+    assert(r.is_ok())
+}
+"#,
+    )
+    .expect("write src/lib.tek");
+
+    // 1. Check + inspect GIL-safety and bounds-check elision
+    let chk = Command::new(&bin)
+        .args(["check", &proj.display().to_string()])
+        .output()
+        .expect("tektite check");
+    assert!(
+        chk.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    let insp = Command::new(&bin)
+        .args(["inspect", "dot", &proj.display().to_string(), "--json"])
+        .output()
+        .expect("tektite inspect");
+    assert!(insp.status.success());
+    let insp_json: serde_json::Value =
+        serde_json::from_slice(&insp.stdout).expect("parse inspect json");
+    assert_eq!(insp_json["gil_safe_for_python"], true);
+    assert_eq!(
+        insp_json["bounds_checks_elided"],
+        insp_json["bounds_checks_total"]
+    );
+
+    // 2. Run inline Tektite unit tests
+    let tst = Command::new(&bin)
+        .args(["test", &proj.display().to_string()])
+        .output()
+        .expect("tektite test");
+    assert!(
+        tst.status.success(),
+        "tektite test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&tst.stdout),
+        String::from_utf8_lossy(&tst.stderr)
+    );
+
+    // 3. Build Python abi3 extension + PEP 427 wheel using tektite.toml package name & version
+    let dist_dir = tmp.path().join("dist");
+    let bld = Command::new(&bin)
+        .args([
+            "build",
+            "--release",
+            "--target=python",
+            "--wheel",
+            "-o",
+            &dist_dir.display().to_string(),
+            &proj.display().to_string(),
+        ])
+        .output()
+        .expect("tektite build --target=python --wheel");
+    assert!(
+        bld.status.success(),
+        "python build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&bld.stdout),
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    assert!(dist_dir.join("fast_stats.pyi").exists());
+    let plat = tektite_ffi::host_wheel_platform_tag();
+    let whl = dist_dir.join(format!("fast_stats-0.2.0-cp311-abi3-{plat}.whl"));
+    assert!(whl.exists(), "expected wheel at {}", whl.display());
+
+    if tektite_ffi::detect_python_include_dir().is_some() {
+        let site = tmp.path().join("site");
+        std::fs::create_dir_all(&site).expect("mkdir site");
+        let py_script = r#"
+import array, math, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    zf.extractall(sys.argv[2])
+sys.path.insert(0, sys.argv[2])
+import fast_stats
+
+a = array.array('d', [1.0, 2.0, 3.0])
+b = array.array('d', [4.0, 5.0, 6.0])
+assert abs(fast_stats.dot(a, b) - 32.0) < 1e-12
+mean, sd, n = fast_stats.summarize(array.array('d', [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]))
+assert abs(mean - 5.0) < 1e-12 and n == 8 and abs(sd - math.sqrt(32.0 / 7.0)) < 1e-12
+assert abs(fast_stats.safe_ratio(9.0, 3.0) - 3.0) < 1e-12
+try:
+    fast_stats.safe_ratio(1.0, 0.0)
+    raise AssertionError("expected ValueError")
+except ValueError as e:
+    assert "non-zero" in str(e)
+print("cli_python_wheel_ok")
+"#;
+        let run_py = Command::new("python3")
+            .args([
+                "-c",
+                py_script,
+                &whl.display().to_string(),
+                &site.display().to_string(),
+            ])
+            .output()
+            .expect("run python3");
+        assert!(
+            run_py.status.success(),
+            "python3 wheel check failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&run_py.stdout),
+            String::from_utf8_lossy(&run_py.stderr)
+        );
+        assert!(String::from_utf8_lossy(&run_py.stdout).contains("cli_python_wheel_ok"));
+    }
+}

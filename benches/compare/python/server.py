@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Python counterpart for examples/04_sqlite_webserver.tek (ThreadingHTTPServer + sqlite3 WAL)."""
+
 import argparse, json, sqlite3, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -35,7 +36,9 @@ def make_handler(conn: sqlite3.Connection, lock: threading.Lock):
                     ).fetchone()
                 self._send(
                     200,
-                    json.dumps({"item_count": c, "total_qty": q, "total_value": v}).encode(),
+                    json.dumps(
+                        {"item_count": c, "total_qty": q, "total_value": v}
+                    ).encode(),
                 )
             elif path == "/api/v1/items":
                 with lock:
@@ -43,21 +46,27 @@ def make_handler(conn: sqlite3.Connection, lock: threading.Lock):
                         "SELECT id, name, qty, price FROM items ORDER BY id ASC LIMIT 100"
                     ).fetchall()
                 body = json.dumps(
-                    [{"id": r[0], "name": r[1], "qty": r[2], "price": r[3]} for r in rows]
+                    [
+                        {"id": r[0], "name": r[1], "qty": r[2], "price": r[3]}
+                        for r in rows
+                    ]
                 ).encode()
                 self._send(200, body)
             elif path.startswith("/api/v1/items/"):
                 item_id = int(path.removeprefix("/api/v1/items/"))
                 with lock:
                     r = conn.execute(
-                        "SELECT id, name, qty, price FROM items WHERE id = ?", (item_id,)
+                        "SELECT id, name, qty, price FROM items WHERE id = ?",
+                        (item_id,),
                     ).fetchone()
                 if r is None:
                     self._send(404, b'{"error":"not found"}')
                 else:
                     self._send(
                         200,
-                        json.dumps({"id": r[0], "name": r[1], "qty": r[2], "price": r[3]}).encode(),
+                        json.dumps(
+                            {"id": r[0], "name": r[1], "qty": r[2], "price": r[3]}
+                        ).encode(),
                     )
             else:
                 self._send(404, b'{"error":"route not found"}')
@@ -76,7 +85,12 @@ def make_handler(conn: sqlite3.Connection, lock: threading.Lock):
                 conn.commit()
                 new_id = cur.lastrowid
             body = json.dumps(
-                {"id": new_id, "name": data["name"], "qty": int(data["qty"]), "price": float(data["price"])}
+                {
+                    "id": new_id,
+                    "name": data["name"],
+                    "qty": int(data["qty"]),
+                    "price": float(data["price"]),
+                }
             ).encode()
             self._send(201, body)
 

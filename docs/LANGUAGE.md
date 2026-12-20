@@ -21,17 +21,17 @@ Single-file shebang scripts (`#!/usr/bin/env -S tektite run`) compile once into 
 
 ## 2. Core Syntax & Types
 
-| Category | Syntax / Types |
-| :--- | :--- |
-| **Scalars** | `i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, `f64`, `bool` |
-| **Strings & Buffers** | `Str` (UTF-8), `Path`, `Slice<T>` |
-| **Collections** | `Vec<T>` (`[10, 20, 30]` or `vec_new()`), `Map<K, V>` (`map_new()`) |
-| **Bindings** | `let x = 42` (immutable), `var acc = 0` (mutable) |
-| **Functions** | `pub fn add(a: i64, b: i64) -> i64 { return a + b }` |
-| **Closures** | `let scale = |x| x * 3 + 1` (zero-overhead inlined in MIR) |
-| **Loops** | `for i in 0..100 { ... }`, `while cond { ... }` |
-| **Control Flow** | `if ... { ... } else { ... }`, `match x { ... }` |
-| **Cleanup** | `defer sqlite_close(db)` (runs on normal exit, `return`, and `?` propagation) |
+| Category              | Syntax / Types                                                                                    |
+| :-------------------- | :------------------------------------------------------------------------------------------------ |
+| **Scalars**           | `i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, `f64`, `bool`      |
+| **Strings & Buffers** | `Str` (UTF-8), `Path`, `Slice<T>`                                                                 |
+| **Collections**       | `Vec<T>` (`[10, 20, 30]` or `vec_new()`), `Map<K, V>` (`map_new()`)                               |
+| **Bindings**          | `let x = 42` (immutable), `var acc = 0` (mutable)                                                 |
+| **Functions**         | `pub fn add(a: i64, b: i64) -> i64 { return a + b }`                                              |
+| **Closures**          | `let scale =                                                                                      | x   | x * 3 + 1` (zero-overhead inlined in MIR) |
+| **Loops**             | `for i in 0..100 { ... }`, `while cond { ... }`                                                   |
+| **Control Flow**      | `if ... { ... } else { ... }`, `match x { ... }`                                                  |
+| **Cleanup**           | `defer sqlite_close(db)` (runs on normal exit, `return`, and `?` propagation)                     |
 | **Error Propagation** | `expr?` (propagates `< 0` error codes after running active `defer`s), `expr catch \|e\| fallback` |
 
 ---
@@ -93,6 +93,7 @@ Callee `ensures` clauses automatically propagate to call sites for chained bound
 ## 5. Algebraic Effects, Capability-Gated `SysRaw` & Contract-Checked `trusted`
 
 Side effects (`Fs`, `Net`, `Clock`, `Rand`, `Trace`, `Mount`, `NineP`, `SysRaw`) are tracked explicitly via `needs`:
+
 - Pure functions compile to **~15.5 KB** standalone native binaries with **zero runtime initialization**.
 - Low-level OS/FFI primitives require `needs SysRaw`, a `trusted { ... }` block, AND explicit manifest permission (`capabilities = ["sys_raw"]` in `tektite.toml`).
 - Attach statically discharged preconditions directly to `trusted` blocks (`trusted requires(pred) { ... }`, `E0706`) and `extern "C"` declarations (`where`/`ensures`), and audit for bare `trusted` blocks with `tektite lint --strict-trusted` (`W007`).
@@ -145,5 +146,3 @@ Compile FIX SBE XML, Protobuf (including gRPC `service` effects), FlatBuffers, a
   - **Generics & Module Privacy (`E0217`):** Write generic functions/structs (`fn pick_max<T>`, `struct Pair<A, B>`), selective imports (`import mod_a::{sym}`), qualified calls (`mod_b::sym(...)`), and private-by-default encapsulation (private helpers in sibling modules are automatically isolated; cross-module private calls emit `E0217`).
   - **First-Class Capturing Closures & Native C11 Concurrency:** Pass/return capturing closures (`let f = |x| x * factor + offset; apply(f, 6)`) and spawn real OS threads (`thread_spawn(|| ...)` / `thread_join`) with lock-free `atomic_*`, `mutex_*`, and bounded MPMC `sync_chan_*` — compiling with **zero Rust runtime** on Linux/macOS (`pthreads` + `<stdatomic.h>`) and Windows (Win32 `CreateThread` / `CRITICAL_SECTION` / `CONDITION_VARIABLE`).
   - **5-Target Native Cross-Compilation & Zero-Toolchain `--standalone`:** `tektite build --release --target <linux-x86_64 | linux-arm64 | macos-arm64 | windows-x86_64 | windows-arm64>` with automatic pure-Rust Mach-O 64-bit `LC_CODE_SIGNATURE` ad-hoc signing for Apple Silicon macOS; add `--standalone` to compile directly to native executables across all 5 targets with zero external `cc`/`ld`/`zig`/`libc` (`PATH=""`), including heap `Vec`, `Map`, `ByteBuf`, `IntArr`, `Str`, `f"..."`, and `Slice` support.
-
-

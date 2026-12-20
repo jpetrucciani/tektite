@@ -465,18 +465,33 @@ def main() -> None:
             # Compile timings
             t0 = time.perf_counter()
             subprocess.run(
-                [str(TEKTITE_BIN), "build", "--release", str(tek_src), "-o", str(tek_bin)],
+                [
+                    str(TEKTITE_BIN),
+                    "build",
+                    "--release",
+                    str(tek_src),
+                    "-o",
+                    str(tek_bin),
+                ],
                 check=True,
                 capture_output=True,
             )
             tek_build_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
             t0 = time.perf_counter()
-            subprocess.run(["rustc", "-O", str(rs_src), "-o", str(rs_bin)], check=True, capture_output=True)
+            subprocess.run(
+                ["rustc", "-O", str(rs_src), "-o", str(rs_bin)],
+                check=True,
+                capture_output=True,
+            )
             rs_build_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
             t0 = time.perf_counter()
-            subprocess.run(["go", "build", "-o", str(go_bin), str(go_src)], check=True, capture_output=True)
+            subprocess.run(
+                ["go", "build", "-o", str(go_bin), str(go_src)],
+                check=True,
+                capture_output=True,
+            )
             go_build_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
             # Runtime timings (median of 9 for native, 3 for Python)
@@ -485,9 +500,9 @@ def main() -> None:
             go_ms, go_rc = timed_exec([str(go_bin)], runs=9)
             py_ms, py_rc = timed_exec(["python3", str(py_src)], runs=3)
 
-            assert tek_rc == rs_rc == go_rc == py_rc, (
-                f"Exit code mismatch on {name}: tek={tek_rc}, rs={rs_rc}, go={go_rc}, py={py_rc}"
-            )
+            assert (
+                tek_rc == rs_rc == go_rc == py_rc
+            ), f"Exit code mismatch on {name}: tek={tek_rc}, rs={rs_rc}, go={go_rc}, py={py_rc}"
 
             rows.append(
                 {

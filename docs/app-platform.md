@@ -27,6 +27,7 @@ Tektite ships a zero-dependency application platform directly inside `libtektite
 ## 3. Pure-Wire Database Clients (`std::db`)
 
 Zero C libraries (`libpq` / `hiredis` not required):
+
 - **Redis RESP2/RESP3:** `redis_connect("127.0.0.1:6379")`, `redis_cmd(h, "SET k v")`, `redis_close(h)`.
 - **PostgreSQL `pgwire` v3:** `pg_connect("127.0.0.1:5432", "postgres", "app", "pw")`, `pg_query(h, "SELECT 1")`, `pg_close(h)` (returns JSON rows, supports MD5/cleartext/trust auth).
 
@@ -40,11 +41,11 @@ Zero C libraries (`libpq` / `hiredis` not required):
 
 ## 5. Flagship Examples
 
-| Example | What It Demonstrates |
-|---|---|
-| [examples/38_tektop.tek](../examples/38_tektop.tek) | Interactive TUI live system monitor (`htop`-lite, supports `--once` snapshot mode) |
-| [examples/39_mcp_server.tek](../examples/39_mcp_server.tek) | Standalone static JSON-RPC 2.0 MCP server over `stdio` (`initialize`, `tools/list`, `tools/call`) |
-| [examples/40_job_queue.tek](../examples/40_job_queue.tek) | Single-binary persistent job queue + retries/DLQ + `embed_str()` HTML dashboard + SSE + WebSocket |
-| [examples/41_reverse_proxy.tek](../examples/41_reverse_proxy.tek) | Standalone static L7 reverse proxy with layered config, token-bucket rate limiter, `/metrics`, & optional TLS |
-| [examples/42_htmx_todo_webapp.tek](../examples/42_htmx_todo_webapp.tek) | Full single-binary responsive HTMX Todo WebApp + JSON REST API with PBKDF2, HS256 JWT, Basic, API-Key, RBAC/scopes & `ETag`/`304` |
-| [examples/45_bubbletea_tui.tek](../examples/45_bubbletea_tui.tek) | Pure-`.tek` Bubbletea Elm-Architecture TUI with Tabs, List, TextInput filter, Viewport scrollbar, Spinner, ProgressBar, ConfirmModal & headless tests |
+| Example                                                                 | What It Demonstrates                                                                                                                                  |
+| ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [examples/38_tektop.tek](../examples/38_tektop.tek)                     | Interactive TUI live system monitor (`htop`-lite, supports `--once` snapshot mode)                                                                    |
+| [examples/39_mcp_server.tek](../examples/39_mcp_server.tek)             | Standalone static JSON-RPC 2.0 MCP server over `stdio` (`initialize`, `tools/list`, `tools/call`)                                                     |
+| [examples/40_job_queue.tek](../examples/40_job_queue.tek)               | Single-binary persistent job queue + retries/DLQ + `embed_str()` HTML dashboard + SSE + WebSocket                                                     |
+| [examples/41_reverse_proxy.tek](../examples/41_reverse_proxy.tek)       | Standalone static L7 reverse proxy with layered config, token-bucket rate limiter, `/metrics`, & optional TLS                                         |
+| [examples/42_htmx_todo_webapp.tek](../examples/42_htmx_todo_webapp.tek) | Full single-binary responsive HTMX Todo WebApp + JSON REST API with PBKDF2, HS256 JWT, Basic, API-Key, RBAC/scopes & `ETag`/`304`                     |
+| [examples/45_bubbletea_tui.tek](../examples/45_bubbletea_tui.tek)       | Pure-`.tek` Bubbletea Elm-Architecture TUI with Tabs, List, TextInput filter, Viewport scrollbar, Spinner, ProgressBar, ConfirmModal & headless tests |

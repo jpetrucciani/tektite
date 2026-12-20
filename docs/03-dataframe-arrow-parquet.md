@@ -13,4 +13,5 @@
    - `DynTable` supports dynamic CLI scripting and `.cast<Schema>()?` narrowing.
 
 ## 2. Native Parquet (`std::parquet`)
+
 Zero external C++ dependencies: parallel row-group decoding, dictionary/RLE/BitPacked/Delta/ByteStreamSplit encodings, `zstd`/`snappy`/`lz4`/`gzip`, row-group pruning, streaming writer, and zero-copy Arrow C Data Interface.

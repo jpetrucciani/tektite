@@ -81,19 +81,19 @@ Built-in derives: `derive(Json, Toml, Cli, Mcp, JsonSchema, Parquet)` — zero p
 
 All container/string handles are deterministically freed at lexical scope exit via RAII (0 leaks across loops).
 
-| Domain | Free Functions & Methods | `--standalone` Safe? |
-| :--- | :--- | :--- |
-| **Strings (`Str`)** | `str_len` (`.len()`), `str_concat`, `str_eq`, `str_slice`, `str_byte_at`, `str_from_i64`, `str_print` (`.print()`), `f"..."` | **Yes** |
-| **Strings (extended)** | `str_trim` (`.trim()`), `str_contains` (`.contains`), `str_starts_with`, `str_ends_with`, `str_split_count`, `str_split_get`, `str_replace`, `str_to_i64`, `str_blake3_i64` | Full runtime (`--release`) |
-| **`Vec<i64>`** | `[1, 2, 3]`, `vec_new()`, `vec_push`, `vec_pop`, `vec_get`, `vec_set`, `vec_len`, `vec_sum`, `vec_free` (`.push`/`.len`/`.map`/`.filter`/`.fold`) | **Yes** (core ops) |
-| **`Map<i64, i64>`** | `map_new()`, `map_set`, `map_get(m, k, default)`, `map_has`, `map_del`, `map_len`, `map_free` | **Yes** |
-| **`ByteBuf`** | `buf_new(cap)`, `buf_push`, `buf_push_str`, `buf_get`, `buf_len`, `buf_as_slice`, `buf_free` | **Yes** |
-| **`IntArr`** | `arr_new(n)`, `arr_resize`, `arr_get`, `arr_set`, `arr_len`, `arr_free` | **Yes** |
-| **Binary `Bytes`** | `bytes_new()`, `bytes_from_str`, `bytes_to_str`, `.push_u16_be`, `.push_u32_le`, `.read_u16_be`, `.read_u32_le`, `bytes_slice` | Full runtime (`--release`) |
-| **Option / Result** | `Some(v)`, `None`, `Ok(v)`, `Err(e)`, `.is_some()`, `.is_none()`, `.is_ok()`, `.is_err()`, `.unwrap()`, `.unwrap_err()`, `.unwrap_or(def)` | **Yes** |
-| **Assertions** | `assert(cond)`, `assert_eq(a, b)`, `assert_str_eq(a, b)`, `assert_contains(hay, needle)` | **Yes** (core ops) |
-| **CLI & Env** | `cli_arg_count()`, `cli_arg(i)`, `cli_argv0()`, `env_get(k)`, `env_has(k)`, `cwd_str()`, `eprint_str(s)`, `stdin_read_line()` | Full runtime (`--release`) |
-| **Zero-Runtime Concurrency** | `thread_spawn`, `thread_join`, `atomic_*`, `mutex_*`, `sync_chan_*` | `--release` (`RuntimeTier::None`) |
+| Domain                       | Free Functions & Methods                                                                                                                                                    | `--standalone` Safe?              |
+| :--------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------- |
+| **Strings (`Str`)**          | `str_len` (`.len()`), `str_concat`, `str_eq`, `str_slice`, `str_byte_at`, `str_from_i64`, `str_print` (`.print()`), `f"..."`                                                | **Yes**                           |
+| **Strings (extended)**       | `str_trim` (`.trim()`), `str_contains` (`.contains`), `str_starts_with`, `str_ends_with`, `str_split_count`, `str_split_get`, `str_replace`, `str_to_i64`, `str_blake3_i64` | Full runtime (`--release`)        |
+| **`Vec<i64>`**               | `[1, 2, 3]`, `vec_new()`, `vec_push`, `vec_pop`, `vec_get`, `vec_set`, `vec_len`, `vec_sum`, `vec_free` (`.push`/`.len`/`.map`/`.filter`/`.fold`)                           | **Yes** (core ops)                |
+| **`Map<i64, i64>`**          | `map_new()`, `map_set`, `map_get(m, k, default)`, `map_has`, `map_del`, `map_len`, `map_free`                                                                               | **Yes**                           |
+| **`ByteBuf`**                | `buf_new(cap)`, `buf_push`, `buf_push_str`, `buf_get`, `buf_len`, `buf_as_slice`, `buf_free`                                                                                | **Yes**                           |
+| **`IntArr`**                 | `arr_new(n)`, `arr_resize`, `arr_get`, `arr_set`, `arr_len`, `arr_free`                                                                                                     | **Yes**                           |
+| **Binary `Bytes`**           | `bytes_new()`, `bytes_from_str`, `bytes_to_str`, `.push_u16_be`, `.push_u32_le`, `.read_u16_be`, `.read_u32_le`, `bytes_slice`                                              | Full runtime (`--release`)        |
+| **Option / Result**          | `Some(v)`, `None`, `Ok(v)`, `Err(e)`, `.is_some()`, `.is_none()`, `.is_ok()`, `.is_err()`, `.unwrap()`, `.unwrap_err()`, `.unwrap_or(def)`                                  | **Yes**                           |
+| **Assertions**               | `assert(cond)`, `assert_eq(a, b)`, `assert_str_eq(a, b)`, `assert_contains(hay, needle)`                                                                                    | **Yes** (core ops)                |
+| **CLI & Env**                | `cli_arg_count()`, `cli_arg(i)`, `cli_argv0()`, `env_get(k)`, `env_has(k)`, `cwd_str()`, `eprint_str(s)`, `stdin_read_line()`                                               | Full runtime (`--release`)        |
+| **Zero-Runtime Concurrency** | `thread_spawn`, `thread_join`, `atomic_*`, `mutex_*`, `sync_chan_*`                                                                                                         | `--release` (`RuntimeTier::None`) |
 
 ---
 
@@ -143,19 +143,19 @@ pub fn main() -> i64 needs { Stdout } {
 
 ## 5. Reference Examples by Task (in `examples/`)
 
-| Need | Example to Read |
-| :--- | :--- |
-| Verified contracts, `ensures`, `old(x)`, `invariant`, `decreases`, `total` | `examples/49_verified_contracts.tek` |
-| `f"..."`, methods, `Option`/`Result`, `?`, closures, zero-leak RAII | `examples/32_ergonomics_fstr_methods_raii.tek` |
-| Clap-grade `derive(Cli)` + subcommands + completions | `examples/35_cli_clap_demo.tek` |
-| Multi-module static CLI toolkit (`tektite.toml`, `[[bin]]`, `SysRaw`) | `examples/47_static_toolkit_cli/` |
-| Multi-package workspace | `examples/46_workspace_multibin/` |
-| Pure-`.tek` HTTP/1.1 web server & HTMX app | `examples/44_pure_tek_web_server.tek`, `examples/42_htmx_todo_webapp.tek` |
-| Bubbletea Elm-architecture TUI (`std::tui`) | `examples/45_bubbletea_tui.tek` |
-| SQLite + Plan 9 9P2000 app | `examples/30_pure_tek_sqlite_9p_app.tek` |
-| Post-quantum SSH `mlkem768x25519` & mTLS | `examples/48_pq_ssh_kex_and_mtls.tek` |
-| MCP JSON-RPC 2.0 server | `examples/39_mcp_server.tek` |
-| Zero-copy `BitStruct` packet parsing | `examples/15_network_packet_parser.tek` |
-| Arrow/Parquet DataFrames & ETL | `examples/02_dataframe_parquet.tek`, `examples/08_log_etl.tek` |
-| C FFI & Python `abi3` / PyCapsule extension | `examples/03_ffi_and_python.tek` |
-| Deterministic simulation & WAL crash fuzzing | `examples/16_dst_consensus_sim.tek`, `examples/21_wal_kv_dst.tek` |
+| Need                                                                       | Example to Read                                                           |
+| :------------------------------------------------------------------------- | :------------------------------------------------------------------------ |
+| Verified contracts, `ensures`, `old(x)`, `invariant`, `decreases`, `total` | `examples/49_verified_contracts.tek`                                      |
+| `f"..."`, methods, `Option`/`Result`, `?`, closures, zero-leak RAII        | `examples/32_ergonomics_fstr_methods_raii.tek`                            |
+| Clap-grade `derive(Cli)` + subcommands + completions                       | `examples/35_cli_clap_demo.tek`                                           |
+| Multi-module static CLI toolkit (`tektite.toml`, `[[bin]]`, `SysRaw`)      | `examples/47_static_toolkit_cli/`                                         |
+| Multi-package workspace                                                    | `examples/46_workspace_multibin/`                                         |
+| Pure-`.tek` HTTP/1.1 web server & HTMX app                                 | `examples/44_pure_tek_web_server.tek`, `examples/42_htmx_todo_webapp.tek` |
+| Bubbletea Elm-architecture TUI (`std::tui`)                                | `examples/45_bubbletea_tui.tek`                                           |
+| SQLite + Plan 9 9P2000 app                                                 | `examples/30_pure_tek_sqlite_9p_app.tek`                                  |
+| Post-quantum SSH `mlkem768x25519` & mTLS                                   | `examples/48_pq_ssh_kex_and_mtls.tek`                                     |
+| MCP JSON-RPC 2.0 server                                                    | `examples/39_mcp_server.tek`                                              |
+| Zero-copy `BitStruct` packet parsing                                       | `examples/15_network_packet_parser.tek`                                   |
+| Arrow/Parquet DataFrames & ETL                                             | `examples/02_dataframe_parquet.tek`, `examples/08_log_etl.tek`            |
+| C FFI & Python `abi3` / PyCapsule extension                                | `examples/03_ffi_and_python.tek`                                          |
+| Deterministic simulation & WAL crash fuzzing                               | `examples/16_dst_consensus_sim.tek`, `examples/21_wal_kv_dst.tek`         |
