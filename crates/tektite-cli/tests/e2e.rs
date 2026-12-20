@@ -306,6 +306,7 @@ fn run_test_dst_bench_ffi_python_llvm_and_codegen_e2e() {
             .args([
                 "build",
                 "--release",
+                "--emit=obj",
                 "--target",
                 triple,
                 "-o",

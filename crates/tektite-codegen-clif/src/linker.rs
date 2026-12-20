@@ -1061,7 +1061,12 @@ int main(int argc, char** argv) {{
                         "-fno-sanitize-recover=all".to_string(),
                     ]);
                 }
-                if (link_opts.strip || is_true_static_musl || is_cross_target) && !force_debug {
+                if (link_opts.strip
+                    || link_opts.static_link
+                    || is_true_static_musl
+                    || is_cross_target)
+                    && !force_debug
+                {
                     if target_is_macos {
                         cmd.arg("-s");
                     } else {
