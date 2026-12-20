@@ -490,3 +490,76 @@ jobs:
             artifacts/tektite-aarch64-darwin
             artifacts/tektite-x86_64-windows.exe
             artifacts/SHA256SUMS.txt
+
+  publish-static:
+    name: Publish static.g7c.us (R2)
+    needs: [check, build]
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - name: Download static binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: static
+          pattern: static-*
+
+      - name: Upload binaries and /latest to Cloudflare R2
+        shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL || secrets.JFMT_ENDPOINT_URL }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID || secrets.JFMT_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY || secrets.JFMT_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET || vars.R2_BUCKET || 'gemologic-static' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${R2_ENDPOINT_URL}" || -z "${R2_ACCESS_KEY_ID}" || -z "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "Skipping static.g7c.us publish: R2 secrets (R2_ENDPOINT_URL / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY) are not configured."
+            exit 0
+          fi
+
+          export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
+          export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
+          export AWS_REGION=auto
+          export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+          export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+
+          for entry in \
+            "x86_64-linux:tektite" \
+            "aarch64-linux:tektite" \
+            "aarch64-darwin:tektite" \
+            "x86_64-windows:tektite.exe"; do
+            sys="${entry%%:*}"
+            exe="${entry#*:}"
+            bin="static/static-${sys}/${exe}"
+            sha="static/static-${sys}/tektite.sha256"
+            if [[ ! -s "${bin}" || ! -s "${sha}" ]]; then
+              echo "error: missing static binary artifact for ${sys}" >&2
+              ls -laR static >&2
+              exit 1
+            fi
+            echo "Uploading tektite/${VERSION}/bin/${sys}/${exe} ..."
+            aws --endpoint-url "${R2_ENDPOINT_URL}" s3api put-object \
+              --bucket "${R2_BUCKET}" \
+              --key "tektite/${VERSION}/bin/${sys}/${exe}" \
+              --body "${bin}" \
+              --content-type "application/octet-stream" \
+              --cache-control "public, max-age=31536000, immutable"
+            aws --endpoint-url "${R2_ENDPOINT_URL}" s3api put-object \
+              --bucket "${R2_BUCKET}" \
+              --key "tektite/${VERSION}/bin/${sys}/tektite.sha256" \
+              --body "${sha}" \
+              --content-type "text/plain; charset=utf-8" \
+              --cache-control "public, max-age=31536000, immutable"
+          done
+
+          # Flip tektite/latest only after all platform binaries are uploaded
+          printf '%s' "${VERSION}" > latest.txt
+          aws --endpoint-url "${R2_ENDPOINT_URL}" s3api put-object \
+            --bucket "${R2_BUCKET}" \
+            --key "tektite/latest" \
+            --body "latest.txt" \
+            --content-type "text/plain; charset=utf-8" \
+            --cache-control "public, max-age=60"
+          echo "Published tektite ${VERSION} to https://static.g7c.us/tektite/${VERSION}/bin/<system>/tektite and /latest"

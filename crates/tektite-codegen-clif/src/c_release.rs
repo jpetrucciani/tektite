@@ -2464,13 +2464,21 @@ fn emit_fn(
     let mut vreg_bitmask_hi: BTreeMap<VReg, u64> = BTreeMap::new();
     let mut addr_taken_locals: BTreeSet<LocalId> = BTreeSet::new();
     let mut vreg_to_local: BTreeMap<VReg, LocalId> = BTreeMap::new();
+    let mut local_store_srcs: BTreeMap<LocalId, Vec<VReg>> = BTreeMap::new();
+    let mut vreg_store_count: BTreeMap<VReg, usize> = BTreeMap::new();
+    let mut vreg_to_stored_locals: BTreeMap<VReg, Vec<LocalId>> = BTreeMap::new();
+    let mut vreg_def_loc: BTreeMap<VReg, (usize, usize)> = BTreeMap::new();
+    let mut local_store_loc: BTreeMap<LocalId, (usize, usize)> = BTreeMap::new();
     let mut buf_shadows: BTreeSet<LocalId> = BTreeSet::new();
     let mut arr_shadows: BTreeSet<LocalId> = BTreeSet::new();
     let mut arr_ptr_shadows: BTreeSet<LocalId> = BTreeSet::new();
     let mut map_shadows: BTreeSet<LocalId> = BTreeSet::new();
     let mut soa_shadows: BTreeSet<LocalId> = BTreeSet::new();
-    for bb in &f.blocks {
-        for inst in &bb.insts {
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let Some(d) = mir_inst_dst(inst) {
+                vreg_def_loc.insert(d, (bi, ii));
+            }
             match inst {
                 MirInst::ConstInt(d, c) => {
                     const_ints.insert(*d, *c);
@@ -2487,7 +2495,44 @@ fn emit_fn(
                 MirInst::LoadLocal(d, lid) => {
                     vreg_to_local.insert(*d, *lid);
                 }
+                MirInst::StoreLocal(l, s) => {
+                    local_store_srcs.entry(*l).or_default().push(*s);
+                    *vreg_store_count.entry(*s).or_insert(0) += 1;
+                    vreg_to_stored_locals.entry(*s).or_default().push(*l);
+                    local_store_loc.insert(*l, (bi, ii));
+                }
                 _ => {}
+            }
+        }
+    }
+    // Exclude locals that are reassigned (multiple stores, or param with any store) from shadow
+    // fast paths so an earlier `LoadLocal` vreg can never observe a newly-stored handle's shadow!
+    let is_reassigned = |lid: &LocalId| -> bool {
+        let stores = local_store_srcs.get(lid).map_or(0, Vec::len);
+        stores > 1 || (param_set.contains(&lid.0) && stores > 0)
+    };
+    // Map store-forwarded VRegs back to their unique single-assigned local when `StoreLocal(lid, s)`
+    // executes in the defining block before any other use of `s` (e.g. `let a = arr_new(256);
+    // arr_resize(a, 256)` after MIR store-to-load forwarding). This ensures mutating builtins and
+    // escape analysis recognize forwarded handle VRegs just like `LoadLocal` VRegs!
+    for (&lid, srcs) in &local_store_srcs {
+        if is_reassigned(&lid) || addr_taken_locals.contains(&lid) || srcs.len() != 1 {
+            continue;
+        }
+        let s = srcs[0];
+        if vreg_store_count.get(&s).copied() != Some(1) || vreg_to_local.contains_key(&s) {
+            continue;
+        }
+        if let (Some(&(def_bi, def_ii)), Some(&(st_bi, st_ii))) =
+            (vreg_def_loc.get(&s), local_store_loc.get(&lid))
+            && def_bi == st_bi
+            && def_ii < st_ii
+        {
+            let used_before_store = f.blocks[def_bi].insts[def_ii + 1..st_ii]
+                .iter()
+                .any(|inst| mir_inst_uses_vreg(inst, s));
+            if !used_before_store {
+                vreg_to_local.insert(s, lid);
             }
         }
     }
@@ -2592,8 +2637,16 @@ fn emit_fn(
     let mut fresh_soa_vregs: BTreeSet<VReg> = BTreeSet::new();
     let mut copied_from_locals: BTreeSet<LocalId> = BTreeSet::new();
     let mut escaped_locals: BTreeSet<LocalId> = BTreeSet::new();
-    let mut local_store_srcs: BTreeMap<LocalId, Vec<VReg>> = BTreeMap::new();
-    let mut vreg_store_count: BTreeMap<VReg, usize> = BTreeMap::new();
+    let mark_vreg_escaped = |v: &VReg, escaped: &mut BTreeSet<LocalId>| {
+        if let Some(&lid) = vreg_to_local.get(v) {
+            escaped.insert(lid);
+        }
+        if let Some(lids) = vreg_to_stored_locals.get(v) {
+            for &lid in lids {
+                escaped.insert(lid);
+            }
+        }
+    };
     for bb in &f.blocks {
         for inst in &bb.insts {
             match inst {
@@ -2660,11 +2713,9 @@ fn emit_fn(
                             | "soa_free"
                     );
                     for (ai, a) in args.iter().enumerate() {
-                        if let Some(&lid) = vreg_to_local.get(a)
-                            && !(is_container_op && ai == 0)
-                            && !(callee == "__drop_handle" && ai == 1)
+                        if !(is_container_op && ai == 0) && !(callee == "__drop_handle" && ai == 1)
                         {
-                            escaped_locals.insert(lid);
+                            mark_vreg_escaped(a, &mut escaped_locals);
                         }
                     }
                 }
@@ -2704,11 +2755,9 @@ fn emit_fn(
                             | "soa_free"
                     );
                     for (ai, a) in args.iter().enumerate() {
-                        if let Some(&lid) = vreg_to_local.get(a)
-                            && !(is_container_op && ai == 0)
-                            && !(callee == "__drop_handle" && ai == 1)
+                        if !(is_container_op && ai == 0) && !(callee == "__drop_handle" && ai == 1)
                         {
-                            escaped_locals.insert(lid);
+                            mark_vreg_escaped(a, &mut escaped_locals);
                         }
                     }
                 }
@@ -2718,29 +2767,29 @@ fn emit_fn(
                     {
                         copied_from_locals.insert(src_lid);
                     }
-                    local_store_srcs.entry(*l).or_default().push(*s);
-                    *vreg_store_count.entry(*s).or_insert(0) += 1;
+                    if let Some(lids) = vreg_to_stored_locals.get(s) {
+                        for &src_lid in lids {
+                            if src_lid != *l {
+                                copied_from_locals.insert(src_lid);
+                            }
+                        }
+                    }
                 }
                 MirInst::StorePtr(_, v) => {
-                    if let Some(&lid) = vreg_to_local.get(v) {
-                        escaped_locals.insert(lid);
+                    mark_vreg_escaped(v, &mut escaped_locals);
+                }
+                MirInst::StructConstruct { fields, .. } => {
+                    for (_, fv) in fields {
+                        mark_vreg_escaped(fv, &mut escaped_locals);
                     }
                 }
                 _ => {}
             }
         }
-        if let Terminator::Return(Some(v)) = &bb.term
-            && let Some(&lid) = vreg_to_local.get(v)
-        {
-            escaped_locals.insert(lid);
+        if let Terminator::Return(Some(v)) = &bb.term {
+            mark_vreg_escaped(v, &mut escaped_locals);
         }
     }
-    // Exclude locals that are reassigned (multiple stores, or param with any store) from shadow
-    // fast paths so an earlier `LoadLocal` vreg can never observe a newly-stored handle's shadow!
-    let is_reassigned = |lid: &LocalId| -> bool {
-        let stores = local_store_srcs.get(lid).map_or(0, Vec::len);
-        stores > 1 || (param_set.contains(&lid.0) && stores > 0)
-    };
     buf_shadows.retain(|lid| !is_reassigned(lid));
     arr_shadows.retain(|lid| !is_reassigned(lid));
     arr_ptr_shadows.retain(|lid| !is_reassigned(lid));
@@ -2800,6 +2849,7 @@ fn emit_fn(
                             | "buf_readdir"
                             | "buf_readdir_typed"
                             | "net_read_buf"
+                            | "net_udp_recv"
                             | "net_udp_recv_from"
                             | "tls_read_buf"
                             | "__drop_handle"
@@ -3610,7 +3660,7 @@ fn emit_fn(
                             dst.map_or_else(String::new, |d| format!("v_{} = _r;", d.0));
                         let _ = writeln!(
                             out,
-                            "    {{ int64_t _r = tk_buf_resize(l_{0}, v_{1}); TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _r : 0LL; {assign_dst} }}",
+                            "    {{ int64_t _r = tk_buf_resize(l_{0}, v_{1}); TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0LL; {assign_dst} }}",
                             lid.0, args[1].0
                         );
                         // Refresh other non-unique `buf_shadows` in case another local aliases `lid`.
@@ -4082,6 +4132,7 @@ fn emit_fn(
                                     | "buf_readdir"
                                     | "buf_readdir_typed"
                                     | "net_read_buf"
+                                    | "net_udp_recv"
                                     | "net_udp_recv_from"
                                     | "tls_read_buf"
                                     | "__drop_handle"
@@ -4121,22 +4172,52 @@ fn emit_fn(
                         let may_touch_soa_slots = is_user_fn
                             || matches!(callee.as_str(), "soa_new" | "soa_free" | "__drop_handle");
                         if may_touch_buf {
-                            let multi_buf_out =
-                                callee.starts_with("crypto_") || callee == "tls_read_buf";
+                            let is_buf_alloc_only = !is_user_fn
+                                && matches!(
+                                    callee.as_str(),
+                                    "buf_read_file" | "buf_read_stdin" | "buf_readdir"
+                                );
+                            let is_arg1_buf = !is_user_fn
+                                && matches!(
+                                    callee.as_str(),
+                                    "__drop_handle"
+                                        | "net_read_buf"
+                                        | "net_udp_recv"
+                                        | "net_udp_recv_from"
+                                        | "tls_read_buf"
+                                        | "buf_readdir_typed"
+                                );
+                            let multi_buf_out = !is_user_fn && callee.starts_with("crypto_");
+                            let target_lid = if is_arg1_buf {
+                                args.get(1).and_then(|a| vreg_to_local.get(a)).copied()
+                            } else {
+                                arg0_lid
+                            };
+                            let has_unknown_crypto_arg = multi_buf_out
+                                && args.iter().any(|a| {
+                                    !const_ints.contains_key(a) && !vreg_to_local.contains_key(a)
+                                });
                             for &lid in &buf_shadows {
-                                let is_target = arg0_lid == Some(lid)
-                                    || drop_lid == Some(lid)
-                                    || (multi_buf_out
-                                        && args.iter().any(|a| vreg_to_local.get(a) == Some(&lid)));
-                                if fresh_unique_bufs.contains(&lid) && !is_target {
-                                    continue;
-                                }
-                                if !is_user_fn
-                                    && !multi_buf_out
-                                    && let Some(tlid) = arg0_lid
-                                    && tlid != lid
-                                    && fresh_unique_bufs.contains(&tlid)
-                                {
+                                let must_refresh = if is_user_fn {
+                                    !fresh_unique_bufs.contains(&lid)
+                                } else if is_buf_alloc_only {
+                                    false
+                                } else if multi_buf_out {
+                                    has_unknown_crypto_arg
+                                        || args.iter().any(|a| vreg_to_local.get(a) == Some(&lid))
+                                        || !fresh_unique_bufs.contains(&lid)
+                                } else {
+                                    match target_lid {
+                                        Some(tlid) => {
+                                            tlid == lid
+                                                || (!fresh_unique_bufs.contains(&lid)
+                                                    && !fresh_unique_bufs.contains(&tlid))
+                                        }
+                                        // Fail closed: unknown handle origin may alias any local (incl. fresh_unique)!
+                                        None => true,
+                                    }
+                                };
+                                if !must_refresh {
                                     continue;
                                 }
                                 let _ = writeln!(
@@ -4147,16 +4228,26 @@ fn emit_fn(
                             }
                         }
                         if may_touch_arr {
+                            let target_lid = if callee == "__drop_handle" {
+                                drop_lid
+                            } else {
+                                arg0_lid
+                            };
                             for &lid in &arr_shadows {
-                                let is_target = arg0_lid == Some(lid) || drop_lid == Some(lid);
-                                if fresh_unique_arrs.contains(&lid) && !is_target {
-                                    continue;
-                                }
-                                if !is_user_fn
-                                    && let Some(tlid) = arg0_lid
-                                    && tlid != lid
-                                    && fresh_unique_arrs.contains(&tlid)
-                                {
+                                let must_refresh = if is_user_fn {
+                                    !fresh_unique_arrs.contains(&lid)
+                                } else {
+                                    match target_lid {
+                                        Some(tlid) => {
+                                            tlid == lid
+                                                || (!fresh_unique_arrs.contains(&lid)
+                                                    && !fresh_unique_arrs.contains(&tlid))
+                                        }
+                                        // Fail closed: unknown handle origin may alias any local (incl. fresh_unique)!
+                                        None => true,
+                                    }
+                                };
+                                if !must_refresh {
                                     continue;
                                 }
                                 let _ = writeln!(
@@ -4289,6 +4380,112 @@ fn emit_fn(
     }
     out.push_str("}\n\n");
     Some(())
+}
+
+fn mir_inst_dst(inst: &MirInst) -> Option<VReg> {
+    match inst {
+        MirInst::ConstInt(d, _)
+        | MirInst::ConstFloat(d, _)
+        | MirInst::ConstBool(d, _)
+        | MirInst::ConstStr(d, _)
+        | MirInst::ConstAsset { dst: d, .. }
+        | MirInst::FnAddr(d, _)
+        | MirInst::LoadLocal(d, _)
+        | MirInst::AddrOfLocal(d, _)
+        | MirInst::LoadPtr(d, _, _)
+        | MirInst::BinOp(d, _, _, _)
+        | MirInst::UnaryOp(d, _, _)
+        | MirInst::CastIntToFloat(d, _)
+        | MirInst::CastFloatToInt(d, _)
+        | MirInst::F64ToBits(d, _)
+        | MirInst::I64ToF64Bits(d, _)
+        | MirInst::Sqrt(d, _)
+        | MirInst::SimdSplatF64(d, _)
+        | MirInst::SimdSplatI64(d, _)
+        | MirInst::SimdLoadF64x2 { dst: d, .. }
+        | MirInst::SimdLoadI64x2 { dst: d, .. }
+        | MirInst::SimdBinOp(d, _, _, _)
+        | MirInst::SimdReduceAddF64(d, _)
+        | MirInst::SimdReduceAddI64(d, _)
+        | MirInst::SliceLen(d, _)
+        | MirInst::SliceLoad { dst: d, .. }
+        | MirInst::SliceRangeEq { dst: d, .. }
+        | MirInst::BitStructView { dst: d, .. }
+        | MirInst::BitStructFieldLoad { dst: d, .. }
+        | MirInst::ConstArrayLoad { dst: d, .. }
+        | MirInst::EmbedBytes { dst: d, .. }
+        | MirInst::StructConstruct { dst: d, .. }
+        | MirInst::StructField { dst: d, .. }
+        | MirInst::ClockNow(d)
+        | MirInst::RandNext(d)
+        | MirInst::TraceBegin(d, _)
+        | MirInst::ParquetVwap { dst: d, .. } => Some(*d),
+        MirInst::Call { dst, .. } => *dst,
+        MirInst::StoreLocal(_, _)
+        | MirInst::StorePtr(_, _)
+        | MirInst::Assume(_)
+        | MirInst::Assert { .. }
+        | MirInst::AssertEq { .. }
+        | MirInst::ClockSleep(_)
+        | MirInst::TraceEnd(_)
+        | MirInst::PrintStr(_)
+        | MirInst::PrintInt(_)
+        | MirInst::PrintFloat(_) => None,
+    }
+}
+
+fn mir_inst_uses_vreg(inst: &MirInst, target: VReg) -> bool {
+    match inst {
+        MirInst::ConstInt(_, _)
+        | MirInst::ConstFloat(_, _)
+        | MirInst::ConstBool(_, _)
+        | MirInst::ConstStr(_, _)
+        | MirInst::ConstAsset { .. }
+        | MirInst::FnAddr(_, _)
+        | MirInst::LoadLocal(_, _)
+        | MirInst::AddrOfLocal(_, _)
+        | MirInst::SliceLen(_, _)
+        | MirInst::BitStructView { .. }
+        | MirInst::EmbedBytes { .. }
+        | MirInst::ClockNow(_)
+        | MirInst::RandNext(_)
+        | MirInst::TraceBegin(_, _)
+        | MirInst::TraceEnd(_)
+        | MirInst::PrintStr(_) => false,
+        MirInst::StoreLocal(_, s)
+        | MirInst::LoadPtr(_, s, _)
+        | MirInst::UnaryOp(_, _, s)
+        | MirInst::CastIntToFloat(_, s)
+        | MirInst::CastFloatToInt(_, s)
+        | MirInst::F64ToBits(_, s)
+        | MirInst::I64ToF64Bits(_, s)
+        | MirInst::Sqrt(_, s)
+        | MirInst::SimdSplatF64(_, s)
+        | MirInst::SimdSplatI64(_, s)
+        | MirInst::SimdLoadF64x2 { idx: s, .. }
+        | MirInst::SimdLoadI64x2 { idx: s, .. }
+        | MirInst::SimdReduceAddF64(_, s)
+        | MirInst::SimdReduceAddI64(_, s)
+        | MirInst::SliceLoad { idx: s, .. }
+        | MirInst::BitStructFieldLoad { base_ptr: s, .. }
+        | MirInst::ConstArrayLoad { idx: s, .. }
+        | MirInst::StructField { base: s, .. }
+        | MirInst::Assume(s)
+        | MirInst::Assert { cond: s, .. }
+        | MirInst::ClockSleep(s)
+        | MirInst::ParquetVwap { min_px: s, .. }
+        | MirInst::PrintInt(s)
+        | MirInst::PrintFloat(s) => *s == target,
+        MirInst::StorePtr(a, b)
+        | MirInst::BinOp(_, _, a, b)
+        | MirInst::SimdBinOp(_, _, a, b)
+        | MirInst::SliceRangeEq {
+            start: a, end: b, ..
+        }
+        | MirInst::AssertEq { lhs: a, rhs: b, .. } => *a == target || *b == target,
+        MirInst::StructConstruct { fields, .. } => fields.iter().any(|(_, v)| *v == target),
+        MirInst::Call { args, .. } => args.contains(&target),
+    }
 }
 
 const NATIVE_BUF_ARR_C11_PREAMBLE: &str = include_str!("c_runtime/buf_arr.h");

@@ -977,3 +977,180 @@ path = "bins/b_entry.tek"
     assert!(rb.status.success());
     assert_eq!(String::from_utf8_lossy(&rb.stdout).trim(), "BETA_OK");
 }
+
+#[test]
+fn shadow_cache_invalidation_across_forwarded_resize_and_escape() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("resize_shadow_repro.tek");
+    std::fs::write(
+        &src,
+        r#"
+fn helper_grow_arr(h: i64, n: i64) -> i64 {
+    return arr_resize(h, n)
+}
+
+fn helper_grow_buf(h: i64, n: i64) -> i64 {
+    return buf_resize(h, n)
+}
+
+pub fn main() -> i64 {
+    // Activate generational handle tables (`tk_arr_slots` / `tk_buf_slots`)
+    let _ = buf_from_str("x")
+
+    // 1. Minimal IntArr reproducer: arr_new(256) + store-forwarded arr_resize(a, 256) + loop arr_set
+    let a = arr_new(256)
+    let _ = arr_resize(a, 256)
+    var i = 0
+    while i < 256 {
+        let _ = arr_set(a, i, i)
+        i = i + 1
+    }
+    assert_eq(arr_get(a, 0), 0)
+    assert_eq(arr_get(a, 97), 97)
+    assert_eq(arr_get(a, 255), 255)
+
+    // 2. Minimal ByteBuf reproducer: buf_new(256) + store-forwarded buf_resize(b, 256) + loop buf_get
+    let b = buf_new(256)
+    let _ = buf_resize(b, 256)
+    let _ = buf_set(b, 65, 1)
+    let _ = buf_set(b, 200, 42)
+    var j = 0
+    var sum_b = 0
+    while j < 256 {
+        let v = buf_get(b, j)
+        assert(v >= 0)
+        sum_b = sum_b + v
+        j = j + 1
+    }
+    assert_eq(buf_get(b, 65), 1)
+    assert_eq(buf_get(b, 0), 0)
+    assert_eq(sum_b, 43)
+
+    // 3. Reallocation / UAF check: grow far past initial capacity (triggers realloc of slot->ptr)
+    let ar = arr_new(4)
+    let _ = arr_resize(ar, 4096)
+    var k = 0
+    while k < 4096 {
+        let _ = arr_set(ar, k, k * 3)
+        k = k + 1
+    }
+    assert_eq(arr_get(ar, 4095), 4095 * 3)
+
+    let br = buf_new(4)
+    let _ = buf_resize(br, 4096)
+    var m = 0
+    while m < 4096 {
+        let _ = buf_set(br, m, m & 255)
+        m = m + 1
+    }
+    assert_eq(buf_get(br, 4095), 255)
+
+    // 4. Store-forwarded escape into user helper: must NOT be misclassified as non-escaping fresh_unique
+    let ae = arr_new(4)
+    assert_eq(helper_grow_arr(ae, 512), 512)
+    var p = 0
+    while p < 512 {
+        let _ = arr_set(ae, p, p + 10)
+        p = p + 1
+    }
+    assert_eq(arr_get(ae, 511), 521)
+
+    let be = buf_new(4)
+    assert_eq(helper_grow_buf(be, 512), 512)
+    var q = 0
+    while q < 512 {
+        let _ = buf_set(be, q, q & 127)
+        q = q + 1
+    }
+    assert_eq(buf_get(be, 511), 127)
+
+    return 0
+}
+"#,
+    )
+    .expect("write resize_shadow_repro.tek");
+
+    // A. Cranelift JIT (`tektite run --jit`)
+    let r_jit = Command::new(tektite_bin())
+        .args(["run", "--jit", src.to_str().unwrap()])
+        .output()
+        .expect("run --jit");
+    assert!(
+        r_jit.status.success(),
+        "JIT failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&r_jit.stdout),
+        String::from_utf8_lossy(&r_jit.stderr)
+    );
+
+    // B. Default cached C11 (`tektite run --no-cache`)
+    let r_run = Command::new(tektite_bin())
+        .args(["run", "--no-cache", src.to_str().unwrap()])
+        .output()
+        .expect("run --no-cache");
+    assert!(
+        r_run.status.success(),
+        "tektite run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&r_run.stdout),
+        String::from_utf8_lossy(&r_run.stderr)
+    );
+
+    // C. Release C11 binary (`tektite build --release`)
+    let rel_bin = tmp.path().join("resize_shadow_rel");
+    let b_rel = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            rel_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build --release");
+    assert!(
+        b_rel.status.success(),
+        "release build failed:\n{}",
+        String::from_utf8_lossy(&b_rel.stderr)
+    );
+    let r_rel = Command::new(&rel_bin).output().expect("exec rel");
+    assert!(
+        r_rel.status.success(),
+        "release binary failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&r_rel.stdout),
+        String::from_utf8_lossy(&r_rel.stderr)
+    );
+
+    // D. Release C11 + ASan/UBSan (`--sanitize=address`) — catches any dangling cached slot->ptr UAF
+    let asan_bin = tmp.path().join("resize_shadow_asan");
+    let b_asan = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            "--sanitize=address",
+            src.to_str().unwrap(),
+            "-o",
+            asan_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build --sanitize=address");
+    assert!(
+        b_asan.status.success(),
+        "asan build failed:\n{}",
+        String::from_utf8_lossy(&b_asan.stderr)
+    );
+    let asan_opts = if cfg!(target_os = "linux") {
+        "detect_leaks=1:abort_on_error=1"
+    } else {
+        "abort_on_error=1"
+    };
+    let r_asan = Command::new(&asan_bin)
+        .env("ASAN_OPTIONS", asan_opts)
+        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        .output()
+        .expect("exec asan");
+    assert!(
+        r_asan.status.success() && r_asan.stderr.is_empty(),
+        "ASan/UBSan failed!\nstatus={:?}\nstderr={}",
+        r_asan.status,
+        String::from_utf8_lossy(&r_asan.stderr)
+    );
+}

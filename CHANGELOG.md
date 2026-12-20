@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-20
+
+### Fixed
+
+- **C11 Backend Handle Shadow Cache Invalidation & Escape Analysis (`crates/tektite-codegen-clif/src/c_release.rs`)**:
+  - Track single-assigned `StoreLocal` source VRegs in `vreg_to_local` when the store dominates all uses, fixing missed `(ptr, len)` shadow reloads when MIR store-to-load forwarding passes an allocation VReg directly to `arr_resize`, `buf_resize`, or other mutating builtins (which previously left cached `len == 0` in subsequent loops and risked dangling `ptr` reads across `realloc`).
+  - Made post-call shadow cache invalidation fail closed whenever a mutating builtin's target handle origin is unresolved (`None`), properly handled arg-1 buffer mutators (`net_read_buf`, `net_udp_recv`, `net_udp_recv_from`, `tls_read_buf`, `buf_readdir_typed`), and reloaded `l_<id>_len` from `_tb->len` in the `buf_resize` fast path.
+  - Hardened `escaped_locals` / `copied_from_locals` to track store-forwarded VRegs and `MirInst::StructConstruct` fields so escaped handles are never misclassified as `fresh_unique`.
+  - Added regression test `shadow_cache_invalidation_across_forwarded_resize_and_escape` covering Cranelift JIT, default C11, `--release`, and `--sanitize=address` (ASan/UBSan/LSan) in `crates/tektite-cli/tests/tier1_mem_safety.rs`.
+
+### Added
+
+- **Static Binary R2 Publishing (`.github/workflows/release.yml`)**:
+  - Added `publish-static` release job to publish versioned static `tektite` binaries, `.sha256` checksums, and `/latest` pointer to `static.g7c.us/tektite` for `x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, and `x86_64-windows`.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added
@@ -34,5 +49,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - 9 TLA+ formal models verified exhaustively with `everystate` and paired with 10 mutation-kill configs (`RforkNursery`, `WalCrashRecovery`, `Back9MuxFlowControl`, `EpollWorkerBalancer`, `RcuCacheCoherence`, `AuthSessionSecurity`, `Http11Parser`, `GenerationalHandleRaii`, `SyncMpmcChannel`), live `qemu-aarch64` differential tests + `everystate conform` trace conformance (`TEKTITE_REQUIRE_DEEP_VERIFY=1`), documented in `docs/VERIFICATION.md`.
   - 49 runnable examples (`examples/01`–`49`), including verified contracts & termination (`49_verified_contracts.tek`), the pure-`.tek` Bubbletea Elm-Architecture TUI (`std/tui.tek`, `examples/45_bubbletea_tui.tek`, cross-platform termios + `SIGWINCH` resize + SGR 1006 mouse + bracketed paste + DEC 2026 synchronized line-diff rendering + Lipgloss layout & Bubbles widgets), multi-package/multi-`[[bin]]` systems workspace (`46_workspace_multibin/`), multi-module pure-`.tek` multi-call static CLI toolkit (`47_static_toolkit_cli/`), post-quantum OpenSSH `mlkem768x25519-sha256` & mTLS showcase (`48_pq_ssh_kex_and_mtls.tek`), `42_htmx_todo_webapp.tek`, `43_teknews_hn.tek`, `44_pure_tek_web_server.tek`, agent coding skill (`skills/tektite/SKILL.md`), and cross-language benchmark suites (`benches/compare/`).
 
-[Unreleased]: https://github.com/jpetrucciani/tektite/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jpetrucciani/tektite/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/jpetrucciani/tektite/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/jpetrucciani/tektite/releases/tag/v0.1.0
