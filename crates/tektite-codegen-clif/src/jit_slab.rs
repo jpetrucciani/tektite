@@ -475,7 +475,7 @@ impl JitModule {
         let slab = match rw.make_exec() {
             Ok(exec) => ExecutableSlab::Mmap(exec),
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-            Err(_e) => finalize_map_jit_macos(total_size, &populate_and_relocate)?,
+            Err(_e) => finalize_map_jit_macos(total_size, populate_and_relocate)?,
             #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
             Err(e) => {
                 return Err(CodegenError::Module(format!(
