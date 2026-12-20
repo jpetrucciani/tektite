@@ -939,7 +939,7 @@ fn brute_four_way_llvm_ir_vs_jit_vs_c11_vs_standalone_elf() {
         assert_eq!(jit.status.code(), c11_run.status.code());
         assert_eq!(c11_run.status.code(), elf_run.status.code());
 
-        // 4. Real LLVM 18+ IR compiled to native binary via `zig cc -x ir -O2`
+        // 4. Real LLVM 18+ IR compiled to native binary via `zig cc -O2` (`.ll` extension)
         let ll_path = tmp.path().join(format!("fourway_{idx}.ll"));
         let st_ll = Command::new(tektite_bin())
             .args([
@@ -961,8 +961,6 @@ fn brute_four_way_llvm_ir_vs_jit_vs_c11_vs_standalone_elf() {
             let st_z = Command::new("zig")
                 .args([
                     "cc",
-                    "-x",
-                    "ir",
                     "-O2",
                     ll_path.to_str().unwrap(),
                     "-o",
