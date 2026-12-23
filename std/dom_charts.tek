@@ -1,0 +1,258 @@
+//! std::dom_charts — Pure-WASM, zero-JS, CSP-safe (`style-src 'self'`) SVG charting library.
+//!
+//! Renders crisp, responsive vector charts (Area/Line, Vertical Bar, Sparkline, Donut, Gauge)
+//! directly inside the compiled `.wasm` module using integer arithmetic and Obsidian & Crimson
+//! CSS variables — zero JavaScript charting libraries required!
+
+import std::dom
+
+fn clamp_max(v: i64, cur: i64) -> i64 {
+    if v > cur {
+        return v
+    }
+    return cur
+}
+
+fn clamp_pos(v: i64) -> i64 {
+    if v < 0 {
+        return 0
+    }
+    return v
+}
+
+/// Compact inline SVG sparkline (6 points) with soft crimson area fill & live terminal point.
+pub fn sparkline_6(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64) -> Str {
+    var mx = 1
+    mx = clamp_max(v0, mx)
+    mx = clamp_max(v1, mx)
+    mx = clamp_max(v2, mx)
+    mx = clamp_max(v3, mx)
+    mx = clamp_max(v4, mx)
+    mx = clamp_max(v5, mx)
+    let y0 = 36 - (clamp_pos(v0) * 30) / mx
+    let y1 = 36 - (clamp_pos(v1) * 30) / mx
+    let y2 = 36 - (clamp_pos(v2) * 30) / mx
+    let y3 = 36 - (clamp_pos(v3) * 30) / mx
+    let y4 = 36 - (clamp_pos(v4) * 30) / mx
+    let y5 = 36 - (clamp_pos(v5) * 30) / mx
+    let pts = f"4,{y0} 26,{y1} 48,{y2} 70,{y3} 92,{y4} 116,{y5}"
+    return f"<svg class=\"tk-chart-svg\" viewBox=\"0 0 120 40\" role=\"img\" aria-label=\"Sparkline trend\"><polygon class=\"tk-chart-area\" points=\"4,38 {pts} 116,38\"/><polyline class=\"tk-chart-line\" points=\"{pts}\"/><circle class=\"tk-chart-dot-pt\" cx=\"4\" cy=\"{y0}\" r=\"2.5\" data-chart-tip=\"t-5: {v0}\"/><circle class=\"tk-chart-dot-pt\" cx=\"26\" cy=\"{y1}\" r=\"2.5\" data-chart-tip=\"t-4: {v1}\"/><circle class=\"tk-chart-dot-pt\" cx=\"48\" cy=\"{y2}\" r=\"2.5\" data-chart-tip=\"t-3: {v2}\"/><circle class=\"tk-chart-dot-pt\" cx=\"70\" cy=\"{y3}\" r=\"2.5\" data-chart-tip=\"t-2: {v3}\"/><circle class=\"tk-chart-dot-pt\" cx=\"92\" cy=\"{y4}\" r=\"2.5\" data-chart-tip=\"t-1: {v4}\"/><circle class=\"tk-chart-dot-pt\" cx=\"116\" cy=\"{y5}\" r=\"3\" data-chart-tip=\"Now: {v5}\"/></svg>"
+}
+
+/// Responsive 8-point SVG area + line chart with horizontal dashed gridlines & Y-axis ticks.
+pub fn area_chart_8(
+    v0: i64,
+    v1: i64,
+    v2: i64,
+    v3: i64,
+    v4: i64,
+    v5: i64,
+    v6: i64,
+    v7: i64,
+    unit: Str,
+) -> Str {
+    var mx = 1
+    mx = clamp_max(v0, mx)
+    mx = clamp_max(v1, mx)
+    mx = clamp_max(v2, mx)
+    mx = clamp_max(v3, mx)
+    mx = clamp_max(v4, mx)
+    mx = clamp_max(v5, mx)
+    mx = clamp_max(v6, mx)
+    mx = clamp_max(v7, mx)
+    let half = mx / 2
+    let u = dom::escape_html(unit)
+    // Plot area: x in [48..468] (step 60), y in [18..148] (height 130)
+    let y0 = 148 - (clamp_pos(v0) * 130) / mx
+    let y1 = 148 - (clamp_pos(v1) * 130) / mx
+    let y2 = 148 - (clamp_pos(v2) * 130) / mx
+    let y3 = 148 - (clamp_pos(v3) * 130) / mx
+    let y4 = 148 - (clamp_pos(v4) * 130) / mx
+    let y5 = 148 - (clamp_pos(v5) * 130) / mx
+    let y6 = 148 - (clamp_pos(v6) * 130) / mx
+    let y7 = 148 - (clamp_pos(v7) * 130) / mx
+    let pts = f"48,{y0} 108,{y1} 168,{y2} 228,{y3} 288,{y4} 348,{y5} 408,{y6} 468,{y7}"
+    return f"<svg class=\"tk-chart-svg\" viewBox=\"0 0 480 176\" role=\"img\" aria-label=\"Area chart\"><line class=\"tk-chart-grid\" x1=\"48\" y1=\"18\" x2=\"468\" y2=\"18\"/><line class=\"tk-chart-grid\" x1=\"48\" y1=\"83\" x2=\"468\" y2=\"83\"/><line class=\"tk-chart-grid\" x1=\"48\" y1=\"148\" x2=\"468\" y2=\"148\"/><text class=\"tk-chart-axis\" x=\"42\" y=\"22\" text-anchor=\"end\">{mx}{u}</text><text class=\"tk-chart-axis\" x=\"42\" y=\"87\" text-anchor=\"end\">{half}{u}</text><text class=\"tk-chart-axis\" x=\"42\" y=\"152\" text-anchor=\"end\">0{u}</text><polygon class=\"tk-chart-area\" points=\"48,148 {pts} 468,148\"/><polyline class=\"tk-chart-line\" points=\"{pts}\"/><circle class=\"tk-chart-dot-pt\" cx=\"48\" cy=\"{y0}\" r=\"4.5\" data-chart-tip=\"T-7: {v0}{u}\"/><circle class=\"tk-chart-dot-pt\" cx=\"108\" cy=\"{y1}\" r=\"4.5\" data-chart-tip=\"T-6: {v1}{u}\"/><circle class=\"tk-chart-dot-pt\" cx=\"168\" cy=\"{y2}\" r=\"4.5\" data-chart-tip=\"T-5: {v2}{u}\"/><circle class=\"tk-chart-dot-pt\" cx=\"228\" cy=\"{y3}\" r=\"4.5\" data-chart-tip=\"T-4: {v3}{u}\"/><circle class=\"tk-chart-dot-pt\" cx=\"288\" cy=\"{y4}\" r=\"4.5\" data-chart-tip=\"T-3: {v4}{u}\"/><circle class=\"tk-chart-dot-pt\" cx=\"348\" cy=\"{y5}\" r=\"4.5\" data-chart-tip=\"T-2: {v5}{u}\"/><circle class=\"tk-chart-dot-pt\" cx=\"408\" cy=\"{y6}\" r=\"4.5\" data-chart-tip=\"T-1: {v6}{u}\"/><circle class=\"tk-chart-dot-pt\" cx=\"468\" cy=\"{y7}\" r=\"4.5\" data-chart-tip=\"Now: {v7}{u}\"/><text class=\"tk-chart-axis\" x=\"48\" y=\"168\" text-anchor=\"middle\">T-7</text><text class=\"tk-chart-axis\" x=\"168\" y=\"168\" text-anchor=\"middle\">T-5</text><text class=\"tk-chart-axis\" x=\"288\" y=\"168\" text-anchor=\"middle\">T-3</text><text class=\"tk-chart-axis\" x=\"408\" y=\"168\" text-anchor=\"middle\">T-1</text><text class=\"tk-chart-axis\" x=\"468\" y=\"168\" text-anchor=\"middle\">Now</text></svg>"
+}
+
+fn bar_item(idx: i64, label: Str, val: i64, mx: i64) -> Str {
+    let x = 24 + idx * 74
+    let h = (clamp_pos(val) * 124) / mx
+    let y = 148 - h
+    let ty = y - 6
+    let cx = x + 22
+    let safe_lbl = dom::escape_html(label)
+    var cls = "tk-chart-bar"
+    if idx == 1 || idx == 4 {
+        cls = "tk-chart-bar tk-chart-bar-alt"
+    } else if idx == 2 || idx == 5 {
+        cls = "tk-chart-bar tk-chart-bar-ok"
+    }
+    return f"<rect class=\"{cls}\" x=\"{x}\" y=\"{y}\" width=\"44\" height=\"{h}\" rx=\"4\" data-chart-tip=\"{safe_lbl}: {val} krps\"/><text class=\"tk-chart-val\" x=\"{cx}\" y=\"{ty}\" text-anchor=\"middle\">{val}</text><text class=\"tk-chart-axis\" x=\"{cx}\" y=\"168\" text-anchor=\"middle\">{safe_lbl}</text>"
+}
+
+/// Responsive 6-column vertical SVG bar chart with XSS-safe labels and numeric callouts.
+pub fn bar_chart_6(
+    l0: Str,
+    v0: i64,
+    l1: Str,
+    v1: i64,
+    l2: Str,
+    v2: i64,
+    l3: Str,
+    v3: i64,
+    l4: Str,
+    v4: i64,
+    l5: Str,
+    v5: i64,
+) -> Str {
+    var mx = 1
+    mx = clamp_max(v0, mx)
+    mx = clamp_max(v1, mx)
+    mx = clamp_max(v2, mx)
+    mx = clamp_max(v3, mx)
+    mx = clamp_max(v4, mx)
+    mx = clamp_max(v5, mx)
+    let b0 = bar_item(0, l0, v0, mx)
+    let b1 = bar_item(1, l1, v1, mx)
+    let b2 = bar_item(2, l2, v2, mx)
+    let b3 = bar_item(3, l3, v3, mx)
+    let b4 = bar_item(4, l4, v4, mx)
+    let b5 = bar_item(5, l5, v5, mx)
+    return f"<svg class=\"tk-chart-svg\" viewBox=\"0 0 468 178\" role=\"img\" aria-label=\"Bar chart\"><line class=\"tk-chart-grid\" x1=\"12\" y1=\"24\" x2=\"456\" y2=\"24\"/><line class=\"tk-chart-grid\" x1=\"12\" y1=\"86\" x2=\"456\" y2=\"86\"/><line class=\"tk-chart-grid\" x1=\"12\" y1=\"148\" x2=\"456\" y2=\"148\"/>{b0}{b1}{b2}{b3}{b4}{b5}</svg>"
+}
+
+/// 3-segment SVG donut chart with center total and semantic legend (circumference 390 for r=62).
+pub fn donut_3(
+    l0: Str,
+    v0: i64,
+    l1: Str,
+    v1: i64,
+    l2: Str,
+    v2: i64,
+    center_label: Str,
+) -> Str {
+    let a0 = clamp_pos(v0)
+    let a1 = clamp_pos(v1)
+    let a2 = clamp_pos(v2)
+    var total = a0 + a1 + a2
+    if total <= 0 {
+        total = 1
+    }
+    let circ = 390
+    let d0 = (a0 * circ) / total
+    let d1 = (a1 * circ) / total
+    let d2 = circ - d0 - d1
+    let off1 = 0 - d0
+    let off2 = 0 - (d0 + d1)
+    let sl0 = dom::escape_html(l0)
+    let sl1 = dom::escape_html(l1)
+    let sl2 = dom::escape_html(l2)
+    let cl = dom::escape_html(center_label)
+    let shown_total = a0 + a1 + a2
+    return f"<div class=\"tk-donut-wrap\"><svg class=\"tk-donut-svg\" viewBox=\"0 0 180 180\" role=\"img\" aria-label=\"Donut distribution\"><g transform=\"rotate(-90 90 90)\"><circle class=\"tk-donut-track\" cx=\"90\" cy=\"90\" r=\"62\"/><circle class=\"tk-donut-s0\" cx=\"90\" cy=\"90\" r=\"62\" stroke-dasharray=\"{d0} {circ}\" stroke-dashoffset=\"0\" data-chart-tip=\"{sl0}: {a0} ({(a0 * 100) / total}%)\"/><circle class=\"tk-donut-s1\" cx=\"90\" cy=\"90\" r=\"62\" stroke-dasharray=\"{d1} {circ}\" stroke-dashoffset=\"{off1}\" data-chart-tip=\"{sl1}: {a1} ({(a1 * 100) / total}%)\"/><circle class=\"tk-donut-s2\" cx=\"90\" cy=\"90\" r=\"62\" stroke-dasharray=\"{d2} {circ}\" stroke-dashoffset=\"{off2}\" data-chart-tip=\"{sl2}: {a2} ({(a2 * 100) / total}%)\"/></g><text class=\"tk-donut-center\" x=\"90\" y=\"88\" text-anchor=\"middle\">{shown_total}</text><text class=\"tk-donut-label\" x=\"90\" y=\"107\" text-anchor=\"middle\">{cl}</text></svg><div class=\"tk-chart-legend\"><div class=\"tk-legend-row\"><span class=\"tk-legend-left\"><span class=\"tk-legend-sw tk-legend-sw-0\"></span>{sl0}</span><strong>{a0}</strong></div><div class=\"tk-legend-row\"><span class=\"tk-legend-left\"><span class=\"tk-legend-sw tk-legend-sw-1\"></span>{sl1}</span><strong>{a1}</strong></div><div class=\"tk-legend-row\"><span class=\"tk-legend-left\"><span class=\"tk-legend-sw tk-legend-sw-2\"></span>{sl2}</span><strong>{a2}</strong></div></div></div>"
+}
+
+/// Semicircular pure-SVG radial gauge (`val` out of `max_val`, arc length 226 for r=72).
+pub fn gauge(val: i64, max_val: i64, unit: Str, label: Str) -> Str {
+    let mx = if max_val > 0 { max_val } else { 100 }
+    var clamped = clamp_pos(val)
+    if clamped > mx {
+        clamped = mx
+    }
+    let arc = 226
+    let fill = (clamped * arc) / mx
+    let su = dom::escape_html(unit)
+    let sl = dom::escape_html(label)
+    return f"<svg class=\"tk-gauge-svg\" viewBox=\"0 0 200 124\" role=\"img\" aria-label=\"{sl}\"><path class=\"tk-gauge-track\" d=\"M 28 104 A 72 72 0 0 1 172 104\"/><path class=\"tk-gauge-arc\" d=\"M 28 104 A 72 72 0 0 1 172 104\" stroke-dasharray=\"{fill} {arc}\" data-chart-tip=\"{sl}: {val}{su} / {mx}{su}\"/><text class=\"tk-gauge-val\" x=\"100\" y=\"88\" text-anchor=\"middle\">{val}{su}</text><text class=\"tk-gauge-lbl\" x=\"100\" y=\"108\" text-anchor=\"middle\">{sl}</text></svg>"
+}
+
+fn hbar_row(idx: i64, label: Str, val: i64, mx: i64, unit: Str) -> Str {
+    let y = 10 + idx * 32
+    let ty = y + 15
+    let w = (clamp_pos(val) * 290) / mx
+    let sl = dom::escape_html(label)
+    let su = dom::escape_html(unit)
+    let cls = if idx == 1 || idx == 4 { "tk-hbar-fill-alt" } else if idx == 2 { "tk-hbar-fill-ok" } else { "tk-hbar-fill" }
+    return f"<text class=\"tk-chart-axis\" x=\"92\" y=\"{ty}\" text-anchor=\"end\">{sl}</text><rect class=\"tk-hbar-track\" x=\"102\" y=\"{y}\" width=\"290\" height=\"20\" rx=\"5\"/><rect class=\"{cls}\" x=\"102\" y=\"{y}\" width=\"{w}\" height=\"20\" rx=\"5\" data-chart-tip=\"{sl}: {val}{su}\"/><text class=\"tk-chart-val\" x=\"400\" y=\"{ty}\">{val}{su}</text>"
+}
+
+/// 5-row horizontal comparison SVG bar chart with hover `<title>` tooltips.
+pub fn hbar_chart_5(
+    l0: Str,
+    v0: i64,
+    l1: Str,
+    v1: i64,
+    l2: Str,
+    v2: i64,
+    l3: Str,
+    v3: i64,
+    l4: Str,
+    v4: i64,
+    unit: Str,
+) -> Str {
+    var mx = 1
+    mx = clamp_max(v0, mx)
+    mx = clamp_max(v1, mx)
+    mx = clamp_max(v2, mx)
+    mx = clamp_max(v3, mx)
+    mx = clamp_max(v4, mx)
+    let r0 = hbar_row(0, l0, v0, mx, unit)
+    let r1 = hbar_row(1, l1, v1, mx, unit)
+    let r2 = hbar_row(2, l2, v2, mx, unit)
+    let r3 = hbar_row(3, l3, v3, mx, unit)
+    let r4 = hbar_row(4, l4, v4, mx, unit)
+    return f"<svg class=\"tk-chart-svg\" viewBox=\"0 0 468 176\" role=\"img\" aria-label=\"Horizontal bar chart\">{r0}{r1}{r2}{r3}{r4}</svg>"
+}
+
+/// Dual-series 6-point comparative area + dashed line SVG chart with legend & hover tooltips.
+pub fn multi_area_6(
+    s1: Str,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+    a5: i64,
+    s2: Str,
+    b0: i64,
+    b1: i64,
+    b2: i64,
+    b3: i64,
+    b4: i64,
+    b5: i64,
+    unit: Str,
+) -> Str {
+    var mx = 1
+    mx = clamp_max(a0, mx)
+    mx = clamp_max(a1, mx)
+    mx = clamp_max(a2, mx)
+    mx = clamp_max(a3, mx)
+    mx = clamp_max(a4, mx)
+    mx = clamp_max(a5, mx)
+    mx = clamp_max(b0, mx)
+    mx = clamp_max(b1, mx)
+    mx = clamp_max(b2, mx)
+    mx = clamp_max(b3, mx)
+    mx = clamp_max(b4, mx)
+    mx = clamp_max(b5, mx)
+    let half = mx / 2
+    let u = dom::escape_html(unit)
+    let n1 = dom::escape_html(s1)
+    let n2 = dom::escape_html(s2)
+    let ay0 = 148 - (clamp_pos(a0) * 124) / mx
+    let ay1 = 148 - (clamp_pos(a1) * 124) / mx
+    let ay2 = 148 - (clamp_pos(a2) * 124) / mx
+    let ay3 = 148 - (clamp_pos(a3) * 124) / mx
+    let ay4 = 148 - (clamp_pos(a4) * 124) / mx
+    let ay5 = 148 - (clamp_pos(a5) * 124) / mx
+    let by0 = 148 - (clamp_pos(b0) * 124) / mx
+    let by1 = 148 - (clamp_pos(b1) * 124) / mx
+    let by2 = 148 - (clamp_pos(b2) * 124) / mx
+    let by3 = 148 - (clamp_pos(b3) * 124) / mx
+    let by4 = 148 - (clamp_pos(b4) * 124) / mx
+    let by5 = 148 - (clamp_pos(b5) * 124) / mx
+    let apts = f"52,{ay0} 134,{ay1} 216,{ay2} 298,{ay3} 380,{ay4} 462,{ay5}"
+    let bpts = f"52,{by0} 134,{by1} 216,{by2} 298,{by3} 380,{by4} 462,{by5}"
+    return f"<div class=\"tk-stack\"><svg class=\"tk-chart-svg\" viewBox=\"0 0 480 172\" role=\"img\" aria-label=\"Multi-series chart\"><line class=\"tk-chart-grid\" x1=\"52\" y1=\"24\" x2=\"462\" y2=\"24\"/><line class=\"tk-chart-grid\" x1=\"52\" y1=\"86\" x2=\"462\" y2=\"86\"/><line class=\"tk-chart-grid\" x1=\"52\" y1=\"148\" x2=\"462\" y2=\"148\"/><text class=\"tk-chart-axis\" x=\"44\" y=\"28\" text-anchor=\"end\">{mx}{u}</text><text class=\"tk-chart-axis\" x=\"44\" y=\"90\" text-anchor=\"end\">{half}{u}</text><text class=\"tk-chart-axis\" x=\"44\" y=\"152\" text-anchor=\"end\">0{u}</text><polygon class=\"tk-chart-area-2\" points=\"52,148 {bpts} 462,148\"/><polygon class=\"tk-chart-area\" points=\"52,148 {apts} 462,148\"/><polyline class=\"tk-chart-line-2\" points=\"{bpts}\"/><polyline class=\"tk-chart-line\" points=\"{apts}\"/><circle class=\"tk-chart-dot-pt\" cx=\"52\" cy=\"{ay0}\" r=\"4.5\" data-chart-tip=\"{n1} M1: {a0}{u}\"/><circle class=\"tk-chart-dot-pt\" cx=\"134\" cy=\"{ay1}\" r=\"4.5\" data-chart-tip=\"{n1} M2: {a1}{u}\"/><circle class=\"tk-chart-dot-pt\" cx=\"216\" cy=\"{ay2}\" r=\"4.5\" data-chart-tip=\"{n1} M3: {a2}{u}\"/><circle class=\"tk-chart-dot-pt\" cx=\"298\" cy=\"{ay3}\" r=\"4.5\" data-chart-tip=\"{n1} M4: {a3}{u}\"/><circle class=\"tk-chart-dot-pt\" cx=\"380\" cy=\"{ay4}\" r=\"4.5\" data-chart-tip=\"{n1} M5: {a4}{u}\"/><circle class=\"tk-chart-dot-pt\" cx=\"462\" cy=\"{ay5}\" r=\"4.5\" data-chart-tip=\"{n1} M6: {a5}{u}\"/><circle class=\"tk-chart-dot-2\" cx=\"52\" cy=\"{by0}\" r=\"4.5\" data-chart-tip=\"{n2} M1: {b0}{u}\"/><circle class=\"tk-chart-dot-2\" cx=\"134\" cy=\"{by1}\" r=\"4.5\" data-chart-tip=\"{n2} M2: {b1}{u}\"/><circle class=\"tk-chart-dot-2\" cx=\"216\" cy=\"{by2}\" r=\"4.5\" data-chart-tip=\"{n2} M3: {b2}{u}\"/><circle class=\"tk-chart-dot-2\" cx=\"298\" cy=\"{by3}\" r=\"4.5\" data-chart-tip=\"{n2} M4: {b3}{u}\"/><circle class=\"tk-chart-dot-2\" cx=\"380\" cy=\"{by4}\" r=\"4.5\" data-chart-tip=\"{n2} M5: {b4}{u}\"/><circle class=\"tk-chart-dot-2\" cx=\"462\" cy=\"{by5}\" r=\"4.5\" data-chart-tip=\"{n2} M6: {b5}{u}\"/><text class=\"tk-chart-axis\" x=\"52\" y=\"166\" text-anchor=\"middle\">M1</text><text class=\"tk-chart-axis\" x=\"134\" y=\"166\" text-anchor=\"middle\">M2</text><text class=\"tk-chart-axis\" x=\"216\" y=\"166\" text-anchor=\"middle\">M3</text><text class=\"tk-chart-axis\" x=\"298\" y=\"166\" text-anchor=\"middle\">M4</text><text class=\"tk-chart-axis\" x=\"380\" y=\"166\" text-anchor=\"middle\">M5</text><text class=\"tk-chart-axis\" x=\"462\" y=\"166\" text-anchor=\"middle\">M6</text></svg><div class=\"tk-meter-legend\"><span class=\"tk-legend-left\"><span class=\"tk-legend-sw tk-legend-sw-0\"></span>{n1}</span><span class=\"tk-legend-left\"><span class=\"tk-legend-sw tk-legend-sw-1\"></span>{n2}</span></div></div>"
+}

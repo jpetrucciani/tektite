@@ -1,0 +1,142 @@
+<lexer>
+  <config>
+    <name>Tektite</name>
+    <alias>tektite</alias>
+    <alias>tek</alias>
+    <filename>*.tek</filename>
+    <mime_type>text/x-tektite</mime_type>
+    <dot_all>true</dot_all>
+  </config>
+  <rules>
+    <state name="root">
+      <rule pattern="\A#![^\n]*">
+        <token type="CommentHashbang"/>
+      </rule>
+      <rule pattern="//![^\n]*">
+        <token type="CommentSpecial"/>
+      </rule>
+      <rule pattern="///[^\n]*">
+        <token type="CommentSingle"/>
+      </rule>
+      <rule pattern="//[^\n]*">
+        <token type="CommentSingle"/>
+      </rule>
+      <rule pattern="/\*">
+        <token type="CommentMultiline"/>
+        <push state="comment"/>
+      </rule>
+      <rule pattern="\s+">
+        <token type="TextWhitespace"/>
+      </rule>
+      <rule pattern="f&quot;">
+        <token type="LiteralStringAffix"/>
+        <push state="fstring"/>
+      </rule>
+      <rule pattern="&quot;">
+        <token type="LiteralStringDouble"/>
+        <push state="string"/>
+      </rule>
+      <rule pattern="\b0[xX][0-9a-fA-F_]+\b">
+        <token type="LiteralNumberHex"/>
+      </rule>
+      <rule pattern="\b0[bB][01_]+\b">
+        <token type="LiteralNumberBin"/>
+      </rule>
+      <rule pattern="\b[0-9][0-9_]*(\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?|[eE][+-]?[0-9_]+)\b">
+        <token type="LiteralNumberFloat"/>
+      </rule>
+      <rule pattern="\b[0-9][0-9_]*\b">
+        <token type="LiteralNumberInteger"/>
+      </rule>
+      <rule pattern="\b(derive|endian|export|repr|cmd|budget)(?=\s*\()">
+        <token type="NameDecorator"/>
+      </rule>
+      <rule pattern="\b(pub|fn|const|struct|linear|bitstruct|enum|type|effect|trait|impl|extern|import|as|let|var)\b">
+        <token type="KeywordDeclaration"/>
+      </rule>
+      <rule pattern="\b(if|else|match|for|in|while|return|defer|break|continue|catch|with|par|test|bench)\b">
+        <token type="Keyword"/>
+      </rule>
+      <rule pattern="\b(needs|where|inout|sink|trusted|total|requires|ensures|invariant|decreases|old)\b">
+        <token type="KeywordReserved"/>
+      </rule>
+      <rule pattern="\b(true|false|null)\b">
+        <token type="KeywordConstant"/>
+      </rule>
+      <rule pattern="\b(i8|i16|i32|i64|isize|u8|u16|u32|u64|usize|f32|f64|bool|Str|Path|Slice|Vec|Map|Bytes|ByteBuf|IntArr|StrMap|StrVec|Option|Result|Table)\b">
+        <token type="KeywordType"/>
+      </rule>
+      <rule pattern="\b[A-Z][A-Z0-9_]{2,}\b">
+        <token type="NameConstant"/>
+      </rule>
+      <rule pattern="\b[A-Z][A-Za-z0-9_]*\b">
+        <token type="NameClass"/>
+      </rule>
+      <rule pattern="\b[a-z_][A-Za-z0-9_]*(?=\s*\()">
+        <token type="NameFunction"/>
+      </rule>
+      <rule pattern="\b[a-z_][A-Za-z0-9_]*\b">
+        <token type="Name"/>
+      </rule>
+      <rule pattern="->|=>|::|\.\.=?|\?\?|==|!=|&lt;=|&gt;=|&amp;&amp;|\|\||&lt;&lt;|&gt;&gt;|\+=|-=|\*=|/=|[=+\-*/%!&lt;&gt;&amp;|^?]">
+        <token type="Operator"/>
+      </rule>
+      <rule pattern="[()\[\]{},;:.]">
+        <token type="Punctuation"/>
+      </rule>
+    </state>
+    <state name="comment">
+      <rule pattern="[^/*]+">
+        <token type="CommentMultiline"/>
+      </rule>
+      <rule pattern="/\*">
+        <token type="CommentMultiline"/>
+        <push/>
+      </rule>
+      <rule pattern="\*/">
+        <token type="CommentMultiline"/>
+        <pop depth="1"/>
+      </rule>
+      <rule pattern="[/*]">
+        <token type="CommentMultiline"/>
+      </rule>
+    </state>
+    <state name="string">
+      <rule pattern="\\x[0-9a-fA-F]{2}|\\[nrt\\&quot;0e]|\\.">
+        <token type="LiteralStringEscape"/>
+      </rule>
+      <rule pattern="&quot;">
+        <token type="LiteralStringDouble"/>
+        <pop depth="1"/>
+      </rule>
+      <rule pattern="[^&quot;\\]+">
+        <token type="LiteralStringDouble"/>
+      </rule>
+    </state>
+    <state name="fstring">
+      <rule pattern="\{\{|\}\}|\\x[0-9a-fA-F]{2}|\\[nrt\\&quot;0e]|\\.">
+        <token type="LiteralStringEscape"/>
+      </rule>
+      <rule pattern="\{">
+        <token type="LiteralStringInterpol"/>
+        <push state="fstring_expr"/>
+      </rule>
+      <rule pattern="&quot;">
+        <token type="LiteralStringDouble"/>
+        <pop depth="1"/>
+      </rule>
+      <rule pattern="[^&quot;\\{}]+">
+        <token type="LiteralStringDouble"/>
+      </rule>
+    </state>
+    <state name="fstring_expr">
+      <rule pattern="\}">
+        <token type="LiteralStringInterpol"/>
+        <pop depth="1"/>
+      </rule>
+      <rule>
+        <include state="root"/>
+      </rule>
+    </state>
+  </rules>
+</lexer>

@@ -64,6 +64,7 @@ pub struct TestSessionReport {
     pub stdout: String,
     pub temp_dirs_kept: Vec<PathBuf>,
     pub executed_lines: Vec<i64>,
+    pub heap_allocs: u64,
 }
 
 struct ActiveSession {
@@ -110,6 +111,8 @@ thread_local! {
 /// Start an isolated test execution session for the current thread.
 pub fn begin_test_session(config: TestSessionConfig) {
     crate::composite::clear_call_stack();
+    tektite_runtime_core::tasks_core::reset_scoped_effects();
+    tektite_runtime_core::tasks_core::reset_alloc_count();
     STANDALONE_FAILURE.with(|c| *c.borrow_mut() = None);
     let seed = config.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     ACTIVE_SESSION.with(|c| {
@@ -131,6 +134,8 @@ pub fn begin_test_session(config: TestSessionConfig) {
 /// Finish the active test session, stopping ephemeral servers and cleaning up temp dirs.
 #[must_use]
 pub fn end_test_session() -> TestSessionReport {
+    let heap_allocs = tektite_runtime_core::tasks_core::alloc_count();
+    tektite_runtime_core::tasks_core::reset_scoped_effects();
     ACTIVE_SESSION.with(|c| {
         let Some(sess) = c.borrow_mut().take() else {
             let failure = STANDALONE_FAILURE.with(|f| f.borrow_mut().take());
@@ -139,6 +144,7 @@ pub fn end_test_session() -> TestSessionReport {
                 stdout: String::new(),
                 temp_dirs_kept: Vec::new(),
                 executed_lines: Vec::new(),
+                heap_allocs,
             };
         };
 
@@ -172,6 +178,7 @@ pub fn end_test_session() -> TestSessionReport {
             stdout: sess.stdout,
             temp_dirs_kept: kept,
             executed_lines: sess.executed_lines.into_iter().collect(),
+            heap_allocs,
         }
     })
 }
@@ -786,8 +793,11 @@ pub extern "C" fn tk_rt_test_http_post_body(url_id: i64, body_id: i64) -> i64 {
     }
 }
 
-/// Check if the active test session has registered an HTTP mock for `url`.
+/// Check if the active test session (or `with Loopback` scope) has registered an HTTP mock for `url`.
 pub(crate) fn lookup_http_mock(url: &str) -> Option<(i64, String)> {
+    if let Some(hit) = tektite_runtime_core::tasks_core::loopback_lookup(url) {
+        return Some(hit);
+    }
     ACTIVE_SESSION.with(|c| {
         c.borrow()
             .as_ref()
@@ -795,8 +805,11 @@ pub(crate) fn lookup_http_mock(url: &str) -> Option<(i64, String)> {
     })
 }
 
-/// Check if the active test session has registered a virtual FS mock for `path`.
+/// Check if the active test session (or `with MemFs` scope) has registered a virtual FS mock for `path`.
 pub(crate) fn lookup_fs_mock(path: &str) -> Option<String> {
+    if let Some(hit) = tektite_runtime_core::tasks_core::memfs_read(path) {
+        return Some(hit);
+    }
     ACTIVE_SESSION.with(|c| {
         c.borrow()
             .as_ref()
@@ -804,11 +817,14 @@ pub(crate) fn lookup_fs_mock(path: &str) -> Option<String> {
     })
 }
 
-/// Register an in-memory HTTP effect mock for the active test session (`0` = ok).
+/// Register an in-memory HTTP effect mock for the active `with Loopback` scope or test session (`0` = ok).
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_test_mock_http(url_id: i64, status: i64, body_id: i64) -> i64 {
     let url = get_str_cloned(url_id).unwrap_or_default();
     let body = get_str_cloned(body_id).unwrap_or_default();
+    if tektite_runtime_core::tasks_core::loopback_register(&url, status, &body) {
+        return 0;
+    }
     ACTIVE_SESSION.with(|c| {
         if let Some(sess) = c.borrow_mut().as_mut() {
             sess.http_mocks.insert(url, (status, body));
@@ -818,11 +834,14 @@ pub extern "C" fn tk_rt_test_mock_http(url_id: i64, status: i64, body_id: i64) -
     })
 }
 
-/// Register an in-memory filesystem effect mock for the active test session (`0` = ok).
+/// Register an in-memory filesystem effect mock for the active `with MemFs` scope or test session (`0` = ok).
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_test_mock_fs(path_id: i64, content_id: i64) -> i64 {
     let path = get_str_cloned(path_id).unwrap_or_default();
     let content = get_str_cloned(content_id).unwrap_or_default();
+    if tektite_runtime_core::tasks_core::memfs_write(&path, &content) {
+        return 0;
+    }
     ACTIVE_SESSION.with(|c| {
         if let Some(sess) = c.borrow_mut().as_mut() {
             sess.fs_mocks.insert(path, content);
@@ -830,6 +849,40 @@ pub extern "C" fn tk_rt_test_mock_fs(path_id: i64, content_id: i64) -> i64 {
         }
         -1
     })
+}
+
+/// Return the current thread's heap allocation count since test start or last `test_budget_reset()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_test_alloc_count() -> i64 {
+    tektite_runtime_core::tasks_core::alloc_count() as i64
+}
+
+/// Reset the current thread's heap allocation counter to zero.
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_test_budget_reset() -> i64 {
+    tektite_runtime_core::tasks_core::reset_alloc_count();
+    0
+}
+
+/// Assert that heap allocations on the current thread do not exceed `max_allocs`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_assert_max_allocs(max_allocs: i64) -> i64 {
+    let actual = tektite_runtime_core::tasks_core::alloc_count() as i64;
+    if actual <= max_allocs {
+        return 1;
+    }
+    record_failure(TestFailure {
+        kind: "budget_exceeded".to_string(),
+        message: format!(
+            "heap allocation budget exceeded: performed {actual} allocation(s), budget allows at most {max_allocs}"
+        ),
+        byte_offset: 0,
+        expected: Some(format!("<= {max_allocs}")),
+        actual: Some(actual.to_string()),
+        diff: None,
+        backtrace: Vec::new(),
+    });
+    0
 }
 
 /// Clear all active HTTP and FS mocks in the current test session.

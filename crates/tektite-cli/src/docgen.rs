@@ -35,6 +35,14 @@ pub struct DocTestCase {
 
 /// Extract module doc headers (`//!`), item doc comments (`///`), public API items, and ` ```tek ` doctests.
 pub fn extract_module_doc(path: &Path) -> Result<ModuleDoc, String> {
+    extract_module_doc_with_opts(path, false)
+}
+
+/// Extract module docs and symbols, optionally including private items (used by `tektite map --all` / `tektite show`).
+pub fn extract_module_doc_with_opts(
+    path: &Path,
+    include_private: bool,
+) -> Result<ModuleDoc, String> {
     let src = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let mut sources = SourceMap::new();
@@ -57,44 +65,78 @@ pub fn extract_module_doc(path: &Path) -> Result<ModuleDoc, String> {
 
     let mut items = Vec::new();
     for item in &ast.items {
-        if item.visibility != Visibility::Pub {
+        if !include_private && item.visibility != Visibility::Pub {
             continue;
         }
         let line_no = sf.map_or(1, |f| f.line_col(item.span.start).line);
         let docs = collect_leading_doc_comments(&lines, line_no);
+        let vis_prefix = if item.visibility == Visibility::Pub {
+            "pub "
+        } else {
+            ""
+        };
+        let src_header_line = lines
+            .get(line_no.saturating_sub(1) as usize)
+            .map(|l| l.trim().trim_end_matches('{').trim())
+            .unwrap_or("");
         let (kind, name, sig) = match &item.kind {
             ItemKind::Fn(f) => {
-                let params: Vec<String> = f
-                    .sig
-                    .params
-                    .iter()
-                    .map(|p| format!("{}: {:?}", p.name, p.ty.kind))
-                    .collect();
-                (
-                    "fn",
-                    f.sig.name.clone(),
-                    format!("pub fn {}({})", f.sig.name, params.join(", ")),
-                )
+                let sig = if !src_header_line.is_empty() {
+                    src_header_line.to_string()
+                } else {
+                    format!("{vis_prefix}fn {}(...)", f.sig.name)
+                };
+                ("fn", f.sig.name.clone(), sig)
+            }
+            ItemKind::Const(c) => {
+                let sig = if !src_header_line.is_empty() {
+                    src_header_line.to_string()
+                } else {
+                    format!("{vis_prefix}const {}", c.name)
+                };
+                ("const", c.name.clone(), sig)
             }
             ItemKind::Struct(s) => (
                 "struct",
                 s.name.clone(),
-                format!("pub struct {} ({} fields)", s.name, s.fields.len()),
+                format!("{vis_prefix}struct {} ({} fields)", s.name, s.fields.len()),
             ),
             ItemKind::BitStruct(bs) => (
                 "bitstruct",
                 bs.name.clone(),
-                format!("pub bitstruct {} ({} fields)", bs.name, bs.fields.len()),
+                format!(
+                    "{vis_prefix}bitstruct {} ({} fields)",
+                    bs.name,
+                    bs.fields.len()
+                ),
             ),
             ItemKind::Enum(e) => (
                 "enum",
                 e.name.clone(),
-                format!("pub enum {} ({} variants)", e.name, e.variants.len()),
+                format!(
+                    "{vis_prefix}enum {} ({} variants)",
+                    e.name,
+                    e.variants.len()
+                ),
+            ),
+            ItemKind::Effect(ef) => (
+                "effect",
+                ef.name.clone(),
+                format!("{vis_prefix}effect {} ({} ops)", ef.name, ef.methods.len()),
+            ),
+            ItemKind::TypeAlias(ta) => (
+                "type",
+                ta.name.clone(),
+                if !src_header_line.is_empty() {
+                    src_header_line.to_string()
+                } else {
+                    format!("{vis_prefix}type {}", ta.name)
+                },
             ),
             ItemKind::Trait(t) => (
                 "trait",
                 t.name.clone(),
-                format!("pub trait {} ({} methods)", t.name, t.methods.len()),
+                format!("{vis_prefix}trait {} ({} methods)", t.name, t.methods.len()),
             ),
             ItemKind::ExternFn(ext) => (
                 "extern",

@@ -1,9 +1,19 @@
 
 // ============================================================================
 // Zero-Lock Generational C11 Composite Types: struct (TkObj), enum (TkEnum),
-// Vec<i64> (TkArr-backed), Map<i64,i64> (Fibonacci open-addressing), & RAII drop
+// Vec<i64> (TkArr-backed), Map<i64,i64> (16-way SIMD SwissTable), & RAII drop
 // ============================================================================
 
+#ifndef TK_COMPOSITE_SELECTIVE
+#define TK_NEED_OBJ 1
+#define TK_NEED_ENUM 1
+#define TK_NEED_VEC 1
+#define TK_NEED_MAP 1
+#define TK_NEED_SOA 1
+#define TK_NEED_SKEYMAP 1
+#endif
+
+#ifdef TK_NEED_OBJ
 // --- Zero-Lock Generational Struct (`TkObj`) with inline 8-field SBO (zero malloc!) ---
 typedef struct {
     int64_t inline_fields[8];
@@ -102,7 +112,9 @@ static TK_NOINLINE int64_t tk_obj_free(int64_t h) {
     if (tk_obj_free_len < tk_obj_free_cap) tk_obj_free_list[tk_obj_free_len++] = idx;
     return 1;
 }
+#endif // TK_NEED_OBJ
 
+#ifdef TK_NEED_ENUM
 // --- Zero-Lock Generational Enum (`TkEnum`, zero malloc!) ---
 typedef struct {
     int64_t tag;
@@ -185,7 +197,9 @@ static TK_NOINLINE int64_t tk_enum_free(int64_t h) {
     if (tk_enum_free_len < tk_enum_free_cap) tk_enum_free_list[tk_enum_free_len++] = idx;
     return 1;
 }
+#endif // TK_NEED_ENUM
 
+#ifdef TK_NEED_VEC
 // --- Zero-Lock Generational `Vec<i64>` (backed by `TkArr`!) ---
 static TK_NOINLINE int64_t tk_vec_new(void) {
     return tk_arr_new(16);
@@ -279,13 +293,26 @@ static TK_NOINLINE int64_t tk_vec_free(int64_t h) {
     tk_arr_free(h);
     return 1;
 }
+#endif // TK_NEED_VEC
 
-// --- Zero-Lock Generational Flat Open-Addressing `Map<i64, i64>` (`TkMap`) ---
-// Interleaved 16-byte `{ key, val }` slots (4 slots per cache line, single `calloc`
-// allocation with zero-page empty sentinel `0`, 1-multiply Fibonacci shift hash,
-// and single-shift O(1) header slots for keys `0` and `INT64_MIN`).
-#define TK_MAP_EMPTY 0LL
-#define TK_MAP_TOMB  (-9223372036854775807LL - 1LL)
+#ifdef TK_NEED_MAP
+#if defined(__SSE2__) && (defined(__clang__) || defined(__GNUC__))
+typedef char tk_v16i8 __attribute__((vector_size(16)));
+typedef char tk_v16i8_u __attribute__((vector_size(16), aligned(1)));
+#define TK_MAP_VEC_SSE2 1
+#elif defined(__SSE2__) && !defined(TK_HAS_SIMD_H)
+#include <emmintrin.h>
+#endif
+// --- Zero-Lock Generational 16-Way SIMD SwissTable `Map<i64, i64>` (`TkMap`) ---
+// Single contiguous `ctrl` + `slots` allocation (`tk_huge_mmap` / `calloc`) with zero-page
+// empty ctrl byte (`0x00`), tombstone (`0x01`), and occupied tag (`0x80 | h2`) so every
+// `int64_t` key (including `0` and `INT64_MIN`) lives directly in the table with zero
+// sentinel branches and 87.5% max load factor.
+// Uses locality-preserving + Fibonacci high-bit mixing so dense/sequential integer keys
+// stream through L1/L2 cache with zero probe chains while high-stride/sparse/power-of-2
+// keys receive full 64-bit Fibonacci dispersion.
+#define TK_SWISS_EMPTY 0x00U
+#define TK_SWISS_TOMB  0x01U
 
 typedef struct {
     int64_t key;
@@ -293,21 +320,18 @@ typedef struct {
 } TkMapSlot;
 
 typedef struct {
+    uint8_t* ctrl;
     TkMapSlot* slots;
+    uint64_t mask;
     int64_t cap;
     int64_t len;
-    int64_t used; // occupied + tombstones in `slots`
+    int64_t used; // occupied + tombstones in `ctrl`
     int64_t grow_at;
-    uint64_t mask;
     size_t mmap_len;
     uint32_t shift; // 64 - log2(cap)
     uint32_t gen;
     uint32_t alive;
-    uint8_t has_empty_key;
-    uint8_t has_tomb_key;
     uint8_t has_tombs;
-    int64_t empty_key_val;
-    int64_t tomb_key_val;
 } TkMap;
 
 static TK_TLS TkMap* tk_map_slots = NULL;
@@ -327,52 +351,89 @@ TK_INLINE TkMap* tk_map_lookup(int64_t h) {
     return m;
 }
 
-TK_INLINE uint64_t tk_map_slot_idx(int64_t k, uint32_t shift) {
-    return (((uint64_t)k) * 11400714819323198485ULL) >> shift;
+TK_INLINE uint64_t tk_map_pos_h2(int64_t k, uint32_t shift, uint64_t mask, uint8_t* out_h2) {
+    uint64_t u = (uint64_t)k;
+    uint64_t hi = u >> (64U - shift);
+    uint64_t mixed = u ^ ((hi * 11400714819323198485ULL) >> shift);
+    *out_h2 = (uint8_t)(0x80U | ((u ^ (u >> 7) ^ (u >> 14) ^ (u >> 28) ^ (u >> 42)) & 0x7FU));
+    return (mixed & mask) & ~15ULL;
+}
+
+TK_INLINE uint32_t tk_map_match_avail(const uint8_t* p) {
+#if defined(TK_MAP_VEC_SSE2)
+    tk_v16i8 v = *(const tk_v16i8_u*)p;
+    return (~(uint32_t)__builtin_ia32_pmovmskb128(v)) & 0xFFFFU;
+#elif defined(__SSE2__)
+    __m128i v = _mm_loadu_si128((const __m128i*)p);
+    return (~(uint32_t)_mm_movemask_epi8(v)) & 0xFFFFU;
+#else
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < 16U; i++) {
+        if ((p[i] & 0x80U) == 0U) mask |= (1U << i);
+    }
+    return mask;
+#endif
 }
 
 static TK_COLD void tk_map_rehash(TkMap* m, int64_t new_cap) {
     if (new_cap < 16) new_cap = 16;
     if (new_cap > (1LL << 30)) { fprintf(stderr, "tektite: map limit exceeded\n"); exit(1); }
-    size_t bytes = (size_t)new_cap * sizeof(TkMapSlot);
+    size_t ctrl_sz = (size_t)new_cap;
+    size_t slots_off = (ctrl_sz + 63ULL) & ~63ULL;
+    size_t total = slots_off + (size_t)new_cap * sizeof(TkMapSlot);
     size_t nmlen = 0;
-    TkMapSlot* ns = (TkMapSlot*)tk_huge_mmap(bytes, &nmlen);
-    if (!ns) {
-        ns = (TkMapSlot*)calloc((size_t)new_cap, sizeof(TkMapSlot));
+    uint8_t* mem = (uint8_t*)tk_huge_mmap(total, &nmlen);
+    if (!mem) {
+        mem = (uint8_t*)calloc(1, total);
     }
-    if (!ns) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    if (!mem) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    uint8_t* nctrl = mem;
+    TkMapSlot* nslots = (TkMapSlot*)(mem + slots_off);
     uint32_t shift = (uint32_t)(64 - __builtin_ctzll((uint64_t)new_cap));
     uint64_t mask = (uint64_t)(new_cap - 1);
     int64_t old_cap = m->cap;
+    uint8_t* old_ctrl = m->ctrl;
     TkMapSlot* old_slots = m->slots;
     size_t old_mlen = m->mmap_len;
     for (int64_t i = 0; i < old_cap; i++) {
-        int64_t k = old_slots[i].key;
-        if (((uint64_t)k << 1) != 0ULL) {
-            uint64_t pos = tk_map_slot_idx(k, shift);
-            while (ns[pos].key != TK_MAP_EMPTY) pos = (pos + 1) & mask;
-            ns[pos].key = k;
-            ns[pos].val = old_slots[i].val;
+        uint8_t c = old_ctrl[i];
+        if ((c & 0x80U) != 0U) {
+            int64_t k = old_slots[i].key;
+            uint8_t new_h2;
+            uint64_t pos = tk_map_pos_h2(k, shift, mask, &new_h2);
+            for (uint64_t step = 0;;) {
+                uint32_t empty = tk_map_match_avail(nctrl + pos);
+                if (empty != 0U) {
+                    uint64_t idx = pos + (uint32_t)__builtin_ctz(empty);
+                    nctrl[idx] = new_h2;
+                    nslots[idx].key = k;
+                    nslots[idx].val = old_slots[i].val;
+                    break;
+                }
+                step += 16ULL;
+                pos = (pos + step) & mask;
+            }
         }
     }
 #ifndef _WIN32
     if (old_mlen > 0) {
-        munmap(old_slots, old_mlen);
+        munmap(old_ctrl, old_mlen);
     } else {
-        free(old_slots);
+        free(old_ctrl);
     }
 #else
     (void)old_mlen;
-    free(old_slots);
+    free(old_ctrl);
 #endif
-    m->slots = ns;
+    m->ctrl = nctrl;
+    m->slots = nslots;
     m->cap = new_cap;
-    m->grow_at = (new_cap * 7) / 10;
+    m->grow_at = (new_cap * 7) / 8;
     m->mask = mask;
     m->mmap_len = nmlen;
     m->shift = shift;
     m->has_tombs = 0;
-    m->used = m->len - (int64_t)m->has_empty_key - (int64_t)m->has_tomb_key;
+    m->used = m->len;
 }
 
 static TK_NOINLINE int64_t tk_map_with_capacity(int64_t cap) {
@@ -398,12 +459,12 @@ static TK_NOINLINE int64_t tk_map_with_capacity(int64_t cap) {
         gen = tk_tls_init_gen();
     }
     TkMap* m = &tk_map_slots[idx];
+    m->ctrl = NULL;
     m->slots = NULL;
     m->cap = 0; m->len = 0; m->used = 0; m->grow_at = 0; m->mask = 0; m->mmap_len = 0; m->shift = 60;
-    m->has_empty_key = 0; m->has_tomb_key = 0; m->has_tombs = 0;
-    m->empty_key_val = 0; m->tomb_key_val = 0;
+    m->has_tombs = 0;
     int64_t capped = cap > (1LL << 28) ? (1LL << 28) : cap;
-    int64_t need = (capped > 0) ? ((capped * 10) / 7 + 2) : 16;
+    int64_t need = (capped > 0) ? ((capped * 8) / 7 + 16) : 16;
     if (need > (1LL << 30)) need = (1LL << 30);
     int64_t target = 16;
     while (target < need && target < (1LL << 30)) target <<= 1;
@@ -418,60 +479,119 @@ static TK_NOINLINE int64_t tk_map_new(void) {
     return tk_map_with_capacity(8);
 }
 
-TK_INLINE int64_t tk_map_set_ptr(TkMap* m, int64_t k, int64_t v) {
+TK_INLINE int64_t tk_map_set_ptr(TkMap* __restrict m, int64_t k, int64_t v) {
     if (__builtin_expect(!m, 0)) return -1;
-    if (__builtin_expect(((uint64_t)k << 1) == 0ULL, 0)) {
-        if (k == TK_MAP_EMPTY) {
-            if (!m->has_empty_key) { m->has_empty_key = 1; m->len++; }
-            m->empty_key_val = v;
-        } else {
-            if (!m->has_tomb_key) { m->has_tomb_key = 1; m->len++; }
-            m->tomb_key_val = v;
-        }
-        return m->len;
-    }
     if (__builtin_expect(m->used + 1 >= m->grow_at, 0)) {
-        int64_t table_len = m->len - (int64_t)m->has_empty_key - (int64_t)m->has_tomb_key;
-        int64_t next_cap = (table_len * 2 >= m->cap) ? (m->cap * 2) : m->cap;
+        int64_t next_cap = (m->len * 8 >= m->cap * 6) ? (m->cap * 2) : m->cap;
         tk_map_rehash(m, next_cap);
     }
+    uint8_t h2;
     uint64_t mask = m->mask;
-    uint64_t pos = tk_map_slot_idx(k, m->shift);
-    TkMapSlot* slots = m->slots;
+    uint64_t pos = tk_map_pos_h2(k, m->shift, mask, &h2);
+    uint8_t* __restrict ctrl = m->ctrl;
+    TkMapSlot* __restrict slots = m->slots;
+#if defined(TK_MAP_VEC_SSE2)
+    tk_v16i8 vh2 = (tk_v16i8){(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2};
+#elif defined(__SSE2__)
+    __m128i vh2 = _mm_set1_epi8((char)h2);
+#endif
     if (__builtin_expect(!m->has_tombs, 1)) {
-        for (;;) {
-            int64_t sk = slots[pos].key;
-            if (sk == TK_MAP_EMPTY) {
-                slots[pos].key = k;
-                slots[pos].val = v;
+        for (uint64_t step = 0;;) {
+#if defined(TK_MAP_VEC_SSE2)
+            tk_v16i8 cv = *(const tk_v16i8_u*)(ctrl + pos);
+            uint32_t match = (uint32_t)__builtin_ia32_pmovmskb128(cv == vh2);
+#elif defined(__SSE2__)
+            __m128i cv = _mm_loadu_si128((const __m128i*)(ctrl + pos));
+            uint32_t match = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(cv, vh2));
+#else
+            uint32_t match = 0;
+            for (uint32_t i = 0; i < 16U; i++) if (ctrl[pos + i] == h2) match |= (1U << i);
+#endif
+            while (match) {
+                uint64_t idx = pos + (uint32_t)__builtin_ctz(match);
+                if (__builtin_expect(slots[idx].key == k, 1)) {
+                    slots[idx].val = v;
+                    return m->len;
+                }
+                match &= match - 1U;
+            }
+#if defined(TK_MAP_VEC_SSE2)
+            uint32_t empty = (~(uint32_t)__builtin_ia32_pmovmskb128(cv)) & 0xFFFFU;
+#elif defined(__SSE2__)
+            uint32_t empty = (~(uint32_t)_mm_movemask_epi8(cv)) & 0xFFFFU;
+#else
+            uint32_t empty = tk_map_match_avail(ctrl + pos);
+#endif
+            if (__builtin_expect(empty != 0U, 1)) {
+                uint64_t idx = pos + (uint32_t)__builtin_ctz(empty);
+                ctrl[idx] = h2;
+                slots[idx].key = k;
+                slots[idx].val = v;
                 m->len++;
                 m->used++;
                 return m->len;
             }
-            if (sk == k) {
-                slots[pos].val = v;
-                return m->len;
-            }
-            pos = (pos + 1) & mask;
+            step += 16ULL;
+            pos = (pos + step) & mask;
         }
     }
-    int64_t first_tomb = -1;
-    for (;;) {
-        int64_t sk = slots[pos].key;
-        if (sk == k) {
-            slots[pos].val = v;
-            return m->len;
+    int64_t first_avail = -1;
+#if defined(TK_MAP_VEC_SSE2)
+    tk_v16i8 vzero = (tk_v16i8){0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+#elif defined(__SSE2__)
+    __m128i vzero = _mm_setzero_si128();
+#endif
+    for (uint64_t step = 0;;) {
+#if defined(TK_MAP_VEC_SSE2)
+        tk_v16i8 cv = *(const tk_v16i8_u*)(ctrl + pos);
+        uint32_t match = (uint32_t)__builtin_ia32_pmovmskb128(cv == vh2);
+#elif defined(__SSE2__)
+        __m128i cv = _mm_loadu_si128((const __m128i*)(ctrl + pos));
+        uint32_t match = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(cv, vh2));
+#else
+        uint32_t match = 0;
+        for (uint32_t i = 0; i < 16U; i++) if (ctrl[pos + i] == h2) match |= (1U << i);
+#endif
+        while (match) {
+            uint64_t idx = pos + (uint32_t)__builtin_ctz(match);
+            if (slots[idx].key == k) {
+                slots[idx].val = v;
+                return m->len;
+            }
+            match &= match - 1U;
         }
-        if (sk == TK_MAP_EMPTY) {
-            uint64_t dst = first_tomb >= 0 ? (uint64_t)first_tomb : pos;
+        if (first_avail < 0) {
+#if defined(TK_MAP_VEC_SSE2)
+            uint32_t avail = (~(uint32_t)__builtin_ia32_pmovmskb128(cv)) & 0xFFFFU;
+#elif defined(__SSE2__)
+            uint32_t avail = (~(uint32_t)_mm_movemask_epi8(cv)) & 0xFFFFU;
+#else
+            uint32_t avail = tk_map_match_avail(ctrl + pos);
+#endif
+            if (avail != 0U) first_avail = (int64_t)(pos + (uint32_t)__builtin_ctz(avail));
+        }
+#if defined(TK_MAP_VEC_SSE2)
+        uint32_t empty = (uint32_t)__builtin_ia32_pmovmskb128(cv == vzero);
+#elif defined(__SSE2__)
+        uint32_t empty = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(cv, vzero));
+#else
+        uint32_t empty = 0;
+        for (uint32_t i = 0; i < 16U; i++) if (ctrl[pos + i] == TK_SWISS_EMPTY) empty |= (1U << i);
+#endif
+        if (empty != 0U) {
+            uint64_t dst = first_avail >= 0
+                ? (uint64_t)first_avail
+                : (pos + (uint32_t)__builtin_ctz(empty));
+            uint8_t prev = ctrl[dst];
+            ctrl[dst] = h2;
             slots[dst].key = k;
             slots[dst].val = v;
             m->len++;
-            if (first_tomb < 0) m->used++;
+            if (prev == TK_SWISS_EMPTY) m->used++;
             return m->len;
         }
-        if (sk == TK_MAP_TOMB && first_tomb < 0) first_tomb = (int64_t)pos;
-        pos = (pos + 1) & mask;
+        step += 16ULL;
+        pos = (pos + step) & mask;
     }
 }
 
@@ -479,20 +599,47 @@ TK_INLINE int64_t tk_map_set(int64_t h, int64_t k, int64_t v) {
     return tk_map_set_ptr(tk_map_lookup(h), k, v);
 }
 
-TK_INLINE int64_t tk_map_get_ptr(const TkMap* m, int64_t k, int64_t def) {
+TK_INLINE int64_t tk_map_get_ptr(const TkMap* __restrict m, int64_t k, int64_t def) {
     if (__builtin_expect(!m || m->len == 0, 0)) return def;
-    if (__builtin_expect(((uint64_t)k << 1) == 0ULL, 0)) {
-        if (k == TK_MAP_EMPTY) return m->has_empty_key ? m->empty_key_val : def;
-        return m->has_tomb_key ? m->tomb_key_val : def;
-    }
-    uint64_t mask = (uint64_t)(m->cap - 1);
-    uint64_t pos = tk_map_slot_idx(k, m->shift);
-    const TkMapSlot* slots = m->slots;
-    for (;;) {
-        int64_t sk = slots[pos].key;
-        if (sk == k) return slots[pos].val;
-        if (sk == TK_MAP_EMPTY) return def;
-        pos = (pos + 1) & mask;
+    uint8_t h2;
+    uint64_t mask = m->mask;
+    uint64_t pos = tk_map_pos_h2(k, m->shift, mask, &h2);
+    const uint8_t* __restrict ctrl = m->ctrl;
+    const TkMapSlot* __restrict slots = m->slots;
+#if defined(TK_MAP_VEC_SSE2)
+    tk_v16i8 vh2 = (tk_v16i8){(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2};
+    tk_v16i8 vzero = (tk_v16i8){0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+#elif defined(__SSE2__)
+    __m128i vh2 = _mm_set1_epi8((char)h2);
+    __m128i vzero = _mm_setzero_si128();
+#endif
+    for (uint64_t step = 0;;) {
+#if defined(TK_MAP_VEC_SSE2)
+        tk_v16i8 cv = *(const tk_v16i8_u*)(ctrl + pos);
+        uint32_t match = (uint32_t)__builtin_ia32_pmovmskb128(cv == vh2);
+#elif defined(__SSE2__)
+        __m128i cv = _mm_loadu_si128((const __m128i*)(ctrl + pos));
+        uint32_t match = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(cv, vh2));
+#else
+        uint32_t match = 0;
+        for (uint32_t i = 0; i < 16U; i++) if (ctrl[pos + i] == h2) match |= (1U << i);
+#endif
+        while (match) {
+            uint64_t idx = pos + (uint32_t)__builtin_ctz(match);
+            if (__builtin_expect(slots[idx].key == k, 1)) return slots[idx].val;
+            match &= match - 1U;
+        }
+#if defined(TK_MAP_VEC_SSE2)
+        if (__builtin_expect(__builtin_ia32_pmovmskb128(cv == vzero) != 0, 1)) return def;
+#elif defined(__SSE2__)
+        if (__builtin_expect(_mm_movemask_epi8(_mm_cmpeq_epi8(cv, vzero)) != 0, 1)) return def;
+#else
+        uint32_t empty = 0;
+        for (uint32_t i = 0; i < 16U; i++) if (ctrl[pos + i] == TK_SWISS_EMPTY) empty |= (1U << i);
+        if (__builtin_expect(empty != 0U, 1)) return def;
+#endif
+        step += 16ULL;
+        pos = (pos + step) & mask;
     }
 }
 
@@ -500,20 +647,47 @@ TK_INLINE int64_t tk_map_get(int64_t h, int64_t k, int64_t def) {
     return tk_map_get_ptr(tk_map_lookup(h), k, def);
 }
 
-TK_INLINE int64_t tk_map_has_ptr(const TkMap* m, int64_t k) {
+TK_INLINE int64_t tk_map_has_ptr(const TkMap* __restrict m, int64_t k) {
     if (__builtin_expect(!m || m->len == 0, 0)) return 0;
-    if (__builtin_expect(((uint64_t)k << 1) == 0ULL, 0)) {
-        if (k == TK_MAP_EMPTY) return m->has_empty_key ? 1 : 0;
-        return m->has_tomb_key ? 1 : 0;
-    }
-    uint64_t mask = (uint64_t)(m->cap - 1);
-    uint64_t pos = tk_map_slot_idx(k, m->shift);
-    const TkMapSlot* slots = m->slots;
-    for (;;) {
-        int64_t sk = slots[pos].key;
-        if (sk == k) return 1;
-        if (sk == TK_MAP_EMPTY) return 0;
-        pos = (pos + 1) & mask;
+    uint8_t h2;
+    uint64_t mask = m->mask;
+    uint64_t pos = tk_map_pos_h2(k, m->shift, mask, &h2);
+    const uint8_t* __restrict ctrl = m->ctrl;
+    const TkMapSlot* __restrict slots = m->slots;
+#if defined(TK_MAP_VEC_SSE2)
+    tk_v16i8 vh2 = (tk_v16i8){(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2};
+    tk_v16i8 vzero = (tk_v16i8){0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+#elif defined(__SSE2__)
+    __m128i vh2 = _mm_set1_epi8((char)h2);
+    __m128i vzero = _mm_setzero_si128();
+#endif
+    for (uint64_t step = 0;;) {
+#if defined(TK_MAP_VEC_SSE2)
+        tk_v16i8 cv = *(const tk_v16i8_u*)(ctrl + pos);
+        uint32_t match = (uint32_t)__builtin_ia32_pmovmskb128(cv == vh2);
+#elif defined(__SSE2__)
+        __m128i cv = _mm_loadu_si128((const __m128i*)(ctrl + pos));
+        uint32_t match = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(cv, vh2));
+#else
+        uint32_t match = 0;
+        for (uint32_t i = 0; i < 16U; i++) if (ctrl[pos + i] == h2) match |= (1U << i);
+#endif
+        while (match) {
+            uint64_t idx = pos + (uint32_t)__builtin_ctz(match);
+            if (__builtin_expect(slots[idx].key == k, 1)) return 1;
+            match &= match - 1U;
+        }
+#if defined(TK_MAP_VEC_SSE2)
+        if (__builtin_expect(__builtin_ia32_pmovmskb128(cv == vzero) != 0, 1)) return 0;
+#elif defined(__SSE2__)
+        if (__builtin_expect(_mm_movemask_epi8(_mm_cmpeq_epi8(cv, vzero)) != 0, 1)) return 0;
+#else
+        uint32_t empty = 0;
+        for (uint32_t i = 0; i < 16U; i++) if (ctrl[pos + i] == TK_SWISS_EMPTY) empty |= (1U << i);
+        if (__builtin_expect(empty != 0U, 1)) return 0;
+#endif
+        step += 16ULL;
+        pos = (pos + step) & mask;
     }
 }
 
@@ -524,27 +698,52 @@ TK_INLINE int64_t tk_map_has(int64_t h, int64_t k) {
 TK_INLINE int64_t tk_map_del(int64_t h, int64_t k) {
     TkMap* m = tk_map_lookup(h);
     if (__builtin_expect(!m || m->len == 0, 0)) return 0;
-    if (__builtin_expect(((uint64_t)k << 1) == 0ULL, 0)) {
-        if (k == TK_MAP_EMPTY) {
-            if (!m->has_empty_key) return 0;
-            m->has_empty_key = 0; m->len--; return 1;
+    uint8_t h2;
+    uint64_t mask = m->mask;
+    uint64_t pos = tk_map_pos_h2(k, m->shift, mask, &h2);
+    uint8_t* __restrict ctrl = m->ctrl;
+    TkMapSlot* __restrict slots = m->slots;
+#if defined(TK_MAP_VEC_SSE2)
+    tk_v16i8 vh2 = (tk_v16i8){(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2,(char)h2};
+    tk_v16i8 vzero = (tk_v16i8){0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+#elif defined(__SSE2__)
+    __m128i vh2 = _mm_set1_epi8((char)h2);
+    __m128i vzero = _mm_setzero_si128();
+#endif
+    for (uint64_t step = 0;;) {
+#if defined(TK_MAP_VEC_SSE2)
+        tk_v16i8 cv = *(const tk_v16i8_u*)(ctrl + pos);
+        uint32_t match = (uint32_t)__builtin_ia32_pmovmskb128(cv == vh2);
+        uint32_t empty = (uint32_t)__builtin_ia32_pmovmskb128(cv == vzero);
+#elif defined(__SSE2__)
+        __m128i cv = _mm_loadu_si128((const __m128i*)(ctrl + pos));
+        uint32_t match = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(cv, vh2));
+        uint32_t empty = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(cv, vzero));
+#else
+        uint32_t match = 0, empty = 0;
+        for (uint32_t i = 0; i < 16U; i++) {
+            if (ctrl[pos + i] == h2) match |= (1U << i);
+            if (ctrl[pos + i] == TK_SWISS_EMPTY) empty |= (1U << i);
         }
-        if (!m->has_tomb_key) return 0;
-        m->has_tomb_key = 0; m->len--; return 1;
-    }
-    uint64_t mask = (uint64_t)(m->cap - 1);
-    uint64_t pos = tk_map_slot_idx(k, m->shift);
-    TkMapSlot* slots = m->slots;
-    for (;;) {
-        int64_t sk = slots[pos].key;
-        if (sk == k) {
-            slots[pos].key = TK_MAP_TOMB;
-            m->len--;
-            m->has_tombs = 1;
-            return 1;
+#endif
+        while (match) {
+            uint64_t idx = pos + (uint32_t)__builtin_ctz(match);
+            if (slots[idx].key == k) {
+                if (empty != 0U) {
+                    ctrl[idx] = TK_SWISS_EMPTY;
+                    m->used--;
+                } else {
+                    ctrl[idx] = TK_SWISS_TOMB;
+                    m->has_tombs = 1;
+                }
+                m->len--;
+                return 1;
+            }
+            match &= match - 1U;
         }
-        if (sk == TK_MAP_EMPTY) return 0;
-        pos = (pos + 1) & mask;
+        if (empty != 0U) return 0;
+        step += 16ULL;
+        pos = (pos + step) & mask;
     }
 }
 
@@ -558,16 +757,17 @@ static TK_NOINLINE int64_t tk_map_free(int64_t h) {
     if (!m) return 0;
 #ifndef _WIN32
     if (m->mmap_len > 0) {
-        munmap(m->slots, m->mmap_len);
+        munmap(m->ctrl, m->mmap_len);
     } else {
-        free(m->slots);
+        free(m->ctrl);
     }
 #else
-    free(m->slots);
+    free(m->ctrl);
 #endif
+    m->ctrl = NULL;
     m->slots = NULL;
     m->cap = 0; m->len = 0; m->used = 0; m->grow_at = 0; m->mask = 0; m->mmap_len = 0;
-    m->has_empty_key = 0; m->has_tomb_key = 0; m->has_tombs = 0;
+    m->has_tombs = 0;
     m->alive = 0;
     m->gen = (m->gen + 1U) ? (m->gen + 1U) : 1U;
     tk_c11_live_handles--;
@@ -580,7 +780,9 @@ static TK_NOINLINE int64_t tk_map_free(int64_t h) {
     if (tk_map_free_len < tk_map_free_cap) tk_map_free_list[tk_map_free_len++] = idx;
     return 1;
 }
+#endif // TK_NEED_MAP
 
+#ifdef TK_NEED_SOA
 typedef struct {
     int64_t* restrict data;
     int64_t len;
@@ -774,7 +976,9 @@ static TK_NOINLINE int64_t tk_soa_free(int64_t h) {
     if (tk_soa_free_len < tk_soa_free_cap) tk_soa_free_list[tk_soa_free_len++] = idx;
     return 1;
 }
+#endif // TK_NEED_SOA
 
+#ifdef TK_NEED_SKEYMAP
 // --- Zero-Lock Generational Content-Hashed `Map<Str, V>` (`TkSKeyMap`) ---
 // Hashes and compares string keys by exact UTF-8 byte content (works identically under
 // `TK_NATIVE_STR` zero-runtime arena AND `TK_HAS_RT_DROP` core/full runtime, and copies key
@@ -1069,18 +1273,31 @@ static TK_NOINLINE int64_t tk_skeymap_free(int64_t h) {
     if (tk_skey_free_len < tk_skey_free_cap) tk_skey_free_list[tk_skey_free_len++] = idx;
     return 1;
 }
+#endif // TK_NEED_SKEYMAP
 
 static TK_NOINLINE int64_t tk_drop_handle(int64_t kind, int64_t id) {
     if (id == 0) return 0;
     switch (kind) {
+#ifdef TK_NEED_VEC
         case 1: return tk_vec_free(id);
+#endif
+#ifdef TK_NEED_MAP
         case 2: return tk_map_free(id);
+#endif
+#ifdef TK_NEED_OBJ
         case 4: return tk_obj_free(id);
+#endif
+#ifdef TK_NEED_ENUM
         case 5: return tk_enum_free(id);
+#endif
         case 8: return tk_buf_free(id);
         case 9: return tk_arr_free(id);
+#ifdef TK_NEED_SKEYMAP
         case 10: return tk_skeymap_free(id);
+#endif
+#ifdef TK_NEED_SOA
         case 11: return tk_soa_free(id);
+#endif
 #ifdef TK_HAS_RT_DROP
         default: return tk_rt_drop_handle(kind, id);
 #else
@@ -1099,6 +1316,7 @@ static TK_NOINLINE int64_t tk_live_handles(void) {
 
 #define TK_HAS_COMPOSITE 1
 static TK_NOINLINE void tk_composite_tls_cleanup(void) {
+#ifdef TK_NEED_OBJ
     if (tk_obj_slots) {
         for (uint32_t i = 1; i < tk_obj_slot_used; i++) {
             if (tk_obj_slots[i].alive && tk_obj_slots[i].ext) free(tk_obj_slots[i].ext);
@@ -1106,15 +1324,28 @@ static TK_NOINLINE void tk_composite_tls_cleanup(void) {
         free(tk_obj_slots); tk_obj_slots = NULL; tk_obj_slot_cap = 0; tk_obj_slot_used = 1;
     }
     if (tk_obj_free_list) { free(tk_obj_free_list); tk_obj_free_list = NULL; tk_obj_free_len = 0; tk_obj_free_cap = 0; }
+#endif
+#ifdef TK_NEED_ENUM
     if (tk_enum_slots) { free(tk_enum_slots); tk_enum_slots = NULL; tk_enum_slot_cap = 0; tk_enum_slot_used = 1; }
     if (tk_enum_free_list) { free(tk_enum_free_list); tk_enum_free_list = NULL; tk_enum_free_len = 0; tk_enum_free_cap = 0; }
+#endif
+#ifdef TK_NEED_MAP
     if (tk_map_slots) {
         for (uint32_t i = 1; i < tk_map_slot_used; i++) {
-            if (tk_map_slots[i].alive && tk_map_slots[i].slots) free(tk_map_slots[i].slots);
+            if (tk_map_slots[i].alive && tk_map_slots[i].ctrl) {
+#ifndef _WIN32
+                if (tk_map_slots[i].mmap_len > 0) munmap(tk_map_slots[i].ctrl, tk_map_slots[i].mmap_len);
+                else free(tk_map_slots[i].ctrl);
+#else
+                free(tk_map_slots[i].ctrl);
+#endif
+            }
         }
         free(tk_map_slots); tk_map_slots = NULL; tk_map_slot_cap = 0; tk_map_slot_used = 1;
     }
     if (tk_map_free_list) { free(tk_map_free_list); tk_map_free_list = NULL; tk_map_free_len = 0; tk_map_free_cap = 0; }
+#endif
+#ifdef TK_NEED_SOA
     if (tk_soa_slots) {
         for (uint32_t i = 1; i < tk_soa_slot_used; i++) {
             if (tk_soa_slots[i].alive && tk_soa_slots[i].data) {
@@ -1129,6 +1360,8 @@ static TK_NOINLINE void tk_composite_tls_cleanup(void) {
         free(tk_soa_slots); tk_soa_slots = NULL; tk_soa_slot_cap = 0; tk_soa_slot_used = 1;
     }
     if (tk_soa_free_list) { free(tk_soa_free_list); tk_soa_free_list = NULL; tk_soa_free_len = 0; tk_soa_free_cap = 0; }
+#endif
+#ifdef TK_NEED_SKEYMAP
     if (tk_skey_slots) {
         for (uint32_t i = 1; i < tk_skey_slot_used; i++) {
             if (tk_skey_slots[i].alive && tk_skey_slots[i].slots) {
@@ -1141,4 +1374,5 @@ static TK_NOINLINE void tk_composite_tls_cleanup(void) {
         free(tk_skey_slots); tk_skey_slots = NULL; tk_skey_slot_cap = 0; tk_skey_slot_used = 1;
     }
     if (tk_skey_free_list) { free(tk_skey_free_list); tk_skey_free_list = NULL; tk_skey_free_len = 0; tk_skey_free_cap = 0; }
+#endif
 }

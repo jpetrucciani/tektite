@@ -1,0 +1,115 @@
+//! 56_fullstack_wasm_webapp / frontend.tek — 100% Pure `.tek` Reactive WebAssembly Frontend!
+//!
+//! Compiles directly to a tiny (~3 KB raw / ~1.7 KB Brotli) browser `.wasm` binary with zero
+//! Node.js, zero npm, and zero bundler — or baked straight into `server.tek` via `embed_wasm(...)`.
+//!
+//! Test natively in < 5ms without a browser:
+//!   tektite test examples/56_fullstack_wasm_webapp/frontend.tek
+
+import std::dom
+
+pub fn apply_theme(mode: Str) -> i64 {
+    let next = if str_eq(mode, "light") == 1 { "light" } else { "dark" }
+    let _ = dom::set_attr("html", "data-theme", next)
+    let _ = dom::storage_set("theme", next)
+    let _ = dom::set_text("#theme-btn", if str_eq(next, "light") == 1 { "Dark" } else { "Light" })
+    return 0
+}
+
+pub fn render_view() -> i64 {
+    let count = dom::state_get(0)
+    let filter = dom::value("#filter")
+    let _ = dom::set_text("#count", f"{count}")
+    if str_len(filter) == 0 {
+        let _ = dom::set_html(
+            "#summary",
+            f"<span class=\"tk-pill tk-pill-static\">Live WASM state: <strong>{count}</strong> clicks</span>",
+        )
+    } else {
+        let safe_filter = dom::escape_html(filter)
+        let _ = dom::set_html(
+            "#summary",
+            f"<span class=\"tk-pill tk-pill-static\">Filter: <strong>{safe_filter}</strong> &middot; clicks: <strong>{count}</strong></span>",
+        )
+    }
+    return count
+}
+
+pub fn mount() -> i64 {
+    let _ = dom::state_set(0, 0)
+    let saved = dom::storage_get("theme")
+    let _ = apply_theme(if str_eq(saved, "light") == 1 { "light" } else { "dark" })
+    let _ = dom::on("#inc", "click", "on_inc")
+    let _ = dom::on("#dec", "click", "on_dec")
+    let _ = dom::on("#reset", "click", "on_reset")
+    let _ = dom::on("#filter", "input", "on_filter")
+    let _ = dom::on("#ping", "click", "on_ping")
+    let _ = dom::on("#theme-btn", "click", "on_toggle_theme")
+    let _ = dom::fetch("/api/status", "on_server_reply")
+    return render_view()
+}
+
+pub fn on_toggle_theme() -> i64 {
+    let cur = dom::storage_get("theme")
+    return apply_theme(if str_eq(cur, "light") == 1 { "dark" } else { "light" })
+}
+
+pub fn on_inc() -> i64 {
+    let next = dom::state_get(0) + 1
+    let _ = dom::state_set(0, next)
+    return render_view()
+}
+
+pub fn on_dec() -> i64 {
+    let next = dom::state_get(0) - 1
+    let _ = dom::state_set(0, next)
+    return render_view()
+}
+
+pub fn on_reset() -> i64 {
+    let _ = dom::state_set(0, 0)
+    return render_view()
+}
+
+pub fn on_filter() -> i64 {
+    return render_view()
+}
+
+pub fn on_ping() -> i64 {
+    let count = dom::state_get(0)
+    let _ = dom::post("/api/ping", f"count={count}", "on_server_reply")
+    return count
+}
+
+pub fn on_server_reply(body: Str) -> i64 {
+    let status = dom::http_status()
+    if status == 0 {
+        let _ = dom::set_text("#api-status", "offline / network error — retrying when online")
+        return 0
+    }
+    let _ = dom::set_text("#api-status", body)
+    return str_len(body)
+}
+
+test "frontend_reactive_state_headless" {
+    let _ = dom::reset()
+    let _ = mount()
+    assert_eq(str_eq(dom::get_text("#count"), "0"), 1)
+    assert_eq(on_inc(), 1)
+    assert_eq(on_inc(), 2)
+    assert_eq(str_eq(dom::get_text("#count"), "2"), 1)
+    let _ = dom::set_value("#filter", "<img src=x onerror=alert(1)>")
+    let _ = on_filter()
+    assert(str_contains(dom::get_html("#summary"), "&lt;img src=x onerror=alert(1)&gt;") == 1)
+    assert(str_contains(dom::get_html("#summary"), "<img") == 0)
+    let _ = dom::set_http_status(200)
+    let _ = on_server_reply("{\"engine\":\"tektite\",\"pings\":1}")
+    assert(str_contains(dom::get_text("#api-status"), "\"pings\":1") == 1)
+    let _ = dom::set_http_status(0)
+    let _ = on_server_reply("")
+    assert(str_contains(dom::get_text("#api-status"), "offline") == 1)
+    let _ = on_toggle_theme()
+    assert_eq(str_eq(dom::storage_get("theme"), "light"), 1)
+    assert_eq(on_dec(), 1)
+    assert_eq(on_reset(), 0)
+}

@@ -3,6 +3,8 @@ resolver = "3"
 exclude = [
     "fuzz",
     "benches/compare/rust",
+    "editors/zed",
+    "editors/tree-sitter-tektite",
 ]
 members = [
     "crates/tektite-span",
@@ -21,7 +23,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -80,3 +82,10 @@ zstd = "0.14"
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+# Dedicated panic=abort profile for standalone `libtektite_runtime_core.a` staticlibs:
+# keeps full `-O3` speed while dropping ~200 KB of Rust unwind/gimli backtrace bloat!
+[profile.release-core]
+inherits = "release"
+panic = "abort"
+strip = "debuginfo"

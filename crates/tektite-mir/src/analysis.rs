@@ -25,7 +25,18 @@ pub(crate) fn builtin_return_mir_type(fname: &str) -> MirType {
         | "mux_poll_control"
         | "mux_tcp_roundtrip"
         | "mux_stdio_roundtrip"
-        | "io_read_chunk" => MirType::Bytes,
+        | "io_read_chunk"
+        | "ui_encode_png"
+        | "img_encode_png"
+        | "img_encode_bmp"
+        | "img_encode_ppm"
+        | "audio_encode_wav"
+        | "cbor_encode_json"
+        | "msgpack_encode_json"
+        | "lz4_compress"
+        | "lz4_decompress"
+        | "zip_finish"
+        | "zip_read_bytes" => MirType::Bytes,
         "str_from_i64"
         | "str_from_bool"
         | "str_concat"
@@ -118,6 +129,44 @@ pub(crate) fn builtin_return_mir_type(fname: &str) -> MirType {
         | "auth_basic_pass"
         | "web_form_get"
         | "web_cookie_get"
+        | "ui_last_event_id"
+        | "ui_focused_id"
+        | "ui_hovered_id"
+        | "ui_last_key"
+        | "ui_input_value"
+        | "dom_value"
+        | "dom_str_get"
+        | "dom_escape_html"
+        | "dom_url_encode"
+        | "dom_storage_get"
+        | "dom_event_action"
+        | "dom_event_id"
+        | "dom_event_key"
+        | "dom_route"
+        | "dom_store_get"
+        | "dom_store_id_at"
+        | "dom_store_view_id_at"
+        | "dom_store_field"
+        | "dom_json_get"
+        | "dom_boot_js"
+        | "dom_ui_css"
+        | "dom_brand_svg"
+        | "dom_last_toast"
+        | "dom_get_text"
+        | "dom_get_html"
+        | "ui_export_svg"
+        | "svg_to_str"
+        | "yaml_to_json"
+        | "json_to_yaml"
+        | "yaml_get"
+        | "cbor_decode_json"
+        | "msgpack_decode_json"
+        | "md_to_html"
+        | "zip_list_json"
+        | "zip_read_str"
+        | "git_head_branch"
+        | "git_head_commit"
+        | "git_blob_hash"
         | "web_cookie_set"
         | "web_html_escape"
         | "web_etag"
@@ -248,6 +297,42 @@ pub(crate) fn compile_time_embed_asset(
     let gzip = gz_enc.finish().unwrap_or_default();
 
     // Pre-compress with Brotli quality 11 (RFC 7932, lgwin=22)
+    let mut brotli = Vec::new();
+    {
+        let mut br_enc = brotli::CompressorWriter::new(&mut brotli, 4096, 11, 22);
+        let _ = br_enc.write_all(&raw);
+        let _ = br_enc.flush();
+    }
+
+    (mime, etag, raw, gzip, brotli)
+}
+
+type WasmEmbedFn = fn(&str) -> Option<Vec<u8>>;
+static WASM_EMBED_COMPILER: std::sync::OnceLock<WasmEmbedFn> = std::sync::OnceLock::new();
+
+/// Register the `.tek` → `.wasm` compiler hook used by compile-time `embed_wasm("frontend.tek")`.
+pub fn register_wasm_embed_compiler(f: WasmEmbedFn) {
+    let _ = WASM_EMBED_COMPILER.set(f);
+}
+
+pub(crate) fn compile_time_embed_wasm(
+    rel_path: &str,
+) -> (String, String, Vec<u8>, Vec<u8>, Vec<u8>) {
+    use std::io::Write as _;
+
+    let raw = WASM_EMBED_COMPILER
+        .get()
+        .and_then(|f| f(rel_path))
+        .unwrap_or_default();
+    let mime = "application/wasm".to_string();
+    let hash = blake3::hash(&raw);
+    let hex = hash.to_hex();
+    let etag = format!("\"b3-{}\"", &hex.as_str()[..16]);
+
+    let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    let _ = gz_enc.write_all(&raw);
+    let gzip = gz_enc.finish().unwrap_or_default();
+
     let mut brotli = Vec::new();
     {
         let mut br_enc = brotli::CompressorWriter::new(&mut brotli, 4096, 11, 22);

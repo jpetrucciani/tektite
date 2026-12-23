@@ -39,6 +39,8 @@ pub mod trace;
 pub mod vec_search;
 pub mod wal_kv;
 
+pub use tektite_runtime_core as core;
+
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};

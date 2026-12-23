@@ -36,6 +36,7 @@ export default defineConfig({
     logo: '/tektite.svg',
     nav: [
       { text: 'Home', link: '/' },
+      { text: 'Live WASM Studio', link: '/studio/index.html', target: '_self' },
       { text: 'Getting Started', link: '/getting-started' },
       { text: 'App Platform', link: '/app-platform' },
       { text: 'Examples', link: '/examples' },
@@ -47,9 +48,10 @@ export default defineConfig({
         text: 'Introduction',
         items: [
           { text: 'Getting Started', link: '/getting-started' },
+          { text: 'Live WASM Component Studio', link: '/studio/index.html', target: '_self' },
           { text: 'Python Libraries (abi3)', link: '/python-libraries' },
           { text: 'App Platform (Web, TUI, DB, MCP)', link: '/app-platform' },
-          { text: 'Examples Gallery (01–50)', link: '/examples' },
+          { text: 'Examples Gallery (01–59)', link: '/examples' },
           { text: 'Benchmarks', link: '/BENCHMARKS' },
         ],
       },

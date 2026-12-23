@@ -1242,6 +1242,9 @@ pub extern "C" fn tk_rt_fs_write_str(path: i64, content: i64) -> i64 {
     let (Some(p), Some(c)) = (get_str(path), get_str(content)) else {
         return -1;
     };
+    if crate::tasks_core::memfs_write(&p, &c) {
+        return c.len() as i64;
+    }
     if std::fs::write(&p, c.as_bytes()).is_ok() {
         c.len() as i64
     } else {
@@ -1251,6 +1254,9 @@ pub extern "C" fn tk_rt_fs_write_str(path: i64, content: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_fs_append_str(path: i64, content: i64) -> i64 {
     with_str2(path, content, |p, c| {
+        if crate::tasks_core::memfs_append(p, c) {
+            return c.len() as i64;
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1269,11 +1275,19 @@ pub extern "C" fn tk_rt_fs_read_str(path: i64) -> i64 {
     let Some(p) = get_str(path) else {
         return insert_str(String::new());
     };
+    if crate::tasks_core::memfs_active() {
+        return insert_str(crate::tasks_core::memfs_read(&p).unwrap_or_default());
+    }
     insert_str(std::fs::read_to_string(p).unwrap_or_default())
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_fs_exists_str(path: i64) -> i64 {
-    get_str(path).map_or(0, |p| i64::from(Path::new(&p).exists()))
+    get_str(path).map_or(0, |p| {
+        if let Some(ex) = crate::tasks_core::memfs_exists(&p) {
+            return i64::from(ex);
+        }
+        i64::from(Path::new(&p).exists())
+    })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_fs_remove(path: i64) -> i64 {
@@ -3068,6 +3082,60 @@ mod web_platform_abi {
         .unwrap_or(0)
     }
     #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_web_sse_subscribe(conn: i64, topics_csv: i64) -> i64 {
+        with_str(topics_csv, |t| {
+            crate::app_platform_core::web_sse_subscribe(conn, t)
+        })
+        .unwrap_or(0)
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_web_hub_publish(topic: i64, event: i64, data: i64) -> i64 {
+        with_str3(
+            topic,
+            event,
+            data,
+            crate::app_platform_core::web_hub_publish,
+        )
+        .unwrap_or_else(|| {
+            let t = get_str(topic).unwrap_or_default();
+            let e = get_str(event).unwrap_or_default();
+            let d = get_str(data).unwrap_or_default();
+            crate::app_platform_core::web_hub_publish(&t, &e, &d)
+        })
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_web_hub_subscribers(topic: i64) -> i64 {
+        with_str(topic, crate::app_platform_core::web_hub_subscribers).unwrap_or(0)
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_web_hub_bridge_redis(addr: i64, channel: i64) -> i64 {
+        with_str2(
+            addr,
+            channel,
+            crate::app_platform_core::web_hub_bridge_redis,
+        )
+        .unwrap_or_else(|| {
+            let a = get_str(addr).unwrap_or_default();
+            let c = get_str(channel).unwrap_or_default();
+            crate::app_platform_core::web_hub_bridge_redis(&a, &c)
+        })
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_web_hub_bridge_pg(
+        addr: i64,
+        user: i64,
+        db: i64,
+        password: i64,
+        channel: i64,
+    ) -> i64 {
+        let a = get_str(addr).unwrap_or_default();
+        let u = get_str(user).unwrap_or_default();
+        let d = get_str(db).unwrap_or_default();
+        let p = get_str(password).unwrap_or_default();
+        let c = get_str(channel).unwrap_or_default();
+        crate::app_platform_core::web_hub_bridge_pg(&a, &u, &d, &p, &c)
+    }
+    #[unsafe(no_mangle)]
     pub extern "C" fn tk_rt_web_ws_accept(conn: i64) -> i64 {
         crate::app_platform_core::web_ws_accept(conn)
     }
@@ -4737,4 +4805,1283 @@ pub extern "C" fn tk_rt_base64_decode(s: i64) -> i64 {
 pub extern "C" fn tk_rt_crypto_sha1_buf(b: i64) -> i64 {
     let bytes = get_bytes(b).unwrap_or_default();
     insert_bytes(crate::posix_sys::sha1_digest_20(&bytes))
+}
+
+// ---------- Scoped Effect Providers, Structured Concurrency & Allocation Budgets ----------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_effect_push(tag: i64) -> i64 {
+    crate::tasks_core::effect_push(tag)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_effect_pop(tag: i64) -> i64 {
+    crate::tasks_core::effect_pop(tag)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_task_scope_begin() -> i64 {
+    crate::tasks_core::task_scope_begin()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_task_scope_end(scope_id: i64) -> i64 {
+    crate::tasks_core::task_scope_end(scope_id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_task_spawn(scope_id: i64, fn_ptr: i64, arg: i64) -> i64 {
+    crate::tasks_core::task_spawn(scope_id, fn_ptr, arg)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_task_cancel(scope_id: i64) -> i64 {
+    crate::tasks_core::task_cancel(scope_id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_task_is_cancelled(scope_id: i64) -> i64 {
+    crate::tasks_core::task_is_cancelled(scope_id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_task_sleep_ms(ms: i64) -> i64 {
+    crate::tasks_core::task_sleep_ms(ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_task_race2(fn_a: i64, arg_a: i64, fn_b: i64, arg_b: i64) -> i64 {
+    crate::tasks_core::task_race2(fn_a, arg_a, fn_b, arg_b)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_task_race2_winner() -> i64 {
+    crate::tasks_core::task_race2_winner()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_task_virtual_now_ms() -> i64 {
+    crate::tasks_core::task_virtual_now_ms()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_task_set_deterministic(enabled: i64) -> i64 {
+    crate::tasks_core::task_set_deterministic(enabled)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_test_alloc_count() -> i64 {
+    crate::tasks_core::alloc_count() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_test_budget_reset() -> i64 {
+    crate::tasks_core::reset_alloc_count();
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_assert_max_allocs(max_allocs: i64) -> i64 {
+    let actual = crate::tasks_core::alloc_count() as i64;
+    if actual <= max_allocs {
+        1
+    } else {
+        eprintln!("allocation budget exceeded: actual={actual}, max={max_allocs}");
+        std::process::exit(1);
+    }
+}
+
+// ---------- Native Desktop GUI (`std::ui`) ----------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_app_new(title: i64, w: i64, h: i64) -> i64 {
+    let t = get_str(title).unwrap_or_default();
+    crate::ui_core::ui_app_new(&t, w, h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_set_theme(app: i64, dark: i64) -> i64 {
+    crate::ui_core::ui_set_theme(app, dark)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_begin_frame(app: i64) -> i64 {
+    crate::ui_core::ui_begin_frame(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_end_frame(app: i64) -> i64 {
+    crate::ui_core::ui_end_frame(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_col_begin(app: i64, gap: i64, pad: i64) -> i64 {
+    crate::ui_core::ui_col_begin(app, gap, pad)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_col_end(app: i64) -> i64 {
+    crate::ui_core::ui_col_end(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_row_begin(app: i64, gap: i64, pad: i64) -> i64 {
+    crate::ui_core::ui_row_begin(app, gap, pad)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_row_end(app: i64) -> i64 {
+    crate::ui_core::ui_row_end(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_card_begin(app: i64, radius: i64, pad: i64) -> i64 {
+    crate::ui_core::ui_card_begin(app, radius, pad)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_card_end(app: i64) -> i64 {
+    crate::ui_core::ui_card_end(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_heading(app: i64, text: i64) -> i64 {
+    let t = get_str(text).unwrap_or_default();
+    crate::ui_core::ui_heading(app, &t)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_label(app: i64, text: i64) -> i64 {
+    let t = get_str(text).unwrap_or_default();
+    crate::ui_core::ui_label(app, &t)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_badge(app: i64, text: i64, kind: i64) -> i64 {
+    let t = get_str(text).unwrap_or_default();
+    crate::ui_core::ui_badge(app, &t, kind)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_button(app: i64, id: i64, text: i64, primary: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    let t = get_str(text).unwrap_or_default();
+    crate::ui_core::ui_button(app, &i, &t, primary)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_switch(app: i64, id: i64, label: i64, checked: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    let l = get_str(label).unwrap_or_default();
+    crate::ui_core::ui_switch(app, &i, &l, checked)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_progress(app: i64, val: i64, max_val: i64) -> i64 {
+    crate::ui_core::ui_progress(app, val, max_val)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_slider(app: i64, id: i64, val: i64, min_v: i64, max_v: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    crate::ui_core::ui_slider(app, &i, val, min_v, max_v)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_slider_value(app: i64, id: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    crate::ui_core::ui_slider_value(app, &i)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_split_begin(app: i64, left_w: i64, gap: i64) -> i64 {
+    crate::ui_core::ui_split_begin(app, left_w, gap)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_split_end(app: i64) -> i64 {
+    crate::ui_core::ui_split_end(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_tabs(app: i64, id: i64, labels_csv: i64, active_idx: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    let l = get_str(labels_csv).unwrap_or_default();
+    crate::ui_core::ui_tabs(app, &i, &l, active_idx)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_tab_active(app: i64, id: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    crate::ui_core::ui_tab_active(app, &i)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_checkbox(app: i64, id: i64, label: i64, checked: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    let l = get_str(label).unwrap_or_default();
+    crate::ui_core::ui_checkbox(app, &i, &l, checked)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_radio(app: i64, id: i64, label: i64, selected: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    let l = get_str(label).unwrap_or_default();
+    crate::ui_core::ui_radio(app, &i, &l, selected)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_kpi(app: i64, label: i64, value: i64, sub: i64) -> i64 {
+    let l = get_str(label).unwrap_or_default();
+    let v = get_str(value).unwrap_or_default();
+    let s = get_str(sub).unwrap_or_default();
+    crate::ui_core::ui_kpi(app, &l, &v, &s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_sparkline(app: i64, title: i64, vals_csv: i64, kind: i64) -> i64 {
+    let t = get_str(title).unwrap_or_default();
+    let v = get_str(vals_csv).unwrap_or_default();
+    crate::ui_core::ui_sparkline(app, &t, &v, kind)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_table_begin(app: i64, id: i64, headers_csv: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    let h = get_str(headers_csv).unwrap_or_default();
+    crate::ui_core::ui_table_begin(app, &i, &h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_table_row(
+    app: i64,
+    row_id: i64,
+    cells_pipe_sep: i64,
+    selected: i64,
+) -> i64 {
+    let r = get_str(row_id).unwrap_or_default();
+    let c = get_str(cells_pipe_sep).unwrap_or_default();
+    crate::ui_core::ui_table_row(app, &r, &c, selected)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_table_end(app: i64) -> i64 {
+    crate::ui_core::ui_table_end(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_toast(app: i64, kind: i64, msg: i64) -> i64 {
+    let m = get_str(msg).unwrap_or_default();
+    crate::ui_core::ui_toast(app, kind, &m)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_hover_at(app: i64, x: i64, y: i64) -> i64 {
+    crate::ui_core::ui_hover_at(app, x, y)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_hovered_id(app: i64) -> i64 {
+    insert_str(crate::ui_core::ui_hovered_id(app))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_last_key(app: i64) -> i64 {
+    insert_str(crate::ui_core::ui_last_key(app))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_resize(app: i64, w: i64, h: i64) -> i64 {
+    crate::ui_core::ui_resize(app, w, h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_width(app: i64) -> i64 {
+    crate::ui_core::ui_width(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_height(app: i64) -> i64 {
+    crate::ui_core::ui_height(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_input(app: i64, id: i64, value: i64, placeholder: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    let v = get_str(value).unwrap_or_default();
+    let p = get_str(placeholder).unwrap_or_default();
+    crate::ui_core::ui_input(app, &i, &v, &p)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_scroll_begin(app: i64, id: i64, max_h: i64, scroll_y: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    crate::ui_core::ui_scroll_begin(app, &i, max_h, scroll_y)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_scroll_end(app: i64) -> i64 {
+    crate::ui_core::ui_scroll_end(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_scroll_by(app: i64, id: i64, dy: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    crate::ui_core::ui_scroll_by(app, &i, dy)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_focus_id(app: i64, id: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    crate::ui_core::ui_focus_id(app, &i)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_focused_id(app: i64) -> i64 {
+    insert_str(crate::ui_core::ui_focused_id(app))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_type_text(app: i64, text: i64) -> i64 {
+    let t = get_str(text).unwrap_or_default();
+    crate::ui_core::ui_type_text(app, &t)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_backspace(app: i64) -> i64 {
+    crate::ui_core::ui_backspace(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_input_value(app: i64, id: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    insert_str(crate::ui_core::ui_input_value(app, &i))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_set_text(sel: i64, txt: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    let t = get_str(txt).unwrap_or_default();
+    crate::dom_core::dom_set_text(&s, &t)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_get_text(sel: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    insert_str(crate::dom_core::dom_get_text(&s))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_set_html(sel: i64, html: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    let h = get_str(html).unwrap_or_default();
+    crate::dom_core::dom_set_html(&s, &h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_get_html(sel: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    insert_str(crate::dom_core::dom_get_html(&s))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_set_attr(sel: i64, attr: i64, val: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    let a = get_str(attr).unwrap_or_default();
+    let v = get_str(val).unwrap_or_default();
+    crate::dom_core::dom_set_attr(&s, &a, &v)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_set_value(sel: i64, val: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    let v = get_str(val).unwrap_or_default();
+    crate::dom_core::dom_set_value(&s, &v)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_value(sel: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    insert_str(crate::dom_core::dom_value(&s))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_add_class(sel: i64, cls: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    let c = get_str(cls).unwrap_or_default();
+    crate::dom_core::dom_add_class(&s, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_remove_class(sel: i64, cls: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    let c = get_str(cls).unwrap_or_default();
+    crate::dom_core::dom_remove_class(&s, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_on(sel: i64, ev: i64, handler: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    let e = get_str(ev).unwrap_or_default();
+    let h = get_str(handler).unwrap_or_default();
+    crate::dom_core::dom_on(&s, &e, &h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_fetch(url: i64, handler: i64) -> i64 {
+    let u = get_str(url).unwrap_or_default();
+    let h = get_str(handler).unwrap_or_default();
+    crate::dom_core::dom_fetch(&u, &h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_post(url: i64, body: i64, handler: i64) -> i64 {
+    let u = get_str(url).unwrap_or_default();
+    let b = get_str(body).unwrap_or_default();
+    let h = get_str(handler).unwrap_or_default();
+    crate::dom_core::dom_post(&u, &b, &h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_focus(sel: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    crate::dom_core::dom_focus(&s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_log(msg: i64) -> i64 {
+    let m = get_str(msg).unwrap_or_default();
+    crate::dom_core::dom_log(&m)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_state_get(slot: i64) -> i64 {
+    crate::dom_core::dom_state_get(slot)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_state_set(slot: i64, val: i64) -> i64 {
+    crate::dom_core::dom_state_set(slot, val)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_str_get(slot: i64) -> i64 {
+    insert_str(crate::dom_core::dom_str_get(slot))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_str_set(slot: i64, val: i64) -> i64 {
+    let v = get_str(val).unwrap_or_default();
+    crate::dom_core::dom_str_set(slot, &v)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_boot_js(wasm_url: i64) -> i64 {
+    let u = get_str(wasm_url).unwrap_or_default();
+    insert_str(crate::dom_core::dom_boot_js(&u))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_ui_css() -> i64 {
+    insert_str(crate::dom_core::dom_ui_css())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_brand_svg() -> i64 {
+    insert_str(crate::dom_core::dom_brand_svg())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_reset() -> i64 {
+    crate::dom_core::dom_reset()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_escape_html(text: i64) -> i64 {
+    let s = get_str(text).unwrap_or_default();
+    insert_str(crate::dom_core::dom_escape_html(&s))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_url_encode(text: i64) -> i64 {
+    let s = get_str(text).unwrap_or_default();
+    insert_str(crate::dom_core::dom_url_encode(&s))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_http_status() -> i64 {
+    crate::dom_core::dom_http_status()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_is_online() -> i64 {
+    crate::dom_core::dom_is_online()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_storage_get(key: i64) -> i64 {
+    let k = get_str(key).unwrap_or_default();
+    insert_str(crate::dom_core::dom_storage_get(&k))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_storage_set(key: i64, val: i64) -> i64 {
+    let k = get_str(key).unwrap_or_default();
+    let v = get_str(val).unwrap_or_default();
+    crate::dom_core::dom_storage_set(&k, &v)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_queue_sync(url: i64, body: i64, cb: i64) -> i64 {
+    let u = get_str(url).unwrap_or_default();
+    let b = get_str(body).unwrap_or_default();
+    let c = get_str(cb).unwrap_or_default();
+    crate::dom_core::dom_queue_sync(&u, &b, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_sync_pending() -> i64 {
+    crate::dom_core::dom_sync_pending()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_sync_now() -> i64 {
+    crate::dom_core::dom_sync_now()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_set_online(flag: i64) -> i64 {
+    crate::dom_core::dom_set_online(flag)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_set_http_status(code: i64) -> i64 {
+    crate::dom_core::dom_set_http_status(code)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_set_class(sel: i64, cls: i64, on: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    let c = get_str(cls).unwrap_or_default();
+    crate::dom_core::dom_set_class(&s, &c, on)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_set_visible(sel: i64, vis: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    crate::dom_core::dom_set_visible(&s, vis)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_on_delegate(sel: i64, ev: i64, h: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    let e = get_str(ev).unwrap_or_default();
+    let f = get_str(h).unwrap_or_default();
+    crate::dom_core::dom_on_delegate(&s, &e, &f)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_event_action() -> i64 {
+    insert_str(crate::dom_core::dom_event_action())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_event_id() -> i64 {
+    insert_str(crate::dom_core::dom_event_id())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_set_event(action: i64, id: i64) -> i64 {
+    let a = get_str(action).unwrap_or_default();
+    let i = get_str(id).unwrap_or_default();
+    crate::dom_core::dom_set_event(&a, &i)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_route() -> i64 {
+    insert_str(crate::dom_core::dom_route())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_navigate(path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::dom_core::dom_navigate(&p)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_store_put(table: i64, id: i64, val: i64) -> i64 {
+    let t = get_str(table).unwrap_or_default();
+    let k = get_str(id).unwrap_or_default();
+    let v = get_str(val).unwrap_or_default();
+    crate::dom_core::dom_store_put(&t, &k, &v)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_store_get(table: i64, id: i64) -> i64 {
+    let t = get_str(table).unwrap_or_default();
+    let k = get_str(id).unwrap_or_default();
+    insert_str(crate::dom_core::dom_store_get(&t, &k))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_store_del(table: i64, id: i64) -> i64 {
+    let t = get_str(table).unwrap_or_default();
+    let k = get_str(id).unwrap_or_default();
+    crate::dom_core::dom_store_del(&t, &k)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_store_len(table: i64) -> i64 {
+    let t = get_str(table).unwrap_or_default();
+    crate::dom_core::dom_store_len(&t)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_store_id_at(table: i64, idx: i64) -> i64 {
+    let t = get_str(table).unwrap_or_default();
+    insert_str(crate::dom_core::dom_store_id_at(&t, idx))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_store_clear(table: i64) -> i64 {
+    let t = get_str(table).unwrap_or_default();
+    crate::dom_core::dom_store_clear(&t)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_store_load_json(table: i64, json_arr: i64) -> i64 {
+    let t = get_str(table).unwrap_or_default();
+    let j = get_str(json_arr).unwrap_or_default();
+    crate::dom_core::dom_store_load_json(&t, &j)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_store_sort(table: i64, field: i64, asc: i64) -> i64 {
+    let t = get_str(table).unwrap_or_default();
+    let f = get_str(field).unwrap_or_default();
+    crate::dom_core::dom_store_sort(&t, &f, asc)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_store_filter(table: i64, query: i64, field_filters: i64) -> i64 {
+    let t = get_str(table).unwrap_or_default();
+    let q = get_str(query).unwrap_or_default();
+    let f = get_str(field_filters).unwrap_or_default();
+    crate::dom_core::dom_store_filter(&t, &q, &f)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_store_view_id_at(table: i64, idx: i64) -> i64 {
+    let t = get_str(table).unwrap_or_default();
+    insert_str(crate::dom_core::dom_store_view_id_at(&t, idx))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_store_field(table: i64, id: i64, field: i64) -> i64 {
+    let t = get_str(table).unwrap_or_default();
+    let k = get_str(id).unwrap_or_default();
+    let f = get_str(field).unwrap_or_default();
+    insert_str(crate::dom_core::dom_store_field(&t, &k, &f))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_copy_text(text: i64) -> i64 {
+    let s = get_str(text).unwrap_or_default();
+    crate::dom_core::dom_copy_text(&s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_now_us() -> i64 {
+    crate::dom_core::dom_now_us()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_sse_open(url: i64, cb: i64) -> i64 {
+    let u = get_str(url).unwrap_or_default();
+    let c = get_str(cb).unwrap_or_default();
+    crate::dom_core::dom_sse_open(&u, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_sse_close() -> i64 {
+    crate::dom_core::dom_sse_close()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_set_timeout(ms: i64, cb: i64) -> i64 {
+    let c = get_str(cb).unwrap_or_default();
+    crate::dom_core::dom_set_timeout(ms, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_set_interval(ms: i64, cb: i64) -> i64 {
+    let c = get_str(cb).unwrap_or_default();
+    crate::dom_core::dom_set_interval(ms, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_clear_timer(id: i64) -> i64 {
+    crate::dom_core::dom_clear_timer(id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_checked(sel: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    crate::dom_core::dom_checked(&s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_set_checked(sel: i64, flag: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    crate::dom_core::dom_set_checked(&s, flag)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_event_key() -> i64 {
+    insert_str(crate::dom_core::dom_event_key())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_popover_open(pop: i64, anchor: i64, place: i64) -> i64 {
+    let p = get_str(pop).unwrap_or_default();
+    let a = get_str(anchor).unwrap_or_default();
+    let pl = get_str(place).unwrap_or_default();
+    crate::dom_core::dom_popover_open(&p, &a, &pl)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_popover_close() -> i64 {
+    crate::dom_core::dom_popover_close()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_file_bind(sel: i64, cb: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    let c = get_str(cb).unwrap_or_default();
+    crate::dom_core::dom_file_bind(&s, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_upload(sel: i64, url: i64, cb: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    let u = get_str(url).unwrap_or_default();
+    let c = get_str(cb).unwrap_or_default();
+    crate::dom_core::dom_upload(&s, &u, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_download_text(fname: i64, mime: i64, content: i64) -> i64 {
+    let f = get_str(fname).unwrap_or_default();
+    let m = get_str(mime).unwrap_or_default();
+    let c = get_str(content).unwrap_or_default();
+    crate::dom_core::dom_download_text(&f, &m, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_dnd_bind(sel: i64, cb: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    let c = get_str(cb).unwrap_or_default();
+    crate::dom_core::dom_dnd_bind(&s, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_json_get(json: i64, key: i64) -> i64 {
+    let j = get_str(json).unwrap_or_default();
+    let k = get_str(key).unwrap_or_default();
+    insert_str(crate::dom_core::dom_json_get(&j, &k))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_toast(kind: i64, msg: i64, duration_ms: i64) -> i64 {
+    let k = get_str(kind).unwrap_or_default();
+    let m = get_str(msg).unwrap_or_default();
+    crate::dom_core::dom_toast(&k, &m, duration_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_toast_pos(pos: i64) -> i64 {
+    let p = get_str(pos).unwrap_or_default();
+    crate::dom_core::dom_toast_pos(&p)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_last_toast() -> i64 {
+    insert_str(crate::dom_core::dom_last_toast())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_confirm(title: i64, msg: i64, ok_label: i64, on_ok: i64) -> i64 {
+    let t = get_str(title).unwrap_or_default();
+    let m = get_str(msg).unwrap_or_default();
+    let o = get_str(ok_label).unwrap_or_default();
+    let c = get_str(on_ok).unwrap_or_default();
+    crate::dom_core::dom_confirm(&t, &m, &o, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_html_begin() -> i64 {
+    crate::dom_core::dom_html_begin()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_html_push(chunk: i64) -> i64 {
+    let c = get_str(chunk).unwrap_or_default();
+    crate::dom_core::dom_html_push(&c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_html_push_esc(text: i64) -> i64 {
+    let t = get_str(text).unwrap_or_default();
+    crate::dom_core::dom_html_push_esc(&t)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_html_commit(sel: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    crate::dom_core::dom_html_commit(&s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_divider(app: i64) -> i64 {
+    crate::ui_core::ui_divider(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_spacer(app: i64, px: i64) -> i64 {
+    crate::ui_core::ui_spacer(app, px)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_click_at(app: i64, x: i64, y: i64) -> i64 {
+    crate::ui_core::ui_click_at(app, x, y)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_click_id(app: i64, id: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    crate::ui_core::ui_click_id(app, &i)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_widget_bounds_x(app: i64, id: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    crate::ui_core::ui_widget_bounds_x(app, &i)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_widget_bounds_y(app: i64, id: i64) -> i64 {
+    let i = get_str(id).unwrap_or_default();
+    crate::ui_core::ui_widget_bounds_y(app, &i)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_last_event_kind(app: i64) -> i64 {
+    crate::ui_core::ui_last_event_kind(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_last_event_id(app: i64) -> i64 {
+    insert_str(crate::ui_core::ui_last_event_id(app))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_widget_count(app: i64) -> i64 {
+    crate::ui_core::ui_widget_count(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_pixel_at(app: i64, x: i64, y: i64) -> i64 {
+    crate::ui_core::ui_pixel_at(app, x, y)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_encode_png(app: i64) -> i64 {
+    insert_bytes(crate::ui_core::ui_encode_png(app))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_save_png(app: i64, path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::ui_core::ui_save_png(app, &p)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_export_svg(app: i64) -> i64 {
+    insert_str(crate::ui_core::ui_export_svg(app))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_window_open(app: i64) -> i64 {
+    crate::ui_core::ui_window_open(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_window_present(app: i64) -> i64 {
+    crate::ui_core::ui_window_present(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_window_poll_event(app: i64, timeout_ms: i64) -> i64 {
+    crate::ui_core::ui_window_poll_event(app, timeout_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_window_close(app: i64) -> i64 {
+    crate::ui_core::ui_window_close(app)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ui_app_free(app: i64) -> i64 {
+    crate::ui_core::ui_app_free(app)
+}
+
+// ---------- Media, Image, Audio, SVG, YAML, CBOR, MessagePack, Markdown, LZ4, ZIP, Git ----------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_new(w: i64, h: i64) -> i64 {
+    crate::media_formats::img_new(w, h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_width(h: i64) -> i64 {
+    crate::media_formats::img_width(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_height(h: i64) -> i64 {
+    crate::media_formats::img_height(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_fill(h: i64, rgba: i64) -> i64 {
+    crate::media_formats::img_fill(h, rgba)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_set_pixel(h: i64, x: i64, y: i64, rgba: i64) -> i64 {
+    crate::media_formats::img_set_pixel(h, x, y, rgba)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_get_pixel(h: i64, x: i64, y: i64) -> i64 {
+    crate::media_formats::img_get_pixel(h, x, y)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_fill_rect(h: i64, x: i64, y: i64, w: i64, h2: i64, rgba: i64) -> i64 {
+    crate::media_formats::img_fill_rect(h, x, y, w, h2, rgba)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_fill_circle(h: i64, cx: i64, cy: i64, r: i64, rgba: i64) -> i64 {
+    crate::media_formats::img_fill_circle(h, cx, cy, r, rgba)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_draw_line(
+    h: i64,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    rgba: i64,
+) -> i64 {
+    crate::media_formats::img_draw_line(h, x0, y0, x1, y1, rgba)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_resize(h: i64, nw: i64, nh: i64) -> i64 {
+    crate::media_formats::img_resize(h, nw, nh)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_encode_png(h: i64) -> i64 {
+    insert_bytes(crate::media_formats::img_encode_png(h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_decode_png(b: i64) -> i64 {
+    let bytes = get_bytes(b).unwrap_or_default();
+    crate::media_formats::img_decode_png(&bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_save_png(h: i64, path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::media_formats::img_save_png(h, &p)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_load_png(path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::media_formats::img_load_png(&p)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_encode_bmp(h: i64) -> i64 {
+    insert_bytes(crate::media_formats::img_encode_bmp(h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_encode_ppm(h: i64) -> i64 {
+    insert_bytes(crate::media_formats::img_encode_ppm(h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_img_free(h: i64) -> i64 {
+    crate::media_formats::img_free(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_audio_new(sr: i64, ch: i64) -> i64 {
+    crate::media_formats::audio_new(sr, ch)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_audio_len(h: i64) -> i64 {
+    crate::media_formats::audio_len(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_audio_sample_rate(h: i64) -> i64 {
+    crate::media_formats::audio_sample_rate(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_audio_gen_sine(h: i64, freq: i64, dur: i64, amp: i64) -> i64 {
+    crate::media_formats::audio_gen_sine(h, freq, dur, amp)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_audio_gen_square(h: i64, freq: i64, dur: i64, amp: i64) -> i64 {
+    crate::media_formats::audio_gen_square(h, freq, dur, amp)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_audio_mix(dst: i64, src: i64, gain: i64) -> i64 {
+    crate::media_formats::audio_mix(dst, src, gain)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_audio_apply_adsr(h: i64, a: i64, d: i64, s: i64, r: i64) -> i64 {
+    crate::media_formats::audio_apply_adsr(h, a, d, s, r)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_audio_peak(h: i64) -> i64 {
+    crate::media_formats::audio_peak(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_audio_encode_wav(h: i64) -> i64 {
+    insert_bytes(crate::media_formats::audio_encode_wav(h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_audio_decode_wav(b: i64) -> i64 {
+    let bytes = get_bytes(b).unwrap_or_default();
+    crate::media_formats::audio_decode_wav(&bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_audio_save_wav(h: i64, path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::media_formats::audio_save_wav(h, &p)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_audio_load_wav(path: i64) -> i64 {
+    let p = get_str(path).unwrap_or_default();
+    crate::media_formats::audio_load_wav(&p)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_audio_free(h: i64) -> i64 {
+    crate::media_formats::audio_free(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svg_new(w: i64, h: i64) -> i64 {
+    crate::media_formats::svg_new(w, h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svg_rect(
+    h: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h2: i64,
+    fill: i64,
+    rx: i64,
+) -> i64 {
+    let f = get_str(fill).unwrap_or_default();
+    crate::media_formats::svg_rect(h, x, y, w, h2, &f, rx)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svg_circle(h: i64, cx: i64, cy: i64, r: i64, fill: i64) -> i64 {
+    let f = get_str(fill).unwrap_or_default();
+    crate::media_formats::svg_circle(h, cx, cy, r, &f)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svg_line(
+    h: i64,
+    x1: i64,
+    y1: i64,
+    x2: i64,
+    y2: i64,
+    stroke: i64,
+    sw: i64,
+) -> i64 {
+    let s = get_str(stroke).unwrap_or_default();
+    crate::media_formats::svg_line(h, x1, y1, x2, y2, &s, sw)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svg_text(h: i64, x: i64, y: i64, text: i64, fill: i64, size: i64) -> i64 {
+    let t = get_str(text).unwrap_or_default();
+    let f = get_str(fill).unwrap_or_default();
+    crate::media_formats::svg_text(h, x, y, &t, &f, size)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svg_to_str(h: i64) -> i64 {
+    insert_str(crate::media_formats::svg_to_str(h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_svg_free(h: i64) -> i64 {
+    crate::media_formats::svg_free(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_yaml_to_json(s: i64) -> i64 {
+    let y = get_str(s).unwrap_or_default();
+    insert_str(crate::media_formats::yaml_to_json(&y))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_to_yaml(s: i64) -> i64 {
+    let j = get_str(s).unwrap_or_default();
+    insert_str(crate::media_formats::json_to_yaml(&j))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_yaml_get(s: i64, path: i64) -> i64 {
+    let y = get_str(s).unwrap_or_default();
+    let p = get_str(path).unwrap_or_default();
+    insert_str(crate::media_formats::yaml_get(&y, &p))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cbor_encode_json(s: i64) -> i64 {
+    let j = get_str(s).unwrap_or_default();
+    insert_bytes(crate::media_formats::cbor_encode_json(&j))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_cbor_decode_json(b: i64) -> i64 {
+    let bytes = get_bytes(b).unwrap_or_default();
+    insert_str(crate::media_formats::cbor_decode_json(&bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_msgpack_encode_json(s: i64) -> i64 {
+    let j = get_str(s).unwrap_or_default();
+    insert_bytes(crate::media_formats::msgpack_encode_json(&j))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_msgpack_decode_json(b: i64) -> i64 {
+    let bytes = get_bytes(b).unwrap_or_default();
+    insert_str(crate::media_formats::msgpack_decode_json(&bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_md_to_html(s: i64) -> i64 {
+    let md = get_str(s).unwrap_or_default();
+    insert_str(crate::media_formats::md_to_html(&md))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_lz4_compress(b: i64) -> i64 {
+    let bytes = get_bytes(b).unwrap_or_default();
+    insert_bytes(crate::media_formats::lz4_compress(&bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_lz4_decompress(b: i64) -> i64 {
+    let bytes = get_bytes(b).unwrap_or_default();
+    insert_bytes(crate::media_formats::lz4_decompress(&bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_zip_new() -> i64 {
+    crate::media_formats::zip_new()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_zip_add_str(z: i64, name: i64, content: i64) -> i64 {
+    let n = get_str(name).unwrap_or_default();
+    let c = get_str(content).unwrap_or_default();
+    crate::media_formats::zip_add_bytes(z, &n, c.into_bytes())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_zip_add_bytes(z: i64, name: i64, b: i64) -> i64 {
+    let n = get_str(name).unwrap_or_default();
+    let bytes = get_bytes(b).unwrap_or_default();
+    crate::media_formats::zip_add_bytes(z, &n, bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_zip_finish(z: i64) -> i64 {
+    insert_bytes(crate::media_formats::zip_finish(z))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_zip_list_json(b: i64) -> i64 {
+    let bytes = get_bytes(b).unwrap_or_default();
+    insert_str(crate::media_formats::zip_list_json(&bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_zip_read_bytes(b: i64, name: i64) -> i64 {
+    let bytes = get_bytes(b).unwrap_or_default();
+    let n = get_str(name).unwrap_or_default();
+    insert_bytes(crate::media_formats::zip_read_bytes(&bytes, &n))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_zip_read_str(b: i64, name: i64) -> i64 {
+    let bytes = get_bytes(b).unwrap_or_default();
+    let n = get_str(name).unwrap_or_default();
+    let raw = crate::media_formats::zip_read_bytes(&bytes, &n);
+    insert_str(String::from_utf8_lossy(&raw).into_owned())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_git_is_repo(dir: i64) -> i64 {
+    let d = get_str(dir).unwrap_or_default();
+    crate::media_formats::git_is_repo(&d)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_git_head_branch(dir: i64) -> i64 {
+    let d = get_str(dir).unwrap_or_default();
+    insert_str(crate::media_formats::git_head_branch(&d))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_git_head_commit(dir: i64) -> i64 {
+    let d = get_str(dir).unwrap_or_default();
+    insert_str(crate::media_formats::git_head_commit(&d))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_git_blob_hash(b: i64) -> i64 {
+    let bytes = get_bytes(b).unwrap_or_default();
+    insert_str(crate::media_formats::git_blob_hash(&bytes))
 }

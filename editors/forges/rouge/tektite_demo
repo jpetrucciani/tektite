@@ -1,0 +1,44 @@
+#!/usr/bin/env tektite
+//! Visual sample for Rouge (GitLab) syntax highlighting.
+
+import std::sys_raw
+import std::crypto
+
+pub const DEFAULT_PORT: i64 = 8080
+
+derive(Json)
+pub struct Config {
+    pub host: Str,
+    pub port: i64,
+}
+
+endian(big) bitstruct PacketHeader {
+    version: u8,
+    flags: u8,
+    length: u16,
+}
+
+total pub fn clamp(x: i64, hi: i64) -> i64
+    where hi >= 0
+    ensures result >= 0
+{
+    if x < 0 {
+        return 0
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+pub fn probe_fd(path: Str) -> i64 needs { SysRaw } {
+    trusted {
+        let fd = fd_open(path, O_RDONLY, 0)
+        if fd >= 0 {
+            defer { let _ = fd_close(fd) }
+            let msg = f"opened fd={fd} on {path}"
+            let _ = str_print(msg)
+        }
+        return fd
+    }
+}

@@ -38,6 +38,10 @@ pub enum Attr {
         span: Span,
     },
     Total(Span),
+    Budget {
+        max_heap_allocs: u64,
+        span: Span,
+    },
 }
 
 /// Optional inline `arg(...)` metadata on a `derive(Cli)` struct field.
@@ -505,6 +509,7 @@ pub enum UnaryOp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BinaryOp {
+    Coalesce,
     Or,
     And,
     Eq,

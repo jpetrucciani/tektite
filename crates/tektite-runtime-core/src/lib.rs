@@ -17,14 +17,17 @@ pub mod core_abi;
 pub mod coreutils_core;
 pub mod crypto_kdf_ed25519;
 pub mod crypto_pq_ssh;
+pub mod dom_core;
 pub mod http_data_core;
 pub mod linux_sys;
+pub mod media_formats;
 pub mod moreutils_core;
 pub mod mux_stdio;
 pub mod net_egress;
 pub mod ninep_core;
 pub mod posix_sys;
 pub mod swiss_core;
+pub mod tasks_core;
 pub mod tls_client;
 #[cfg(feature = "toolbox")]
 pub mod toolbox_archive;
@@ -41,6 +44,7 @@ pub mod toolbox_net_sys;
 #[cfg(feature = "toolbox")]
 pub mod toolbox_sh;
 pub mod tui_core;
+pub mod ui_core;
 #[cfg(feature = "web")]
 pub mod web_auth_core;
 #[cfg(feature = "web")]

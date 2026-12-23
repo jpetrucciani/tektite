@@ -64,6 +64,41 @@ fn split_cmd_tokens(line: &str) -> Vec<String> {
     out
 }
 
+pub(crate) fn resp_encode_args(args: &[&str]) -> Vec<u8> {
+    let mut wire = Vec::with_capacity(64);
+    let _ = write!(wire, "*{}\r\n", args.len());
+    for a in args {
+        let _ = write!(wire, "${}\r\n", a.len());
+        wire.extend_from_slice(a.as_bytes());
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire
+}
+
+pub(crate) fn read_resp_array(r: &mut BufReader<TcpStream>) -> io::Result<Vec<String>> {
+    const MAX_RESP_LINE: u64 = 64 * 1024;
+    let mut line_buf = Vec::new();
+    let n = r.take(MAX_RESP_LINE).read_until(b'\n', &mut line_buf)?;
+    if n == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+    }
+    let line = String::from_utf8_lossy(&line_buf);
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if let Some(rest) = trimmed.strip_prefix('*') {
+        let count: i64 = rest.parse().unwrap_or(-1);
+        if count <= 0 || count > 64 {
+            return Ok(Vec::new());
+        }
+        let mut items = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            items.push(read_resp_value_depth(r, 1)?);
+        }
+        Ok(items)
+    } else {
+        Ok(vec![trimmed.to_string()])
+    }
+}
+
 fn read_resp_value(r: &mut BufReader<TcpStream>) -> io::Result<String> {
     read_resp_value_depth(r, 0)
 }
@@ -220,7 +255,7 @@ fn pg_conns() -> &'static Mutex<HashMap<i64, PgConn>> {
     PG_CONNS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn pg_read_msg(stream: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
+pub(crate) fn pg_read_msg(stream: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
     const MAX_PG_MSG_BYTES: usize = 16 * 1024 * 1024;
     let mut hdr = [0u8; 5];
     stream.read_exact(&mut hdr)?;
@@ -237,7 +272,7 @@ fn pg_read_msg(stream: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
     Ok((tag, body))
 }
 
-fn pg_write_msg(stream: &mut TcpStream, tag: u8, payload: &[u8]) -> io::Result<()> {
+pub(crate) fn pg_write_msg(stream: &mut TcpStream, tag: u8, payload: &[u8]) -> io::Result<()> {
     let len = (payload.len() + 4) as u32;
     let mut buf = Vec::with_capacity(5 + payload.len());
     buf.push(tag);
@@ -247,18 +282,23 @@ fn pg_write_msg(stream: &mut TcpStream, tag: u8, payload: &[u8]) -> io::Result<(
     stream.flush()
 }
 
-pub fn pg_connect(host_port: &str, user: &str, database: &str, password: &str) -> i64 {
+pub(crate) fn pg_open_stream(
+    host_port: &str,
+    user: &str,
+    database: &str,
+    password: &str,
+) -> Result<TcpStream, i64> {
     let Ok(mut addrs) = host_port.to_socket_addrs() else {
-        return -1;
+        return Err(-1);
     };
     let Some(sa) = addrs.next() else {
-        return -1;
+        return Err(-1);
     };
     if user.contains('\0') || database.contains('\0') || password.contains('\0') {
-        return -1;
+        return Err(-1);
     }
     let Ok(mut stream) = TcpStream::connect_timeout(&sa, Duration::from_secs(3)) else {
-        return -1;
+        return Err(-1);
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -279,7 +319,7 @@ pub fn pg_connect(host_port: &str, user: &str, database: &str, password: &str) -
     startup.extend_from_slice(&total_len.to_be_bytes());
     startup.extend_from_slice(&payload);
     if stream.write_all(&startup).is_err() || stream.flush().is_err() {
-        return -2;
+        return Err(-2);
     }
 
     let mut scram_client_nonce = String::new();
@@ -288,26 +328,24 @@ pub fn pg_connect(host_port: &str, user: &str, database: &str, password: &str) -
 
     loop {
         let Ok((tag, body)) = pg_read_msg(&mut stream) else {
-            return -3;
+            return Err(-3);
         };
         match tag {
             b'R' => {
                 if body.len() < 4 {
-                    return -4;
+                    return Err(-4);
                 }
                 let auth_code = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                 match auth_code {
                     0 => {} // AuthenticationOk
                     3 => {
-                        // CleartextPassword
                         let mut pw = password.as_bytes().to_vec();
                         pw.push(0);
                         if pg_write_msg(&mut stream, b'p', &pw).is_err() {
-                            return -5;
+                            return Err(-5);
                         }
                     }
                     5 if body.len() >= 8 => {
-                        // MD5Password: "md5" + md5(md5(password + user) + salt)
                         let mut first_in = Vec::with_capacity(password.len() + user.len());
                         first_in.extend_from_slice(password.as_bytes());
                         first_in.extend_from_slice(user.as_bytes());
@@ -319,14 +357,13 @@ pub fn pg_connect(host_port: &str, user: &str, database: &str, password: &str) -
                         let mut pw = format!("md5{h2}").into_bytes();
                         pw.push(0);
                         if pg_write_msg(&mut stream, b'p', &pw).is_err() {
-                            return -5;
+                            return Err(-5);
                         }
                     }
                     10 => {
-                        // AuthenticationSASL (RFC 5802 / 7677 SCRAM-SHA-256 — Postgres 14+ default)
                         let mechs = String::from_utf8_lossy(&body[4..]);
                         if !mechs.split('\0').any(|m| m == "SCRAM-SHA-256") {
-                            return -6;
+                            return Err(-6);
                         }
                         let mut nonce_raw = [0u8; 18];
                         fill_csprng(&mut nonce_raw);
@@ -339,11 +376,10 @@ pub fn pg_connect(host_port: &str, user: &str, database: &str, password: &str) -
                         resp.extend_from_slice(&(initial.len() as i32).to_be_bytes());
                         resp.extend_from_slice(initial.as_bytes());
                         if pg_write_msg(&mut stream, b'p', &resp).is_err() {
-                            return -5;
+                            return Err(-5);
                         }
                     }
                     11 => {
-                        // AuthenticationSASLContinue
                         let server_first = String::from_utf8_lossy(&body[4..]).into_owned();
                         let mut r_full = "";
                         let mut s_b64 = "";
@@ -362,10 +398,10 @@ pub fn pg_connect(host_port: &str, user: &str, database: &str, password: &str) -
                             || iters == 0
                             || iters > 1_000_000
                         {
-                            return -6;
+                            return Err(-6);
                         }
                         let Ok(salt) = base64_decode(s_b64.as_bytes(), true) else {
-                            return -6;
+                            return Err(-6);
                         };
                         let salted_pw = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iters);
                         let client_key = hmac_sha256(&salted_pw, b"Client Key");
@@ -386,41 +422,83 @@ pub fn pg_connect(host_port: &str, user: &str, database: &str, password: &str) -
                         let proof_b64 = String::from_utf8_lossy(&proof_enc);
                         let client_final = format!("{client_final_no_proof},p={proof_b64}");
                         if pg_write_msg(&mut stream, b'p', client_final.as_bytes()).is_err() {
-                            return -5;
+                            return Err(-5);
                         }
                     }
                     12 => {
-                        // AuthenticationSASLFinal — verify server signature in constant time
                         let server_final = String::from_utf8_lossy(&body[4..]);
                         let Some(v_b64) =
                             server_final.split(',').find_map(|p| p.strip_prefix("v="))
                         else {
-                            return -6;
+                            return Err(-6);
                         };
                         let Ok(got_sig) = base64_decode(v_b64.as_bytes(), true) else {
-                            return -6;
+                            return Err(-6);
                         };
                         let Some(exp_sig) = scram_expected_server_sig else {
-                            return -6;
+                            return Err(-6);
                         };
                         if !const_eq_bytes(&got_sig, &exp_sig) {
-                            return -6;
+                            return Err(-6);
                         }
                     }
-                    _ => return -6,
+                    _ => return Err(-6),
                 }
             }
-            b'Z' => {
-                // ReadyForQuery
-                let id = next_db_id();
-                if let Ok(mut m) = pg_conns().lock() {
-                    m.insert(id, PgConn { stream });
-                }
-                return id;
-            }
-            b'E' => return -7,
+            b'Z' => return Ok(stream),
+            b'E' => return Err(-7),
             _ => {}
         }
+    }
+}
+
+/// SQL-injection-proof parameterized `SELECT pg_notify($1, $2)` over a live `pgwire` stream.
+pub(crate) fn pg_notify_send(
+    stream: &mut TcpStream,
+    channel: &str,
+    payload: &str,
+) -> io::Result<()> {
+    let sql = "SELECT pg_notify($1, $2)";
+    let mut parse_msg = Vec::with_capacity(sql.len() + 4);
+    parse_msg.push(0);
+    parse_msg.extend_from_slice(sql.as_bytes());
+    parse_msg.push(0);
+    parse_msg.extend_from_slice(&0i16.to_be_bytes());
+
+    let mut bind_msg = Vec::with_capacity(channel.len() + payload.len() + 24);
+    bind_msg.push(0);
+    bind_msg.push(0);
+    bind_msg.extend_from_slice(&0i16.to_be_bytes());
+    bind_msg.extend_from_slice(&2i16.to_be_bytes());
+    for p in [channel, payload] {
+        bind_msg.extend_from_slice(&(p.len() as i32).to_be_bytes());
+        bind_msg.extend_from_slice(p.as_bytes());
+    }
+    bind_msg.extend_from_slice(&0i16.to_be_bytes());
+
+    let exec_msg = [0u8, 0, 0, 0, 0];
+    pg_write_msg(stream, b'P', &parse_msg)?;
+    pg_write_msg(stream, b'B', &bind_msg)?;
+    pg_write_msg(stream, b'E', &exec_msg)?;
+    pg_write_msg(stream, b'S', &[])?;
+    loop {
+        let (tag, _) = pg_read_msg(stream)?;
+        if tag == b'Z' {
+            return Ok(());
+        }
+    }
+}
+
+pub fn pg_connect(host_port: &str, user: &str, database: &str, password: &str) -> i64 {
+    match pg_open_stream(host_port, user, database, password) {
+        Ok(stream) => {
+            let id = next_db_id();
+            if let Ok(mut m) = pg_conns().lock() {
+                m.insert(id, PgConn { stream });
+            }
+            id
+        }
+        Err(code) => code,
     }
 }
 

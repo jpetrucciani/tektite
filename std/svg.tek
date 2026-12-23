@@ -1,0 +1,57 @@
+//! std::svg — Declarative SVG vector document builder.
+
+pub fn new(w: i64, h: i64) -> i64 {
+    return svg_new(w, h)
+}
+
+pub fn rect(doc: i64, x: i64, y: i64, w: i64, h: i64, fill: Str, rx: i64) -> i64 {
+    return svg_rect(doc, x, y, w, h, fill, rx)
+}
+
+pub fn circle(doc: i64, cx: i64, cy: i64, r: i64, fill: Str) -> i64 {
+    return svg_circle(doc, cx, cy, r, fill)
+}
+
+pub fn line(doc: i64, x1: i64, y1: i64, x2: i64, y2: i64, stroke: Str, sw: i64) -> i64 {
+    return svg_line(doc, x1, y1, x2, y2, stroke, sw)
+}
+
+pub fn text(doc: i64, x: i64, y: i64, body: Str, fill: Str, size: i64) -> i64 {
+    return svg_text(doc, x, y, body, fill, size)
+}
+
+pub fn render(doc: i64) -> Str {
+    return svg_to_str(doc)
+}
+
+pub fn free(doc: i64) -> i64 {
+    return svg_free(doc)
+}
+
+pub fn svg_create(w: i64, h: i64) -> i64 {
+    return svg_new(w, h)
+}
+
+pub fn svg_add_rect(doc: i64, x: i64, y: i64, w: i64, h: i64, fill: Str, rx: i64) -> i64 {
+    return svg_rect(doc, x, y, w, h, fill, rx)
+}
+
+pub fn svg_add_circle(doc: i64, cx: i64, cy: i64, r: i64, fill: Str) -> i64 {
+    return svg_circle(doc, cx, cy, r, fill)
+}
+
+pub fn svg_add_line(doc: i64, x1: i64, y1: i64, x2: i64, y2: i64, stroke: Str, sw: i64) -> i64 {
+    return svg_line(doc, x1, y1, x2, y2, stroke, sw)
+}
+
+pub fn svg_add_text(doc: i64, x: i64, y: i64, body: Str, fill: Str, size: i64) -> i64 {
+    return svg_text(doc, x, y, body, fill, size)
+}
+
+pub fn svg_render(doc: i64) -> Str {
+    return svg_to_str(doc)
+}
+
+pub fn svg_destroy(doc: i64) -> i64 {
+    return svg_free(doc)
+}

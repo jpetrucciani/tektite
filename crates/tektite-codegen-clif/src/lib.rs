@@ -2351,6 +2351,26 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_web_sse_send as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_web_sse_subscribe",
+            tektite_runtime::stdlib_abi::tk_rt_web_sse_subscribe as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_web_hub_publish",
+            tektite_runtime::stdlib_abi::tk_rt_web_hub_publish as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_web_hub_subscribers",
+            tektite_runtime::stdlib_abi::tk_rt_web_hub_subscribers as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_web_hub_bridge_redis",
+            tektite_runtime::stdlib_abi::tk_rt_web_hub_bridge_redis as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_web_hub_bridge_pg",
+            tektite_runtime::stdlib_abi::tk_rt_web_hub_bridge_pg as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_web_ws_accept",
             tektite_runtime::stdlib_abi::tk_rt_web_ws_accept as *const u8,
         );
@@ -2766,6 +2786,858 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_net_tcp_port",
             tektite_runtime::stdlib_abi::tk_rt_net_tcp_port as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_effect_push",
+            tektite_runtime::stdlib_abi::tk_rt_effect_push as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_effect_pop",
+            tektite_runtime::stdlib_abi::tk_rt_effect_pop as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_task_scope_begin",
+            tektite_runtime::stdlib_abi::tk_rt_task_scope_begin as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_task_scope_end",
+            tektite_runtime::stdlib_abi::tk_rt_task_scope_end as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_task_spawn",
+            tektite_runtime::stdlib_abi::tk_rt_task_spawn as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_task_cancel",
+            tektite_runtime::stdlib_abi::tk_rt_task_cancel as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_task_is_cancelled",
+            tektite_runtime::stdlib_abi::tk_rt_task_is_cancelled as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_task_sleep_ms",
+            tektite_runtime::stdlib_abi::tk_rt_task_sleep_ms as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_task_race2",
+            tektite_runtime::stdlib_abi::tk_rt_task_race2 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_task_race2_winner",
+            tektite_runtime::stdlib_abi::tk_rt_task_race2_winner as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_task_virtual_now_ms",
+            tektite_runtime::stdlib_abi::tk_rt_task_virtual_now_ms as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_task_set_deterministic",
+            tektite_runtime::stdlib_abi::tk_rt_task_set_deterministic as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_app_new",
+            tektite_runtime::stdlib_abi::tk_rt_ui_app_new as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_set_theme",
+            tektite_runtime::stdlib_abi::tk_rt_ui_set_theme as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_begin_frame",
+            tektite_runtime::stdlib_abi::tk_rt_ui_begin_frame as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_end_frame",
+            tektite_runtime::stdlib_abi::tk_rt_ui_end_frame as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_col_begin",
+            tektite_runtime::stdlib_abi::tk_rt_ui_col_begin as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_col_end",
+            tektite_runtime::stdlib_abi::tk_rt_ui_col_end as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_row_begin",
+            tektite_runtime::stdlib_abi::tk_rt_ui_row_begin as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_row_end",
+            tektite_runtime::stdlib_abi::tk_rt_ui_row_end as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_card_begin",
+            tektite_runtime::stdlib_abi::tk_rt_ui_card_begin as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_card_end",
+            tektite_runtime::stdlib_abi::tk_rt_ui_card_end as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_heading",
+            tektite_runtime::stdlib_abi::tk_rt_ui_heading as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_label",
+            tektite_runtime::stdlib_abi::tk_rt_ui_label as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_badge",
+            tektite_runtime::stdlib_abi::tk_rt_ui_badge as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_button",
+            tektite_runtime::stdlib_abi::tk_rt_ui_button as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_switch",
+            tektite_runtime::stdlib_abi::tk_rt_ui_switch as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_progress",
+            tektite_runtime::stdlib_abi::tk_rt_ui_progress as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_slider",
+            tektite_runtime::stdlib_abi::tk_rt_ui_slider as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_slider_value",
+            tektite_runtime::stdlib_abi::tk_rt_ui_slider_value as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_split_begin",
+            tektite_runtime::stdlib_abi::tk_rt_ui_split_begin as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_split_end",
+            tektite_runtime::stdlib_abi::tk_rt_ui_split_end as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_tabs",
+            tektite_runtime::stdlib_abi::tk_rt_ui_tabs as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_tab_active",
+            tektite_runtime::stdlib_abi::tk_rt_ui_tab_active as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_checkbox",
+            tektite_runtime::stdlib_abi::tk_rt_ui_checkbox as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_radio",
+            tektite_runtime::stdlib_abi::tk_rt_ui_radio as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_kpi",
+            tektite_runtime::stdlib_abi::tk_rt_ui_kpi as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_sparkline",
+            tektite_runtime::stdlib_abi::tk_rt_ui_sparkline as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_table_begin",
+            tektite_runtime::stdlib_abi::tk_rt_ui_table_begin as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_table_row",
+            tektite_runtime::stdlib_abi::tk_rt_ui_table_row as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_table_end",
+            tektite_runtime::stdlib_abi::tk_rt_ui_table_end as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_toast",
+            tektite_runtime::stdlib_abi::tk_rt_ui_toast as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_hover_at",
+            tektite_runtime::stdlib_abi::tk_rt_ui_hover_at as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_hovered_id",
+            tektite_runtime::stdlib_abi::tk_rt_ui_hovered_id as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_last_key",
+            tektite_runtime::stdlib_abi::tk_rt_ui_last_key as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_resize",
+            tektite_runtime::stdlib_abi::tk_rt_ui_resize as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_width",
+            tektite_runtime::stdlib_abi::tk_rt_ui_width as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_height",
+            tektite_runtime::stdlib_abi::tk_rt_ui_height as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_input",
+            tektite_runtime::stdlib_abi::tk_rt_ui_input as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_scroll_begin",
+            tektite_runtime::stdlib_abi::tk_rt_ui_scroll_begin as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_scroll_end",
+            tektite_runtime::stdlib_abi::tk_rt_ui_scroll_end as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_scroll_by",
+            tektite_runtime::stdlib_abi::tk_rt_ui_scroll_by as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_focus_id",
+            tektite_runtime::stdlib_abi::tk_rt_ui_focus_id as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_focused_id",
+            tektite_runtime::stdlib_abi::tk_rt_ui_focused_id as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_type_text",
+            tektite_runtime::stdlib_abi::tk_rt_ui_type_text as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_backspace",
+            tektite_runtime::stdlib_abi::tk_rt_ui_backspace as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_input_value",
+            tektite_runtime::stdlib_abi::tk_rt_ui_input_value as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_set_text",
+            tektite_runtime::stdlib_abi::tk_rt_dom_set_text as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_get_text",
+            tektite_runtime::stdlib_abi::tk_rt_dom_get_text as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_set_html",
+            tektite_runtime::stdlib_abi::tk_rt_dom_set_html as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_get_html",
+            tektite_runtime::stdlib_abi::tk_rt_dom_get_html as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_set_attr",
+            tektite_runtime::stdlib_abi::tk_rt_dom_set_attr as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_set_value",
+            tektite_runtime::stdlib_abi::tk_rt_dom_set_value as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_value",
+            tektite_runtime::stdlib_abi::tk_rt_dom_value as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_add_class",
+            tektite_runtime::stdlib_abi::tk_rt_dom_add_class as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_remove_class",
+            tektite_runtime::stdlib_abi::tk_rt_dom_remove_class as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_on",
+            tektite_runtime::stdlib_abi::tk_rt_dom_on as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_fetch",
+            tektite_runtime::stdlib_abi::tk_rt_dom_fetch as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_post",
+            tektite_runtime::stdlib_abi::tk_rt_dom_post as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_focus",
+            tektite_runtime::stdlib_abi::tk_rt_dom_focus as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_log",
+            tektite_runtime::stdlib_abi::tk_rt_dom_log as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_state_get",
+            tektite_runtime::stdlib_abi::tk_rt_dom_state_get as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_state_set",
+            tektite_runtime::stdlib_abi::tk_rt_dom_state_set as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_str_get",
+            tektite_runtime::stdlib_abi::tk_rt_dom_str_get as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_str_set",
+            tektite_runtime::stdlib_abi::tk_rt_dom_str_set as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_boot_js",
+            tektite_runtime::stdlib_abi::tk_rt_dom_boot_js as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_ui_css",
+            tektite_runtime::stdlib_abi::tk_rt_dom_ui_css as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_brand_svg",
+            tektite_runtime::stdlib_abi::tk_rt_dom_brand_svg as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_reset",
+            tektite_runtime::stdlib_abi::tk_rt_dom_reset as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_escape_html",
+            tektite_runtime::stdlib_abi::tk_rt_dom_escape_html as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_url_encode",
+            tektite_runtime::stdlib_abi::tk_rt_dom_url_encode as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_http_status",
+            tektite_runtime::stdlib_abi::tk_rt_dom_http_status as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_is_online",
+            tektite_runtime::stdlib_abi::tk_rt_dom_is_online as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_storage_get",
+            tektite_runtime::stdlib_abi::tk_rt_dom_storage_get as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_storage_set",
+            tektite_runtime::stdlib_abi::tk_rt_dom_storage_set as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_queue_sync",
+            tektite_runtime::stdlib_abi::tk_rt_dom_queue_sync as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_sync_pending",
+            tektite_runtime::stdlib_abi::tk_rt_dom_sync_pending as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_sync_now",
+            tektite_runtime::stdlib_abi::tk_rt_dom_sync_now as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_set_online",
+            tektite_runtime::stdlib_abi::tk_rt_dom_set_online as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_set_http_status",
+            tektite_runtime::stdlib_abi::tk_rt_dom_set_http_status as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_set_class",
+            tektite_runtime::stdlib_abi::tk_rt_dom_set_class as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_set_visible",
+            tektite_runtime::stdlib_abi::tk_rt_dom_set_visible as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_on_delegate",
+            tektite_runtime::stdlib_abi::tk_rt_dom_on_delegate as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_event_action",
+            tektite_runtime::stdlib_abi::tk_rt_dom_event_action as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_event_id",
+            tektite_runtime::stdlib_abi::tk_rt_dom_event_id as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_set_event",
+            tektite_runtime::stdlib_abi::tk_rt_dom_set_event as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_route",
+            tektite_runtime::stdlib_abi::tk_rt_dom_route as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_navigate",
+            tektite_runtime::stdlib_abi::tk_rt_dom_navigate as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_store_put",
+            tektite_runtime::stdlib_abi::tk_rt_dom_store_put as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_store_get",
+            tektite_runtime::stdlib_abi::tk_rt_dom_store_get as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_store_del",
+            tektite_runtime::stdlib_abi::tk_rt_dom_store_del as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_store_len",
+            tektite_runtime::stdlib_abi::tk_rt_dom_store_len as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_store_id_at",
+            tektite_runtime::stdlib_abi::tk_rt_dom_store_id_at as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_store_clear",
+            tektite_runtime::stdlib_abi::tk_rt_dom_store_clear as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_store_load_json",
+            tektite_runtime::stdlib_abi::tk_rt_dom_store_load_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_store_sort",
+            tektite_runtime::stdlib_abi::tk_rt_dom_store_sort as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_store_filter",
+            tektite_runtime::stdlib_abi::tk_rt_dom_store_filter as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_store_view_id_at",
+            tektite_runtime::stdlib_abi::tk_rt_dom_store_view_id_at as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_store_field",
+            tektite_runtime::stdlib_abi::tk_rt_dom_store_field as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_copy_text",
+            tektite_runtime::stdlib_abi::tk_rt_dom_copy_text as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_now_us",
+            tektite_runtime::stdlib_abi::tk_rt_dom_now_us as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_sse_open",
+            tektite_runtime::stdlib_abi::tk_rt_dom_sse_open as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_sse_close",
+            tektite_runtime::stdlib_abi::tk_rt_dom_sse_close as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_set_timeout",
+            tektite_runtime::stdlib_abi::tk_rt_dom_set_timeout as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_set_interval",
+            tektite_runtime::stdlib_abi::tk_rt_dom_set_interval as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_clear_timer",
+            tektite_runtime::stdlib_abi::tk_rt_dom_clear_timer as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_checked",
+            tektite_runtime::stdlib_abi::tk_rt_dom_checked as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_set_checked",
+            tektite_runtime::stdlib_abi::tk_rt_dom_set_checked as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_event_key",
+            tektite_runtime::stdlib_abi::tk_rt_dom_event_key as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_popover_open",
+            tektite_runtime::stdlib_abi::tk_rt_dom_popover_open as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_popover_close",
+            tektite_runtime::stdlib_abi::tk_rt_dom_popover_close as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_file_bind",
+            tektite_runtime::stdlib_abi::tk_rt_dom_file_bind as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_upload",
+            tektite_runtime::stdlib_abi::tk_rt_dom_upload as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_download_text",
+            tektite_runtime::stdlib_abi::tk_rt_dom_download_text as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_dnd_bind",
+            tektite_runtime::stdlib_abi::tk_rt_dom_dnd_bind as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_json_get",
+            tektite_runtime::stdlib_abi::tk_rt_dom_json_get as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_toast",
+            tektite_runtime::stdlib_abi::tk_rt_dom_toast as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_toast_pos",
+            tektite_runtime::stdlib_abi::tk_rt_dom_toast_pos as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_last_toast",
+            tektite_runtime::stdlib_abi::tk_rt_dom_last_toast as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_confirm",
+            tektite_runtime::stdlib_abi::tk_rt_dom_confirm as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_html_begin",
+            tektite_runtime::stdlib_abi::tk_rt_dom_html_begin as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_html_push",
+            tektite_runtime::stdlib_abi::tk_rt_dom_html_push as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_html_push_esc",
+            tektite_runtime::stdlib_abi::tk_rt_dom_html_push_esc as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_html_commit",
+            tektite_runtime::stdlib_abi::tk_rt_dom_html_commit as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_divider",
+            tektite_runtime::stdlib_abi::tk_rt_ui_divider as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_spacer",
+            tektite_runtime::stdlib_abi::tk_rt_ui_spacer as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_click_at",
+            tektite_runtime::stdlib_abi::tk_rt_ui_click_at as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_click_id",
+            tektite_runtime::stdlib_abi::tk_rt_ui_click_id as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_widget_bounds_x",
+            tektite_runtime::stdlib_abi::tk_rt_ui_widget_bounds_x as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_widget_bounds_y",
+            tektite_runtime::stdlib_abi::tk_rt_ui_widget_bounds_y as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_last_event_kind",
+            tektite_runtime::stdlib_abi::tk_rt_ui_last_event_kind as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_last_event_id",
+            tektite_runtime::stdlib_abi::tk_rt_ui_last_event_id as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_widget_count",
+            tektite_runtime::stdlib_abi::tk_rt_ui_widget_count as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_pixel_at",
+            tektite_runtime::stdlib_abi::tk_rt_ui_pixel_at as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_encode_png",
+            tektite_runtime::stdlib_abi::tk_rt_ui_encode_png as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_save_png",
+            tektite_runtime::stdlib_abi::tk_rt_ui_save_png as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_export_svg",
+            tektite_runtime::stdlib_abi::tk_rt_ui_export_svg as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_window_open",
+            tektite_runtime::stdlib_abi::tk_rt_ui_window_open as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_window_present",
+            tektite_runtime::stdlib_abi::tk_rt_ui_window_present as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_window_poll_event",
+            tektite_runtime::stdlib_abi::tk_rt_ui_window_poll_event as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_window_close",
+            tektite_runtime::stdlib_abi::tk_rt_ui_window_close as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ui_app_free",
+            tektite_runtime::stdlib_abi::tk_rt_ui_app_free as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_new",
+            tektite_runtime::stdlib_abi::tk_rt_img_new as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_width",
+            tektite_runtime::stdlib_abi::tk_rt_img_width as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_height",
+            tektite_runtime::stdlib_abi::tk_rt_img_height as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_fill",
+            tektite_runtime::stdlib_abi::tk_rt_img_fill as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_set_pixel",
+            tektite_runtime::stdlib_abi::tk_rt_img_set_pixel as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_get_pixel",
+            tektite_runtime::stdlib_abi::tk_rt_img_get_pixel as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_fill_rect",
+            tektite_runtime::stdlib_abi::tk_rt_img_fill_rect as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_fill_circle",
+            tektite_runtime::stdlib_abi::tk_rt_img_fill_circle as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_draw_line",
+            tektite_runtime::stdlib_abi::tk_rt_img_draw_line as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_resize",
+            tektite_runtime::stdlib_abi::tk_rt_img_resize as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_encode_png",
+            tektite_runtime::stdlib_abi::tk_rt_img_encode_png as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_decode_png",
+            tektite_runtime::stdlib_abi::tk_rt_img_decode_png as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_save_png",
+            tektite_runtime::stdlib_abi::tk_rt_img_save_png as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_load_png",
+            tektite_runtime::stdlib_abi::tk_rt_img_load_png as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_encode_bmp",
+            tektite_runtime::stdlib_abi::tk_rt_img_encode_bmp as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_encode_ppm",
+            tektite_runtime::stdlib_abi::tk_rt_img_encode_ppm as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_img_free",
+            tektite_runtime::stdlib_abi::tk_rt_img_free as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_audio_new",
+            tektite_runtime::stdlib_abi::tk_rt_audio_new as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_audio_len",
+            tektite_runtime::stdlib_abi::tk_rt_audio_len as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_audio_sample_rate",
+            tektite_runtime::stdlib_abi::tk_rt_audio_sample_rate as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_audio_gen_sine",
+            tektite_runtime::stdlib_abi::tk_rt_audio_gen_sine as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_audio_gen_square",
+            tektite_runtime::stdlib_abi::tk_rt_audio_gen_square as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_audio_mix",
+            tektite_runtime::stdlib_abi::tk_rt_audio_mix as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_audio_apply_adsr",
+            tektite_runtime::stdlib_abi::tk_rt_audio_apply_adsr as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_audio_peak",
+            tektite_runtime::stdlib_abi::tk_rt_audio_peak as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_audio_encode_wav",
+            tektite_runtime::stdlib_abi::tk_rt_audio_encode_wav as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_audio_decode_wav",
+            tektite_runtime::stdlib_abi::tk_rt_audio_decode_wav as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_audio_save_wav",
+            tektite_runtime::stdlib_abi::tk_rt_audio_save_wav as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_audio_load_wav",
+            tektite_runtime::stdlib_abi::tk_rt_audio_load_wav as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_audio_free",
+            tektite_runtime::stdlib_abi::tk_rt_audio_free as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_svg_new",
+            tektite_runtime::stdlib_abi::tk_rt_svg_new as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_svg_rect",
+            tektite_runtime::stdlib_abi::tk_rt_svg_rect as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_svg_circle",
+            tektite_runtime::stdlib_abi::tk_rt_svg_circle as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_svg_line",
+            tektite_runtime::stdlib_abi::tk_rt_svg_line as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_svg_text",
+            tektite_runtime::stdlib_abi::tk_rt_svg_text as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_svg_to_str",
+            tektite_runtime::stdlib_abi::tk_rt_svg_to_str as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_svg_free",
+            tektite_runtime::stdlib_abi::tk_rt_svg_free as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_yaml_to_json",
+            tektite_runtime::stdlib_abi::tk_rt_yaml_to_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_json_to_yaml",
+            tektite_runtime::stdlib_abi::tk_rt_json_to_yaml as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_yaml_get",
+            tektite_runtime::stdlib_abi::tk_rt_yaml_get as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_cbor_encode_json",
+            tektite_runtime::stdlib_abi::tk_rt_cbor_encode_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_cbor_decode_json",
+            tektite_runtime::stdlib_abi::tk_rt_cbor_decode_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_msgpack_encode_json",
+            tektite_runtime::stdlib_abi::tk_rt_msgpack_encode_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_msgpack_decode_json",
+            tektite_runtime::stdlib_abi::tk_rt_msgpack_decode_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_md_to_html",
+            tektite_runtime::stdlib_abi::tk_rt_md_to_html as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_lz4_compress",
+            tektite_runtime::stdlib_abi::tk_rt_lz4_compress as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_lz4_decompress",
+            tektite_runtime::stdlib_abi::tk_rt_lz4_decompress as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_zip_new",
+            tektite_runtime::stdlib_abi::tk_rt_zip_new as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_zip_add_str",
+            tektite_runtime::stdlib_abi::tk_rt_zip_add_str as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_zip_add_bytes",
+            tektite_runtime::stdlib_abi::tk_rt_zip_add_bytes as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_zip_finish",
+            tektite_runtime::stdlib_abi::tk_rt_zip_finish as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_zip_list_json",
+            tektite_runtime::stdlib_abi::tk_rt_zip_list_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_zip_read_bytes",
+            tektite_runtime::stdlib_abi::tk_rt_zip_read_bytes as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_zip_read_str",
+            tektite_runtime::stdlib_abi::tk_rt_zip_read_str as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_git_is_repo",
+            tektite_runtime::stdlib_abi::tk_rt_git_is_repo as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_git_head_branch",
+            tektite_runtime::stdlib_abi::tk_rt_git_head_branch as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_git_head_commit",
+            tektite_runtime::stdlib_abi::tk_rt_git_head_commit as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_git_blob_hash",
+            tektite_runtime::stdlib_abi::tk_rt_git_blob_hash as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_test_alloc_count",
+            tektite_runtime::test_harness::tk_rt_test_alloc_count as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_test_budget_reset",
+            tektite_runtime::test_harness::tk_rt_test_budget_reset as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_assert_max_allocs",
+            tektite_runtime::test_harness::tk_rt_assert_max_allocs as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_fd_open",
@@ -4667,6 +5539,31 @@ impl ClifJit {
                 "tk_rt_web_sse_send",
                 &[types::I64, types::I64, types::I64],
             ),
+            (
+                "web_sse_subscribe",
+                "tk_rt_web_sse_subscribe",
+                &[types::I64, types::I64],
+            ),
+            (
+                "web_hub_publish",
+                "tk_rt_web_hub_publish",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "web_hub_subscribers",
+                "tk_rt_web_hub_subscribers",
+                &[types::I64],
+            ),
+            (
+                "web_hub_bridge_redis",
+                "tk_rt_web_hub_bridge_redis",
+                &[types::I64, types::I64],
+            ),
+            (
+                "web_hub_bridge_pg",
+                "tk_rt_web_hub_bridge_pg",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
             ("web_ws_accept", "tk_rt_web_ws_accept", &[types::I64]),
             ("web_ws_recv", "tk_rt_web_ws_recv", &[types::I64]),
             (
@@ -5035,6 +5932,676 @@ impl ClifJit {
             ("tls_fd", "tk_rt_tls_fd_jit", &[types::I64]),
             ("net_socket_fd", "tk_rt_net_socket_fd", &[types::I64]),
             ("net_tcp_port", "tk_rt_net_tcp_port", &[types::I64]),
+            ("__effect_push", "tk_rt_effect_push", &[types::I64]),
+            ("__effect_pop", "tk_rt_effect_pop", &[types::I64]),
+            ("task_scope_begin", "tk_rt_task_scope_begin", &[]),
+            ("task_scope_end", "tk_rt_task_scope_end", &[types::I64]),
+            (
+                "task_spawn",
+                "tk_rt_task_spawn",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("task_cancel", "tk_rt_task_cancel", &[types::I64]),
+            (
+                "task_is_cancelled",
+                "tk_rt_task_is_cancelled",
+                &[types::I64],
+            ),
+            ("task_sleep_ms", "tk_rt_task_sleep_ms", &[types::I64]),
+            (
+                "task_race2",
+                "tk_rt_task_race2",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("task_race2_winner", "tk_rt_task_race2_winner", &[]),
+            ("task_virtual_now_ms", "tk_rt_task_virtual_now_ms", &[]),
+            (
+                "task_set_deterministic",
+                "tk_rt_task_set_deterministic",
+                &[types::I64],
+            ),
+            (
+                "ui_app_new",
+                "tk_rt_ui_app_new",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_set_theme",
+                "tk_rt_ui_set_theme",
+                &[types::I64, types::I64],
+            ),
+            ("ui_begin_frame", "tk_rt_ui_begin_frame", &[types::I64]),
+            ("ui_end_frame", "tk_rt_ui_end_frame", &[types::I64]),
+            (
+                "ui_col_begin",
+                "tk_rt_ui_col_begin",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("ui_col_end", "tk_rt_ui_col_end", &[types::I64]),
+            (
+                "ui_row_begin",
+                "tk_rt_ui_row_begin",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("ui_row_end", "tk_rt_ui_row_end", &[types::I64]),
+            (
+                "ui_card_begin",
+                "tk_rt_ui_card_begin",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("ui_card_end", "tk_rt_ui_card_end", &[types::I64]),
+            ("ui_heading", "tk_rt_ui_heading", &[types::I64, types::I64]),
+            ("ui_label", "tk_rt_ui_label", &[types::I64, types::I64]),
+            (
+                "ui_badge",
+                "tk_rt_ui_badge",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_button",
+                "tk_rt_ui_button",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_switch",
+                "tk_rt_ui_switch",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_progress",
+                "tk_rt_ui_progress",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_slider",
+                "tk_rt_ui_slider",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_slider_value",
+                "tk_rt_ui_slider_value",
+                &[types::I64, types::I64],
+            ),
+            (
+                "ui_split_begin",
+                "tk_rt_ui_split_begin",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("ui_split_end", "tk_rt_ui_split_end", &[types::I64]),
+            (
+                "ui_tabs",
+                "tk_rt_ui_tabs",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_tab_active",
+                "tk_rt_ui_tab_active",
+                &[types::I64, types::I64],
+            ),
+            (
+                "ui_checkbox",
+                "tk_rt_ui_checkbox",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_radio",
+                "tk_rt_ui_radio",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_kpi",
+                "tk_rt_ui_kpi",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_sparkline",
+                "tk_rt_ui_sparkline",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_table_begin",
+                "tk_rt_ui_table_begin",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_table_row",
+                "tk_rt_ui_table_row",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("ui_table_end", "tk_rt_ui_table_end", &[types::I64]),
+            (
+                "ui_toast",
+                "tk_rt_ui_toast",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_hover_at",
+                "tk_rt_ui_hover_at",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("ui_hovered_id", "tk_rt_ui_hovered_id", &[types::I64]),
+            ("ui_last_key", "tk_rt_ui_last_key", &[types::I64]),
+            (
+                "ui_resize",
+                "tk_rt_ui_resize",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("ui_width", "tk_rt_ui_width", &[types::I64]),
+            ("ui_height", "tk_rt_ui_height", &[types::I64]),
+            (
+                "ui_input",
+                "tk_rt_ui_input",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_scroll_begin",
+                "tk_rt_ui_scroll_begin",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("ui_scroll_end", "tk_rt_ui_scroll_end", &[types::I64]),
+            (
+                "ui_scroll_by",
+                "tk_rt_ui_scroll_by",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_focus_id",
+                "tk_rt_ui_focus_id",
+                &[types::I64, types::I64],
+            ),
+            ("ui_focused_id", "tk_rt_ui_focused_id", &[types::I64]),
+            (
+                "ui_type_text",
+                "tk_rt_ui_type_text",
+                &[types::I64, types::I64],
+            ),
+            ("ui_backspace", "tk_rt_ui_backspace", &[types::I64]),
+            (
+                "ui_input_value",
+                "tk_rt_ui_input_value",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_set_text",
+                "tk_rt_dom_set_text",
+                &[types::I64, types::I64],
+            ),
+            ("dom_get_text", "tk_rt_dom_get_text", &[types::I64]),
+            (
+                "dom_set_html",
+                "tk_rt_dom_set_html",
+                &[types::I64, types::I64],
+            ),
+            ("dom_get_html", "tk_rt_dom_get_html", &[types::I64]),
+            (
+                "dom_set_attr",
+                "tk_rt_dom_set_attr",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "dom_set_value",
+                "tk_rt_dom_set_value",
+                &[types::I64, types::I64],
+            ),
+            ("dom_value", "tk_rt_dom_value", &[types::I64]),
+            (
+                "dom_add_class",
+                "tk_rt_dom_add_class",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_remove_class",
+                "tk_rt_dom_remove_class",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_on",
+                "tk_rt_dom_on",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("dom_fetch", "tk_rt_dom_fetch", &[types::I64, types::I64]),
+            (
+                "dom_post",
+                "tk_rt_dom_post",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("dom_focus", "tk_rt_dom_focus", &[types::I64]),
+            ("dom_log", "tk_rt_dom_log", &[types::I64]),
+            ("dom_state_get", "tk_rt_dom_state_get", &[types::I64]),
+            (
+                "dom_state_set",
+                "tk_rt_dom_state_set",
+                &[types::I64, types::I64],
+            ),
+            ("dom_str_get", "tk_rt_dom_str_get", &[types::I64]),
+            (
+                "dom_str_set",
+                "tk_rt_dom_str_set",
+                &[types::I64, types::I64],
+            ),
+            ("dom_boot_js", "tk_rt_dom_boot_js", &[types::I64]),
+            ("dom_ui_css", "tk_rt_dom_ui_css", &[]),
+            ("dom_brand_svg", "tk_rt_dom_brand_svg", &[]),
+            ("dom_reset", "tk_rt_dom_reset", &[]),
+            ("dom_escape_html", "tk_rt_dom_escape_html", &[types::I64]),
+            ("dom_url_encode", "tk_rt_dom_url_encode", &[types::I64]),
+            ("dom_http_status", "tk_rt_dom_http_status", &[]),
+            ("dom_is_online", "tk_rt_dom_is_online", &[]),
+            ("dom_storage_get", "tk_rt_dom_storage_get", &[types::I64]),
+            (
+                "dom_storage_set",
+                "tk_rt_dom_storage_set",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_queue_sync",
+                "tk_rt_dom_queue_sync",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("dom_sync_pending", "tk_rt_dom_sync_pending", &[]),
+            ("dom_sync_now", "tk_rt_dom_sync_now", &[]),
+            ("dom_set_online", "tk_rt_dom_set_online", &[types::I64]),
+            (
+                "dom_set_http_status",
+                "tk_rt_dom_set_http_status",
+                &[types::I64],
+            ),
+            (
+                "dom_set_class",
+                "tk_rt_dom_set_class",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "dom_set_visible",
+                "tk_rt_dom_set_visible",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_on_delegate",
+                "tk_rt_dom_on_delegate",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("dom_event_action", "tk_rt_dom_event_action", &[]),
+            ("dom_event_id", "tk_rt_dom_event_id", &[]),
+            (
+                "dom_set_event",
+                "tk_rt_dom_set_event",
+                &[types::I64, types::I64],
+            ),
+            ("dom_route", "tk_rt_dom_route", &[]),
+            ("dom_navigate", "tk_rt_dom_navigate", &[types::I64]),
+            (
+                "dom_store_put",
+                "tk_rt_dom_store_put",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "dom_store_get",
+                "tk_rt_dom_store_get",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_store_del",
+                "tk_rt_dom_store_del",
+                &[types::I64, types::I64],
+            ),
+            ("dom_store_len", "tk_rt_dom_store_len", &[types::I64]),
+            (
+                "dom_store_id_at",
+                "tk_rt_dom_store_id_at",
+                &[types::I64, types::I64],
+            ),
+            ("dom_store_clear", "tk_rt_dom_store_clear", &[types::I64]),
+            (
+                "dom_store_load_json",
+                "tk_rt_dom_store_load_json",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_store_sort",
+                "tk_rt_dom_store_sort",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "dom_store_filter",
+                "tk_rt_dom_store_filter",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "dom_store_view_id_at",
+                "tk_rt_dom_store_view_id_at",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_store_field",
+                "tk_rt_dom_store_field",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("dom_copy_text", "tk_rt_dom_copy_text", &[types::I64]),
+            ("dom_now_us", "tk_rt_dom_now_us", &[]),
+            (
+                "dom_sse_open",
+                "tk_rt_dom_sse_open",
+                &[types::I64, types::I64],
+            ),
+            ("dom_sse_close", "tk_rt_dom_sse_close", &[]),
+            (
+                "dom_set_timeout",
+                "tk_rt_dom_set_timeout",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_set_interval",
+                "tk_rt_dom_set_interval",
+                &[types::I64, types::I64],
+            ),
+            ("dom_clear_timer", "tk_rt_dom_clear_timer", &[types::I64]),
+            ("dom_checked", "tk_rt_dom_checked", &[types::I64]),
+            (
+                "dom_set_checked",
+                "tk_rt_dom_set_checked",
+                &[types::I64, types::I64],
+            ),
+            ("dom_event_key", "tk_rt_dom_event_key", &[]),
+            (
+                "dom_popover_open",
+                "tk_rt_dom_popover_open",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("dom_popover_close", "tk_rt_dom_popover_close", &[]),
+            (
+                "dom_file_bind",
+                "tk_rt_dom_file_bind",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_upload",
+                "tk_rt_dom_upload",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "dom_download_text",
+                "tk_rt_dom_download_text",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "dom_dnd_bind",
+                "tk_rt_dom_dnd_bind",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_json_get",
+                "tk_rt_dom_json_get",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_toast",
+                "tk_rt_dom_toast",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("dom_toast_pos", "tk_rt_dom_toast_pos", &[types::I64]),
+            ("dom_last_toast", "tk_rt_dom_last_toast", &[]),
+            (
+                "dom_confirm",
+                "tk_rt_dom_confirm",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("dom_html_begin", "tk_rt_dom_html_begin", &[]),
+            ("dom_html_push", "tk_rt_dom_html_push", &[types::I64]),
+            (
+                "dom_html_push_esc",
+                "tk_rt_dom_html_push_esc",
+                &[types::I64],
+            ),
+            ("dom_html_commit", "tk_rt_dom_html_commit", &[types::I64]),
+            ("ui_divider", "tk_rt_ui_divider", &[types::I64]),
+            ("ui_spacer", "tk_rt_ui_spacer", &[types::I64, types::I64]),
+            (
+                "ui_click_at",
+                "tk_rt_ui_click_at",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "ui_click_id",
+                "tk_rt_ui_click_id",
+                &[types::I64, types::I64],
+            ),
+            (
+                "ui_widget_bounds_x",
+                "tk_rt_ui_widget_bounds_x",
+                &[types::I64, types::I64],
+            ),
+            (
+                "ui_widget_bounds_y",
+                "tk_rt_ui_widget_bounds_y",
+                &[types::I64, types::I64],
+            ),
+            (
+                "ui_last_event_kind",
+                "tk_rt_ui_last_event_kind",
+                &[types::I64],
+            ),
+            ("ui_last_event_id", "tk_rt_ui_last_event_id", &[types::I64]),
+            ("ui_widget_count", "tk_rt_ui_widget_count", &[types::I64]),
+            (
+                "ui_pixel_at",
+                "tk_rt_ui_pixel_at",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("ui_encode_png", "tk_rt_ui_encode_png", &[types::I64]),
+            (
+                "ui_save_png",
+                "tk_rt_ui_save_png",
+                &[types::I64, types::I64],
+            ),
+            ("ui_export_svg", "tk_rt_ui_export_svg", &[types::I64]),
+            ("ui_window_open", "tk_rt_ui_window_open", &[types::I64]),
+            (
+                "ui_window_present",
+                "tk_rt_ui_window_present",
+                &[types::I64],
+            ),
+            (
+                "ui_window_poll_event",
+                "tk_rt_ui_window_poll_event",
+                &[types::I64, types::I64],
+            ),
+            ("ui_window_close", "tk_rt_ui_window_close", &[types::I64]),
+            ("ui_app_free", "tk_rt_ui_app_free", &[types::I64]),
+            ("img_new", "tk_rt_img_new", &[types::I64, types::I64]),
+            ("img_width", "tk_rt_img_width", &[types::I64]),
+            ("img_height", "tk_rt_img_height", &[types::I64]),
+            ("img_fill", "tk_rt_img_fill", &[types::I64, types::I64]),
+            (
+                "img_set_pixel",
+                "tk_rt_img_set_pixel",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "img_get_pixel",
+                "tk_rt_img_get_pixel",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "img_fill_rect",
+                "tk_rt_img_fill_rect",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "img_fill_circle",
+                "tk_rt_img_fill_circle",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "img_draw_line",
+                "tk_rt_img_draw_line",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "img_resize",
+                "tk_rt_img_resize",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("img_encode_png", "tk_rt_img_encode_png", &[types::I64]),
+            ("img_decode_png", "tk_rt_img_decode_png", &[types::I64]),
+            (
+                "img_save_png",
+                "tk_rt_img_save_png",
+                &[types::I64, types::I64],
+            ),
+            ("img_load_png", "tk_rt_img_load_png", &[types::I64]),
+            ("img_encode_bmp", "tk_rt_img_encode_bmp", &[types::I64]),
+            ("img_encode_ppm", "tk_rt_img_encode_ppm", &[types::I64]),
+            ("img_free", "tk_rt_img_free", &[types::I64]),
+            ("audio_new", "tk_rt_audio_new", &[types::I64, types::I64]),
+            ("audio_len", "tk_rt_audio_len", &[types::I64]),
+            (
+                "audio_sample_rate",
+                "tk_rt_audio_sample_rate",
+                &[types::I64],
+            ),
+            (
+                "audio_gen_sine",
+                "tk_rt_audio_gen_sine",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "audio_gen_square",
+                "tk_rt_audio_gen_square",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "audio_mix",
+                "tk_rt_audio_mix",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "audio_apply_adsr",
+                "tk_rt_audio_apply_adsr",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("audio_peak", "tk_rt_audio_peak", &[types::I64]),
+            ("audio_encode_wav", "tk_rt_audio_encode_wav", &[types::I64]),
+            ("audio_decode_wav", "tk_rt_audio_decode_wav", &[types::I64]),
+            (
+                "audio_save_wav",
+                "tk_rt_audio_save_wav",
+                &[types::I64, types::I64],
+            ),
+            ("audio_load_wav", "tk_rt_audio_load_wav", &[types::I64]),
+            ("audio_free", "tk_rt_audio_free", &[types::I64]),
+            ("svg_new", "tk_rt_svg_new", &[types::I64, types::I64]),
+            (
+                "svg_rect",
+                "tk_rt_svg_rect",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "svg_circle",
+                "tk_rt_svg_circle",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "svg_line",
+                "tk_rt_svg_line",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "svg_text",
+                "tk_rt_svg_text",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            ("svg_to_str", "tk_rt_svg_to_str", &[types::I64]),
+            ("svg_free", "tk_rt_svg_free", &[types::I64]),
+            ("yaml_to_json", "tk_rt_yaml_to_json", &[types::I64]),
+            ("json_to_yaml", "tk_rt_json_to_yaml", &[types::I64]),
+            ("yaml_get", "tk_rt_yaml_get", &[types::I64, types::I64]),
+            ("cbor_encode_json", "tk_rt_cbor_encode_json", &[types::I64]),
+            ("cbor_decode_json", "tk_rt_cbor_decode_json", &[types::I64]),
+            (
+                "msgpack_encode_json",
+                "tk_rt_msgpack_encode_json",
+                &[types::I64],
+            ),
+            (
+                "msgpack_decode_json",
+                "tk_rt_msgpack_decode_json",
+                &[types::I64],
+            ),
+            ("md_to_html", "tk_rt_md_to_html", &[types::I64]),
+            ("lz4_compress", "tk_rt_lz4_compress", &[types::I64]),
+            ("lz4_decompress", "tk_rt_lz4_decompress", &[types::I64]),
+            ("zip_new", "tk_rt_zip_new", &[]),
+            (
+                "zip_add_str",
+                "tk_rt_zip_add_str",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "zip_add_bytes",
+                "tk_rt_zip_add_bytes",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("zip_finish", "tk_rt_zip_finish", &[types::I64]),
+            ("zip_list_json", "tk_rt_zip_list_json", &[types::I64]),
+            (
+                "zip_read_bytes",
+                "tk_rt_zip_read_bytes",
+                &[types::I64, types::I64],
+            ),
+            (
+                "zip_read_str",
+                "tk_rt_zip_read_str",
+                &[types::I64, types::I64],
+            ),
+            ("git_is_repo", "tk_rt_git_is_repo", &[types::I64]),
+            ("git_head_branch", "tk_rt_git_head_branch", &[types::I64]),
+            ("git_head_commit", "tk_rt_git_head_commit", &[types::I64]),
+            ("git_blob_hash", "tk_rt_git_blob_hash", &[types::I64]),
+            ("test_alloc_count", "tk_rt_test_alloc_count", &[]),
+            ("test_budget_reset", "tk_rt_test_budget_reset", &[]),
+            (
+                "assert_max_allocs",
+                "tk_rt_assert_max_allocs",
+                &[types::I64],
+            ),
             (
                 "fd_open",
                 "tk_rt_fd_open",

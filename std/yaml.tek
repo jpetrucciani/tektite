@@ -1,0 +1,25 @@
+//! std::yaml — Zero-dependency YAML <-> JSON conversion and dotted-path querying.
+
+pub fn decode(yaml: Str) -> Str {
+    return yaml_to_json(yaml)
+}
+
+pub fn encode(json: Str) -> Str {
+    return json_to_yaml(json)
+}
+
+pub fn get(yaml: Str, dotted_path: Str) -> Str {
+    return yaml_get(yaml, dotted_path)
+}
+
+pub fn yaml_parse_json(yaml: Str) -> Str {
+    return yaml_to_json(yaml)
+}
+
+pub fn yaml_format_json(json: Str) -> Str {
+    return json_to_yaml(json)
+}
+
+pub fn yaml_query(yaml: Str, dotted_path: Str) -> Str {
+    return yaml_get(yaml, dotted_path)
+}

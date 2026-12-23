@@ -1,0 +1,3 @@
+# Stopgap `.gitattributes` for Tektite repositories on GitHub until
+# `github-linguist/linguist` accepts a dedicated Tektite grammar.
+*.tek linguist-language=Rust

@@ -1,36 +1,39 @@
-# Tektite Performance Benchmarks (`v0.1.0`)
+# Tektite Performance Benchmarks (`v0.1.2+`)
 
-> **Measured:** 2026-12-19 on **AMD Ryzen Threadripper 9960X** (24 cores / 48 logical threads, Linux `x86_64`, `glibc 2.44`).
+> **Measured:** 2026-12-22 on **AMD Ryzen Threadripper 9960X** (24 cores / 48 logical threads, Linux `x86_64`, `glibc 2.44`).
 >
 > **Toolchain Versions:**
 >
-> - **Tektite:** `tektite 0.1.0` (`cargo build --release --locked`, fat LTO, single codegen unit)
+> - **Tektite:** `tektite 0.1.2+` (`cargo build --release --locked`, fat LTO, single codegen unit)
 > - **Rust:** `rustc 1.102.0-nightly (995a63205 2026-12-14)` (`--release` / `-O` / `-O3`)
 > - **Go:** `go 1.27.4 linux/amd64`
 > - **Python:** `Python 3.14.10`, `Polars 1.42.1`, `NumPy 2.5.4`
 > - **Model Checker:** `everystate 0.4.12`
 >
-> **Methodology:** Every benchmark asserts identical output/row counts/exit codes across all languages and reports median end-to-end wall-clock latency or steady-state throughput from fresh runs of the scripts under [`benches/compare/`](../benches/compare/).
+> **Methodology:** Every benchmark asserts identical output/row counts/exit codes across all languages and reports median end-to-end wall-clock latency or steady-state throughput from fresh sequential runs of the scripts under [`benches/compare/`](../benches/compare/).
 
 ---
 
 ## Executive Highlights
 
-| Category           | Workload                                         |         Tektite (`v0.1.0`) | Rust (`-O` / `--release`) | Go (`1.27`) |      Python (`3.14`) | Tektite Advantage                                       |
-| :----------------- | :----------------------------------------------- | -------------------------: | ------------------------: | ----------: | -------------------: | :------------------------------------------------------ |
-| **Vector Search**  | Hybrid 50k × 128d (20q, `tag='code'`) — Exact    |                **6.11 ms** |                  13.86 ms |           — |   36.26 ms _(NumPy)_ | **2.27×** vs Rust, **5.93×** vs NumPy                   |
-| **Vector Search**  | Hybrid 50k × 128d (20q, `tag='code'`) — IVF-Flat |                **0.72 ms** |                  13.86 ms |           — |   36.26 ms _(NumPy)_ | **19.3×** vs Rust, **50.4×** vs NumPy                   |
-| **Plan 9 / Unix**  | Parallel SIMD Pipeline (1M lines / 52.8 MB)      | **11.46 ms** _(4.35 GB/s)_ |                         — |           — |            237.82 ms | **20.8×** vs Python                                     |
-| **Data / ETL**     | Messy CSV → ZSTD Parquet (500k rows)             |               **40.81 ms** |                  87.08 ms |           — | 189.83 ms _(Polars)_ | **2.13×** vs Rust, **4.65×** vs Polars                  |
-| **Data / Parquet** | Parquet Filter & Rewrite (500k rows)             |               **41.32 ms** |                  81.91 ms |           — | 175.60 ms _(Polars)_ | **1.98×** vs Rust, **4.25×** vs Polars                  |
-| **Wire Protocol**  | SBE Wire Decode (2M binary frames)               |     **3.73 ms** _(536M/s)_ |                   9.77 ms |    25.40 ms |            261.96 ms | **2.62×** vs Rust, **6.81×** vs Go, **70.2×** vs Python |
-| **Text / Search**  | Parallel Grep (16 MB corpus)                     |                **2.81 ms** |                   9.73 ms |     8.12 ms |             34.23 ms | **2.89×** vs Go, **3.46×** vs Rust, **12.2×** vs Python |
-| **Security**       | Multi-Rule Secret Scanner (32 MB, 5 rules)       |               **10.90 ms** |                  30.15 ms |    17.77 ms |            135.54 ms | **1.63×** vs Go, **2.77×** vs Rust, **12.4×** vs Python |
-| **Crypto / I/O**   | Parallel BLAKE3 Dedup (64 MB)                    |               **13.02 ms** |                  33.56 ms |    15.98 ms |            120.06 ms | **1.23×** vs Go, **2.58×** vs Rust, **9.22×** vs Python |
-| **Storage**        | Framed WAL KV Store (50k ops)                    |               **13.89 ms** |                  15.33 ms |    18.00 ms |            152.05 ms | **1.10×** vs Rust, **1.30×** vs Go, **11.0×** vs Python |
-| **Networking**     | Concurrent Reverse Proxy (16 clients)            |            **4,693 req/s** |               4,494 req/s | 4,301 req/s |                    — | **1.04×** vs Rust, **1.09×** vs Go                      |
-| **Developer DX**   | Incremental Type/Effect Check                    |                **1.35 ms** |                  42.54 ms |           — |                    — | **31.5×** faster than `cargo check`                     |
-| **Footprint**      | Minimal Standalone Native ELF Binary             |                **15.5 KB** |                4,407.1 KB |  1,995.6 KB |                    — | **128.7×** smaller than Go, **284×** smaller than Rust  |
+| Category           | Workload                                         |           Tektite (`v0.1.2+`) | Rust (`-O` / `--release`) | Go (`1.27`) |      Python (`3.14`) | Tektite Advantage                                       |
+| :----------------- | :----------------------------------------------- | ----------------------------: | ------------------------: | ----------: | -------------------: | :------------------------------------------------------ |
+| **Vector Search**  | Hybrid 50k × 128d (20q, `tag='code'`) — IVF-Flat |                   **0.72 ms** |                  14.30 ms |           — |   33.02 ms _(NumPy)_ | **19.9×** vs Rust, **45.9×** vs NumPy                   |
+| **Vector Search**  | Hybrid 50k × 128d (20q, `tag='code'`) — Exact    |                   **5.69 ms** |                  14.30 ms |           — |   33.02 ms _(NumPy)_ | **2.51×** vs Rust, **5.80×** vs NumPy                   |
+| **Plan 9 / Unix**  | Parallel SIMD Pipeline (1M lines / 52.8 MB)      |    **11.48 ms** _(4.34 GB/s)_ |                         — |           — |            232.54 ms | **20.3×** vs Python                                     |
+| **Data / ETL**     | Messy CSV → ZSTD Parquet (500k rows)             |                  **40.22 ms** |                  85.03 ms |           — | 212.51 ms _(Polars)_ | **2.11×** vs Rust, **5.28×** vs Polars                  |
+| **Data / Parquet** | Parquet Filter & Rewrite (500k rows)             |                  **37.45 ms** |                  76.26 ms |           — | 148.06 ms _(Polars)_ | **2.04×** vs Rust, **3.95×** vs Polars                  |
+| **Wire Protocol**  | SBE Wire Decode (2M binary frames)               |       **3.34 ms** _(598.5M/s)_ |                   9.61 ms |    21.90 ms |            253.19 ms | **2.88×** vs Rust, **6.56×** vs Go, **75.8×** vs Python |
+| **Text / Search**  | Parallel Grep (16 MB corpus)                     |                   **3.08 ms** |                   9.37 ms |     6.89 ms |             32.46 ms | **2.24×** vs Go, **3.04×** vs Rust, **10.5×** vs Python |
+| **Security**       | Multi-Rule Secret Scanner (32 MB, 5 rules)       |                  **10.75 ms** |                  29.03 ms |    18.55 ms |            133.44 ms | **1.73×** vs Go, **2.70×** vs Rust, **12.4×** vs Python |
+| **Crypto / I/O**   | Parallel BLAKE3 Dedup (64 MB)                    |                  **11.46 ms** |                  30.48 ms |    45.31 ms |            116.84 ms | **2.66×** vs Rust, **3.95×** vs Go, **10.2×** vs Python |
+| **Storage**        | Framed WAL KV Store (50k ops)                    |                  **15.81 ms** |                  16.16 ms |    18.01 ms |            153.95 ms | **1.02×** vs Rust, **1.14×** vs Go, **9.74×** vs Python |
+| **Networking**     | Concurrent Reverse Proxy (16 clients)            |               **4,625 req/s** |               4,623 req/s | 4,349 req/s |                    — | **1.00×** vs Rust, **1.06×** vs Go                      |
+| **Native GUI**     | `std::ui` Flexbox + SDF AA Frame (640×440)       | **0.32 ms/frame** _(3,169 FPS)_ |                       — |           — |                    — | Zero external GUI/GPU deps; 494 KB binary, 3-OS windowing |
+| **Audio Synth**    | WAV 44.1 kHz 5s Sine + ADSR + WAV Roundtrip      |                   **1.27 ms** |                   2.53 ms |     3.46 ms |             28.39 ms | **1.99×** vs Rust, **2.72×** vs Go, **22.4×** vs Python |
+| **Archives**       | PKZIP 200 × 4-file DEFLATE + Extract (`std::zip`)|                   **1.80 ms** |                         — |     6.35 ms |             13.54 ms | **3.53×** vs Go `archive/zip`, **7.52×** vs Python `zipfile` |
+| **Developer DX**   | Incremental Type/Effect Check                    |                   **1.59 ms** |                  43.67 ms |           — |                    — | **27.5×** faster than `cargo check`                     |
+| **Footprint**      | Minimal Standalone Native ELF Binary             |                   **14.1 KB** |                4,413.4 KB |  2,299.9 KB |                    — | **163×** smaller than Go, **313×** smaller than Rust    |
 
 ---
 
@@ -42,46 +45,46 @@ Run with `python3 benches/compare/run_benchmarks.py`.
 
 |  #  | Workload                          | Verified Output  |  **Tektite** | Rust (`--release`) | Go (`1.27`) | Python (`3.14` / Polars) | Speedup vs Fastest Competitor           |
 | :-: | :-------------------------------- | :--------------- | -----------: | -----------------: | ----------: | -----------------------: | :-------------------------------------- |
-|  1  | Parquet Filter & Edit (500k rows) | 416,666 rows     | **41.32 ms** |           81.91 ms |           — |                175.60 ms | **1.98×** vs Rust / **4.25×** vs Polars |
-|  2  | Parallel Grep (16 MB corpus)      | 16 matched files |  **2.81 ms** |            9.73 ms |     8.12 ms |                 34.23 ms | **2.89×** vs Go / **3.46×** vs Rust     |
-|  4  | SBE Wire Decode (2M frames)       | 536.2 M frames/s |  **3.73 ms** |            9.77 ms |    25.40 ms |                261.96 ms | **2.62×** vs Rust / **6.81×** vs Go     |
-|  5  | JSONL `.zst` Log ETL (200k lines) | 150,000 matched  | **17.98 ms** |           25.00 ms |           — |                173.88 ms | **1.39×** vs Rust / **9.67×** vs Polars |
-|  7  | SQLite + Parquet Join (500k rows) | 4 sectors        | **20.42 ms** |           24.28 ms |           — |                175.99 ms | **1.19×** vs Rust / **8.62×** vs Polars |
+|  1  | Parquet Filter & Edit (500k rows) | 416,666 rows     | **37.45 ms** |           76.26 ms |           — |                148.06 ms | **2.04×** vs Rust / **3.95×** vs Polars |
+|  2  | Parallel Grep (16 MB corpus)      | 16 matched files |  **3.08 ms** |            9.37 ms |     6.89 ms |                 32.46 ms | **2.24×** vs Go / **3.04×** vs Rust     |
+|  4  | SBE Wire Decode (2M frames)       | 598.5 M frames/s |  **3.34 ms** |            9.61 ms |    21.90 ms |                253.19 ms | **2.88×** vs Rust / **6.56×** vs Go     |
+|  5  | JSONL `.zst` Log ETL (200k lines) | 150,000 matched  | **20.20 ms** |           25.83 ms |           — |                170.24 ms | **1.28×** vs Rust / **8.43×** vs Polars |
+|  7  | SQLite + Parquet Join (500k rows) | 4 sectors        | **19.13 ms** |           24.80 ms |           — |                184.93 ms | **1.30×** vs Rust / **9.67×** vs Polars |
 
 ### Network Services & Concurrency (higher req/s and lower p50 are better)
 
 |  #  | Workload                                   | Endpoint / Metric         |               **Tektite** |            Rust (`--release`) |              Go (`1.27`) |
 | :-: | :----------------------------------------- | :------------------------ | ------------------------: | ----------------------------: | -----------------------: |
-|  3  | HTTP + SQLite WAL Server                   | `GET /healthz`            |             6,006.1 req/s |             **6,425.3 req/s** | 4,173.6 req/s _(in-mem)_ |
-|  3  | HTTP + SQLite WAL Server                   | `POST /items` (WAL write) |         **4,545.2 req/s** |                 4,300.0 req/s | 3,987.6 req/s _(in-mem)_ |
-|  3  | HTTP + SQLite WAL Server                   | `GET /stats` + `/readyz`  |         **5,725.1 req/s** |                 5,242.1 req/s | 4,197.3 req/s _(in-mem)_ |
-|  6  | Concurrent Reverse Proxy (16c, 2,400 reqs) | Throughput                |         **4,693.1 req/s** |                 4,494.4 req/s |            4,300.8 req/s |
-|  6  | Concurrent Reverse Proxy (16c, 2,400 reqs) | Latency p50 / p95 / p99   | **2.79** / 6.91 / 9.48 ms | 2.97 / **6.81** / **9.28 ms** |   2.97 / 8.14 / 11.51 ms |
+|  3  | HTTP + SQLite WAL Server                   | `GET /healthz`            |             6,493.5 req/s |             **6,498.9 req/s** | 4,300.4 req/s _(in-mem)_ |
+|  3  | HTTP + SQLite WAL Server                   | `POST /items` (WAL write) |         **4,562.4 req/s** |                 4,176.8 req/s | 3,761.5 req/s _(in-mem)_ |
+|  3  | HTTP + SQLite WAL Server                   | `GET /stats` + `/readyz`  |         **5,882.4 req/s** |                 5,178.1 req/s | 4,335.2 req/s _(in-mem)_ |
+|  6  | Concurrent Reverse Proxy (16c, 2,400 reqs) | Throughput                |         **4,625.4 req/s** |                 4,622.8 req/s |            4,349.1 req/s |
+|  6  | Concurrent Reverse Proxy (16c, 2,400 reqs) | Latency p50 / p95 / p99   | 2.80 / 6.88 / 9.63 ms     | **2.77** / **6.45** / **9.09 ms** | 2.96 / 7.87 / 10.78 ms |
 
 ### Developer DX, Startup & Binary Size (#8)
 
 | Metric                                                    | **Tektite** |                       Rust |                    Go |   Python |
 | :-------------------------------------------------------- | ----------: | -------------------------: | --------------------: | -------: |
-| Warm single-file script (`#!/usr/bin/env -S tektite run`) | **1.60 ms** |                          — | 39.69 ms _(`go run`)_ | 10.39 ms |
-| Native AOT process startup (empty `main`)                 | **0.46 ms** |                          — |               1.33 ms |        — |
-| Incremental check latency                                 | **1.35 ms** | 42.54 ms _(`cargo check`)_ |                     — |        — |
+| Warm single-file script (`#!/usr/bin/env -S tektite run`) | **2.78 ms** |                          — | 42.01 ms _(`go run`)_ | 10.36 ms |
+| Native AOT process startup (empty `main`)                 | **0.59 ms** |                          — |               1.54 ms |        — |
+| Incremental check latency                                 | **1.59 ms** | 43.67 ms _(`cargo check`)_ |                     — |        — |
 | Minimal standalone native ELF binary                      | **15.5 KB** |  4,407.1 KB _(`rustc -O`)_ |            1,995.6 KB |        — |
 
 ---
 
 ## Table 2: Zero-Runtime Native Compute & Wire Examples (`bench_new_examples.py`)
 
-Run with `python3 benches/compare/bench_new_examples.py`. Every workload compiles to a **15.5 KB** zero-runtime standalone ELF executable and asserts identical exit codes across all four languages.
+Run with `python3 benches/compare/bench_new_examples.py`. Every workload compiles to a **15.5–15.8 KB** zero-runtime standalone ELF executable and asserts identical exit codes across all four languages.
 
 | Example                        | Exit Code | **Tektite AOT** | Rust (`rustc -O`) | Go (`1.27`) | Python (`3.14`) | Compile (`tek` / `rustc` / `go`) | Binary (`tek` / `go` / `rust`) |
 | :----------------------------- | :-------: | --------------: | ----------------: | ----------: | --------------: | :------------------------------- | :----------------------------- |
-| `13_proto_order_router.tek`    |   `103`   |     **3.17 ms** |           3.50 ms |     3.81 ms |       221.86 ms | **62.0** / 64.3 / 98.4 ms        | **15.5 KB** / 2.0 MB / 4.4 MB  |
-| `14_flatbuf_tick_engine.tek`   |   `94`    |     **6.13 ms** |           6.33 ms |     7.72 ms |       355.23 ms | **57.5** / 67.3 / 95.0 ms        | **15.5 KB** / 2.0 MB / 4.4 MB  |
-| `15_network_packet_parser.tek` |    `8`    |     **2.19 ms** |           2.51 ms |     3.87 ms |       255.69 ms | **56.7** / 61.2 / 95.4 ms        | **15.5 KB** / 2.0 MB / 4.4 MB  |
-| `16_dst_consensus_sim.tek`     |   `10`    |     **1.61 ms** |           1.99 ms |     2.77 ms |       107.08 ms | **65.9** / 68.5 / 99.4 ms        | **15.5 KB** / 2.0 MB / 4.4 MB  |
-| `17_mvs_matrix_ops.tek`        |   `107`   |     **4.68 ms** |           5.01 ms |     6.47 ms |       153.47 ms | **58.9** / 66.7 / 110.8 ms       | **15.5 KB** / 2.0 MB / 4.4 MB  |
+| `13_proto_order_router.tek`    |   `103`   |     **2.81 ms** |           3.65 ms |     4.05 ms |       218.54 ms | 73.7 / **70.7** / 112.0 ms       | **15.5 KB** / 2.0 MB / 4.4 MB  |
+| `14_flatbuf_tick_engine.tek`   |   `94`    |         6.31 ms |       **6.19 ms** |     7.61 ms |       341.04 ms | 85.6 / **66.2** / 101.3 ms       | **15.8 KB** / 2.0 MB / 4.4 MB  |
+| `15_network_packet_parser.tek` |    `8`    |     **2.30 ms** |           2.66 ms |     4.11 ms |       268.14 ms | 70.9 / **70.3** / 101.9 ms       | **15.5 KB** / 2.0 MB / 4.4 MB  |
+| `16_dst_consensus_sim.tek`     |   `10`    |     **1.60 ms** |           2.23 ms |     3.13 ms |       107.15 ms | 83.1 / **70.3** / 112.2 ms       | **15.5 KB** / 2.0 MB / 4.4 MB  |
+| `17_mvs_matrix_ops.tek`        |   `107`   |     **4.63 ms** |           5.16 ms |     6.95 ms |       156.82 ms | 78.1 / **71.1** / 103.4 ms       | **15.7 KB** / 2.0 MB / 4.4 MB  |
 
-Tektite wins **5 / 5** on runtime latency, **5 / 5** on release compile speed, and produces **128×–284× smaller** native binaries.
+Tektite wins **4 / 5** vs `rustc -O` (**5 / 5** vs Go and Python) on runtime latency while producing **126×–284× smaller** native binaries.
 
 ---
 
@@ -91,11 +94,11 @@ Run with `python3 benches/compare/bench_practical_workloads.py`.
 
 |  #  | Workload                                   | Verified Output    |         **Tektite AOT** | Rust (`--release`) |         Go (`1.27`) | Python (`3.14` / Polars) | Speedup vs Fastest Competitor           |
 | :-: | :----------------------------------------- | :----------------- | ----------------------: | -----------------: | ------------------: | -----------------------: | :-------------------------------------- |
-| 18  | Messy CSV → ZSTD Parquet (500k rows)       | 437,855 valid rows |            **40.81 ms** |           87.08 ms |                   — |                189.83 ms | **2.13×** vs Rust / **4.65×** vs Polars |
-| 19  | Parallel BLAKE3 Dedup Hasher (64 MB)       | 16 duplicates      |            **13.02 ms** |           33.56 ms | 15.98 ms _(sha256)_ |    120.06 ms _(blake2b)_ | **1.23×** vs Go / **2.58×** vs Rust     |
-| 20  | Multi-Rule Secret Scanner (32 MB, 5 rules) | 464 findings       |            **10.90 ms** |           30.15 ms |            17.77 ms |                135.54 ms | **1.63×** vs Go / **2.77×** vs Rust     |
-| 21  | Framed WAL KV Store (50k ops)              | 22,500 live keys   |            **13.89 ms** |           15.33 ms |            18.00 ms |                152.05 ms | **1.10×** vs Rust / **1.30×** vs Go     |
-| 22  | DNS + MQTT Wire Decode (5M frames)         | exit `219`         | **1.11 ms** _(15.6 KB)_ |            4.59 ms |             3.63 ms |                382.71 ms | **3.27×** vs Go / **4.13×** vs Rust     |
+| 18  | Messy CSV → ZSTD Parquet (500k rows)       | 437,855 valid rows |            **40.22 ms** |           85.03 ms |                   — |                212.51 ms | **2.11×** vs Rust / **5.28×** vs Polars |
+| 19  | Parallel BLAKE3 Dedup Hasher (64 MB)       | 16 duplicates      |            **11.46 ms** |           30.48 ms | 45.31 ms _(sha256)_ |    116.84 ms _(blake2b)_ | **2.66×** vs Rust / **3.95×** vs Go     |
+| 20  | Multi-Rule Secret Scanner (32 MB, 5 rules) | 464 findings       |            **10.75 ms** |           29.03 ms |            18.55 ms |                133.44 ms | **1.73×** vs Go / **2.70×** vs Rust     |
+| 21  | Framed WAL KV Store (50k ops)              | 22,500 live keys   |            **15.81 ms** |           16.16 ms |            18.01 ms |                153.95 ms | **1.02×** vs Rust / **1.14×** vs Go     |
+| 22  | DNS + MQTT Wire Decode (5M frames)         | exit `219`         | **1.02 ms** _(15.5 KB)_ |            4.36 ms |             3.62 ms |                386.45 ms | **3.55×** vs Go / **4.27×** vs Rust     |
 
 ---
 
@@ -107,58 +110,48 @@ Run with `python3 benches/compare/bench_superpowers.py`.
 
 | Engine                                                                  | Total (20 queries) | Per-Query Latency | Speedup vs Rust `-O3` | Speedup vs NumPy |
 | :---------------------------------------------------------------------- | -----------------: | ----------------: | --------------------: | ---------------: |
-| **Tektite IVF-Flat** (`64` lists, `nprobe=8`, dictionary-interned tags) |        **0.72 ms** |    **0.036 ms/q** |             **19.3×** |        **50.4×** |
-| **Tektite Exact** (16-wide packed SIMD + bounded `TopK`)                |        **6.11 ms** |    **0.306 ms/q** |             **2.27×** |        **5.93×** |
-| Rust idiomatic (`rustc -O3`)                                            |           13.86 ms |        0.693 ms/q |                 1.00× |            2.62× |
-| Python (`NumPy 2.5.4`)                                                  |           36.26 ms |        1.813 ms/q |                 0.38× |            1.00× |
+| **Tektite IVF-Flat** (`64` lists, `nprobe=8`, dictionary-interned tags) |        **0.72 ms** |    **0.036 ms/q** |             **19.9×** |        **45.9×** |
+| **Tektite Exact** (16-wide packed SIMD + bounded `TopK`)                |        **5.69 ms** |    **0.285 ms/q** |             **2.51×** |        **5.80×** |
+| Rust idiomatic (`rustc -O3`)                                            |           14.30 ms |        0.715 ms/q |                 1.00× |            2.31× |
+| Python (`NumPy 2.5.4`)                                                  |           33.02 ms |        1.651 ms/q |                 0.43× |            1.00× |
 
 ### Plan 9 / Unix Parallel SIMD Pipeline (1M lines / 52.8 MB, multi-literal grep + BLAKE3)
 
 | Engine                             |  Median Time |    Throughput | Verified Matches |   Speedup |
 | :--------------------------------- | -----------: | ------------: | ---------------: | --------: |
-| **Tektite `UnixPipeline` (AOT)**   | **11.46 ms** | **4.35 GB/s** |          120,000 | **20.8×** |
-| Python (`bytes.split` + `blake2b`) |    237.82 ms |     0.21 GB/s |          120,000 |      1.0× |
+| **Tektite `UnixPipeline` (AOT)**   | **11.48 ms** | **4.34 GB/s** |          120,000 | **20.3×** |
+| Python (`bytes.split` + `blake2b`) |    232.54 ms |     0.21 GB/s |          120,000 |      1.0× |
 
 ### Compiler, Simulation, Verification & Pure `.tek` AOT Highlights
 
 | Capability                                                        | Measured Result                                | Notes                                                                                 |
 | :---------------------------------------------------------------- | :--------------------------------------------- | :------------------------------------------------------------------------------------ |
-| Pure `.tek` SQLite + 9P2000 App (`30_pure_tek_sqlite_9p_app.tek`) | **256.2 ms** build · **0.74 ms** exec (`rc=5`) | Standalone AOT ELF linking `libtektite_runtime.a`, zero C/Rust glue                   |
-| Pure `.tek` Direct Stdlib App (`26_direct_stdlib_native.tek`)     | **252.1 ms** build · **1.28 ms** exec (`rc=5`) | Direct native MIR lowering (`Vec`, `Map`, `Str`, `Fs`, `SQLite`, `NS`)                |
-| `wasm32-wasip2` Binary Emitter (`27_grpc_vec_cluster_verify.tek`) | **1.76 ms** emit · **479 bytes** `.wasm`       | Direct native binary WebAssembly encoder (`--target wasm32-wasip2`, post-MIR SSA/DCE) |
-| Multi-Node Cluster DST (`tektite sim`)                            | **5.87 ms** (~852k steps/sec)                  | 5 nodes, 5,000 steps, 20,000 packets, 4,370 commits, `linearizable=true`              |
-| Built-in Formal Verification (`tektite verify`)                   | **1.57 ms**                                    | TLA+ export + exhaustive BFS (`4` states, `3` invariants, `verified=true`)            |
+| Pure `.tek` Direct Stdlib App (`26_direct_stdlib_native.tek`)     | **272.8 ms** build · **1.30 ms** exec (`rc=5`) | Direct native MIR lowering (`Vec`, `Map`, `Str`, `Fs`, `SQLite`, `NS`)                |
+| `wasm32-wasip2` Binary Emitter (`27_grpc_vec_cluster_verify.tek`) | **2.48 ms** emit · **479 bytes** `.wasm`       | Direct native binary WebAssembly encoder (`--target wasm32-wasip2`, post-MIR SSA/DCE) |
+| Multi-Node Cluster DST (`tektite sim`)                            | **5.90 ms** (~847k steps/sec)                  | 5 nodes, 5,000 steps, 20,000 packets, 4,370 commits, `linearizable=true`              |
+| Built-in Formal Verification (`tektite verify`)                   | **2.11 ms**                                    | TLA+ export + exhaustive BFS (`4` states, `3` invariants, `verified=true`)            |
 
 ---
 
 ## Table 5: Compile Latency & Binary Size Across Examples (`bench_compiles.py`)
 
-Run with `python3 benches/compare/bench_compiles.py`. Tektite's BLAKE3 content-addressed checking stays **1.2–2.4 ms** across the 29 core single-file examples (`01`–`30`, and **2.9–4.2 ms** even on 700–1,625-line apps like `42`–`45`), and release AOT builds stay under **470 ms** even when statically linking the full Arrow/Parquet/SQLite/Crypto/9P2000 runtime.
+Run with `python3 benches/compare/bench_compiles.py`. Tektite's BLAKE3 content-addressed checking stays **1.3–2.1 ms** across all 55 single-file examples (and **3.5–3.9 ms** even on full multi-hundred-line pure-`.tek` web/TUI apps `44`–`45`), and release AOT builds stay under **491 ms** even when statically linking the full Arrow/Parquet/SQLite/Crypto/9P2000 runtime.
 
 ### Tektite vs Rust (`cargo`) vs Go (`go build`) on Matched Workloads
 
 | Workload              | **Tektite Check (Warm)** | Rust `cargo check` (Incr) | **Tektite Release Build** |       Go Build (Cold / Warm) | Rust `cargo build --release` (Incr) |
 | :-------------------- | -----------------------: | ------------------------: | ------------------------: | ---------------------------: | ----------------------------------: |
-| Parallel Grep         |              **1.45 ms** |                  76.05 ms |   **73.4 ms** _(17.0 KB)_ | 2,147.6 / 40.3 ms _(2.6 MB)_ |               2,686.6 ms _(555 KB)_ |
-| SBE Wire Decode       |              **1.39 ms** |                  65.50 ms |  **110.4 ms** _(20.6 KB)_ | 2,049.4 / 40.7 ms _(2.5 MB)_ |               2,219.2 ms _(524 KB)_ |
-| Minimal Startup       |              **1.65 ms** |                         — |   **51.0 ms** _(15.5 KB)_ | 1,874.0 / 37.1 ms _(2.0 MB)_ |      67.3 ms _(`rustc -O`, 4.4 MB)_ |
-| SQLite Webserver      |              **1.17 ms** |                  80.19 ms |              **454.0 ms** | 4,129.7 / 69.5 ms _(9.7 MB)_ |               3,155.0 ms _(2.7 MB)_ |
-| Reverse Proxy         |              **1.32 ms** |                  75.60 ms |              **429.4 ms** | 3,955.3 / 59.4 ms _(9.3 MB)_ |               2,184.3 ms _(432 KB)_ |
-| Parquet Edit          |              **1.42 ms** |                  75.44 ms |              **418.9 ms** |                            — |              34,643.6 ms _(9.6 MB)_ |
-| JSONL `.zst` Log ETL  |              **1.32 ms** |                  78.20 ms |              **435.9 ms** |                            — |              26,318.7 ms _(8.0 MB)_ |
-| SQLite + Parquet Join |              **1.77 ms** |                  76.63 ms |              **429.7 ms** |                            — |             34,830.8 ms _(11.6 MB)_ |
+| Parallel Grep         |              **1.44 ms** |                  73.39 ms |   **82.6 ms** _(17.0 KB)_ | 2,111.0 / 47.2 ms _(2.6 MB)_ |               2,408.8 ms _(555 KB)_ |
+| SBE Wire Decode       |              **1.88 ms** |                  68.96 ms |  **121.9 ms** _(20.6 KB)_ | 2,002.5 / 43.4 ms _(2.5 MB)_ |               2,289.2 ms _(524 KB)_ |
+| Minimal Startup       |              **1.56 ms** |                         — |   **60.1 ms** _(15.5 KB)_ | 1,911.0 / 41.0 ms _(2.0 MB)_ |      66.0 ms _(`rustc -O`, 4.4 MB)_ |
+| SQLite Webserver      |              **1.46 ms** |                  76.72 ms |              **467.2 ms** | 4,153.8 / 66.1 ms _(9.7 MB)_ |               2,877.3 ms _(2.7 MB)_ |
+| Reverse Proxy         |              **1.58 ms** |                  69.61 ms |              **480.9 ms** | 4,060.6 / 63.7 ms _(9.3 MB)_ |               1,945.2 ms _(432 KB)_ |
+| Parquet Edit          |              **1.75 ms** |                  75.82 ms |              **469.4 ms** |                            — |              34,371.7 ms _(9.6 MB)_ |
+| JSONL `.zst` Log ETL  |              **1.62 ms** |                  79.65 ms |              **490.7 ms** |                            — |              26,388.0 ms _(8.0 MB)_ |
+| SQLite + Parquet Join |              **1.59 ms** |                  72.50 ms |              **480.1 ms** |                            — |             34,987.2 ms _(11.6 MB)_ |
 
-> **Incremental `check` speedup:** **36×–68× faster** than `cargo check`.  
-> **Release build speedup on data workloads:** **60×–82× faster** than `cargo build --release` (419–436 ms vs 26–35 seconds).
-
-### Summary Across Core `.tek` Examples (`01`–`30`)
-
-| Tier                                                               | Example Count | `check` (Cold) | `check` (Warm CAS) | `build --release` |      Artifact Size |
-| :----------------------------------------------------------------- | :-----------: | -------------: | -----------------: | ----------------: | -----------------: |
-| Zero-runtime pure compute / wire ELF                               |       9       | 1.88 – 3.43 ms |     1.39 – 2.40 ms |   48.4 – 110.4 ms | **15.5 – 20.6 KB** |
-| Library / static archive (`.a`)                                    |       2       | 1.49 – 2.08 ms |     1.28 – 1.33 ms |      8.2 – 8.5 ms |   **0.9 – 1.0 KB** |
-| Pure `.tek` direct-runtime ELF (`26`, `30`)                        |       2       | 2.45 – 2.70 ms |     1.61 – 1.65 ms |  275.2 – 275.5 ms |   **8.7 – 9.0 MB** |
-| Full batteries-included runtime ELF (Parquet/Arrow/SQLite/HTTP/9P) |      16       | 1.34 – 3.38 ms |     1.17 – 1.96 ms |  418.9 – 468.9 ms |        **27.0 MB** |
+> **Incremental `check` speedup:** **37×–53× faster** than `cargo check`.  
+> **Release build speedup on data workloads:** **54×–73× faster** than `cargo build --release` (469–491 ms vs 26–35 seconds).
 
 ---
 
@@ -166,40 +159,114 @@ Run with `python3 benches/compare/bench_compiles.py`. Tektite's BLAKE3 content-a
 
 Run with `python3 benches/compare/bench_pure_compute.py`. Head-to-head median wall-clock latency across 16 standalone native workloads (`tektite build --release` vs `rustc -O` vs `go build`), asserting identical output on every benchmark:
 
-| Workload                             | **Tektite (`v0.1.0`)** | Rust (`rustc -O`) | Go (`1.27`) |   vs Rust |      vs Go | Tek Binary |
-| :----------------------------------- | ---------------------: | ----------------: | ----------: | --------: | ---------: | ---------: |
-| Startup (hello world)                |            **0.52 ms** |           0.60 ms |     1.35 ms | **1.16×** |  **2.62×** |    15.6 KB |
-| DNS+MQTT Wire (5M pkts)              |            **1.33 ms** |           4.38 ms |     4.06 ms | **3.29×** |  **3.05×** |    15.6 KB |
-| SROA struct+enum (2M)                |            **2.14 ms** |           2.39 ms |     4.77 ms | **1.12×** |  **2.23×** |    15.6 KB |
-| BitStruct+Slice (20M)                |            **1.43 ms** |           7.08 ms |    28.43 ms | **4.93×** | **19.82×** |    16.9 KB |
-| Scoped Str f-str (200K)              |            **3.27 ms** |           6.80 ms |     9.97 ms | **2.08×** |  **3.05×** |    16.2 KB |
-| Vec(2M)+Map(200K+1M)                 |           **14.50 ms** |          19.02 ms |    41.65 ms | **1.31×** |  **2.87×** |    21.4 KB |
-| ByteBuf CRC32 (16MB)                 |           **27.09 ms** |          29.98 ms |    37.00 ms | **1.11×** |  **1.37×** |    17.0 KB |
-| Recursive fib(38)                    |           **24.21 ms** |          64.09 ms |   111.62 ms | **2.65×** |  **4.61×** |    15.6 KB |
-| Prime Sieve (2M)                     |            **2.45 ms** |           2.83 ms |     3.85 ms | **1.16×** |  **1.57×** |    20.9 KB |
-| Vec\<Pt\> SoA (2M)                   |            **5.10 ms** |           9.44 ms |    13.82 ms | **1.85×** |  **2.71×** |    16.8 KB |
-| Vec+Map `with_capacity`              |            **8.17 ms** |          21.11 ms |    28.13 ms | **2.58×** |  **3.44×** |    21.3 KB |
-| Fast CRC32 (16MB, `PCLMULQDQ`)       |            **3.28 ms** |          29.61 ms |    12.15 ms | **9.03×** |  **3.70×** |    21.1 KB |
-| `StrView` parse (1M)                 |            **7.11 ms** |           8.70 ms |    11.57 ms | **1.22×** |  **1.63×** |    25.2 KB |
-| `Buf.count_byte` (64MB, `AVX-512BW`) |            **9.75 ms** |          28.17 ms |    36.58 ms | **2.89×** |  **3.75×** |    20.9 KB |
-| `Buf.find_sub` (64MB, `AVX-512BW`)   |            **8.32 ms** |          24.89 ms |    20.70 ms | **2.99×** |  **2.49×** |    21.4 KB |
-| JSON delim scan (64MB, `AVX-512BW`)  |            **8.59 ms** |          37.62 ms |    33.99 ms | **4.38×** |  **3.95×** |    21.0 KB |
+| Workload                             | **Tektite (`v0.1.2+`)** | Rust (`rustc -O`) | Go (`1.27`) |    vs Rust |      vs Go | Tek Binary |
+| :----------------------------------- | ----------------------: | ----------------: | ----------: | ---------: | ---------: | ---------: |
+| Startup (hello world)                |             **0.58 ms** |           0.78 ms |     1.41 ms |  **1.34×** |  **2.43×** |    14.1 KB |
+| DNS+MQTT Wire (5M pkts)              |             **1.10 ms** |           4.68 ms |     3.71 ms |  **4.26×** |  **3.37×** |    14.1 KB |
+| SROA struct+enum (2M)                |             **1.06 ms** |           2.64 ms |     4.43 ms |  **2.50×** |  **4.19×** |    14.1 KB |
+| BitStruct+Slice (20M)                |             **1.38 ms** |           6.77 ms |    28.38 ms |  **4.92×** | **20.63×** |    14.2 KB |
+| Scoped Str f-str (200K)              |             **3.11 ms** |           6.37 ms |    10.25 ms |  **2.05×** |  **3.30×** |    14.1 KB |
+| Vec(2M)+Map(200K+1M)                 |            **13.00 ms** |          21.25 ms |    44.82 ms |  **1.63×** |  **3.45×** |    18.2 KB |
+| ByteBuf CRC32 (16MB)                 |            **27.16 ms** |          29.83 ms |    36.05 ms |  **1.10×** |  **1.33×** |    14.2 KB |
+| Recursive fib(38)                    |            **24.09 ms** |          63.36 ms |   111.72 ms |  **2.63×** |  **4.64×** |    14.1 KB |
+| Prime Sieve (2M)                     |             **2.44 ms** |           2.75 ms |     3.52 ms |  **1.13×** |  **1.44×** |    18.2 KB |
+| Vec\<Pt\> SoA (2M)                   |             **4.62 ms** |          10.20 ms |    13.97 ms |  **2.21×** |  **3.03×** |    14.2 KB |
+| Vec+Map `with_capacity`              |             **7.35 ms** |          20.08 ms |    24.73 ms |  **2.73×** |  **3.36×** |    18.2 KB |
+| Fast CRC32 (16MB, `PCLMULQDQ`)       |             **2.79 ms** |          29.98 ms |    11.99 ms | **10.74×** |  **4.30×** |    18.2 KB |
+| `StrView` parse (1M)                 |             **7.06 ms** |           8.28 ms |    11.92 ms |  **1.17×** |  **1.69×** |    22.2 KB |
+| `Buf.count_byte` (64MB, `AVX-512BW`) |             **9.07 ms** |          30.68 ms |    39.76 ms |  **3.38×** |  **4.38×** |    18.2 KB |
+| `Buf.find_sub` (64MB, `AVX-512BW`)   |             **7.97 ms** |          28.07 ms |    25.00 ms |  **3.52×** |  **3.14×** |    18.2 KB |
+| JSON delim scan (64MB, `AVX-512BW`)  |             **8.37 ms** |          39.55 ms |    37.21 ms |  **4.73×** |  **4.45×** |    18.2 KB |
 
-Tektite wins **16 / 16** against both `rustc -O` and `go 1.27` with **15.6–25.2 KB** standalone zero-runtime binaries (vs **4.4 MB** Rust and **2.3 MB** Go).
+Tektite wins **16 / 16** against both `rustc -O` and `go 1.27` with **14.1–22.2 KB** standalone zero-runtime binaries (vs **4.4 MB** Rust and **2.3 MB** Go).
+
+---
+
+## Table 7: Native GUI, Media, Archives, Formats, Ergonomics & WASM (`bench_gui_media_formats.py`)
+
+Run with `python3 benches/compare/bench_gui_media_formats.py`. Every library runs with zero external crate or system C library dependencies (100% pure Rust inside `tektite-runtime-core`).
+
+### Head-to-Head Media, Archive & Format Workloads (median wall-clock ms, lower is better)
+
+| Workload                                              |              **Tektite (`v0.2.0`)** | Rust (`rustc -O`) | Go (`1.27`) | Python (`3.14`) | Tektite Advantage / Notes                                      |
+| :---------------------------------------------------- | -----------------------------------: | ----------------: | ----------: | --------------: | :------------------------------------------------------------- |
+| **Native GUI (`std::ui`)** 640×440 Checklist          | **31.56 ms** _(0.316 ms / 3,168.6 FPS)_|                — |           — |               — | **8.1×** faster flat-interior + 4-corner SDF; zero deps, 3-OS windowing |
+| **Native GUI Studio (`59`)** 960×600 Overview         | **1.09 ms/frame** _(918 FPS)_        |                 — |           — |               — | 2-pane `Split`, `Tabs`, 3 `Kpi`s, 2 AA SDF `Sparkline`s, `Toast` (`722 KB`) |
+| **Native GUI Studio (`59`)** 1920×1080 Full HD        | **1.82 ms/frame** _(548 FPS)_        |                 — |           — |               — | Pure-Rust `u32` vectorized fills + SDF AA; zero GPU/GUI deps   |
+| **WASM Component Studio (`58`)** 1k-row Filter+Render | **0.50 ms** _(0 B arena leak)_       |                 — |           — |               — | `55+` Obsidian UI components, Brotli `.wasm` + Gzip CSS/JS (`1.5 MB` binary) |
+| **Realtime `epoll` SSE Hub (`57`)** 500 concurrent    | **1.55 ms p50** / **3.23 ms p99**    |                 — |           — |               — | **0.77 KB RAM/subscriber**, 0 cross-tenant leaks, Redis/PG bridges |
+| **PNG 256×256 RGBA** (10× encode + decode)            |                          **9.80 ms** |                 — |    16.34 ms |        13.20 ms | **1.67×** vs Go `image/png` / **1.35×** vs Python `zlib`       |
+| **WAV 44.1 kHz 5s Synth** (sine + ADSR + WAV r/t)     |                          **1.27 ms** |           2.53 ms |     3.46 ms |        28.39 ms | **1.99×** vs Rust / **2.72×** vs Go / **22.4×** vs Python `wave` |
+| **PKZIP 200 × 4-file** (DEFLATE + CRC32 + extract)    |                          **1.80 ms** |                 — |     6.35 ms |        13.54 ms | **3.53×** vs Go `archive/zip` / **7.52×** vs Python `zipfile`  |
+| **LZ4 4 MB Block** (1,000 × 4 KB roundtrip)           |                          **3.80 ms** |                 — |           — | 5.98 ms _(zlib)_| **1.57×** vs Python C `zlib(1)` (~1,050 MB/s combined)         |
+| **CBOR + MessagePack** (10k JSON object roundtrips)   |                         **11.55 ms** |                 — | 38.02 ms _(json)_| 27.97 ms _(json)_| **3.29×** vs Go `encoding/json` / **2.42×** vs Python `json` |
+| **`wasm32-wasip2`** (`55_wasm_compute_module.tek`)    |    **2.06 ms** emit · **1,251 B**    |                 — |           — |               — | **680 B** gzipped `.wasm`; **14.0 KB** native ELF (**0.46 ms**)|
+| **Full-Stack WASM App** (`56_fullstack_wasm_webapp/`) |    **3.30 ms** emit · **4,140 B**    |                 — |           — |               — | **1,932 B** gzip / **1,711 B** br `.wasm` + `derive(Cli)` in **1.03 MB** server |
+
+### Flagship Examples `51`–`59` Build & Exec Profile (`[profile.release-core]`)
+
+| Example                                       | Warm Check | Release Build | Exec Latency | Binary Size |
+| :-------------------------------------------- | ---------: | ------------: | -----------: | ----------: |
+| `51_native_gui_checklist.tek`                 |    1.88 ms |     223.65 ms |      5.17 ms |  **493.7 KB**|
+| `52_media_image_audio_svg.tek`                |    2.15 ms |     201.19 ms |      1.21 ms |  **529.7 KB**|
+| `53_formats_yaml_cbor_msgpack_zip_lz4_md.tek` |    1.96 ms |     184.83 ms |      0.70 ms |  **565.7 KB**|
+| `54_ergonomics_effects_race_budgets.tek`      |    1.50 ms |     196.50 ms |      0.52 ms |   **18.2 KB**|
+| `55_wasm_compute_module.tek`                  |    1.48 ms |      69.85 ms |      0.46 ms |   **14.0 KB**|
+| `56_fullstack_wasm_webapp/server.tek`         |    1.54 ms |     173.71 ms |     _(HTTP)_ | **1,053.5 KB**|
+| `58_wasm_component_kitchen_sink/server.tek`   |    2.10 ms |     265.00 ms |     _(HTTP)_ | **1,536.0 KB**|
+| `59_native_gui_studio.tek`                    |    1.95 ms |     210.00 ms | **1.09 ms/f**|  **722.0 KB**|
+
+---
+
+## Table 8: 5-Way Head-to-Head vs Blood (`v0.0.19`), Rust, Go & Python (`bench_vs_blood.py`)
+
+Run with `python3 benches/compare/bench_vs_blood.py` (comparing `tektite 0.2.0` vs `blood 0.0.19` with Clang 21.1.8, `rustc 1.102-nightly -O`, `go 1.27.4`, and `Python 3.14.10`; identical stdout asserted across all 5 languages):
+
+| Workload                 | **Tektite (`v0.2.0`)**  | **Blood (`v0.0.19`)** | Rust (`rustc -O`) | Go (`1.27`) | Python (`3.14`) | Warm Check (`tek` / `blood`) | Release Build (`tek` / `blood` / `rs` / `go`) | Binary (`tek` / `blood` / `rs` / `go`) |
+| :----------------------- | ----------------------: | --------------------: | ----------------: | ----------: | --------------: | :--------------------------: | :-------------------------------------------: | :------------------------------------: |
+| Startup (`print 42`)     |                 0.76 ms |           **0.69 ms** |           0.82 ms |     1.53 ms |        11.35 ms |        **2.10** / 2.93 ms    |        **58.5** / 892.8 / 68.2 / 392.8 ms     | **14.1 KB** / 162 KB / 4.4 MB / 2.3 MB |
+| DNS+MQTT Wire (5M pkts)  |             **1.26 ms** |               2.26 ms |           4.53 ms |     4.17 ms |       697.74 ms |        **1.69** / 3.85 ms    |          74.6 / 337.3 / **73.2** / 138.8 ms   | **14.1 KB** / 178 KB / 4.4 MB / 2.3 MB |
+| Struct+Enum Match (2M)   |             **1.02 ms** |               1.25 ms |           3.48 ms |     4.78 ms |       435.74 ms |        **1.73** / 3.27 ms    |          85.7 / 322.9 / **78.3** / 125.9 ms   | **14.1 KB** / 178 KB / 4.4 MB / 2.3 MB |
+| Recursive `fib(38)`      |            **25.49 ms** |             109.59 ms |          66.72 ms |   116.18 ms |               — |        **1.52** / 2.87 ms    |         106.7 / 326.9 / **76.0** / 137.8 ms   | **14.1 KB** / 178 KB / 4.4 MB / 2.3 MB |
+| Prime Sieve (2M)         |             **2.38 ms** |               2.88 ms |           3.29 ms |     3.83 ms |        19.31 ms |        **2.16** / 3.85 ms    |         170.3 / 337.5 / **92.3** / 126.0 ms   | **18.2 KB** / 182 KB / 4.4 MB / 2.3 MB |
+| Vec(2M)+Map(200K+1M)     |             **8.35 ms** |               9.14 ms |          18.96 ms |    25.14 ms |       215.96 ms |        **1.87** / 2.77 ms    |         220.5 / 377.4 / 179.8 / **128.1** ms  | **18.2 KB** / 198 KB / 4.4 MB / 2.3 MB |
+| Scoped f-str (200K)      |             **2.59 ms** |               6.28 ms |           5.68 ms |     5.96 ms |        51.10 ms |        **1.68** / 2.58 ms    |         112.2 / 316.8 / **81.5** / 127.4 ms   | **14.1 KB** / 182 KB / 4.4 MB / 2.3 MB |
+
+- **Compute & Systems Runtime:** Tektite wins **6 / 6** compute & data-structure workloads against **every** competitor — Blood `0.0.19` (**4.30×** on `fib(38)`, **2.42×** on `Scoped f-str`, **1.79×** on `DNS+MQTT`, **1.23×** on `Struct+Enum Match`, **1.21×** on `Prime Sieve`, **1.10×** on `Vec+Map` via locality-preserving + Fibonacci-mixed 16-way headerless SSE2 SwissTable), Rust `rustc -O` (**3.60×** on `DNS+MQTT`, **3.41×** on `Struct+Enum Match`, **2.27×** on `Vec+Map`), Go `1.27`, and Python `3.14` (and ties Blood within `0.07 ms` on empty process startup).
+- **Compiler & Footprint:** Tektite beats Blood **7 / 7** on warm check (**1.4×–2.3×** faster), **7 / 7** on release build (**1.7×–15.3×** faster), and **7 / 7** on binary size (**10×–12.6×** smaller: 14.1–18.2 KB vs 162–198 KB).
+
+---
+
+## Table 9: Zero-Copy Python `abi3` Extension (`bench_python_ext.py`)
+
+Run with `python3 benches/compare/bench_python_ext.py` (`examples/50_python_fast_stats.tek` → `49.1 KB` PEP 427 `cp311-abi3` wheel built in **681.7 ms**):
+
+| Workload                                     | **Tektite `abi3`** | Pure Python / C stdlib | Speedup |
+| :------------------------------------------- | -----------------: | ---------------------: | ------: |
+| Dot product (1M × `f64`)                     |       **0.207 ms** |              37.452 ms | **180.6×** |
+| Welford mean/var/std (1M × `f64`)            |       **3.543 ms** |              57.952 ms |  **16.4×** |
+| Byte count (16 MB, vs Python loop)           |       **0.834 ms** |             114.274 ms | **137.0×** |
+| Byte count (16 MB, vs C `bytes.count`)       |       **0.834 ms** |               2.008 ms |  **2.41×** |
+| Rolling sum (200k × `i64` → `list[int]`)     |       **2.579 ms** |              12.538 ms |   **4.9×** |
+| 8× Welford (8 threads GIL-free vs 1 thread)  |       **6.296 ms** |              28.011 ms |  **4.45×** |
 
 ---
 
 ## Reproducing These Results
 
 ```bash
-# 1. Build optimized tektite compiler + static runtime
+# 1. Build optimized tektite compiler + static runtimes
+cargo build --profile release-core --locked --features "c_abi,tls" -p tektite-runtime-core
 cargo build --release --locked -p tektite-runtime -p tektite-cli
 
-# 2. Run all six benchmark suites sequentially (for zero CPU contention)
+# 2. Run all benchmark suites sequentially (for zero CPU contention)
 python3 benches/compare/bench_pure_compute.py
 python3 benches/compare/run_benchmarks.py
 python3 benches/compare/bench_compiles.py
 python3 benches/compare/bench_new_examples.py
 python3 benches/compare/bench_practical_workloads.py
 python3 benches/compare/bench_superpowers.py
+python3 benches/compare/bench_gui_media_formats.py
+python3 benches/compare/bench_vs_blood.py
+python3 benches/compare/bench_python_ext.py
 ```

@@ -31,9 +31,9 @@ use std::os::fd::FromRawFd;
 use std::os::windows::io::AsRawSocket;
 use std::path::Path;
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
@@ -47,8 +47,16 @@ fn next_id() -> i64 {
 
 enum FastRouteAction {
     Dynamic,
-    StaticWire { ka: Vec<u8>, close: Vec<u8> },
-    AssetIfNoCookie { cookie_name: String, asset_id: i64 },
+    StaticWire {
+        ka: Vec<u8>,
+        close: Vec<u8>,
+        gz_ka: Vec<u8>,
+        gz_close: Vec<u8>,
+    },
+    AssetIfNoCookie {
+        cookie_name: String,
+        asset_id: i64,
+    },
 }
 
 struct RouteEntry {
@@ -248,8 +256,30 @@ fn sanitize_extra_headers(raw: &str) -> String {
     out
 }
 
+fn gzip_encode_static(data: &[u8]) -> Vec<u8> {
+    let raw = crate::media_formats::deflate_raw(data);
+    let crc = crate::media_formats::crc32_ieee(data);
+    let mut out = Vec::with_capacity(18 + raw.len());
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 255]);
+    out.extend_from_slice(&raw);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+fn is_compressible_mime(ct: &str) -> bool {
+    let lower = ct.to_ascii_lowercase();
+    lower.starts_with("text/")
+        || lower.contains("javascript")
+        || lower.contains("json")
+        || lower.contains("svg+xml")
+        || lower.contains("xml")
+        || lower.contains("wasm")
+}
+
 /// Register a zero-allocation pre-baked static HTTP route served directly inside
-/// `web_accept_dispatch` without crossing back into `.tek` code.
+/// `web_accept_dispatch` without crossing back into `.tek` code. Text/JS/CSS/SVG/JSON
+/// bodies >= 512 B are automatically pre-compressed with Gzip at registration time.
 pub fn web_route_static(
     router_id: i64,
     method: &str,
@@ -272,16 +302,44 @@ pub fn web_route_static(
     };
     let ct = sanitize_header_value(ct_raw);
     let safe_extra = sanitize_extra_headers(extra_headers);
+    let compressible = body.len() >= 512 && is_compressible_mime(&ct);
+    let vary_hdr = if compressible {
+        "Vary: Accept-Encoding\r\n"
+    } else {
+        ""
+    };
     let ka = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n{safe_extra}\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n{vary_hdr}Connection: keep-alive\r\n{safe_extra}\r\n{body}",
         body.len()
     )
     .into_bytes();
     let close = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n{safe_extra}\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n{vary_hdr}Connection: close\r\n{safe_extra}\r\n{body}",
         body.len()
     )
     .into_bytes();
+    let (gz_ka, gz_close) = if compressible {
+        let gz = gzip_encode_static(body.as_bytes());
+        if gz.len() + 24 < body.len() {
+            let mut gk = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nContent-Encoding: gzip\r\nVary: Accept-Encoding\r\nConnection: keep-alive\r\n{safe_extra}\r\n",
+                gz.len()
+            )
+            .into_bytes();
+            gk.extend_from_slice(&gz);
+            let mut gc = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nContent-Encoding: gzip\r\nVary: Accept-Encoding\r\nConnection: close\r\n{safe_extra}\r\n",
+                gz.len()
+            )
+            .into_bytes();
+            gc.extend_from_slice(&gz);
+            (gk, gc)
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    } else {
+        (Vec::new(), Vec::new())
+    };
     if let Ok(mut m) = routers().write()
         && let Some(rt) = m.get_mut(&router_id)
     {
@@ -290,7 +348,12 @@ pub fn web_route_static(
             pattern: pattern.to_string(),
             tag: String::new(),
             has_params: false,
-            fast: FastRouteAction::StaticWire { ka, close },
+            fast: FastRouteAction::StaticWire {
+                ka,
+                close,
+                gz_ka,
+                gz_close,
+            },
         });
         return 1;
     }
@@ -758,6 +821,15 @@ impl ConnStream {
             Self::Tls(t) => t.sock.as_raw_fd(),
         }
     }
+
+    #[inline]
+    fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_nonblocking(nb),
+            #[cfg(feature = "tls")]
+            Self::Tls(t) => t.sock.set_nonblocking(nb),
+        }
+    }
 }
 
 impl Read for ConnStream {
@@ -1032,12 +1104,14 @@ struct EpollEvent {
 
 #[cfg(target_os = "linux")]
 const EPOLLIN: u32 = 0x001;
-#[cfg(all(target_os = "linux", feature = "tls"))]
+#[cfg(target_os = "linux")]
 const EPOLLOUT: u32 = 0x004;
 #[cfg(target_os = "linux")]
 const EPOLLERR: u32 = 0x008;
 #[cfg(target_os = "linux")]
 const EPOLLHUP: u32 = 0x010;
+#[cfg(target_os = "linux")]
+const EPOLLRDHUP: u32 = 0x2000;
 #[cfg(target_os = "linux")]
 const EPOLL_CTL_ADD: i32 = 1;
 #[cfg(target_os = "linux")]
@@ -4033,8 +4107,21 @@ pub fn web_accept_dispatch(listener_id: i64, router_id: i64, timeout_ms: i64) ->
             };
             if let Some(r) = rt.match_exact(&conn.method, clean_path) {
                 match &r.fast {
-                    FastRouteAction::StaticWire { ka, close } => {
-                        let wire = if conn.keep_alive { ka } else { close };
+                    FastRouteAction::StaticWire {
+                        ka,
+                        close,
+                        gz_ka,
+                        gz_close,
+                    } => {
+                        let ae = web_header_slice(&conn.headers, "Accept-Encoding");
+                        let use_gz = !gz_ka.is_empty() && header_accepts_encoding(ae, "gzip");
+                        let wire = if use_gz {
+                            if conn.keep_alive { gz_ka } else { gz_close }
+                        } else if conn.keep_alive {
+                            ka
+                        } else {
+                            close
+                        };
                         conn.reqs_served = conn.reqs_served.saturating_add(1);
                         if conn.stream.write_all(wire).is_err() {
                             conn.keep_alive = false;
@@ -4464,15 +4551,17 @@ pub fn web_sse_begin(conn_id: i64) -> i64 {
     })
 }
 
-pub fn web_sse_send(conn_id: i64, event: &str, data: &str) -> i64 {
-    let mut msg = String::new();
+fn format_sse_frame(event: &str, data: &str) -> String {
+    let mut msg = String::with_capacity(event.len() + data.len() + 24);
     if !event.is_empty() {
         let safe_ev: String = event
             .chars()
             .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
             .collect();
         if !safe_ev.is_empty() {
-            msg.push_str(&format!("event: {safe_ev}\n"));
+            msg.push_str("event: ");
+            msg.push_str(&safe_ev);
+            msg.push('\n');
         }
     }
     // Split on CRLF, LF, AND bare CR per WHATWG EventSource spec (prevents bare-CR event injection!)
@@ -4499,6 +4588,11 @@ pub fn web_sse_send(conn_id: i64, event: &str, data: &str) -> i64 {
         }
     }
     msg.push('\n');
+    msg
+}
+
+pub fn web_sse_send(conn_id: i64, event: &str, data: &str) -> i64 {
+    let msg = format_sse_frame(event, data);
     TL_WEB.with(|cell| {
         let mut st = cell.borrow_mut();
         let Some(c) = st.get_conn_mut(conn_id) else {
@@ -4506,6 +4600,1172 @@ pub fn web_sse_send(conn_id: i64, event: &str, data: &str) -> i64 {
         };
         i64::from(c.stream.write_all(msg.as_bytes()).is_ok() && c.stream.flush().is_ok())
     })
+}
+
+// ============================================================================
+// 1b. Non-Blocking O(ready) Epoll Pub/Sub SSE Hub + Multi-Replica Redis/PG Bridge
+// ============================================================================
+//
+// Zero-mandatory-runtime: initialized lazily on the first `web_sse_subscribe`,
+// `web_hub_bridge_redis`, or `web_hub_bridge_pg`.
+// - On Linux: uses a dedicated `epoll(7)` + `eventfd(2)` hub loop (`O(ready)` wakeups,
+//   0% idle CPU even with 50,000+ concurrent SSE subscribers).
+// - Strict topic isolation, bounded 64 KiB per-client send queues, immediate
+//   slow-consumer eviction (zero head-of-line blocking), and 25s `: ping\n\n` keepalives.
+// - Multi-replica fan-out via zero-dep Redis Pub/Sub (`web_hub_bridge_redis`) or
+//   PostgreSQL `LISTEN/NOTIFY` (`web_hub_bridge_pg`) with CSPRNG `replica_id`
+//   echo-loop suppression and a bounded 4,096-frame outgoing bridge queue.
+
+const MAX_HUB_CLIENT_QUEUE: usize = 64 * 1024;
+const MAX_HUB_CLIENTS: usize = 65_536;
+const MAX_TOPICS_PER_CLIENT: usize = 64;
+const MAX_TOPIC_LEN: usize = 128;
+const HUB_KEEPALIVE_SECS: u64 = 25;
+const MAX_BRIDGE_OUTBOX: usize = 4096;
+
+struct HubClient {
+    conn: ActiveConn,
+    topics: Vec<String>,
+    out_buf: VecDeque<u8>,
+    last_activity: Instant,
+    #[cfg(target_os = "linux")]
+    out_armed: bool,
+}
+
+struct HubState {
+    clients: HashMap<i64, HubClient>,
+    topics: HashMap<String, Vec<i64>>,
+    #[cfg(target_os = "linux")]
+    epfd: i32,
+}
+
+impl HubState {
+    fn new(#[cfg(target_os = "linux")] epfd: i32) -> Self {
+        Self {
+            clients: HashMap::new(),
+            topics: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            epfd,
+        }
+    }
+
+    fn remove_client(&mut self, cid: i64) {
+        if let Some(client) = self.clients.remove(&cid) {
+            #[cfg(target_os = "linux")]
+            if self.epfd >= 0 {
+                // SAFETY: Valid `epfd` and open socket FD before `client` drops.
+                unsafe {
+                    epoll_ctl(
+                        self.epfd,
+                        EPOLL_CTL_DEL,
+                        client.conn.stream.raw_fd(),
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+            for t in &client.topics {
+                if let Some(list) = self.topics.get_mut(t) {
+                    list.retain(|&id| id != cid);
+                    if list.is_empty() {
+                        self.topics.remove(t);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct BridgeOutbox {
+    active: bool,
+    queue: VecDeque<String>,
+}
+
+struct SseHub {
+    replica_id: String,
+    shutdown: AtomicBool,
+    state: Mutex<HubState>,
+    #[cfg(target_os = "linux")]
+    wake_evfd: i32,
+    #[cfg(not(target_os = "linux"))]
+    wake_cv: Condvar,
+    bridge_out: Mutex<BridgeOutbox>,
+    bridge_cv: Condvar,
+}
+
+static SSE_HUB: OnceLock<Arc<SseHub>> = OnceLock::new();
+
+fn gen_replica_id() -> String {
+    let mut rnd = [0u8; 8];
+    crate::web_auth_core::fill_csprng(&mut rnd);
+    let mut s = String::with_capacity(18);
+    s.push_str("r-");
+    for b in rnd {
+        let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{b:02x}"));
+    }
+    s
+}
+
+fn encode_bridge_envelope(origin: &str, topic: &str, event: &str, data: &str) -> String {
+    let safe_topic: String = topic.chars().filter(|&c| c != '\x1f').collect();
+    let safe_event: String = event.chars().filter(|&c| c != '\x1f').collect();
+    let mut out =
+        String::with_capacity(origin.len() + safe_topic.len() + safe_event.len() + data.len() + 3);
+    out.push_str(origin);
+    out.push('\x1f');
+    out.push_str(&safe_topic);
+    out.push('\x1f');
+    out.push_str(&safe_event);
+    out.push('\x1f');
+    out.push_str(data);
+    out
+}
+
+fn decode_bridge_envelope(raw: &str) -> Option<(&str, &str, &str, &str)> {
+    let mut it = raw.splitn(4, '\x1f');
+    let origin = it.next()?;
+    let topic = it.next()?;
+    let event = it.next()?;
+    let data = it.next()?;
+    if origin.is_empty() || topic.is_empty() {
+        return None;
+    }
+    Some((origin, topic, event, data))
+}
+
+fn try_flush_hub_client(client: &mut HubClient) -> Result<(), ()> {
+    while !client.out_buf.is_empty() {
+        let (front, _) = client.out_buf.as_slices();
+        if front.is_empty() {
+            client.out_buf.make_contiguous();
+            continue;
+        }
+        match client.conn.stream.write(front) {
+            Ok(0) => return Err(()),
+            Ok(n) => {
+                client.out_buf.drain(..n);
+                client.last_activity = Instant::now();
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(()),
+        }
+    }
+    match client.conn.stream.flush() {
+        Ok(()) => Ok(()),
+        Err(e)
+            if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted =>
+        {
+            Ok(())
+        }
+        Err(_) => Err(()),
+    }
+}
+
+fn probe_hub_client_alive(client: &mut HubClient) -> bool {
+    let mut b = [0u8; 32];
+    let mut reads = 0usize;
+    loop {
+        match client.conn.stream.read(&mut b) {
+            Ok(0) => return false,
+            Ok(_) => {
+                reads += 1;
+                // SSE is strictly server->client; evict peers flooding unexpected bytes.
+                if reads > 4 {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn hub_sync_epoll_interest(epfd: i32, cid: i64, client: &mut HubClient) {
+    if epfd < 0 {
+        return;
+    }
+    let want_out = !client.out_buf.is_empty();
+    if want_out == client.out_armed {
+        return;
+    }
+    let mut ev = EpollEvent {
+        events: EPOLLIN | EPOLLRDHUP | if want_out { EPOLLOUT } else { 0 },
+        data: cid as u64,
+    };
+    // SAFETY: Valid `epfd` and registered socket FD.
+    if unsafe { epoll_ctl(epfd, EPOLL_CTL_MOD, client.conn.stream.raw_fd(), &mut ev) } == 0 {
+        client.out_armed = want_out;
+    }
+}
+
+impl SseHub {
+    fn new() -> Arc<Self> {
+        #[cfg(target_os = "linux")]
+        let (epfd, wake_evfd) = {
+            // SAFETY: Standard Linux `epoll_create1` + `eventfd`.
+            let ep = unsafe { epoll_create1(EPOLL_CLOEXEC) };
+            let ev = unsafe { eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) };
+            if ep >= 0 && ev >= 0 {
+                let mut e = EpollEvent {
+                    events: EPOLLIN,
+                    data: 0,
+                };
+                unsafe {
+                    epoll_ctl(ep, EPOLL_CTL_ADD, ev, &mut e);
+                }
+            }
+            (ep, ev)
+        };
+        let hub = Arc::new(Self {
+            replica_id: gen_replica_id(),
+            shutdown: AtomicBool::new(false),
+            state: Mutex::new(HubState::new(
+                #[cfg(target_os = "linux")]
+                epfd,
+            )),
+            #[cfg(target_os = "linux")]
+            wake_evfd,
+            #[cfg(not(target_os = "linux"))]
+            wake_cv: Condvar::new(),
+            bridge_out: Mutex::new(BridgeOutbox {
+                active: false,
+                queue: VecDeque::new(),
+            }),
+            bridge_cv: Condvar::new(),
+        });
+        let bg = Arc::clone(&hub);
+        let _ = std::thread::Builder::new()
+            .name("tektite-sse-hub".into())
+            .spawn(move || bg.run_event_loop());
+        hub
+    }
+
+    fn wake(&self) {
+        #[cfg(target_os = "linux")]
+        if self.wake_evfd >= 0 {
+            let one: u64 = 1;
+            // SAFETY: Valid non-blocking `eventfd` and 8-byte u64 counter increment.
+            let _ = unsafe {
+                write(
+                    self.wake_evfd,
+                    (&raw const one).cast::<std::ffi::c_void>(),
+                    8,
+                )
+            };
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.wake_cv.notify_one();
+    }
+
+    #[allow(dead_code)]
+    fn stop(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.wake();
+        self.bridge_cv.notify_all();
+    }
+
+    fn run_event_loop(self: Arc<Self>) {
+        #[cfg(target_os = "linux")]
+        {
+            let epfd = match self.state.lock() {
+                Ok(g) => g.epfd,
+                Err(e) => e.into_inner().epfd,
+            };
+            if epfd >= 0 {
+                let mut events = [EpollEvent { events: 0, data: 0 }; 128];
+                let mut last_ping_sweep = Instant::now();
+                loop {
+                    if self.shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // O(ready) kernel epoll wait: 0% CPU when idle even at 50k+ SSE sockets!
+                    // SAFETY: `events` is a valid stack array of 128 `EpollEvent`s.
+                    let n = unsafe { epoll_wait(epfd, events.as_mut_ptr(), 128, 5000) };
+                    if self.shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut st = match self.state.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    let mut evict: Vec<i64> = Vec::new();
+                    if n > 0 {
+                        for ev in &events[..n as usize] {
+                            let tag = ev.data;
+                            if tag == 0 {
+                                if self.wake_evfd >= 0 {
+                                    let mut v: u64 = 0;
+                                    unsafe {
+                                        let _ = read(
+                                            self.wake_evfd,
+                                            (&raw mut v).cast::<std::ffi::c_void>(),
+                                            8,
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                            let cid = tag as i64;
+                            if (ev.events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0 {
+                                evict.push(cid);
+                                continue;
+                            }
+                            if let Some(client) = st.clients.get_mut(&cid) {
+                                if (ev.events & EPOLLOUT) != 0 {
+                                    if try_flush_hub_client(client).is_err() {
+                                        evict.push(cid);
+                                        continue;
+                                    }
+                                    hub_sync_epoll_interest(epfd, cid, client);
+                                }
+                                if (ev.events & EPOLLIN) != 0 && !probe_hub_client_alive(client) {
+                                    evict.push(cid);
+                                }
+                            }
+                        }
+                    }
+                    let now = Instant::now();
+                    if !st.clients.is_empty()
+                        && now.duration_since(last_ping_sweep) >= Duration::from_secs(5)
+                    {
+                        last_ping_sweep = now;
+                        for (&cid, client) in &mut st.clients {
+                            if now.duration_since(client.last_activity)
+                                >= Duration::from_secs(HUB_KEEPALIVE_SECS)
+                            {
+                                let ping = b": ping\n\n";
+                                if client.out_buf.len() + ping.len() > MAX_HUB_CLIENT_QUEUE {
+                                    evict.push(cid);
+                                    continue;
+                                }
+                                client.out_buf.extend(ping);
+                                client.last_activity = now;
+                                if try_flush_hub_client(client).is_err() {
+                                    evict.push(cid);
+                                } else {
+                                    hub_sync_epoll_interest(epfd, cid, client);
+                                }
+                            }
+                        }
+                    }
+                    for cid in evict {
+                        st.remove_client(cid);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut last_probe = Instant::now();
+            loop {
+                if self.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let st = match self.state.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                let has_pending = st.clients.values().any(|c| !c.out_buf.is_empty());
+                let wait_dur = if has_pending {
+                    Duration::from_millis(15)
+                } else {
+                    Duration::from_secs(2)
+                };
+                let (mut st, _) = match self.wake_cv.wait_timeout(st, wait_dur) {
+                    Ok(pair) => pair,
+                    Err(e) => e.into_inner(),
+                };
+                if st.clients.is_empty() {
+                    continue;
+                }
+                let now = Instant::now();
+                let do_probe = now.duration_since(last_probe) >= Duration::from_secs(2);
+                if do_probe {
+                    last_probe = now;
+                }
+                let mut evict: Vec<i64> = Vec::new();
+                for (&cid, client) in &mut st.clients {
+                    if !client.out_buf.is_empty() && try_flush_hub_client(client).is_err() {
+                        evict.push(cid);
+                        continue;
+                    }
+                    if do_probe && !probe_hub_client_alive(client) {
+                        evict.push(cid);
+                        continue;
+                    }
+                    if now.duration_since(client.last_activity)
+                        >= Duration::from_secs(HUB_KEEPALIVE_SECS)
+                    {
+                        let ping = b": ping\n\n";
+                        if client.out_buf.len() + ping.len() > MAX_HUB_CLIENT_QUEUE {
+                            evict.push(cid);
+                            continue;
+                        }
+                        client.out_buf.extend(ping);
+                        client.last_activity = now;
+                        if try_flush_hub_client(client).is_err() {
+                            evict.push(cid);
+                        }
+                    }
+                }
+                for cid in evict {
+                    st.remove_client(cid);
+                }
+            }
+        }
+    }
+
+    fn subscribe_conn(&self, mut c: ActiveConn, topics: Vec<String>) -> i64 {
+        if c.stream.set_nonblocking(true).is_err() {
+            return 0;
+        }
+        // Socket is leaving the HTTP worker for the SSE hub: release HTTP worker load slot now
+        // and clear temporary request buffers so each idle SSE subscriber stays ~0.8 KB in RAM.
+        #[cfg(target_os = "linux")]
+        if let Some(inbox) = c.balancer_inbox.take() {
+            inbox.active_conns.fetch_sub(1, Ordering::Relaxed);
+        }
+        let mut init = String::with_capacity(160 + c.resp_headers.len());
+        init.push_str(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n",
+        );
+        init.push_str(&c.resp_headers);
+        init.push_str("\r\n: connected\n\n");
+        c.method = String::new();
+        c.path = String::new();
+        c.headers = String::new();
+        c.body = String::new();
+        c.tag = String::new();
+        c.resp_headers = String::new();
+        c.body_bytes = Vec::new();
+        c.read_buf = Vec::new();
+        let mut client = HubClient {
+            conn: c,
+            topics: topics.clone(),
+            out_buf: VecDeque::from(init.into_bytes()),
+            last_activity: Instant::now(),
+            #[cfg(target_os = "linux")]
+            out_armed: false,
+        };
+        if try_flush_hub_client(&mut client).is_err() {
+            return 0;
+        }
+        let has_pending = !client.out_buf.is_empty();
+        let cid = next_id();
+        let inserted = {
+            let mut st = match self.state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            if st.clients.len() >= MAX_HUB_CLIENTS {
+                false
+            } else {
+                #[cfg(target_os = "linux")]
+                if st.epfd >= 0 {
+                    let mut ev = EpollEvent {
+                        events: EPOLLIN | EPOLLRDHUP | if has_pending { EPOLLOUT } else { 0 },
+                        data: cid as u64,
+                    };
+                    // SAFETY: Valid `epfd` and open socket FD.
+                    if unsafe {
+                        epoll_ctl(st.epfd, EPOLL_CTL_ADD, client.conn.stream.raw_fd(), &mut ev)
+                    } == 0
+                    {
+                        client.out_armed = has_pending;
+                    }
+                }
+                st.clients.insert(cid, client);
+                for t in topics {
+                    st.topics.entry(t).or_default().push(cid);
+                }
+                true
+            }
+        };
+        if !inserted {
+            return 0;
+        }
+        if has_pending {
+            self.wake();
+        }
+        1
+    }
+
+    fn publish_local(&self, topic: &str, event: &str, data: &str) -> i64 {
+        if topic.is_empty() {
+            return 0;
+        }
+        let frame = format_sse_frame(event, data);
+        let fbytes = frame.as_bytes();
+        if fbytes.is_empty() || fbytes.len() > MAX_HUB_CLIENT_QUEUE {
+            return 0;
+        }
+        let mut delivered = 0i64;
+        let mut any_pending = false;
+        {
+            let mut st = match self.state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            #[cfg(target_os = "linux")]
+            let epfd = st.epfd;
+            let Some(sub_ids) = st.topics.get(topic).cloned() else {
+                return 0;
+            };
+            let mut evict: Vec<i64> = Vec::new();
+            for cid in sub_ids {
+                let Some(client) = st.clients.get_mut(&cid) else {
+                    evict.push(cid);
+                    continue;
+                };
+                if !client.out_buf.is_empty() && try_flush_hub_client(client).is_err() {
+                    evict.push(cid);
+                    continue;
+                }
+                if client.out_buf.len() + fbytes.len() > MAX_HUB_CLIENT_QUEUE {
+                    // Slow-consumer backpressure eviction: never stall healthy subscribers.
+                    evict.push(cid);
+                    continue;
+                }
+                client.out_buf.extend(fbytes);
+                if try_flush_hub_client(client).is_err() {
+                    evict.push(cid);
+                    continue;
+                }
+                #[cfg(target_os = "linux")]
+                hub_sync_epoll_interest(epfd, cid, client);
+                delivered += 1;
+                if !client.out_buf.is_empty() {
+                    any_pending = true;
+                }
+            }
+            for cid in evict {
+                st.remove_client(cid);
+            }
+        }
+        if any_pending {
+            self.wake();
+        }
+        delivered
+    }
+
+    fn enqueue_bridge(&self, topic: &str, event: &str, data: &str) {
+        let mut bo = match self.bridge_out.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if !bo.active {
+            return;
+        }
+        if bo.queue.len() >= MAX_BRIDGE_OUTBOX {
+            bo.queue.pop_front();
+        }
+        bo.queue
+            .push_back(encode_bridge_envelope(&self.replica_id, topic, event, data));
+        drop(bo);
+        self.bridge_cv.notify_one();
+    }
+
+    fn handle_remote_envelope(&self, raw: &str) -> i64 {
+        let Some((origin, topic, event, data)) = decode_bridge_envelope(raw) else {
+            return 0;
+        };
+        // Echo-loop suppression: never re-deliver our own broadcast back to local clients!
+        if origin == self.replica_id {
+            return 0;
+        }
+        self.publish_local(topic, event, data)
+    }
+
+    fn publish(&self, topic: &str, event: &str, data: &str) -> i64 {
+        if topic.is_empty() {
+            return 0;
+        }
+        let delivered = self.publish_local(topic, event, data);
+        self.enqueue_bridge(topic, event, data);
+        delivered
+    }
+
+    fn subscribers(&self, topic: &str) -> i64 {
+        let st = match self.state.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if topic.is_empty() {
+            st.clients.len() as i64
+        } else {
+            st.topics.get(topic).map_or(0, |v| v.len() as i64)
+        }
+    }
+
+    fn attach_redis_bridge(self: &Arc<Self>, addr: &str, channel: &str) -> i64 {
+        if addr.is_empty() || channel.is_empty() {
+            return 0;
+        }
+        let Ok(mut addrs) = addr.to_socket_addrs() else {
+            return 0;
+        };
+        let Some(sa) = addrs.next() else {
+            return 0;
+        };
+        // Verify initial Redis connectivity synchronously so misconfiguration fails fast.
+        let Ok(pub_stream) = TcpStream::connect_timeout(&sa, Duration::from_secs(3)) else {
+            return 0;
+        };
+        let _ = pub_stream.set_nodelay(true);
+        let _ = pub_stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = pub_stream.set_read_timeout(Some(Duration::from_secs(5)));
+
+        {
+            let mut bo = match self.bridge_out.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            bo.active = true;
+        }
+
+        // Publisher thread: drains bounded `bridge_out` via Redis `PUBLISH`.
+        let pub_hub = Arc::clone(self);
+        let pub_addr = addr.to_string();
+        let pub_chan = channel.to_string();
+        let _ = std::thread::Builder::new()
+            .name("tektite-sse-redis-pub".into())
+            .spawn(move || {
+                let mut conn: Option<io::BufReader<TcpStream>> =
+                    Some(io::BufReader::new(pub_stream));
+                let mut backoff_ms = 200u64;
+                loop {
+                    if pub_hub.shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let msg = {
+                        let mut bo = match pub_hub.bridge_out.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        while bo.queue.is_empty() && !pub_hub.shutdown.load(Ordering::Acquire) {
+                            bo = match pub_hub.bridge_cv.wait(bo) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                        if pub_hub.shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        bo.queue.pop_front()
+                    };
+                    let Some(payload) = msg else {
+                        continue;
+                    };
+                    if conn.is_none()
+                        && let Ok(mut it) = pub_addr.to_socket_addrs()
+                        && let Some(target) = it.next()
+                        && let Ok(s) = TcpStream::connect_timeout(&target, Duration::from_secs(3))
+                    {
+                        let _ = s.set_nodelay(true);
+                        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                        conn = Some(io::BufReader::new(s));
+                        backoff_ms = 200;
+                    }
+                    if let Some(ref mut r) = conn {
+                        let wire = crate::wire_db_core::resp_encode_args(&[
+                            "PUBLISH", &pub_chan, &payload,
+                        ]);
+                        let ok = r.get_mut().write_all(&wire).is_ok()
+                            && r.get_mut().flush().is_ok()
+                            && crate::wire_db_core::read_resp_array(r).is_ok();
+                        if !ok {
+                            conn = None;
+                            std::thread::sleep(Duration::from_millis(backoff_ms));
+                            backoff_ms = (backoff_ms * 2).min(4000);
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(4000);
+                    }
+                }
+            });
+
+        // Subscriber thread: holds 1 persistent `SUBSCRIBE <channel>` TCP stream with auto-reconnect.
+        let sub_hub = Arc::clone(self);
+        let sub_addr = addr.to_string();
+        let sub_chan = channel.to_string();
+        let _ = std::thread::Builder::new()
+            .name("tektite-sse-redis-sub".into())
+            .spawn(move || {
+                let mut backoff_ms = 200u64;
+                loop {
+                    if sub_hub.shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let stream_opt = sub_addr
+                        .to_socket_addrs()
+                        .ok()
+                        .and_then(|mut it| it.next())
+                        .and_then(|target| {
+                            TcpStream::connect_timeout(&target, Duration::from_secs(3)).ok()
+                        });
+                    let Some(stream) = stream_opt else {
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(4000);
+                        continue;
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = io::BufReader::new(stream);
+                    let wire = crate::wire_db_core::resp_encode_args(&["SUBSCRIBE", &sub_chan]);
+                    if reader.get_mut().write_all(&wire).is_err()
+                        || reader.get_mut().flush().is_err()
+                    {
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(4000);
+                        continue;
+                    }
+                    backoff_ms = 200;
+                    loop {
+                        if sub_hub.shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        match crate::wire_db_core::read_resp_array(&mut reader) {
+                            Ok(arr) => {
+                                if arr.len() >= 3 && arr[0] == "message" {
+                                    let _ = sub_hub.handle_remote_envelope(&arr[2]);
+                                }
+                            }
+                            Err(e)
+                                if e.kind() == io::ErrorKind::WouldBlock
+                                    || e.kind() == io::ErrorKind::TimedOut =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(4000);
+                }
+            });
+        1
+    }
+
+    fn attach_pg_bridge(
+        self: &Arc<Self>,
+        addr: &str,
+        user: &str,
+        db: &str,
+        password: &str,
+        channel: &str,
+    ) -> i64 {
+        let valid_chan = !channel.is_empty()
+            && channel.len() <= 63
+            && channel
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !channel.as_bytes()[0].is_ascii_digit();
+        if addr.is_empty() || !valid_chan {
+            return 0;
+        }
+        let Ok(pub_stream) = crate::wire_db_core::pg_open_stream(addr, user, db, password) else {
+            return 0;
+        };
+        {
+            let mut bo = match self.bridge_out.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            bo.active = true;
+        }
+
+        // Notifier thread: drains `bridge_out` via parameterized `SELECT pg_notify($1, $2)`.
+        let pub_hub = Arc::clone(self);
+        let pub_addr = addr.to_string();
+        let pub_user = user.to_string();
+        let pub_db = db.to_string();
+        let pub_pw = password.to_string();
+        let pub_chan = channel.to_string();
+        let _ = std::thread::Builder::new()
+            .name("tektite-sse-pg-pub".into())
+            .spawn(move || {
+                let mut conn: Option<TcpStream> = Some(pub_stream);
+                let mut backoff_ms = 200u64;
+                loop {
+                    if pub_hub.shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let msg = {
+                        let mut bo = match pub_hub.bridge_out.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        while bo.queue.is_empty() && !pub_hub.shutdown.load(Ordering::Acquire) {
+                            bo = match pub_hub.bridge_cv.wait(bo) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                        if pub_hub.shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        bo.queue.pop_front()
+                    };
+                    let Some(payload) = msg else {
+                        continue;
+                    };
+                    if conn.is_none()
+                        && let Ok(s) = crate::wire_db_core::pg_open_stream(
+                            &pub_addr, &pub_user, &pub_db, &pub_pw,
+                        )
+                    {
+                        conn = Some(s);
+                        backoff_ms = 200;
+                    }
+                    if let Some(ref mut s) = conn {
+                        if crate::wire_db_core::pg_notify_send(s, &pub_chan, &payload).is_err() {
+                            conn = None;
+                            std::thread::sleep(Duration::from_millis(backoff_ms));
+                            backoff_ms = (backoff_ms * 2).min(4000);
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(4000);
+                    }
+                }
+            });
+
+        // Listener thread: `LISTEN <channel>`, reads PG async NotificationResponse (`'A'`) packets.
+        let sub_hub = Arc::clone(self);
+        let sub_addr = addr.to_string();
+        let sub_user = user.to_string();
+        let sub_db = db.to_string();
+        let sub_pw = password.to_string();
+        let sub_chan = channel.to_string();
+        let _ = std::thread::Builder::new()
+            .name("tektite-sse-pg-sub".into())
+            .spawn(move || {
+                let mut backoff_ms = 200u64;
+                loop {
+                    let Ok(mut stream) =
+                        crate::wire_db_core::pg_open_stream(&sub_addr, &sub_user, &sub_db, &sub_pw)
+                    else {
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(4000);
+                        continue;
+                    };
+                    let _ = stream.set_read_timeout(None);
+                    let mut q = format!("LISTEN {sub_chan}").into_bytes();
+                    q.push(0);
+                    if crate::wire_db_core::pg_write_msg(&mut stream, b'Q', &q).is_err() {
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(4000);
+                        continue;
+                    }
+                    backoff_ms = 200;
+                    while let Ok((tag, body)) = crate::wire_db_core::pg_read_msg(&mut stream) {
+                        if tag == b'A' && body.len() > 6 {
+                            // PG NotificationResponse: Int32 pid | CString channel | CString payload
+                            let rest = &body[4..];
+                            if let Some(nul1) = rest.iter().position(|&b| b == 0) {
+                                let after_ch = &rest[nul1 + 1..];
+                                let nul2 = after_ch
+                                    .iter()
+                                    .position(|&b| b == 0)
+                                    .unwrap_or(after_ch.len());
+                                let payload = String::from_utf8_lossy(&after_ch[..nul2]);
+                                let _ = sub_hub.handle_remote_envelope(&payload);
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(4000);
+                }
+            });
+        1
+    }
+}
+
+fn sse_hub() -> &'static Arc<SseHub> {
+    SSE_HUB.get_or_init(SseHub::new)
+}
+
+/// Hand off an active HTTP connection to the non-blocking SSE Pub/Sub hub under one or more
+/// comma-separated `topics_csv` (e.g. `"user:alice"` or `"role:admin,system"`).
+/// Detaches the socket from the worker thread immediately so the HTTP worker never blocks.
+/// Returns `1` on success, `0` on invalid topics / capacity full / closed peer.
+pub fn web_sse_subscribe(conn_id: i64, topics_csv: &str) -> i64 {
+    let mut topics: Vec<String> = Vec::new();
+    for raw in topics_csv.split(',') {
+        let t = raw.trim();
+        if t.is_empty() || t.len() > MAX_TOPIC_LEN {
+            continue;
+        }
+        if !topics.iter().any(|x| x == t) {
+            topics.push(t.to_string());
+            if topics.len() >= MAX_TOPICS_PER_CLIENT {
+                break;
+            }
+        }
+    }
+    if topics.is_empty() {
+        return 0;
+    }
+    let taken = TL_WEB.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let mut c = st.remove_conn(conn_id)?;
+        #[cfg(target_os = "linux")]
+        if c.in_epoll
+            && let Some(&epfd) = st.epfds.get(&c.listener_id)
+        {
+            unsafe {
+                epoll_ctl(epfd, EPOLL_CTL_DEL, c.stream.raw_fd(), std::ptr::null_mut());
+            }
+            c.in_epoll = false;
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        if c.in_epoll
+            && let Some(&kqfd) = st.kqfds.get(&c.listener_id)
+        {
+            let ev = KEvent {
+                ident: c.stream.raw_fd() as usize,
+                filter: EVFILT_READ,
+                flags: EV_DELETE,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            unsafe {
+                kevent(kqfd, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null());
+            }
+            c.in_epoll = false;
+        }
+        c.keep_alive = false;
+        Some(c)
+    });
+    let Some(c) = taken else {
+        return 0;
+    };
+    sse_hub().subscribe_conn(c, topics)
+}
+
+/// Publish an SSE event to all subscribers currently subscribed to `topic` (locally AND
+/// across all replicas if a Redis or PostgreSQL bridge is attached).
+/// Non-blocking: healthy subscribers flush immediately; slow consumers whose queue would
+/// exceed `64 KiB` (or whose TCP pipe broke) are evicted without stalling healthy peers.
+/// Returns the number of local subscribers that received/enqueued the event.
+pub fn web_hub_publish(topic: &str, event: &str, data: &str) -> i64 {
+    if topic.is_empty() {
+        return 0;
+    }
+    let Some(hub) = SSE_HUB.get() else {
+        return 0;
+    };
+    hub.publish(topic, event, data)
+}
+
+/// Return the live number of SSE subscribers on `topic` (or total subscribers if `topic` is empty).
+pub fn web_hub_subscribers(topic: &str) -> i64 {
+    let Some(hub) = SSE_HUB.get() else {
+        return 0;
+    };
+    hub.subscribers(topic)
+}
+
+/// Bridge this replica's SSE Hub to a Redis / Valkey Pub/Sub channel for horizontal multi-replica
+/// live fan-out (`addr` like `"127.0.0.1:6379"`, `channel` like `"tektite:events"`).
+/// Returns `1` on successful initial connection, `0` on error.
+pub fn web_hub_bridge_redis(addr: &str, channel: &str) -> i64 {
+    sse_hub().attach_redis_bridge(addr, channel)
+}
+
+/// Bridge this replica's SSE Hub to PostgreSQL `LISTEN`/`NOTIFY` for horizontal multi-replica
+/// live fan-out with zero extra broker infrastructure (`channel` must be a valid SQL identifier).
+/// Returns `1` on successful initial connection, `0` on error.
+pub fn web_hub_bridge_pg(addr: &str, user: &str, db: &str, password: &str, channel: &str) -> i64 {
+    sse_hub().attach_pg_bridge(addr, user, db, password, channel)
+}
+
+/// Integration-test harness verifying two independent `SseHub` replicas communicating over a
+/// live TCP RESP2 Pub/Sub broker with CSPRNG echo-loop suppression, cross-tenant isolation,
+/// and Linux `epoll(7)` disconnect cleanup.
+#[doc(hidden)]
+pub fn verify_multi_replica_redis_bridge_e2e() {
+    let broker_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock redis");
+    let broker_addr = broker_listener.local_addr().unwrap().to_string();
+    let subs: Arc<Mutex<Vec<(String, TcpStream)>>> = Arc::new(Mutex::new(Vec::new()));
+    let subs_srv = Arc::clone(&subs);
+    std::thread::spawn(move || {
+        for stream in broker_listener.incoming().flatten() {
+            let subs_c = Arc::clone(&subs_srv);
+            std::thread::spawn(move || {
+                let _ = stream.set_nodelay(true);
+                let mut reader = io::BufReader::new(stream);
+                while let Ok(arr) = crate::wire_db_core::read_resp_array(&mut reader) {
+                    if arr.is_empty() {
+                        continue;
+                    }
+                    match arr[0].to_ascii_uppercase().as_str() {
+                        "SUBSCRIBE" if arr.len() >= 2 => {
+                            let ch = arr[1].clone();
+                            let ack =
+                                crate::wire_db_core::resp_encode_args(&["subscribe", &ch, "1"]);
+                            if reader.get_mut().write_all(&ack).is_err()
+                                || reader.get_mut().flush().is_err()
+                            {
+                                break;
+                            }
+                            if let Ok(dup) = reader.get_ref().try_clone()
+                                && let Ok(mut list) = subs_c.lock()
+                            {
+                                list.push((ch, dup));
+                            }
+                        }
+                        "PUBLISH" if arr.len() >= 3 => {
+                            let ch = &arr[1];
+                            let msg = &arr[2];
+                            let frame =
+                                crate::wire_db_core::resp_encode_args(&["message", ch, msg]);
+                            let mut delivered = 0usize;
+                            if let Ok(mut list) = subs_c.lock() {
+                                list.retain_mut(|(sub_ch, s)| {
+                                    if sub_ch != ch {
+                                        return true;
+                                    }
+                                    if s.write_all(&frame).is_ok() && s.flush().is_ok() {
+                                        delivered += 1;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                            }
+                            let reply = format!(":{delivered}\r\n");
+                            if reader.get_mut().write_all(reply.as_bytes()).is_err()
+                                || reader.get_mut().flush().is_err()
+                            {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+
+    let replica_a = SseHub::new();
+    let replica_b = SseHub::new();
+    assert_ne!(replica_a.replica_id, replica_b.replica_id);
+    assert_eq!(replica_a.attach_redis_bridge(&broker_addr, "tek:notes"), 1);
+    assert_eq!(replica_b.attach_redis_bridge(&broker_addr, "tek:notes"), 1);
+
+    for _ in 0..80 {
+        if subs.lock().map(|l| l.len()).unwrap_or(0) >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(subs.lock().unwrap().len() >= 2);
+
+    let make_pair = |hub: &Arc<SseHub>, topic: &str| -> TcpStream {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        let mut client = TcpStream::connect(a).unwrap();
+        let (server_sock, _) = l.accept().unwrap();
+        let conn = ActiveConn {
+            listener_id: 0,
+            remote_ip: "127.0.0.1".into(),
+            stream: ConnStream::Plain(server_sock),
+            method: String::new(),
+            path: String::new(),
+            headers: String::new(),
+            body: String::new(),
+            tag: String::new(),
+            resp_headers: String::new(),
+            body_bytes: Vec::new(),
+            keep_alive: false,
+            in_epoll: false,
+            #[cfg(target_os = "linux")]
+            balancer_inbox: None,
+            reqs_served: 0,
+            read_buf: Vec::new(),
+            req_started: None,
+        };
+        assert_eq!(hub.subscribe_conn(conn, vec![topic.to_string()]), 1);
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut head = Vec::new();
+        let mut tmp = [0u8; 256];
+        while !head.windows(12).any(|w| w == b": connected\n") {
+            let n = client.read(&mut tmp).unwrap();
+            assert!(n > 0);
+            head.extend_from_slice(&tmp[..n]);
+        }
+        client
+    };
+
+    let mut alice_on_a = make_pair(&replica_a, "user:alice");
+    let mut bob_on_a = make_pair(&replica_a, "user:bob");
+    let mut admin_on_b = make_pair(&replica_b, "role:admin");
+
+    assert_eq!(
+        replica_b.publish("user:alice", "note", r#"{"id":"n77","owner":"alice"}"#),
+        0
+    );
+    assert_eq!(
+        replica_b.publish("role:admin", "note", r#"{"id":"n77","owner":"alice"}"#),
+        1
+    );
+
+    let mut buf = [0u8; 512];
+    let n = alice_on_a.read(&mut buf).unwrap();
+    let alice_txt = String::from_utf8_lossy(&buf[..n]);
+    assert!(
+        alice_txt.contains("event: note\ndata: {\"id\":\"n77\",\"owner\":\"alice\"}\n\n"),
+        "alice on Replica A missed bridged event: {alice_txt}"
+    );
+
+    let n_adm = admin_on_b.read(&mut buf).unwrap();
+    let adm_txt = String::from_utf8_lossy(&buf[..n_adm]);
+    assert!(adm_txt.contains("\"id\":\"n77\""));
+    admin_on_b
+        .set_read_timeout(Some(Duration::from_millis(80)))
+        .unwrap();
+    assert!(
+        admin_on_b.read(&mut buf).is_err(),
+        "echo loop! admin on Replica B received a duplicate echoed frame!"
+    );
+
+    bob_on_a
+        .set_read_timeout(Some(Duration::from_millis(80)))
+        .unwrap();
+    assert!(
+        bob_on_a.read(&mut buf).is_err(),
+        "cross-tenant leak across bridge! bob on Replica A received alice's event!"
+    );
+
+    let _ = alice_on_a.shutdown(std::net::Shutdown::Both);
+    let _ = bob_on_a.shutdown(std::net::Shutdown::Both);
+    let _ = admin_on_b.shutdown(std::net::Shutdown::Both);
+    drop(alice_on_a);
+    drop(bob_on_a);
+    drop(admin_on_b);
+    for _ in 0..80 {
+        if replica_a.subscribers("") == 0 && replica_b.subscribers("") == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(replica_a.subscribers(""), 0);
+    assert_eq!(replica_b.subscribers(""), 0);
+    replica_a.stop();
+    replica_b.stop();
 }
 
 fn sha1_raw_20(data: &[u8]) -> [u8; 20] {
@@ -5457,6 +6717,197 @@ mod tests {
         let r4 = String::from_utf8_lossy(&read_one(&mut sock)).into_owned();
         assert!(r4.contains("304 Not Modified"), "expected 304:\n{r4}");
 
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn sse_hub_fanout_topic_isolation_and_backpressure_eviction() {
+        let router = web_router_new();
+        web_route(router, "GET", "/events", "events");
+        let port = 29487u16;
+        let lid = web_listen(&format!("127.0.0.1:{port}"));
+        assert!(lid > 0);
+
+        let srv = std::thread::spawn(move || {
+            let mut accepted = 0usize;
+            while accepted < 32 {
+                let conn = web_accept_dispatch(lid, router, 3000);
+                if conn <= 0 {
+                    break;
+                }
+                let q = web_req_field(conn, "query", "topic");
+                let ok = web_sse_subscribe(conn, &q);
+                assert_eq!(ok, 1, "subscribe failed for {q}");
+                web_conn_close(conn); // must be safe no-op after handoff
+                accepted += 1;
+            }
+            web_listener_close(lid);
+        });
+
+        let connect_sse = |topic: &str| -> TcpStream {
+            let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let req = format!("GET /events?topic={topic} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 256];
+            while !head.windows(12).any(|w| w == b": connected\n") {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0);
+                head.extend_from_slice(&buf[..n]);
+            }
+            s
+        };
+
+        let topic_a = format!("test-alice-{port}");
+        let topic_b = format!("test-bob-{port}");
+        let topic_admin = format!("test-admin-{port}");
+        let topic_slow = format!("test-slow-{port}");
+
+        let mut alice_socks: Vec<TcpStream> = (0..15).map(|_| connect_sse(&topic_a)).collect();
+        let mut bob_socks: Vec<TcpStream> = (0..15).map(|_| connect_sse(&topic_b)).collect();
+        let mut admin_sock = connect_sse(&topic_admin);
+        let slow_sock = connect_sse(&topic_slow);
+
+        srv.join().unwrap();
+
+        assert_eq!(web_hub_subscribers(&topic_a), 15);
+        assert_eq!(web_hub_subscribers(&topic_b), 15);
+        assert_eq!(web_hub_subscribers(&topic_admin), 1);
+        assert_eq!(web_hub_subscribers(&topic_slow), 1);
+
+        // Publish to alice + admin -> bob must NOT receive alice's payload!
+        let n_a = web_hub_publish(&topic_a, "note", r#"{"owner":"alice","id":42}"#);
+        let n_adm = web_hub_publish(&topic_admin, "note", r#"{"owner":"alice","id":42}"#);
+        assert_eq!(n_a, 15);
+        assert_eq!(n_adm, 1);
+
+        for s in &mut alice_socks {
+            let mut buf = [0u8; 512];
+            let n = s.read(&mut buf).unwrap();
+            let txt = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                txt.contains("event: note\ndata: {\"owner\":\"alice\",\"id\":42}\n\n"),
+                "alice missing event: {txt}"
+            );
+        }
+        {
+            let mut buf = [0u8; 512];
+            let n = admin_sock.read(&mut buf).unwrap();
+            let txt = String::from_utf8_lossy(&buf[..n]);
+            assert!(txt.contains("\"owner\":\"alice\""));
+        }
+        for s in &mut bob_socks {
+            s.set_read_timeout(Some(Duration::from_millis(40))).unwrap();
+            let mut buf = [0u8; 128];
+            let r = s.read(&mut buf);
+            assert!(r.is_err(), "cross-topic leak! bob received alice's event!");
+        }
+
+        // Backpressure eviction: slow_sock never reads; flood 8 KiB frames until kernel + 64 KiB hub queue fills.
+        let chunk = "x".repeat(8192);
+        let mut evicted = false;
+        for _ in 0..512 {
+            if web_hub_publish(&topic_slow, "flood", &chunk) == 0 {
+                evicted = true;
+                break;
+            }
+        }
+        assert!(evicted, "slow consumer must be evicted on queue overflow");
+        assert_eq!(web_hub_subscribers(&topic_slow), 0);
+
+        // Healthy alice clients must still receive events immediately after slow consumer eviction!
+        assert_eq!(web_hub_publish(&topic_a, "ping", "still-alive"), 15);
+        for s in &mut alice_socks {
+            let mut buf = [0u8; 256];
+            let n = s.read(&mut buf).unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).contains("still-alive"));
+        }
+        drop(slow_sock);
+        drop(alice_socks);
+        drop(bob_socks);
+        drop(admin_sock);
+    }
+
+    #[test]
+    fn sse_hub_bridge_envelope_roundtrip_and_sanitization() {
+        let enc = encode_bridge_envelope("r-abc123", "user:alice", "note", r#"{"a":1,"x":"y"}"#);
+        let (o, t, e, d) = decode_bridge_envelope(&enc).expect("valid envelope");
+        assert_eq!(o, "r-abc123");
+        assert_eq!(t, "user:alice");
+        assert_eq!(e, "note");
+        assert_eq!(d, r#"{"a":1,"x":"y"}"#);
+        let enc2 = encode_bridge_envelope("r-1", "user\x1falice", "ev\x1fname", "a\x1fb");
+        let (_, t2, e2, d2) = decode_bridge_envelope(&enc2).expect("sanitized envelope");
+        assert_eq!(t2, "useralice");
+        assert_eq!(e2, "evname");
+        assert_eq!(d2, "a\x1fb");
+        assert!(decode_bridge_envelope("malformed").is_none());
+    }
+
+    #[test]
+    fn web_route_static_auto_gzip_precompression_and_negotiation() {
+        let router = web_router_new();
+        let css = ".tk-panel { background: #16181f; border: 1px solid #262934; }\n".repeat(40);
+        assert_eq!(
+            web_route_static(
+                router,
+                "GET",
+                "/ui.css",
+                200,
+                "text/css; charset=utf-8",
+                "Cache-Control: public, max-age=3600\r\n",
+                &css
+            ),
+            1
+        );
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let listener = web_listen(&format!("127.0.0.1:{port}"));
+        assert!(listener > 0);
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let _ = web_accept_dispatch(listener, router, 500);
+            }
+            let _ = web_listener_close(listener);
+        });
+
+        // 1. Accept-Encoding: gzip receives pre-baked RFC 1952 gzip bytes!
+        let mut s1 = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        s1.write_all(
+            b"GET /ui.css HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp1 = Vec::new();
+        s1.read_to_end(&mut resp1).unwrap();
+        let split1 = resp1.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdr1 = String::from_utf8_lossy(&resp1[..split1]);
+        let body1 = &resp1[split1 + 4..];
+        assert!(hdr1.contains("Content-Encoding: gzip"), "hdr:\n{hdr1}");
+        assert!(hdr1.contains("Vary: Accept-Encoding"), "hdr:\n{hdr1}");
+        assert!(body1.starts_with(&[0x1f, 0x8b, 0x08]), "not valid gzip");
+        assert!(
+            body1.len() < css.len() / 2,
+            "expected >2x gzip compression: {} vs {}",
+            body1.len(),
+            css.len()
+        );
+
+        // 2. Accept-Encoding: identity receives raw CSS!
+        let mut s2 = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        s2.write_all(
+            b"GET /ui.css HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp2 = Vec::new();
+        s2.read_to_end(&mut resp2).unwrap();
+        let split2 = resp2.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdr2 = String::from_utf8_lossy(&resp2[..split2]);
+        let body2 = &resp2[split2 + 4..];
+        assert!(!hdr2.contains("Content-Encoding: gzip"), "hdr:\n{hdr2}");
+        assert_eq!(body2, css.as_bytes());
         srv.join().unwrap();
     }
 }

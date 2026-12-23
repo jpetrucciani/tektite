@@ -1,0 +1,13 @@
+[package]
+name = "zed-tektite"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Zed extension for the Tektite programming language (.tek)"
+repository = "https://github.com/jpetrucciani/tektite"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7"

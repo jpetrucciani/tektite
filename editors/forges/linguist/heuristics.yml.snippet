@@ -1,0 +1,7 @@
+# Optional disambiguation rule for `lib/linguist/heuristics.yml` in `github-linguist/linguist`
+# if `.tek` collides with any existing Linguist language.
+- extensions:
+  - '.tek'
+  rules:
+  - pattern: '^\s*(pub\s+)?(fn|const|struct|linear\s+struct|bitstruct|enum|effect|trait|impl|import|test|bench)\b|^#!.*\btektite\b'
+    language: Tektite

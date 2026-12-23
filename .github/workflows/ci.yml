@@ -158,6 +158,9 @@ jobs:
       - name: Run TLA+ specs & broken-mutation checks
         run: ./scripts/verify-tla.sh
 
+      - name: Run V8 WebAssembly Runtime, 0-Byte Arena Leak & Parity Gate
+        run: node scripts/test-wasm-runtime.mjs docs/public/studio
+
   release-readiness:
     name: Check Cargo.toml / CHANGELOG.md sync
     if: github.event_name == 'pull_request'

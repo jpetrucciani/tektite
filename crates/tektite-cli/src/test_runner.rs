@@ -378,6 +378,135 @@ struct FileExecResult {
     total_locs: BTreeSet<i64>,
 }
 
+fn compute_test_dep_fingerprints(
+    file: &Path,
+    unit: &CompiledUnit,
+    opts: &TestRunOptions,
+    selected: &[(String, &'static str, u32)],
+) -> BTreeMap<String, String> {
+    let mut item_hashes: BTreeMap<String, String> = BTreeMap::new();
+    let mut type_hasher = blake3::Hasher::new();
+    type_hasher.update(b"tektite-test-cg-v2\0");
+    type_hasher.update(&opts.seed.to_le_bytes());
+    type_hasher.update(&[u8::from(opts.dst)]);
+    type_hasher.update(&(opts.fuzz as u64).to_le_bytes());
+    if let Some(dir) = file.parent() {
+        let manifest = dir.join("tektite.toml");
+        if let Ok(mbytes) = std::fs::read(manifest) {
+            type_hasher.update(&mbytes);
+        }
+    }
+    for item in &unit.hir.items {
+        let combined = format!("{}:{}", item.hashes.interface_hash, item.hashes.body_hash);
+        match &item.kind {
+            HirItemKind::Fn(f) => {
+                item_hashes.insert(f.sig.name.clone(), combined);
+            }
+            HirItemKind::Const(c) => {
+                item_hashes.insert(c.name.clone(), combined);
+            }
+            HirItemKind::Test(t) => {
+                item_hashes.insert(sanitize_test_sym(&t.name), combined);
+            }
+            HirItemKind::Impl(im) => {
+                for m in &im.methods {
+                    let full = format!("{}__{}", im.target_type, m.sig.name);
+                    item_hashes.insert(full, combined.clone());
+                }
+            }
+            HirItemKind::Struct(_)
+            | HirItemKind::BitStruct(_)
+            | HirItemKind::Enum(_)
+            | HirItemKind::TypeAlias(_)
+            | HirItemKind::Effect(_)
+            | HirItemKind::Trait(_)
+            | HirItemKind::ExternFn(_) => {
+                type_hasher.update(combined.as_bytes());
+                type_hasher.update(b"\0");
+            }
+            _ => {}
+        }
+    }
+    let base_types_hash = type_hasher.finalize().to_hex().to_string();
+
+    // Index direct call/reference edges from MIR functions for exact transitive closure.
+    let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for f in &unit.mir.functions {
+        let entry = edges.entry(f.name.as_str()).or_default();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    tektite_mir::MirInst::Call { callee, .. } => {
+                        entry.insert(callee.as_str());
+                    }
+                    tektite_mir::MirInst::FnAddr(_, target) => {
+                        entry.insert(target.as_str());
+                    }
+                    tektite_mir::MirInst::ConstArrayLoad { name, .. } => {
+                        entry.insert(name.as_str());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (tname, _, _) in selected {
+        let root_sym = sanitize_test_sym(tname);
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut stack: Vec<String> = vec![root_sym.clone()];
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(callees) = edges.get(cur.as_str()) {
+                for &callee in callees {
+                    if !visited.contains(callee) {
+                        stack.push(callee.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut h = blake3::Hasher::new();
+        h.update(base_types_hash.as_bytes());
+        h.update(b"\0");
+        if let Some(budget) = unit.mir.test_budgets.get(tname) {
+            h.update(b"budget:");
+            h.update(&budget.to_le_bytes());
+        }
+        for sym in &visited {
+            h.update(sym.as_bytes());
+            h.update(b"=");
+            if let Some(ih) = item_hashes.get(sym) {
+                h.update(ih.as_bytes());
+            } else if let Some(vals) = unit.mir.const_arrays.get(sym) {
+                for &v in vals {
+                    h.update(&v.to_le_bytes());
+                }
+            }
+            h.update(b"\0");
+        }
+        // Snapshot files affect tests calling `assert_snapshot` (lowered to `__assert_snapshot`).
+        if (visited.contains("__assert_snapshot") || visited.contains("assert_snapshot"))
+            && let Some(snap_dir) = file.parent().map(|d| d.join("__snapshots__"))
+            && let Ok(rd) = std::fs::read_dir(snap_dir)
+        {
+            let mut snaps: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            snaps.sort();
+            for sp in snaps {
+                if let Ok(b) = std::fs::read(&sp) {
+                    h.update(b"snap:");
+                    h.update(&b);
+                }
+            }
+        }
+        out.insert(tname.clone(), h.finalize().to_hex().to_string());
+    }
+    out
+}
+
 fn run_single_file(
     file: &Path,
     opts: &TestRunOptions,
@@ -399,7 +528,7 @@ fn run_single_file(
     };
 
     let file_display = file.display().to_string();
-    let fingerprint = compute_file_fingerprint(file, opts);
+    let _file_fallback_fp = compute_file_fingerprint(file, opts);
     let instrument = opts.coverage || !opts.list;
     let unit = if instrument {
         compile_unit_instrumented_with_opts(file, false, &opts.resolve_opts)?
@@ -485,13 +614,15 @@ fn run_single_file(
         return Ok(res);
     }
 
+    let test_fingerprints = compute_test_dep_fingerprints(file, &unit, opts, &selected);
     let mut uncached_indices = Vec::new();
     for (idx, (tname, kind, line)) in selected.iter().enumerate() {
         let ckey = format!("{file_display}::{tname}");
+        let test_fp = test_fingerprints.get(tname).unwrap_or(&_file_fallback_fp);
         if opts.changed
             && !opts.update_snapshots
             && !opts.coverage
-            && cache.entries.get(&ckey).is_some_and(|h| h == &fingerprint)
+            && cache.entries.get(&ckey).is_some_and(|h| h == test_fp)
         {
             res.cached += 1;
             res.reports.push(TestCaseReport {
@@ -554,6 +685,24 @@ fn run_single_file(
 
             let call_res = jit.call_void(&sym);
             let mut session = test_harness::end_test_session();
+
+            if session.failure.is_none()
+                && let Some(&max_allocs) = unit.mir.test_budgets.get(tname)
+                && session.heap_allocs > max_allocs
+            {
+                session.failure = Some(test_harness::TestFailure {
+                    kind: "budget_exceeded".to_string(),
+                    message: format!(
+                        "heap allocation budget exceeded in `{tname}`: performed {} allocation(s), budget allows at most {max_allocs}",
+                        session.heap_allocs
+                    ),
+                    byte_offset: 0,
+                    expected: Some(format!("<= {max_allocs}")),
+                    actual: Some(session.heap_allocs.to_string()),
+                    diff: None,
+                    backtrace: Vec::new(),
+                });
+            }
 
             if let Some(sim) = tektite_runtime::take_sim() {
                 res.dst_events += sim.events().len();
@@ -666,7 +815,11 @@ fn run_single_file(
             }
         } else {
             res.passed += 1;
-            res.cache_updates.push((ckey, Some(fingerprint.clone())));
+            let test_fp = test_fingerprints
+                .get(tname)
+                .cloned()
+                .unwrap_or_else(|| _file_fallback_fp.clone());
+            res.cache_updates.push((ckey, Some(test_fp)));
             res.reports.push(TestCaseReport {
                 file: file_display.clone(),
                 name: tname.clone(),

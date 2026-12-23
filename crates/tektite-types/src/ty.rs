@@ -267,6 +267,7 @@ pub struct TypeEnv {
     pub enum_has_payload: BTreeSet<String>,
     pub enum_variant_types: BTreeMap<(String, String), Vec<Ty>>,
     pub traits: BTreeMap<String, Vec<String>>,
+    pub effects: BTreeMap<String, BTreeMap<String, Ty>>,
     pub aliases: BTreeMap<String, TypeAliasInfo>,
     pub functions: BTreeMap<String, FnInfo>,
     pub extern_fns: BTreeMap<String, FnInfo>,

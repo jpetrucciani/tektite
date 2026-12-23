@@ -1,0 +1,32 @@
+//! std::tasks — Structured concurrency (`scope`, `spawn`, `cancel`, `race2`) & deterministic virtual scheduler.
+//!
+//! Wrap test blocks in `with Tasks = Deterministic { ... }` (or `with Deterministic { ... }`) to run
+//! `sleep_ms` and `race2` instantaneously and deterministically against virtual timestamps.
+
+pub fn scope_begin() -> i64 {
+    return task_scope_begin()
+}
+
+pub fn scope_end(scope: i64) -> i64 {
+    return task_scope_end(scope)
+}
+
+pub fn cancel(scope: i64) -> i64 {
+    return task_cancel(scope)
+}
+
+pub fn is_cancelled(scope: i64) -> i64 {
+    return task_is_cancelled(scope)
+}
+
+pub fn sleep_ms(ms: i64) -> i64 {
+    return task_sleep_ms(ms)
+}
+
+pub fn race2_winner() -> i64 {
+    return task_race2_winner()
+}
+
+pub fn virtual_now_ms() -> i64 {
+    return task_virtual_now_ms()
+}

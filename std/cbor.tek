@@ -1,0 +1,17 @@
+//! std::cbor — RFC 8949 CBOR binary encoder/decoder (interoperable with JSON).
+
+pub fn encode(json: Str) -> Bytes {
+    return cbor_encode_json(json)
+}
+
+pub fn decode(data: Bytes) -> Str {
+    return cbor_decode_json(data)
+}
+
+pub fn cbor_from_json(json: Str) -> Bytes {
+    return cbor_encode_json(json)
+}
+
+pub fn cbor_to_json(data: Bytes) -> Str {
+    return cbor_decode_json(data)
+}

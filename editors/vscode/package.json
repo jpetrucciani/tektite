@@ -1,12 +1,39 @@
 {
   "name": "tektite-lang",
-  "displayName": "Tektite Language Support",
-  "version": "0.1.0",
-  "description": "Syntax highlighting, formatting, linting, and LSP support for Tektite (.tek)",
-  "categories": [
-    "Programming Languages"
+  "displayName": "Tektite",
+  "description": "Syntax highlighting, diagnostics, formatting, inlay hints, and LSP support for Tektite (.tek)",
+  "version": "0.2.0",
+  "publisher": "jpetrucciani",
+  "license": "MIT",
+  "homepage": "https://tektite.gemologic.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jpetrucciani/tektite.git",
+    "directory": "editors/vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/jpetrucciani/tektite/issues"
+  },
+  "keywords": [
+    "tektite",
+    "tek",
+    "systems",
+    "lsp",
+    "language"
   ],
-  "publisher": "tektite",
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "activationEvents": [
+    "onLanguage:tektite",
+    "workspaceContains:**/tektite.toml"
+  ],
+  "main": "./dist/extension.js",
   "contributes": {
     "languages": [
       {
@@ -29,9 +56,65 @@
         "scopeName": "source.tektite",
         "path": "./syntaxes/tektite.tmLanguage.json"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "tektite.restartServer",
+        "title": "Tektite: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "Tektite",
+      "properties": {
+        "tektite.serverPath": {
+          "type": "string",
+          "default": "tektite",
+          "scope": "resource",
+          "description": "Path to the `tektite` compiler binary used to run `tektite lsp`."
+        },
+        "tektite.serverArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "lsp"
+          ],
+          "scope": "resource",
+          "description": "Arguments passed to the `tektite` binary when launching the LSP server."
+        },
+        "tektite.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "scope": "window",
+          "description": "Traces JSON-RPC communication between VS Code / Cursor and `tektite lsp`."
+        }
+      }
+    }
   },
-  "engines": {
-    "vscode": "^1.85.0"
+  "scripts": {
+    "build": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
+    "watch": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap --watch",
+    "typecheck": "tsc --noEmit",
+    "vscode:prepublish": "npm run typecheck && npm run build",
+    "package": "vsce package",
+    "publish:vscode": "vsce publish",
+    "publish:openvsx": "ovsx publish"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.3.2",
+    "esbuild": "^0.25.0",
+    "ovsx": "^0.10.2",
+    "typescript": "^5.8.0"
   }
 }

@@ -1,0 +1,592 @@
+//! std::dom_ui — Concise, XSS-safe Obsidian & Crimson UI component helpers for full-stack `.tek` WASM apps.
+//!
+//! Designed so both developers and AI agents can author fast, zero-JS full-stack apps with minimal boilerplate:
+//! - Server helpers: `dom_ui::security_headers()`, `dom_ui::page_shell(title, csrf, body)`, `dom_ui::static_routes(router, wasm)`
+//! - Browser WASM helpers: `dom_ui::tag`, `dom_ui::action_btn`, `dom_ui::empty_row`, `dom_ui::pager_html`,
+//!   `dom_ui::skeleton_rows`, `dom_ui::kpi_card`, `dom_ui::callout`, and `dom_ui::progress_bar`.
+
+import std::dom
+
+/// Strict CSP (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'`) + hardened security headers.
+pub fn security_headers() -> Str {
+    return "Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\n"
+}
+
+/// Complete CSP-safe HTML5 shell linking `/ui.css`, `/favicon.svg`, and `/boot.js`.
+pub fn page_shell(title: Str, csrf_tok: Str, body_html: Str) -> Str {
+    let safe_title = dom::escape_html(title)
+    let safe_csrf = dom::escape_html(csrf_tok)
+    return f"<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"csrf-token\" content=\"{safe_csrf}\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\"><link rel=\"stylesheet\" href=\"/ui.css\"><title>{safe_title}</title></head><body>{body_html}<script src=\"/boot.js\" defer></script></body></html>"
+}
+
+/// Static relative-path HTML shell for zero-backend deployments (GitHub Pages, S3, Cloudflare Pages).
+pub fn page_shell_static(title: Str, body_html: Str) -> Str {
+    let safe_title = dom::escape_html(title)
+    return f"<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"./favicon.svg\"><link rel=\"stylesheet\" href=\"./ui.css\"><title>{safe_title}</title></head><body>{body_html}<script src=\"./boot.js\" defer></script></body></html>"
+}
+
+/// Register zero-FFI static routes for `/boot.js`, `/ui.css`, `/favicon.svg`, and Brotli-11 `/app.wasm`.
+pub fn static_routes(router: i64, wasm_asset: i64) -> i64 {
+    let hdrs = "Cache-Control: public, max-age=3600\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\n"
+    let _ = web_route_static(router, "GET", "/boot.js", 200, "application/javascript; charset=utf-8", hdrs, dom::boot_js("/app.wasm"))
+    let _ = web_route_static(router, "GET", "/ui.css", 200, "text/css; charset=utf-8", hdrs, dom::ui_css())
+    let _ = web_route_static(router, "GET", "/favicon.svg", 200, "image/svg+xml", hdrs, dom::brand_svg())
+    let _ = web_route_asset_unauth(router, "GET", "/app.wasm", "wasm", "", wasm_asset)
+    return 1
+}
+
+/// XSS-safe semantic badge (`open` | `done` | `user` | `bob` | `admin` | `ok` | `warn` | `danger` | `neutral`).
+pub fn tag(label: Str, variant: Str) -> Str {
+    let safe = dom::escape_html(label)
+    let cls = if str_eq(variant, "done") == 1 {
+        "tk-tag tk-tag-done"
+    } else if str_eq(variant, "open") == 1 {
+        "tk-tag tk-tag-open"
+    } else if str_eq(variant, "admin") == 1 {
+        "tk-tag tk-pill-admin"
+    } else if str_eq(variant, "bob") == 1 {
+        "tk-tag tk-pill-bob"
+    } else if str_eq(variant, "user") == 1 {
+        "tk-tag tk-pill-user"
+    } else if str_eq(variant, "warn") == 1 {
+        "tk-tag tk-pill-warn"
+    } else if str_eq(variant, "danger") == 1 {
+        "tk-tag tk-pill-user"
+    } else if str_eq(variant, "ok") == 1 {
+        "tk-tag tk-pill-ok"
+    } else {
+        "tk-tag"
+    }
+    return f"<span class=\"{cls}\">{safe}</span>"
+}
+
+/// XSS-safe delegated button (`primary` | `secondary` | `danger` | `ghost`).
+pub fn action_btn(label: Str, variant: Str, action: Str, id: Str) -> Str {
+    let safe_lbl = dom::escape_html(label)
+    let safe_act = dom::escape_html(action)
+    let safe_id = dom::escape_html(id)
+    let vcls = if str_eq(variant, "primary") == 1 {
+        "tk-btn-primary"
+    } else if str_eq(variant, "danger") == 1 {
+        "tk-btn-danger"
+    } else if str_eq(variant, "ghost") == 1 {
+        "tk-btn-ghost"
+    } else {
+        "tk-btn-secondary"
+    }
+    return f"<button type=\"button\" class=\"tk-btn {vcls} tk-btn-sm\" data-action=\"{safe_act}\" data-id=\"{safe_id}\">{safe_lbl}</button>"
+}
+
+/// Centered empty-state table row spanning `cols` columns.
+pub fn empty_row(cols: i64, title: Str, subtitle: Str) -> Str {
+    let st = dom::escape_html(title)
+    let ss = dom::escape_html(subtitle)
+    return f"<tr><td colspan=\"{cols}\"><div class=\"tk-empty\"><strong>{st}</strong><p>{ss}</p></div></td></tr>"
+}
+
+/// Table shimmer skeleton rows for loading states.
+pub fn skeleton_rows(cols: i64, count: i64) -> Str {
+    let _ = sbuf_begin()
+    var r = 0
+    while r < count {
+        let _ = sbuf_push_str("<tr>")
+        var c = 0
+        while c < cols {
+            let _ = sbuf_push_str("<td><div class=\"tk-skel\"></div></td>")
+            c = c + 1
+        }
+        let _ = sbuf_push_str("</tr>")
+        r = r + 1
+    }
+    return sbuf_finish()
+}
+
+/// Pagination control strip (`page` action for `dom::on_delegate`).
+pub fn pager_html(page: i64, total_pages: i64, shown: i64, total: i64) -> Str {
+    let prev_btn = if page > 1 { action_btn("Prev", "secondary", "page", f"{page - 1}") } else { "" }
+    let next_btn = if page < total_pages { action_btn("Next", "secondary", "page", f"{page + 1}") } else { "" }
+    return f"<span>Page {page} of {total_pages} &middot; {shown} of {total} rows</span><div class=\"tk-pager-acts\">{prev_btn}{next_btn}</div>"
+}
+
+/// Rich numbered pagination strip with First / Prev / page numbers / Next / Last buttons (authored SVG icons).
+pub fn pager_rich(page: i64, total_pages: i64, shown: i64, total: i64) -> Str {
+    var btns = ""
+    if page > 1 {
+        let prev_p = page - 1
+        btns = f"{btns}<button type=\"button\" class=\"tk-btn tk-btn-ghost tk-btn-sm\" data-action=\"page\" data-id=\"1\" aria-label=\"First page\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><polyline points=\"11 17 6 12 11 7\"/><polyline points=\"18 17 13 12 18 7\"/></svg></button><button type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\" data-action=\"page\" data-id=\"{prev_p}\">Prev</button>"
+    }
+    var start_p = page - 1
+    if start_p < 1 {
+        start_p = 1
+    }
+    var end_p = start_p + 2
+    if end_p > total_pages {
+        end_p = total_pages
+    }
+    var p = start_p
+    while p <= end_p {
+        let variant = if p == page { "primary" } else { "ghost" }
+        let b_num = action_btn(f"{p}", variant, "page", f"{p}")
+        btns = f"{btns}{b_num}"
+        p = p + 1
+    }
+    if page < total_pages {
+        let next_p = page + 1
+        btns = f"{btns}<button type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\" data-action=\"page\" data-id=\"{next_p}\">Next</button><button type=\"button\" class=\"tk-btn tk-btn-ghost tk-btn-sm\" data-action=\"page\" data-id=\"{total_pages}\" aria-label=\"Last page\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><polyline points=\"13 17 18 12 13 7\"/><polyline points=\"6 17 11 12 6 7\"/></svg></button>"
+    }
+    return f"<span>Page {page} of {total_pages} &middot; {shown} of {total} rows</span><div class=\"tk-pager-acts\">{btns}</div>"
+}
+
+/// Authored inline SVG sort chevron (`active`: 0/1, `asc`: 1 = ascending / 0 = descending).
+pub fn sort_icon(active: i64, asc: i64) -> Str {
+    if active == 0 {
+        return "<span class=\"tk-sort-ico\" aria-hidden=\"true\"><svg width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M7 15l5 5 5-5\"/><path d=\"M7 9l5-5 5 5\"/></svg></span>"
+    }
+    if asc == 1 {
+        return "<span class=\"tk-sort-ico active\" aria-hidden=\"true\"><svg width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\"><path d=\"M12 19V5\"/><path d=\"M5 12l7-7 7 7\"/></svg></span>"
+    }
+    return "<span class=\"tk-sort-ico active\" aria-hidden=\"true\"><svg width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\"><path d=\"M12 5v14\"/><path d=\"M19 12l-7 7-7-7\"/></svg></span>"
+}
+
+/// Authored inline SVG rotating expand-row chevron button (`data-action="expand"`).
+pub fn expand_btn(id: Str, open: i64) -> Str {
+    let sid = dom::escape_html(id)
+    let cls = if open == 1 { "tk-exp-btn open" } else { "tk-exp-btn" }
+    let exp = if open == 1 { "true" } else { "false" }
+    return f"<button type=\"button\" class=\"{cls}\" data-action=\"expand\" data-id=\"{sid}\" aria-expanded=\"{exp}\" aria-label=\"Toggle details\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" aria-hidden=\"true\"><polyline points=\"9 6 15 12 9 18\"/></svg></button>"
+}
+
+/// CSP-safe right-aligned latency readout (`p95_us` microseconds) with 5-bucket inline micro-bar.
+pub fn latency_cell(p95_us: i64) -> Str {
+    let us = if p95_us < 0 { 0 } else { p95_us }
+    let ms_whole = us / 1000
+    let ms_dec = (us % 1000) / 100
+    let lbl = if us < 1000 { f"{us} us" } else { f"{ms_whole}.{ms_dec} ms" }
+    let wcls = if us < 400 { "w-20" } else if us < 900 { "w-40" } else if us < 1800 { "w-60" } else if us < 3500 { "w-80" } else { "w-100" }
+    let kcls = if us < 1000 { "ok" } else if us < 2500 { "warn" } else { "err" }
+    return f"<span class=\"tk-lat-wrap\"><span>{lbl}</span><span class=\"tk-lat-bar\" aria-hidden=\"true\"><span class=\"tk-lat-fill {kcls} {wcls}\"></span></span></span>"
+}
+
+/// Compact KPI metric card (`label`, `value`, `sub`).
+pub fn kpi_card(label: Str, value: Str, sub: Str) -> Str {
+    let sl = dom::escape_html(label)
+    let sv = dom::escape_html(value)
+    let ss = dom::escape_html(sub)
+    return f"<div class=\"tk-kpi\"><div class=\"tk-kpi-label\">{sl}</div><div class=\"tk-kpi-val\">{sv}</div><div class=\"tk-kpi-sub\">{ss}</div></div>"
+}
+
+/// Semantic inline callout (`info` | `ok` | `warn` | `danger`).
+pub fn callout(kind: Str, msg: Str) -> Str {
+    let sm = dom::escape_html(msg)
+    let cls = if str_eq(kind, "ok") == 1 {
+        "tk-callout tk-callout-ok"
+    } else if str_eq(kind, "warn") == 1 {
+        "tk-callout tk-callout-warn"
+    } else if str_eq(kind, "danger") == 1 {
+        "tk-callout tk-callout-danger"
+    } else {
+        "tk-callout tk-callout-info"
+    }
+    return f"<div class=\"{cls}\">{sm}</div>"
+}
+
+/// Accessible native `<progress>` bar with optional label.
+pub fn progress_bar(val: i64, max_val: i64, label: Str) -> Str {
+    let mx = if max_val > 0 { max_val } else { 100 }
+    let sl = dom::escape_html(label)
+    return f"<div class=\"tk-field\"><label>{sl} ({val}/{mx})</label><progress class=\"tk-progress\" max=\"{mx}\" value=\"{val}\"></progress></div>"
+}
+
+/// 3-segment accessible breadcrumb navigation (`<nav aria-label="Breadcrumb">`).
+pub fn breadcrumb_3(a: Str, ha: Str, b: Str, hb: Str, cur: Str) -> Str {
+    let sa = dom::escape_html(a)
+    let sha = dom::escape_html(ha)
+    let sb = dom::escape_html(b)
+    let shb = dom::escape_html(hb)
+    let sc = dom::escape_html(cur)
+    return f"<nav class=\"tk-bc\" aria-label=\"Breadcrumb\"><a href=\"{sha}\">{sa}</a><span class=\"tk-bc-sep\">/</span><a href=\"{shb}\">{sb}</a><span class=\"tk-bc-sep\">/</span><span class=\"tk-bc-cur\" aria-current=\"page\">{sc}</span></nav>"
+}
+
+/// Horizontal hairline divider with optional centered label.
+pub fn divider(label: Str) -> Str {
+    if str_len(label) == 0 {
+        return "<div class=\"tk-divider empty\" role=\"separator\"></div>"
+    }
+    let sl = dom::escape_html(label)
+    return f"<div class=\"tk-divider\" role=\"separator\">{sl}</div>"
+}
+
+/// Overlay corner badge wrapping a button or avatar HTML snippet.
+pub fn overlay_badge(inner_html: Str, count: i64) -> Str {
+    if count <= 0 {
+        return f"<span class=\"tk-obadge-wrap\">{inner_html}</span>"
+    }
+    return f"<span class=\"tk-obadge-wrap\">{inner_html}<span class=\"tk-obadge\">{count}</span></span>"
+}
+
+/// Removable MultiSelect chip with delegated `rm` action (`data-action="rm" data-id="..."`).
+pub fn chip_removable(id: Str, label: Str) -> Str {
+    let sid = dom::escape_html(id)
+    let sl = dom::escape_html(label)
+    return f"<span class=\"tk-chip-rm\">{sl}<button type=\"button\" class=\"tk-chip-x\" data-action=\"rm\" data-id=\"{sid}\" aria-label=\"Remove {sl}\">&#215;</button></span>"
+}
+
+/// Strict-CSP 3-segment proportional MeterGroup (pure SVG bar + legend, zero inline CSS).
+pub fn meter_group_3(l0: Str, v0: i64, l1: Str, v1: i64, l2: Str, v2: i64) -> Str {
+    let a0 = if v0 > 0 { v0 } else { 0 }
+    let a1 = if v1 > 0 { v1 } else { 0 }
+    let a2 = if v2 > 0 { v2 } else { 0 }
+    var tot = a0 + a1 + a2
+    if tot <= 0 {
+        tot = 1
+    }
+    let w0 = (a0 * 300) / tot
+    let w1 = (a1 * 300) / tot
+    let w2 = 300 - w0 - w1
+    let x2 = w0 + w1
+    let sl0 = dom::escape_html(l0)
+    let sl1 = dom::escape_html(l1)
+    let sl2 = dom::escape_html(l2)
+    return f"<div class=\"tk-meter\"><svg class=\"tk-meter-bar\" viewBox=\"0 0 300 10\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"Meter group\"><rect class=\"tk-hbar-fill\" x=\"0\" y=\"0\" width=\"{w0}\" height=\"10\"/><rect class=\"tk-hbar-fill-alt\" x=\"{w0}\" y=\"0\" width=\"{w1}\" height=\"10\"/><rect class=\"tk-hbar-fill-ok\" x=\"{x2}\" y=\"0\" width=\"{w2}\" height=\"10\"/></svg><div class=\"tk-meter-legend\"><span class=\"tk-legend-left\"><span class=\"tk-legend-sw tk-legend-sw-0\"></span>{sl0} ({a0})</span><span class=\"tk-legend-left\"><span class=\"tk-legend-sw tk-legend-sw-1\"></span>{sl1} ({a1})</span><span class=\"tk-legend-left\"><span class=\"tk-legend-sw tk-legend-sw-2\"></span>{sl2} ({a2})</span></div></div>"
+}
+
+/// Scoped loading veil (`BlockUI`) to render inside a `.tk-block-wrap` container.
+pub fn block_veil(msg: Str) -> Str {
+    let sm = dom::escape_html(msg)
+    return f"<div class=\"tk-block-veil\" role=\"status\"><span class=\"tk-spinner\"></span><span>{sm}</span></div>"
+}
+
+fn cal_is_leap(y: i64) -> i64 {
+    if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+        return 1
+    }
+    return 0
+}
+
+fn cal_days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        return if cal_is_leap(y) == 1 { 29 } else { 28 }
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 {
+        return 30
+    }
+    return 31
+}
+
+/// Sakamoto's algorithm: day of week (0 = Sun .. 6 = Sat) for Gregorian `y-m-1`.
+fn cal_first_dow(year: i64, month: i64) -> i64 {
+    let y = if month < 3 { year - 1 } else { year }
+    let t = if month == 1 { 0 } else if month == 2 { 3 } else if month == 3 { 2 } else if month == 4 { 5 } else if month == 5 { 0 } else if month == 6 { 3 } else if month == 7 { 5 } else if month == 8 { 1 } else if month == 9 { 4 } else if month == 10 { 6 } else if month == 11 { 2 } else { 4 }
+    return (y + y / 4 - y / 100 + y / 400 + t + 1) % 7
+}
+
+fn cal_month_name(m: i64) -> Str {
+    if m == 1 { return "January" }
+    if m == 2 { return "February" }
+    if m == 3 { return "March" }
+    if m == 4 { return "April" }
+    if m == 5 { return "May" }
+    if m == 6 { return "June" }
+    if m == 7 { return "July" }
+    if m == 8 { return "August" }
+    if m == 9 { return "September" }
+    if m == 10 { return "October" }
+    if m == 11 { return "November" }
+    return "December"
+}
+
+/// 100% pure-`.tek` WASM Gregorian DatePicker month grid (`cal_prev`, `cal_next`, `cal_day` actions).
+/// Highlights `sel_day` and optional range `sel_day..=range_end_day` cleanly with zero JS date libs!
+pub fn calendar_month(year: i64, month: i64, sel_day: i64, range_end_day: i64) -> Str {
+    let dim = cal_days_in_month(year, month)
+    let dow = cal_first_dow(year, month)
+    let mname = cal_month_name(month)
+    let _ = sbuf_begin()
+    let _ = sbuf_push_str("<div class=\"tk-cal\"><div class=\"tk-cal-hd\"><button type=\"button\" class=\"tk-btn tk-btn-ghost tk-btn-sm\" data-action=\"cal_prev\" data-id=\"1\" aria-label=\"Previous month\">&#8249;</button><span>")
+    let _ = sbuf_push_str(mname)
+    let _ = sbuf_push_str(" ")
+    let _ = sbuf_push_i64(year)
+    let _ = sbuf_push_str("</span><button type=\"button\" class=\"tk-btn tk-btn-ghost tk-btn-sm\" data-action=\"cal_next\" data-id=\"1\" aria-label=\"Next month\">&#8250;</button></div><div class=\"tk-cal-grid\"><span class=\"tk-cal-dow\">Su</span><span class=\"tk-cal-dow\">Mo</span><span class=\"tk-cal-dow\">Tu</span><span class=\"tk-cal-dow\">We</span><span class=\"tk-cal-dow\">Th</span><span class=\"tk-cal-dow\">Fr</span><span class=\"tk-cal-dow\">Sa</span>")
+    var pad = 0
+    while pad < dow {
+        let _ = sbuf_push_str("<span></span>")
+        pad = pad + 1
+    }
+    var d = 1
+    while d <= dim {
+        var cls = "tk-cal-day"
+        if d == sel_day || (range_end_day > 0 && d == range_end_day) {
+            cls = "tk-cal-day sel"
+        } else if sel_day > 0 && range_end_day > sel_day && d > sel_day && d < range_end_day {
+            cls = "tk-cal-day in-range"
+        }
+        let _ = sbuf_push_str("<button type=\"button\" class=\"")
+        let _ = sbuf_push_str(cls)
+        let _ = sbuf_push_str("\" data-action=\"cal_day\" data-id=\"")
+        let _ = sbuf_push_i64(d)
+        let _ = sbuf_push_str("\">")
+        let _ = sbuf_push_i64(d)
+        let _ = sbuf_push_str("</button>")
+        d = d + 1
+    }
+    let _ = sbuf_push_str("</div></div>")
+    return sbuf_finish()
+}
+
+/// Interactive 5-star SVG Rating widget (`rate` delegated action, `1..=max_val`).
+pub fn rating(val: i64, max_val: i64) -> Str {
+    let mx = if max_val > 0 && max_val <= 10 { max_val } else { 5 }
+    let _ = sbuf_begin()
+    let _ = sbuf_push_str("<div class=\"tk-rating\" role=\"radiogroup\" aria-label=\"Rating\">")
+    var i = 1
+    while i <= mx {
+        let cls = if i <= val { "tk-star-btn on" } else { "tk-star-btn" }
+        let _ = sbuf_push_str("<button type=\"button\" class=\"")
+        let _ = sbuf_push_str(cls)
+        let _ = sbuf_push_str("\" data-action=\"rate\" data-id=\"")
+        let _ = sbuf_push_i64(i)
+        let _ = sbuf_push_str("\" aria-label=\"Rate ")
+        let _ = sbuf_push_i64(i)
+        let _ = sbuf_push_str("\"><svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"currentColor\" stroke=\"currentColor\" stroke-width=\"1.6\" aria-hidden=\"true\"><polygon points=\"12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2\"/></svg></button>")
+        i = i + 1
+    }
+    let _ = sbuf_push_str("</div>")
+    return sbuf_finish()
+}
+
+/// Reusable Account Dropdown menu item (optional right-side kbd hint or danger tone).
+pub fn menu_item(action: Str, id: Str, label: Str, hint: Str, danger: i64) -> Str {
+    let sa = dom::escape_html(action)
+    let sid = dom::escape_html(id)
+    let sl = dom::escape_html(label)
+    let cls = if danger == 1 { "tk-dd-item tk-dd-danger" } else { "tk-dd-item" }
+    let r = if str_len(hint) > 0 { f"<span class=\"tk-kbd\">{dom::escape_html(hint)}</span>" } else { "" }
+    return f"<button type=\"button\" class=\"{cls}\" data-action=\"{sa}\" data-id=\"{sid}\"><span class=\"tk-menu-row\"><span>{sl}</span>{r}</span></button>"
+}
+
+/// Account Dropdown header block (user display name, email/subtitle, role badge).
+pub fn menu_header(name: Str, sub: Str, role: Str) -> Str {
+    let sn = dom::escape_html(name)
+    let ss = dom::escape_html(sub)
+    let rt = tag(role, "admin")
+    return f"<div class=\"tk-dd-head\"><div class=\"tk-menu-row\"><div class=\"tk-dd-name\">{sn}</div>{rt}</div><div class=\"tk-dd-sub\">{ss}</div></div>"
+}
+
+/// Menu section label & separator helpers for Account & Action dropdowns.
+pub fn menu_label(text: Str) -> Str {
+    return f"<div class=\"tk-menu-label\">{dom::escape_html(text)}</div>"
+}
+
+pub fn menu_sep() -> Str {
+    return "<div class=\"tk-dd-sep\"></div>"
+}
+
+/// 3-option segmented SelectButton (`seg` delegated action).
+pub fn select_button_3(
+    id0: Str,
+    l0: Str,
+    id1: Str,
+    l1: Str,
+    id2: Str,
+    l2: Str,
+    active_id: Str,
+) -> Str {
+    let c0 = if str_eq(id0, active_id) == 1 { "tk-seg-btn active" } else { "tk-seg-btn" }
+    let c1 = if str_eq(id1, active_id) == 1 { "tk-seg-btn active" } else { "tk-seg-btn" }
+    let c2 = if str_eq(id2, active_id) == 1 { "tk-seg-btn active" } else { "tk-seg-btn" }
+    return f"<div class=\"tk-seg-group\" role=\"group\"><button type=\"button\" class=\"{c0}\" data-action=\"seg\" data-id=\"{dom::escape_html(id0)}\">{dom::escape_html(l0)}</button><button type=\"button\" class=\"{c1}\" data-action=\"seg\" data-id=\"{dom::escape_html(id1)}\">{dom::escape_html(l1)}</button><button type=\"button\" class=\"{c2}\" data-action=\"seg\" data-id=\"{dom::escape_html(id2)}\">{dom::escape_html(l2)}</button></div>"
+}
+
+/// Strip `?query` from a hash route (`"/data?q=edge"` -> `"/data"`).
+pub fn route_path(route: Str) -> Str {
+    let n = str_len(route)
+    var i = 0
+    while i < n {
+        if str_byte_at(route, i) == 63 {
+            return str_slice(route, 0, i)
+        }
+        i = i + 1
+    }
+    return route
+}
+
+fn hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    return -1
+}
+
+/// Decode common URL percent-encodings (`%20`, `%22`, `%3D`, `%3E`, `%3C`, `%7C`, `%7E`, `+`) in pure `.tek` WASM.
+pub fn url_decode(s: Str) -> Str {
+    let n = str_len(s)
+    let _ = sbuf_begin()
+    var i = 0
+    while i < n {
+        let b = str_byte_at(s, i)
+        if b == 43 {
+            let _ = sbuf_push_str(" ")
+            i = i + 1
+        } else if b == 37 && i + 2 < n {
+            let h1 = hex_val(str_byte_at(s, i + 1))
+            let h2 = hex_val(str_byte_at(s, i + 2))
+            if h1 >= 0 && h2 >= 0 {
+                let code = h1 * 16 + h2
+                if code == 32 { let _ = sbuf_push_str(" ") }
+                else if code == 33 { let _ = sbuf_push_str("!") }
+                else if code == 34 { let _ = sbuf_push_str("\"") }
+                else if code == 39 { let _ = sbuf_push_str("'") }
+                else if code == 47 { let _ = sbuf_push_str("/") }
+                else if code == 58 { let _ = sbuf_push_str(":") }
+                else if code == 60 { let _ = sbuf_push_str("<") }
+                else if code == 61 { let _ = sbuf_push_str("=") }
+                else if code == 62 { let _ = sbuf_push_str(">") }
+                else if code == 94 { let _ = sbuf_push_str("^") }
+                else if code == 124 { let _ = sbuf_push_str("|") }
+                else if code == 126 { let _ = sbuf_push_str("~") }
+                else if code == 36 { let _ = sbuf_push_str("$") }
+                else { let _ = sbuf_push_str(str_slice(s, i, i + 3)) }
+                i = i + 3
+            } else {
+                let _ = sbuf_push_str(str_slice(s, i, i + 1))
+                i = i + 1
+            }
+        } else {
+            let _ = sbuf_push_str(str_slice(s, i, i + 1))
+            i = i + 1
+        }
+    }
+    return sbuf_finish()
+}
+
+/// Extract URL-decoded query parameter `key` from a hash route (`"/data?q=p95%3E1000&sort=p95"`).
+pub fn route_param(route: Str, key: Str) -> Str {
+    let n = str_len(route)
+    var qpos = -1
+    var i = 0
+    while i < n {
+        if str_byte_at(route, i) == 63 {
+            qpos = i + 1
+            break
+        }
+        i = i + 1
+    }
+    if qpos < 0 { return "" }
+    var p = qpos
+    while p < n {
+        var amp = p
+        while amp < n && str_byte_at(route, amp) != 38 {
+            amp = amp + 1
+        }
+        var eq = p
+        while eq < amp && str_byte_at(route, eq) != 61 {
+            eq = eq + 1
+        }
+        if eq < amp {
+            let k = str_slice(route, p, eq)
+            if str_eq(k, key) == 1 {
+                return url_decode(str_slice(route, eq + 1, amp))
+            }
+        }
+        p = amp + 1
+    }
+    return ""
+}
+
+fn parse_pos_int(s: Str) -> i64 {
+    let n = str_len(s)
+    var i = 0
+    var acc = 0
+    while i < n {
+        let ch = str_byte_at(s, i)
+        if ch >= 48 && ch <= 57 {
+            acc = acc * 10 + (ch - 48)
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+/// Schema-driven DataFrame / SQLite JSON auto-table header (`thead_sel`, `cols_spec`: `"key:Label:kind,..."`
+/// where `kind` is `id` | `str` | `num` | `lat` | `badge` | `status`). Includes drag-to-resize handles!
+pub fn df_auto_head(thead_sel: Str, cols_spec: Str) -> i64 {
+    let n = str_len(cols_spec)
+    let _ = dom::html_begin()
+    let _ = dom::html_push("<tr>")
+    var p = 0
+    var cols = 0
+    while p < n {
+        var end = p
+        while end < n && str_byte_at(cols_spec, end) != 44 { end = end + 1 }
+        var c1 = p
+        while c1 < end && str_byte_at(cols_spec, c1) != 58 { c1 = c1 + 1 }
+        var c2 = if c1 < end { c1 + 1 } else { end }
+        while c2 < end && str_byte_at(cols_spec, c2) != 58 { c2 = c2 + 1 }
+        let key = str_slice(cols_spec, p, c1)
+        let lbl = if c1 < end { str_slice(cols_spec, c1 + 1, c2) } else { key }
+        let kind = if c2 < end { str_slice(cols_spec, c2 + 1, end) } else { "str" }
+        let cls = if str_eq(kind, "num") == 1 || str_eq(kind, "lat") == 1 { "tk-th-res col-num" } else if str_eq(kind, "id") == 1 { "tk-th-res col-id" } else { "tk-th-res" }
+        let _ = dom::html_push("<th class=\"")
+        let _ = dom::html_push(cls)
+        let _ = dom::html_push("\"><button type=\"button\" data-action=\"df_sort\" data-id=\"")
+        let _ = dom::html_push_esc(key)
+        let _ = dom::html_push("\">")
+        let _ = dom::html_push_esc(lbl)
+        let _ = dom::html_push("</button><span class=\"tk-col-resizer\" aria-hidden=\"true\"></span></th>")
+        cols = cols + 1
+        p = end + 1
+    }
+    let _ = dom::html_push("</tr>")
+    let _ = dom::html_commit(thead_sel)
+    return cols
+}
+
+/// Schema-driven DataFrame / SQLite JSON auto-table body (`tbody_sel`, `table`, `cols_spec`, `start_idx..end_idx`).
+/// Renders directly from any `dom::store_load_json` dataset into a styled Obsidian DataGrid with zero manual `<tr>` loops.
+pub fn df_auto_rows(tbody_sel: Str, table: Str, cols_spec: Str, start_idx: i64, end_idx: i64) -> i64 {
+    let spec_len = str_len(cols_spec)
+    let _ = dom::html_begin()
+    var r = start_idx
+    var row_n = 0
+    while r < end_idx {
+        let id = dom::store_view_id_at(table, r)
+        if str_len(id) == 0 { break }
+        let rcls = if row_n % 2 == 1 { "row-alt" } else { "" }
+        let _ = dom::html_push(f"<tr class=\"{rcls}\">")
+        var p = 0
+        while p < spec_len {
+            var end = p
+            while end < spec_len && str_byte_at(cols_spec, end) != 44 { end = end + 1 }
+            var c1 = p
+            while c1 < end && str_byte_at(cols_spec, c1) != 58 { c1 = c1 + 1 }
+            var c2 = if c1 < end { c1 + 1 } else { end }
+            while c2 < end && str_byte_at(cols_spec, c2) != 58 { c2 = c2 + 1 }
+            let key = str_slice(cols_spec, p, c1)
+            let kind = if c2 < end { str_slice(cols_spec, c2 + 1, end) } else { "str" }
+            let raw_v = dom::store_field(table, id, key)
+            let safe_v = dom::escape_html(raw_v)
+            if str_eq(kind, "id") == 1 {
+                let _ = dom::html_push(f"<td class=\"col-id\">{safe_v}</td>")
+            } else if str_eq(kind, "num") == 1 {
+                let _ = dom::html_push(f"<td class=\"col-num\">{safe_v}</td>")
+            } else if str_eq(kind, "lat") == 1 {
+                let cell = latency_cell(parse_pos_int(raw_v))
+                let _ = dom::html_push(f"<td class=\"col-num\">{cell}</td>")
+            } else if str_eq(kind, "badge") == 1 {
+                let t = tag(raw_v, if str_eq(raw_v, "eu-central") == 1 { "bob" } else if str_eq(raw_v, "ap-tokyo") == 1 { "admin" } else { "user" })
+                let _ = dom::html_push(f"<td>{t}</td>")
+            } else if str_eq(kind, "status") == 1 {
+                let t = tag(raw_v, if str_eq(raw_v, "ready") == 1 || str_eq(raw_v, "ok") == 1 { "done" } else { "warn" })
+                let _ = dom::html_push(f"<td>{t}</td>")
+            } else {
+                let _ = dom::html_push(f"<td class=\"cell-txt\">{safe_v}</td>")
+            }
+            p = end + 1
+        }
+        let _ = dom::html_push("</tr>")
+        row_n = row_n + 1
+        r = r + 1
+    }
+    let _ = dom::html_commit(tbody_sel)
+    return row_n
+}

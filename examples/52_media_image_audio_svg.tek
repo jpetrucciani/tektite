@@ -1,0 +1,87 @@
+//! Example 52: Zero-Dependency Media Pipeline (`std::image`, `std::audio`, `std::svg`)
+//!
+//! Draws a procedural RGBA badge, resizes with bilinear filtering, roundtrips RFC 2083 PNG,
+//! encodes BMP/PPM, synthesizes an ADSR-enveloped harmonic chord to 16-bit RIFF/WAVE, and
+//! generates a vector SVG chart — all with zero external C/Rust dependencies.
+
+import std::image
+import std::audio
+import std::svg
+
+fn run_media_pipeline() -> i64 {
+    // 1. RGBA Canvas + Drawing + PNG / BMP / PPM + Bilinear Resize
+    let im = img_new(96, 64)
+    assert_eq(img_width(im), 96)
+    assert_eq(img_height(im), 64)
+    let bg = rgba(15, 23, 42, 255)
+    let accent = rgba(99, 102, 241, 255)
+    let green = rgba(34, 197, 94, 255)
+    let _ = img_fill(im, bg)
+    let _ = img_fill_rect(im, 8, 8, 80, 48, accent)
+    let _ = img_fill_circle(im, 48, 32, 16, green)
+    let _ = img_draw_line(im, 12, 52, 84, 12, rgba(248, 250, 252, 255))
+
+    let png = img_encode_png(im)
+    assert(bytes_len(png) > 100)
+    let decoded = img_decode_png(png)
+    assert(decoded > 0)
+    assert_eq(img_width(decoded), 96)
+    assert_eq(img_height(decoded), 64)
+    assert_eq(img_get_pixel(decoded, 0, 0), bg)
+    assert_eq(img_get_pixel(decoded, 44, 32), green)
+    assert_eq(img_get_pixel(decoded, 48, 32), rgba(248, 250, 252, 255))
+
+    let thumb = img_resize(decoded, 48, 32)
+    assert_eq(img_width(thumb), 48)
+    let bmp = img_encode_bmp(thumb)
+    let ppm = img_encode_ppm(thumb)
+    assert(bytes_len(bmp) > 54)
+    assert(bytes_len(ppm) > 16)
+    let _ = img_free(thumb)
+    let _ = img_free(decoded)
+    let _ = img_free(im)
+
+    // 2. Audio PCM Synthesis + Harmonic Mixing + ADSR Envelope + 16-bit WAV Roundtrip
+    let lead = audio_new(22050, 1)
+    let fifth = audio_new(22050, 1)
+    let _ = audio_gen_sine(lead, 440, 120, 600)
+    let _ = audio_gen_sine(fifth, 660, 120, 400)
+    let _ = audio_mix(lead, fifth, 500)
+    let _ = audio_apply_adsr(lead, 10, 20, 750, 30)
+    assert(audio_peak(lead) > 5000)
+
+    let wav = audio_encode_wav(lead)
+    assert(bytes_len(wav) > 44)
+    let dec_wav = audio_decode_wav(wav)
+    assert(dec_wav > 0)
+    assert_eq(audio_sample_rate(dec_wav), 22050)
+    assert_eq(audio_len(dec_wav), audio_len(lead))
+    let _ = audio_free(dec_wav)
+    let _ = audio_free(fifth)
+    let _ = audio_free(lead)
+
+    // 3. Vector SVG Chart Generation
+    let doc = svg_new(320, 160)
+    let _ = svg_rect(doc, 0, 0, 320, 160, "#0f172a", 12)
+    let _ = svg_rect(doc, 24, 90, 48, 50, "#6366f1", 6)
+    let _ = svg_rect(doc, 96, 60, 48, 80, "#22c55e", 6)
+    let _ = svg_circle(doc, 240, 80, 36, "#f59e0b")
+    let _ = svg_text(doc, 24, 34, "Tektite Media", "#f8fafc", 18)
+    let svg_str = svg_to_str(doc)
+    assert(str_contains(svg_str, "<svg") == 1)
+    assert(str_contains(svg_str, "Tektite Media") == 1)
+    let _ = svg_free(doc)
+
+    return bytes_len(png) + bytes_len(wav)
+}
+
+test "image PNG/BMP/PPM, audio WAV synthesis, and SVG builder roundtrip" {
+    let total = run_media_pipeline()
+    assert(total > 2000)
+}
+
+fn main() -> i64 {
+    let total = run_media_pipeline()
+    let _ = str_print(f"media pipeline ok: png+wav={total} bytes")
+    return 0
+}

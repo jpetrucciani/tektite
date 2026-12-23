@@ -1182,12 +1182,10 @@ int main(int argc, char** argv) {{
                         "-fno-sanitize-recover=all".to_string(),
                     ]);
                 }
-                if (link_opts.strip
-                    || link_opts.static_link
-                    || is_true_static_musl
-                    || is_cross_target)
-                    && !force_debug
-                {
+                if !force_debug {
+                    // Strip prebuilt Rust stdlib DWARF/symtab bloat on `--release` builds by default
+                    // (shrinks `RuntimeTier::Core` binaries from ~6.5 MB to ~450-650 KB while
+                    // `--debug`, `--sanitize`, or `TEKTITE_DEBUG=1` preserve full DWARF debug info).
                     if target_is_macos {
                         cmd.arg("-Wl,-S");
                     } else {
@@ -1425,10 +1423,10 @@ fn find_named_staticlib(
     prefer_release: bool,
     target_triple: Option<&str>,
 ) -> Option<PathBuf> {
-    let profiles: [&str; 2] = if prefer_release {
-        ["release", "debug"]
+    let profiles: [&str; 3] = if prefer_release {
+        ["release-core", "release", "debug"]
     } else {
-        ["debug", "release"]
+        ["debug", "release-core", "release"]
     };
     let mut alt_names = vec![filename.to_string()];
     if (target_triple.is_some_and(|t| t.contains("windows"))

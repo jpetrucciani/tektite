@@ -1,0 +1,351 @@
+//! Example 59: Native Desktop GUI Studio (`std::ui`)
+//!
+//! Zero-dependency native desktop workbench (Linux X11 / macOS AppKit / Windows Win32 + headless CI)
+//! built purely in Tektite with zero external GUI frameworks:
+//! - 2-pane `Split` desktop shell (Sidebar + Workspace)
+//! - Segmented `Tabs` (`Overview`, `Controls`, `Services`)
+//! - Obsidian `Kpi` metric cards + anti-aliased SDF `Sparkline` charts
+//! - `Checkbox`, `Radio`, `Switch`, interactive `Slider`, `Progress`, `Input`
+//! - Native clickable `Table` with crimson focus rail + floating `Toast`
+//! - RFC 2083 PNG + Vector SVG export + multi-resolution FPS benchmark (`--frames 100`)
+
+import std::ui
+
+derive(Cli)
+struct StudioArgs {
+    width: i64 = 960,
+    height: i64 = 600,
+    tab: i64 = 0,
+    light: i64 = 0,
+    frames: i64 = 0,
+    window: i64 = 0,
+    png: Str = "",
+    svg: Str = "",
+}
+
+fn render_studio(
+    app: i64,
+    dark: i64,
+    tab: i64,
+    workers: i64,
+    tls_on: i64,
+    zero_gc: i64,
+    auto_sync: i64,
+    region: i64,
+    sel_row: i64,
+    toast_msg: Str,
+) -> i64 {
+    let _ = ui::set_dark_theme(app, dark)
+    let _ = ui::begin_frame(app)
+    let _ = ui::split_begin(app, 232, 14)
+
+    // --- Left Sidebar ---
+    let _ = ui::card_begin(app, 12, 16)
+    let _ = ui::heading(app, "Tektite")
+    let _ = ui::label(app, "Native UI Studio")
+    let _ = ui::row_begin(app, 8, 0)
+    let _ = ui::badge(app, "v0.2.0", ui::BADGE_PRIMARY)
+    let _ = ui::badge(app, "ONLINE", ui::BADGE_SUCCESS)
+    let _ = ui::row_end(app)
+    let _ = ui::divider(app)
+    let _ = ui::label(app, "APPEARANCE")
+    let _ = ui::radio(app, "theme_dark", "Obsidian Dark", dark)
+    let _ = ui::radio(app, "theme_light", "Warm Pumice", 1 - dark)
+    let _ = ui::divider(app)
+    let _ = ui::label(app, "RUNTIME GUARDS")
+    let _ = ui::checkbox(app, "chk_tls", "PQ TLS 1.3", tls_on)
+    let _ = ui::checkbox(app, "chk_zgc", "Zero-GC Mode", zero_gc)
+    let _ = ui::checkbox(app, "chk_sync", "Offline Sync", auto_sync)
+    let _ = ui::divider(app)
+    let _ = ui::label(app, f"Workers: {workers} cores")
+    let _ = ui::progress(app, workers, 64)
+    let _ = ui::spacer(app, 4)
+    let _ = ui::button(app, "btn_snap", "Save Snapshot", 1)
+    let _ = ui::button(app, "btn_reset", "Reset Defaults", 0)
+    let _ = ui::card_end(app)
+
+    // --- Right Main Workspace ---
+    let _ = ui::col_begin(app, 12, 0)
+    let _ = ui::tabs(app, "nav", "Overview,Controls,Services", tab)
+
+    if tab == 0 {
+        let _ = ui::row_begin(app, 12, 0)
+        let _ = ui::kpi(app, "THROUGHPUT", "4.82M/s", "+18.4% vs 0.1.2")
+        let _ = ui::kpi(app, "P99 LATENCY", "0.41ms", "Zero GC pauses")
+        let _ = ui::kpi(app, "STATIC BIN", "468 KB", "CoreSlim native")
+        let _ = ui::row_end(app)
+
+        let _ = ui::row_begin(app, 12, 0)
+        let _ = ui::sparkline(app, "Cluster RPS (k/s)", "28,34,31,42,48,45,56,61,59,68,74,79", 1)
+        let _ = ui::sparkline(app, "Frame Time (us)", "820,760,740,690,640,615,590,575,560,545", 2)
+        let _ = ui::row_end(app)
+
+        let _ = ui::card_begin(app, 12, 16)
+        let _ = ui::row_begin(app, 10, 0)
+        let _ = ui::label(app, "v0.2.0 Verification (16 TLA+ specs)")
+        let _ = ui::badge(app, "100% PASS", ui::BADGE_SUCCESS)
+        let _ = ui::row_end(app)
+        let _ = ui::progress(app, 100, 100)
+        let _ = ui::row_begin(app, 10, 0)
+        let _ = ui::button(app, "btn_deploy", "Ship Native Build", 1)
+        let _ = ui::button(app, "btn_bench", "Run Benchmark", 0)
+        let _ = ui::row_end(app)
+        let _ = ui::card_end(app)
+    } else if tab == 1 {
+        let _ = ui::card_begin(app, 12, 16)
+        let _ = ui::label(app, "CLUSTER WORKSPACE & SCALING")
+        let _ = ui::input(app, "inp_cluster", "", "Cluster name (e.g. prod-obsidian-01)...")
+        let _ = ui::divider(app)
+        let _ = ui::label(app, f"Worker Pool Concurrency: {workers} / 64 threads")
+        let _ = ui::slider(app, "sld_workers", workers, 1, 64)
+        let _ = ui::progress(app, workers, 64)
+        let _ = ui::divider(app)
+        let _ = ui::label(app, "PRIMARY DEPLOYMENT REGION")
+        let _ = ui::row_begin(app, 12, 0)
+        let _ = ui::radio(app, "reg_us", "us-east-1", if region == 0 { 1 } else { 0 })
+        let _ = ui::radio(app, "reg_eu", "eu-west-1", if region == 1 { 1 } else { 0 })
+        let _ = ui::radio(app, "reg_ap", "ap-south-1", if region == 2 { 1 } else { 0 })
+        let _ = ui::row_end(app)
+        let _ = ui::divider(app)
+        let _ = ui::switch(app, "sw_tls", "Enforce ML-KEM-768 hybrid key exchange", tls_on)
+        let _ = ui::switch(app, "sw_sync", "Enable local-first offline mutation queue", auto_sync)
+        let _ = ui::card_end(app)
+    } else {
+        let _ = ui::card_begin(app, 12, 14)
+        let _ = ui::row_begin(app, 10, 0)
+        let _ = ui::label(app, "CLUSTER SERVICES INVENTORY")
+        let _ = ui::badge(app, "6 SERVICES", ui::BADGE_PRIMARY)
+        let _ = ui::row_end(app)
+        let _ = ui::input(app, "inp_filter", "", "Filter services by name or region...")
+        let _ = ui::spacer(app, 2)
+        let q = ui::input_value(app, "inp_filter")
+        let _ = ui::table_begin(app, "svc_table", "Service,Region,RPS,P99,Status")
+        if str_len(q) == 0 || str_contains("edge-gateway us-east-1", q) == 1 {
+            let _ = ui::table_row(app, "row_0", "edge-gateway|us-east-1|48,200|0.38ms|HEALTHY", if sel_row == 0 { 1 } else { 0 })
+        }
+        if str_len(q) == 0 || str_contains("auth-pqc eu-west-1", q) == 1 {
+            let _ = ui::table_row(app, "row_1", "auth-pqc|eu-west-1|21,400|0.52ms|HEALTHY", if sel_row == 1 { 1 } else { 0 })
+        }
+        if str_len(q) == 0 || str_contains("kv-storage us-east-1", q) == 1 {
+            let _ = ui::table_row(app, "row_2", "kv-storage|us-east-1|63,900|0.29ms|HEALTHY", if sel_row == 2 { 1 } else { 0 })
+        }
+        if str_len(q) == 0 || str_contains("ingest-stream ap-south-1", q) == 1 {
+            let _ = ui::table_row(app, "row_3", "ingest-stream|ap-south-1|39,100|1.14ms|DEGRADED", if sel_row == 3 { 1 } else { 0 })
+        }
+        if str_len(q) == 0 || str_contains("sse-fanout eu-west-1", q) == 1 {
+            let _ = ui::table_row(app, "row_4", "sse-fanout|eu-west-1|84,500|0.21ms|HEALTHY", if sel_row == 4 { 1 } else { 0 })
+        }
+        if str_len(q) == 0 || str_contains("wasm-cdn us-west-2", q) == 1 {
+            let _ = ui::table_row(app, "row_5", "wasm-cdn|us-west-2|91,200|0.18ms|HEALTHY", if sel_row == 5 { 1 } else { 0 })
+        }
+        let _ = ui::table_end(app)
+        let _ = ui::card_end(app)
+    }
+
+    let _ = ui::col_end(app)
+    let _ = ui::split_end(app)
+
+    if str_len(toast_msg) > 0 {
+        let _ = ui::toast(app, ui::BADGE_SUCCESS, toast_msg)
+    }
+    return ui::end_frame(app)
+}
+
+fn run_headless_verification() -> i64 {
+    let app = ui::new("Tektite Native GUI Studio", 960, 600)
+    var dark = 1
+    var tab = 0
+    var workers = 16
+    var tls_on = 1
+    var zero_gc = 1
+    var auto_sync = 1
+    var region = 0
+    var sel_row = 0
+    var toast_msg = "Native GUI Studio ready"
+
+    // 1. Overview tab: verify layout, KPIs, sparklines, toast
+    let w0 = render_studio(app, dark, tab, workers, tls_on, zero_gc, auto_sync, region, sel_row, toast_msg)
+    assert(w0 >= 20)
+
+    // 2. Click Tabs -> Controls (tab 1)
+    assert(ui::click_id(app, "nav:1") == 1)
+    assert_eq(ui::last_event_kind(app), ui::EVENT_TAB)
+    assert(str_eq(ui::last_event_id(app), "nav") == 1)
+    tab = ui::tab_active(app, "nav")
+    assert_eq(tab, 1)
+
+    let _ = render_studio(app, dark, tab, workers, tls_on, zero_gc, auto_sync, region, sel_row, toast_msg)
+
+    // 3. Interact with Slider (midpoint click computes ~32..34 workers), Radio, Checkbox, Input
+    let sx = ui_widget_bounds_x(app, "sld_workers")
+    let sy = ui_widget_bounds_y(app, "sld_workers")
+    assert(ui::click_at(app, sx, sy) == 1)
+    assert_eq(ui::last_event_kind(app), ui::EVENT_SLIDER)
+    workers = ui::slider_value(app, "sld_workers")
+    assert(workers >= 28 && workers <= 38)
+
+    assert(ui::click_id(app, "reg_eu") == 1)
+    region = 1
+    assert(ui::click_id(app, "chk_tls") == 1)
+    assert_eq(ui::last_event_kind(app), ui::EVENT_TOGGLE)
+    tls_on = 0
+
+    assert(ui::click_id(app, "inp_cluster") == 1)
+    let _ = ui::type_text(app, "prod-eu-01")
+    assert(str_eq(ui::input_value(app, "inp_cluster"), "prod-eu-01") == 1)
+
+    // 4. Switch to Services tab (tab 2) & click a table row
+    assert(ui::click_id(app, "nav:2") == 1)
+    tab = ui::tab_active(app, "nav")
+    assert_eq(tab, 2)
+    let _ = render_studio(app, dark, tab, workers, tls_on, zero_gc, auto_sync, region, sel_row, toast_msg)
+
+    assert(ui::click_id(app, "row_4") == 1)
+    assert_eq(ui::last_event_kind(app), ui::EVENT_CLICK)
+    assert(str_eq(ui::last_event_id(app), "row_4") == 1)
+    sel_row = 4
+
+    // Switch theme to Warm Pumice Light & export PNG + SVG
+    assert(ui::click_id(app, "theme_light") == 1)
+    dark = 0
+    toast_msg = "Selected sse-fanout (eu-west-1)"
+    let _ = render_studio(app, dark, tab, workers, tls_on, zero_gc, auto_sync, region, sel_row, toast_msg)
+
+    let png = ui::encode_png(app)
+    assert(bytes_len(png) > 2000)
+    assert_eq(bytes_get_u8(png, 0), 137)
+    assert_eq(bytes_get_u8(png, 1), 80)
+
+    let svg = ui::export_svg(app)
+    assert(str_contains(svg, "sse-fanout") == 1)
+    assert(str_contains(svg, "Selected sse-fanout") == 1)
+
+    let _ = ui::app_free(app)
+    return bytes_len(png)
+}
+
+test "native gui studio split, tabs, kpi, sparkline, slider, table and toast" {
+    let png_bytes = run_headless_verification()
+    assert(png_bytes > 2000)
+}
+
+fn main() -> i64 {
+    let args = StudioArgs::parse()
+
+    if args.frames > 0 {
+        let app = ui::new("Tektite Native GUI Studio", args.width, args.height)
+        let dark = if args.light != 0 { 0 } else { 1 }
+        // Warmup
+        let _ = render_studio(app, dark, args.tab, 24, 1, 1, 1, 0, 1, "Benchmark active")
+        let t0 = dom_now_us()
+        var i = 0
+        while i < args.frames {
+            let _ = render_studio(app, dark, args.tab, 24, 1, 1, 1, 0, 1, "Benchmark active")
+            i = i + 1
+        }
+        let elapsed = dom_now_us() - t0
+        let us_per_frame = if args.frames > 0 { elapsed / args.frames } else { 0 }
+        let fps = if us_per_frame > 0 { 1000000 / us_per_frame } else { 0 }
+        let _ = str_print(f"native_gui_bench {args.width}x{args.height} tab={args.tab} frames={args.frames} total_us={elapsed} us_per_frame={us_per_frame} fps={fps}")
+        let _ = ui::app_free(app)
+        return 0
+    }
+
+    if args.window != 0 || str_len(args.png) > 0 || str_len(args.svg) > 0 {
+        let app = ui::new("Tektite Native GUI Studio", args.width, args.height)
+        var dark = if args.light != 0 { 0 } else { 1 }
+        var tab = args.tab
+        var workers = 24
+        var tls_on = 1
+        var zero_gc = 1
+        var auto_sync = 1
+        var region = 0
+        var sel_row = 1
+        var toast_msg = "Obsidian Native GUI Studio v0.2.0"
+
+        let _ = render_studio(app, dark, tab, workers, tls_on, zero_gc, auto_sync, region, sel_row, toast_msg)
+
+        if str_len(args.png) > 0 {
+            let _ = ui::save_png(app, args.png)
+            let _ = str_print(f"saved png: {args.png}")
+        }
+        if str_len(args.svg) > 0 {
+            let svg = ui::export_svg(app)
+            let _ = fs_write_str(args.svg, svg)
+            let _ = str_print(f"saved svg: {args.svg}")
+        }
+        if args.window != 0 {
+            if ui::window_open(app) == 0 {
+                let _ = ui::window_present(app)
+                var running = 1
+                while running != 0 {
+                    let ev = ui::window_poll_event(app, 50)
+                    if ev == ui::EVENT_CLOSE {
+                        running = 0
+                    } else if ev != ui::EVENT_NONE {
+                        let eid = ui::last_event_id(app)
+                        if ev == ui::EVENT_TAB && str_eq(eid, "nav") == 1 {
+                            tab = ui::tab_active(app, "nav")
+                        } else if ev == ui::EVENT_SLIDER && str_eq(eid, "sld_workers") == 1 {
+                            workers = ui::slider_value(app, "sld_workers")
+                            toast_msg = f"Workers updated to {workers}"
+                        } else if str_eq(eid, "theme_dark") == 1 {
+                            dark = 1
+                            toast_msg = "Theme: Obsidian Dark"
+                        } else if str_eq(eid, "theme_light") == 1 {
+                            dark = 0
+                            toast_msg = "Theme: Warm Pumice"
+                        } else if str_eq(eid, "chk_tls") == 1 || str_eq(eid, "sw_tls") == 1 {
+                            tls_on = 1 - tls_on
+                        } else if str_eq(eid, "chk_zgc") == 1 {
+                            zero_gc = 1 - zero_gc
+                        } else if str_eq(eid, "chk_sync") == 1 || str_eq(eid, "sw_sync") == 1 {
+                            auto_sync = 1 - auto_sync
+                        } else if str_eq(eid, "reg_us") == 1 {
+                            region = 0
+                        } else if str_eq(eid, "reg_eu") == 1 {
+                            region = 1
+                        } else if str_eq(eid, "reg_ap") == 1 {
+                            region = 2
+                        } else if str_eq(eid, "row_0") == 1 {
+                            sel_row = 0
+                            toast_msg = "Selected edge-gateway"
+                        } else if str_eq(eid, "row_1") == 1 {
+                            sel_row = 1
+                            toast_msg = "Selected auth-pqc"
+                        } else if str_eq(eid, "row_2") == 1 {
+                            sel_row = 2
+                            toast_msg = "Selected kv-storage"
+                        } else if str_eq(eid, "row_3") == 1 {
+                            sel_row = 3
+                            toast_msg = "Selected ingest-stream"
+                        } else if str_eq(eid, "row_4") == 1 {
+                            sel_row = 4
+                            toast_msg = "Selected sse-fanout"
+                        } else if str_eq(eid, "row_5") == 1 {
+                            sel_row = 5
+                            toast_msg = "Selected wasm-cdn"
+                        } else if str_eq(eid, "btn_reset") == 1 {
+                            workers = 24
+                            tls_on = 1
+                            zero_gc = 1
+                            auto_sync = 1
+                            toast_msg = "Reset to defaults"
+                        }
+                        let _ = render_studio(app, dark, tab, workers, tls_on, zero_gc, auto_sync, region, sel_row, toast_msg)
+                        let _ = ui::window_present(app)
+                    }
+                }
+                let _ = ui::window_close(app)
+            } else {
+                let _ = str_print("no native display available; ran headless render")
+            }
+        }
+        let _ = ui::app_free(app)
+        return 0
+    }
+
+    let png_bytes = run_headless_verification()
+    let _ = str_print(f"native gui studio ok: verified 3 tabs + PNG ({png_bytes} bytes) + SVG")
+    return 0
+}

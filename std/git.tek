@@ -1,0 +1,33 @@
+//! std::git — Pure-Rust `.git` repository inspection and canonical Git blob hashing.
+
+pub fn is_repo(dir: Str) -> i64 {
+    return git_is_repo(dir)
+}
+
+pub fn branch(dir: Str) -> Str {
+    return git_head_branch(dir)
+}
+
+pub fn commit(dir: Str) -> Str {
+    return git_head_commit(dir)
+}
+
+pub fn blob_hash(data: Bytes) -> Str {
+    return git_blob_hash(data)
+}
+
+pub fn git_has_repo(dir: Str) -> i64 {
+    return git_is_repo(dir)
+}
+
+pub fn git_branch(dir: Str) -> Str {
+    return git_head_branch(dir)
+}
+
+pub fn git_commit(dir: Str) -> Str {
+    return git_head_commit(dir)
+}
+
+pub fn git_sha1_blob(data: Bytes) -> Str {
+    return git_blob_hash(data)
+}

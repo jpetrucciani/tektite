@@ -455,6 +455,219 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "test_mock_fs" => Some(("tk_rt_test_mock_fs", 2)),
         "test_mock_reset" => Some(("tk_rt_test_mock_reset", 0)),
         "test_fuzz_i64" => Some(("tk_rt_test_fuzz_i64", 2)),
+        "test_alloc_count" => Some(("tk_rt_test_alloc_count", 0)),
+        "test_budget_reset" => Some(("tk_rt_test_budget_reset", 0)),
+        "assert_max_allocs" => Some(("tk_rt_assert_max_allocs", 1)),
+        "__effect_push" => Some(("tk_rt_effect_push", 1)),
+        "__effect_pop" => Some(("tk_rt_effect_pop", 1)),
+        "task_scope_begin" => Some(("tk_rt_task_scope_begin", 0)),
+        "task_scope_end" => Some(("tk_rt_task_scope_end", 1)),
+        "task_spawn" => Some(("tk_rt_task_spawn", 3)),
+        "task_cancel" => Some(("tk_rt_task_cancel", 1)),
+        "task_is_cancelled" => Some(("tk_rt_task_is_cancelled", 1)),
+        "task_sleep_ms" => Some(("tk_rt_task_sleep_ms", 1)),
+        "task_race2" => Some(("tk_rt_task_race2", 4)),
+        "task_race2_winner" => Some(("tk_rt_task_race2_winner", 0)),
+        "task_virtual_now_ms" => Some(("tk_rt_task_virtual_now_ms", 0)),
+        "task_set_deterministic" => Some(("tk_rt_task_set_deterministic", 1)),
+        "ui_app_new" => Some(("tk_rt_ui_app_new", 3)),
+        "ui_set_theme" => Some(("tk_rt_ui_set_theme", 2)),
+        "ui_begin_frame" => Some(("tk_rt_ui_begin_frame", 1)),
+        "ui_end_frame" => Some(("tk_rt_ui_end_frame", 1)),
+        "ui_col_begin" => Some(("tk_rt_ui_col_begin", 3)),
+        "ui_col_end" => Some(("tk_rt_ui_col_end", 1)),
+        "ui_row_begin" => Some(("tk_rt_ui_row_begin", 3)),
+        "ui_row_end" => Some(("tk_rt_ui_row_end", 1)),
+        "ui_card_begin" => Some(("tk_rt_ui_card_begin", 3)),
+        "ui_card_end" => Some(("tk_rt_ui_card_end", 1)),
+        "ui_heading" => Some(("tk_rt_ui_heading", 2)),
+        "ui_label" => Some(("tk_rt_ui_label", 2)),
+        "ui_badge" => Some(("tk_rt_ui_badge", 3)),
+        "ui_button" => Some(("tk_rt_ui_button", 4)),
+        "ui_switch" => Some(("tk_rt_ui_switch", 4)),
+        "ui_progress" => Some(("tk_rt_ui_progress", 3)),
+        "ui_slider" => Some(("tk_rt_ui_slider", 5)),
+        "ui_slider_value" => Some(("tk_rt_ui_slider_value", 2)),
+        "ui_split_begin" => Some(("tk_rt_ui_split_begin", 3)),
+        "ui_split_end" => Some(("tk_rt_ui_split_end", 1)),
+        "ui_tabs" => Some(("tk_rt_ui_tabs", 4)),
+        "ui_tab_active" => Some(("tk_rt_ui_tab_active", 2)),
+        "ui_checkbox" => Some(("tk_rt_ui_checkbox", 4)),
+        "ui_radio" => Some(("tk_rt_ui_radio", 4)),
+        "ui_kpi" => Some(("tk_rt_ui_kpi", 4)),
+        "ui_sparkline" => Some(("tk_rt_ui_sparkline", 4)),
+        "ui_table_begin" => Some(("tk_rt_ui_table_begin", 3)),
+        "ui_table_row" => Some(("tk_rt_ui_table_row", 4)),
+        "ui_table_end" => Some(("tk_rt_ui_table_end", 1)),
+        "ui_toast" => Some(("tk_rt_ui_toast", 3)),
+        "ui_hover_at" => Some(("tk_rt_ui_hover_at", 3)),
+        "ui_hovered_id" => Some(("tk_rt_ui_hovered_id", 1)),
+        "ui_last_key" => Some(("tk_rt_ui_last_key", 1)),
+        "ui_resize" => Some(("tk_rt_ui_resize", 3)),
+        "ui_width" => Some(("tk_rt_ui_width", 1)),
+        "ui_height" => Some(("tk_rt_ui_height", 1)),
+        "ui_input" => Some(("tk_rt_ui_input", 4)),
+        "ui_scroll_begin" => Some(("tk_rt_ui_scroll_begin", 4)),
+        "ui_scroll_end" => Some(("tk_rt_ui_scroll_end", 1)),
+        "ui_scroll_by" => Some(("tk_rt_ui_scroll_by", 3)),
+        "ui_focus_id" => Some(("tk_rt_ui_focus_id", 2)),
+        "ui_focused_id" => Some(("tk_rt_ui_focused_id", 1)),
+        "ui_type_text" => Some(("tk_rt_ui_type_text", 2)),
+        "ui_backspace" => Some(("tk_rt_ui_backspace", 1)),
+        "ui_input_value" => Some(("tk_rt_ui_input_value", 2)),
+        "dom_set_text" => Some(("tk_rt_dom_set_text", 2)),
+        "dom_get_text" => Some(("tk_rt_dom_get_text", 1)),
+        "dom_set_html" => Some(("tk_rt_dom_set_html", 2)),
+        "dom_get_html" => Some(("tk_rt_dom_get_html", 1)),
+        "dom_set_attr" => Some(("tk_rt_dom_set_attr", 3)),
+        "dom_set_value" => Some(("tk_rt_dom_set_value", 2)),
+        "dom_value" => Some(("tk_rt_dom_value", 1)),
+        "dom_add_class" => Some(("tk_rt_dom_add_class", 2)),
+        "dom_remove_class" => Some(("tk_rt_dom_remove_class", 2)),
+        "dom_on" => Some(("tk_rt_dom_on", 3)),
+        "dom_fetch" => Some(("tk_rt_dom_fetch", 2)),
+        "dom_post" => Some(("tk_rt_dom_post", 3)),
+        "dom_focus" => Some(("tk_rt_dom_focus", 1)),
+        "dom_log" => Some(("tk_rt_dom_log", 1)),
+        "dom_state_get" => Some(("tk_rt_dom_state_get", 1)),
+        "dom_state_set" => Some(("tk_rt_dom_state_set", 2)),
+        "dom_str_get" => Some(("tk_rt_dom_str_get", 1)),
+        "dom_str_set" => Some(("tk_rt_dom_str_set", 2)),
+        "dom_boot_js" => Some(("tk_rt_dom_boot_js", 1)),
+        "dom_ui_css" => Some(("tk_rt_dom_ui_css", 0)),
+        "dom_brand_svg" => Some(("tk_rt_dom_brand_svg", 0)),
+        "dom_reset" => Some(("tk_rt_dom_reset", 0)),
+        "dom_escape_html" => Some(("tk_rt_dom_escape_html", 1)),
+        "dom_url_encode" => Some(("tk_rt_dom_url_encode", 1)),
+        "dom_http_status" => Some(("tk_rt_dom_http_status", 0)),
+        "dom_is_online" => Some(("tk_rt_dom_is_online", 0)),
+        "dom_storage_get" => Some(("tk_rt_dom_storage_get", 1)),
+        "dom_storage_set" => Some(("tk_rt_dom_storage_set", 2)),
+        "dom_queue_sync" => Some(("tk_rt_dom_queue_sync", 3)),
+        "dom_sync_pending" => Some(("tk_rt_dom_sync_pending", 0)),
+        "dom_sync_now" => Some(("tk_rt_dom_sync_now", 0)),
+        "dom_set_online" => Some(("tk_rt_dom_set_online", 1)),
+        "dom_set_http_status" => Some(("tk_rt_dom_set_http_status", 1)),
+        "dom_set_class" => Some(("tk_rt_dom_set_class", 3)),
+        "dom_set_visible" => Some(("tk_rt_dom_set_visible", 2)),
+        "dom_on_delegate" => Some(("tk_rt_dom_on_delegate", 3)),
+        "dom_event_action" => Some(("tk_rt_dom_event_action", 0)),
+        "dom_event_id" => Some(("tk_rt_dom_event_id", 0)),
+        "dom_set_event" => Some(("tk_rt_dom_set_event", 2)),
+        "dom_route" => Some(("tk_rt_dom_route", 0)),
+        "dom_navigate" => Some(("tk_rt_dom_navigate", 1)),
+        "dom_store_put" => Some(("tk_rt_dom_store_put", 3)),
+        "dom_store_get" => Some(("tk_rt_dom_store_get", 2)),
+        "dom_store_del" => Some(("tk_rt_dom_store_del", 2)),
+        "dom_store_len" => Some(("tk_rt_dom_store_len", 1)),
+        "dom_store_id_at" => Some(("tk_rt_dom_store_id_at", 2)),
+        "dom_store_clear" => Some(("tk_rt_dom_store_clear", 1)),
+        "dom_store_load_json" => Some(("tk_rt_dom_store_load_json", 2)),
+        "dom_store_sort" => Some(("tk_rt_dom_store_sort", 3)),
+        "dom_store_filter" => Some(("tk_rt_dom_store_filter", 3)),
+        "dom_store_view_id_at" => Some(("tk_rt_dom_store_view_id_at", 2)),
+        "dom_store_field" => Some(("tk_rt_dom_store_field", 3)),
+        "dom_copy_text" => Some(("tk_rt_dom_copy_text", 1)),
+        "dom_now_us" => Some(("tk_rt_dom_now_us", 0)),
+        "dom_sse_open" => Some(("tk_rt_dom_sse_open", 2)),
+        "dom_sse_close" => Some(("tk_rt_dom_sse_close", 0)),
+        "dom_set_timeout" => Some(("tk_rt_dom_set_timeout", 2)),
+        "dom_set_interval" => Some(("tk_rt_dom_set_interval", 2)),
+        "dom_clear_timer" => Some(("tk_rt_dom_clear_timer", 1)),
+        "dom_checked" => Some(("tk_rt_dom_checked", 1)),
+        "dom_set_checked" => Some(("tk_rt_dom_set_checked", 2)),
+        "dom_event_key" => Some(("tk_rt_dom_event_key", 0)),
+        "dom_popover_open" => Some(("tk_rt_dom_popover_open", 3)),
+        "dom_popover_close" => Some(("tk_rt_dom_popover_close", 0)),
+        "dom_file_bind" => Some(("tk_rt_dom_file_bind", 2)),
+        "dom_upload" => Some(("tk_rt_dom_upload", 3)),
+        "dom_download_text" => Some(("tk_rt_dom_download_text", 3)),
+        "dom_dnd_bind" => Some(("tk_rt_dom_dnd_bind", 2)),
+        "dom_json_get" => Some(("tk_rt_dom_json_get", 2)),
+        "dom_toast" => Some(("tk_rt_dom_toast", 3)),
+        "dom_toast_pos" => Some(("tk_rt_dom_toast_pos", 1)),
+        "dom_last_toast" => Some(("tk_rt_dom_last_toast", 0)),
+        "dom_confirm" => Some(("tk_rt_dom_confirm", 4)),
+        "dom_html_begin" => Some(("tk_rt_dom_html_begin", 0)),
+        "dom_html_push" => Some(("tk_rt_dom_html_push", 1)),
+        "dom_html_push_esc" => Some(("tk_rt_dom_html_push_esc", 1)),
+        "dom_html_commit" => Some(("tk_rt_dom_html_commit", 1)),
+        "ui_divider" => Some(("tk_rt_ui_divider", 1)),
+        "ui_spacer" => Some(("tk_rt_ui_spacer", 2)),
+        "ui_click_at" => Some(("tk_rt_ui_click_at", 3)),
+        "ui_click_id" => Some(("tk_rt_ui_click_id", 2)),
+        "ui_widget_bounds_x" => Some(("tk_rt_ui_widget_bounds_x", 2)),
+        "ui_widget_bounds_y" => Some(("tk_rt_ui_widget_bounds_y", 2)),
+        "ui_last_event_kind" => Some(("tk_rt_ui_last_event_kind", 1)),
+        "ui_last_event_id" => Some(("tk_rt_ui_last_event_id", 1)),
+        "ui_widget_count" => Some(("tk_rt_ui_widget_count", 1)),
+        "ui_pixel_at" => Some(("tk_rt_ui_pixel_at", 3)),
+        "ui_encode_png" => Some(("tk_rt_ui_encode_png", 1)),
+        "ui_save_png" => Some(("tk_rt_ui_save_png", 2)),
+        "ui_export_svg" => Some(("tk_rt_ui_export_svg", 1)),
+        "ui_window_open" => Some(("tk_rt_ui_window_open", 1)),
+        "ui_window_present" => Some(("tk_rt_ui_window_present", 1)),
+        "ui_window_poll_event" => Some(("tk_rt_ui_window_poll_event", 2)),
+        "ui_window_close" => Some(("tk_rt_ui_window_close", 1)),
+        "ui_app_free" => Some(("tk_rt_ui_app_free", 1)),
+        "img_new" => Some(("tk_rt_img_new", 2)),
+        "img_width" => Some(("tk_rt_img_width", 1)),
+        "img_height" => Some(("tk_rt_img_height", 1)),
+        "img_fill" => Some(("tk_rt_img_fill", 2)),
+        "img_set_pixel" => Some(("tk_rt_img_set_pixel", 4)),
+        "img_get_pixel" => Some(("tk_rt_img_get_pixel", 3)),
+        "img_fill_rect" => Some(("tk_rt_img_fill_rect", 6)),
+        "img_fill_circle" => Some(("tk_rt_img_fill_circle", 5)),
+        "img_draw_line" => Some(("tk_rt_img_draw_line", 6)),
+        "img_resize" => Some(("tk_rt_img_resize", 3)),
+        "img_encode_png" => Some(("tk_rt_img_encode_png", 1)),
+        "img_decode_png" => Some(("tk_rt_img_decode_png", 1)),
+        "img_save_png" => Some(("tk_rt_img_save_png", 2)),
+        "img_load_png" => Some(("tk_rt_img_load_png", 1)),
+        "img_encode_bmp" => Some(("tk_rt_img_encode_bmp", 1)),
+        "img_encode_ppm" => Some(("tk_rt_img_encode_ppm", 1)),
+        "img_free" => Some(("tk_rt_img_free", 1)),
+        "audio_new" => Some(("tk_rt_audio_new", 2)),
+        "audio_len" => Some(("tk_rt_audio_len", 1)),
+        "audio_sample_rate" => Some(("tk_rt_audio_sample_rate", 1)),
+        "audio_gen_sine" => Some(("tk_rt_audio_gen_sine", 4)),
+        "audio_gen_square" => Some(("tk_rt_audio_gen_square", 4)),
+        "audio_mix" => Some(("tk_rt_audio_mix", 3)),
+        "audio_apply_adsr" => Some(("tk_rt_audio_apply_adsr", 5)),
+        "audio_peak" => Some(("tk_rt_audio_peak", 1)),
+        "audio_encode_wav" => Some(("tk_rt_audio_encode_wav", 1)),
+        "audio_decode_wav" => Some(("tk_rt_audio_decode_wav", 1)),
+        "audio_save_wav" => Some(("tk_rt_audio_save_wav", 2)),
+        "audio_load_wav" => Some(("tk_rt_audio_load_wav", 1)),
+        "audio_free" => Some(("tk_rt_audio_free", 1)),
+        "svg_new" => Some(("tk_rt_svg_new", 2)),
+        "svg_rect" => Some(("tk_rt_svg_rect", 7)),
+        "svg_circle" => Some(("tk_rt_svg_circle", 5)),
+        "svg_line" => Some(("tk_rt_svg_line", 7)),
+        "svg_text" => Some(("tk_rt_svg_text", 6)),
+        "svg_to_str" => Some(("tk_rt_svg_to_str", 1)),
+        "svg_free" => Some(("tk_rt_svg_free", 1)),
+        "yaml_to_json" => Some(("tk_rt_yaml_to_json", 1)),
+        "json_to_yaml" => Some(("tk_rt_json_to_yaml", 1)),
+        "yaml_get" => Some(("tk_rt_yaml_get", 2)),
+        "cbor_encode_json" => Some(("tk_rt_cbor_encode_json", 1)),
+        "cbor_decode_json" => Some(("tk_rt_cbor_decode_json", 1)),
+        "msgpack_encode_json" => Some(("tk_rt_msgpack_encode_json", 1)),
+        "msgpack_decode_json" => Some(("tk_rt_msgpack_decode_json", 1)),
+        "md_to_html" => Some(("tk_rt_md_to_html", 1)),
+        "lz4_compress" => Some(("tk_rt_lz4_compress", 1)),
+        "lz4_decompress" => Some(("tk_rt_lz4_decompress", 1)),
+        "zip_new" => Some(("tk_rt_zip_new", 0)),
+        "zip_add_str" => Some(("tk_rt_zip_add_str", 3)),
+        "zip_add_bytes" => Some(("tk_rt_zip_add_bytes", 3)),
+        "zip_finish" => Some(("tk_rt_zip_finish", 1)),
+        "zip_list_json" => Some(("tk_rt_zip_list_json", 1)),
+        "zip_read_bytes" => Some(("tk_rt_zip_read_bytes", 2)),
+        "zip_read_str" => Some(("tk_rt_zip_read_str", 2)),
+        "git_is_repo" => Some(("tk_rt_git_is_repo", 1)),
+        "git_head_branch" => Some(("tk_rt_git_head_branch", 1)),
+        "git_head_commit" => Some(("tk_rt_git_head_commit", 1)),
+        "git_blob_hash" => Some(("tk_rt_git_blob_hash", 1)),
         "__cov_hit" => Some(("tk_rt_cov_hit", 1)),
         "__frame_push" => Some(("tk_rt_frame_push", 2)),
         "__frame_pop" => Some(("tk_rt_frame_pop", 0)),
@@ -816,6 +1029,11 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "web_resp_send_sbuf" => Some(("tk_rt_web_resp_send_sbuf", 4)),
         "web_sse_begin" => Some(("tk_rt_web_sse_begin", 1)),
         "web_sse_send" => Some(("tk_rt_web_sse_send", 3)),
+        "web_sse_subscribe" => Some(("tk_rt_web_sse_subscribe", 2)),
+        "web_hub_publish" => Some(("tk_rt_web_hub_publish", 3)),
+        "web_hub_subscribers" => Some(("tk_rt_web_hub_subscribers", 1)),
+        "web_hub_bridge_redis" => Some(("tk_rt_web_hub_bridge_redis", 2)),
+        "web_hub_bridge_pg" => Some(("tk_rt_web_hub_bridge_pg", 5)),
         "web_ws_accept" => Some(("tk_rt_web_ws_accept", 1)),
         "web_ws_recv" => Some(("tk_rt_web_ws_recv", 1)),
         "web_ws_send" => Some(("tk_rt_web_ws_send", 2)),
@@ -1091,6 +1309,12 @@ fn emit_c11_unit(
     let mut uses_assets = false;
     let mut uses_native_buf_arr = force_native_composite;
     let mut uses_native_composite = force_native_composite;
+    let mut uses_comp_obj = force_native_composite;
+    let mut uses_comp_enum = force_native_composite;
+    let mut uses_comp_vec = force_native_composite;
+    let mut uses_comp_map = force_native_composite;
+    let mut uses_comp_soa = force_native_composite;
+    let mut uses_comp_skeymap = force_native_composite;
     let mut uses_native_sync = false;
     let mut uses_simd = false;
     let mut uses_net = false;
@@ -1227,7 +1451,12 @@ fn emit_c11_unit(
                                 | "vec_sort_f64"
                                 | "vec_pop"
                                 | "vec_free"
-                                | "map_new"
+                        ) {
+                            uses_native_composite = true;
+                            uses_comp_vec = true;
+                        } else if matches!(
+                            callee.as_str(),
+                            "map_new"
                                 | "map_with_capacity"
                                 | "map_set"
                                 | "map_get"
@@ -1235,7 +1464,12 @@ fn emit_c11_unit(
                                 | "map_del"
                                 | "map_len"
                                 | "map_free"
-                                | "skeymap_new"
+                        ) {
+                            uses_native_composite = true;
+                            uses_comp_map = true;
+                        } else if matches!(
+                            callee.as_str(),
+                            "skeymap_new"
                                 | "skeymap_with_capacity"
                                 | "skeymap_set"
                                 | "skeymap_get"
@@ -1243,15 +1477,24 @@ fn emit_c11_unit(
                                 | "skeymap_del"
                                 | "skeymap_len"
                                 | "skeymap_free"
-                                | "__obj_new"
-                                | "__obj_get"
-                                | "__obj_set"
-                                | "__obj_free"
-                                | "__enum_make"
-                                | "__enum_tag"
-                                | "__enum_field"
-                                | "__enum_free"
-                                | "soa_new"
+                        ) {
+                            uses_native_composite = true;
+                            uses_comp_skeymap = true;
+                        } else if matches!(
+                            callee.as_str(),
+                            "__obj_new" | "__obj_get" | "__obj_set" | "__obj_free"
+                        ) {
+                            uses_native_composite = true;
+                            uses_comp_obj = true;
+                        } else if matches!(
+                            callee.as_str(),
+                            "__enum_make" | "__enum_tag" | "__enum_field" | "__enum_free"
+                        ) {
+                            uses_native_composite = true;
+                            uses_comp_enum = true;
+                        } else if matches!(
+                            callee.as_str(),
+                            "soa_new"
                                 | "soa_push1"
                                 | "soa_push2"
                                 | "soa_push3"
@@ -1259,9 +1502,10 @@ fn emit_c11_unit(
                                 | "soa_get"
                                 | "soa_len"
                                 | "soa_free"
-                                | "__drop_handle"
-                                | "rt_live_handles"
                         ) {
+                            uses_native_composite = true;
+                            uses_comp_soa = true;
+                        } else if matches!(callee.as_str(), "__drop_handle" | "rt_live_handles") {
                             uses_native_composite = true;
                         }
                         if matches!(
@@ -1606,6 +1850,8 @@ static TK_NOINLINE uint64_t tk_c11_rand_u64(void) {
                     | "tk_rt_http_serve_fn"
                     | "tk_rt_bg_interval_start"
                     | "tk_rt_sys_on_signal"
+                    | "tk_rt_task_spawn"
+                    | "tk_rt_task_race2"
             )
         });
     let uses_buf_str_bridge = reachable.iter().any(|f| {
@@ -1649,6 +1895,8 @@ static TK_NOINLINE uint64_t tk_c11_rand_u64(void) {
                     | "tk_rt_http_serve_fn"
                     | "tk_rt_bg_interval_start"
                     | "tk_rt_sys_on_signal"
+                    | "tk_rt_task_spawn"
+                    | "tk_rt_task_race2"
             )
         });
     if is_multithreaded {
@@ -1777,6 +2025,25 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
         }
         out.push_str(NATIVE_BUF_ARR_C11_PREAMBLE);
         if uses_native_composite {
+            out.push_str("#define TK_COMPOSITE_SELECTIVE 1\n");
+            if uses_comp_obj {
+                out.push_str("#define TK_NEED_OBJ 1\n");
+            }
+            if uses_comp_enum {
+                out.push_str("#define TK_NEED_ENUM 1\n");
+            }
+            if uses_comp_vec {
+                out.push_str("#define TK_NEED_VEC 1\n");
+            }
+            if uses_comp_map {
+                out.push_str("#define TK_NEED_MAP 1\n");
+            }
+            if uses_comp_soa {
+                out.push_str("#define TK_NEED_SOA 1\n");
+            }
+            if uses_comp_skeymap {
+                out.push_str("#define TK_NEED_SKEYMAP 1\n");
+            }
             out.push_str(NATIVE_COMPOSITE_C11_PREAMBLE);
         }
         if uses_native_sync {
@@ -3318,8 +3585,9 @@ fn emit_fn(
                             } else if let Some(&c) = const_ints.get(b)
                                 && c != 0
                                 && c != -1
+                                && c != i64::MIN
                             {
-                                format!("v_{} / v_{}", a.0, b.0)
+                                format!("(v_{} / {c}LL)", a.0)
                             } else {
                                 format!("tk_safe_div(v_{}, v_{})", a.0, b.0)
                             }
@@ -3334,7 +3602,7 @@ fn emit_fn(
                             } else if let Some(&c) = const_ints.get(b)
                                 && c != 0
                             {
-                                format!("(int64_t)((uint64_t)v_{} / (uint64_t)v_{})", a.0, b.0)
+                                format!("(int64_t)((uint64_t)v_{} / {}ULL)", a.0, c as u64)
                             } else {
                                 format!("tk_safe_udiv(v_{}, v_{})", a.0, b.0)
                             }
@@ -3348,7 +3616,7 @@ fn emit_fn(
                             } else if let Some(&c) = const_ints.get(b)
                                 && c != 0
                             {
-                                format!("(int64_t)((uint64_t)v_{} % (uint64_t)v_{})", a.0, b.0)
+                                format!("(int64_t)((uint64_t)v_{} % {}ULL)", a.0, c as u64)
                             } else {
                                 format!("tk_safe_urem(v_{}, v_{})", a.0, b.0)
                             }
@@ -3364,8 +3632,8 @@ fn emit_fn(
                                         "(v_{} - ((v_{} + ((v_{} >> 63) & {mask}LL)) & ~{mask}LL))",
                                         a.0, a.0, a.0
                                     )
-                                } else if c != 0 && c != -1 {
-                                    format!("v_{} % v_{}", a.0, b.0)
+                                } else if c != 0 && c != -1 && c != i64::MIN {
+                                    format!("(v_{} % {c}LL)", a.0)
                                 } else {
                                     format!("tk_safe_rem(v_{}, v_{})", a.0, b.0)
                                 }

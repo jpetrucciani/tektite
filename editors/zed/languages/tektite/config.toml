@@ -1,0 +1,16 @@
+name = "Tektite"
+grammar = "tektite"
+path_suffixes = ["tek"]
+first_line_pattern = "^#!.*\\btektite\\b"
+line_comments = ["// ", "/// ", "//! "]
+block_comment = ["/* ", " */"]
+autoclose_before = ";:.,=}])>"
+brackets = [
+  { start = "{", end = "}", close = true, newline = true },
+  { start = "[", end = "]", close = true, newline = true },
+  { start = "(", end = ")", close = true, newline = true },
+  { start = "\"", end = "\"", close = true, newline = false, not_in = ["string"] },
+]
+word_characters = ["_"]
+tab_size = 4
+hard_tabs = false

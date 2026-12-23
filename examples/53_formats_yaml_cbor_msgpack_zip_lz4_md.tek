@@ -1,0 +1,78 @@
+//! Example 53: Zero-Dependency Data Formats & Archives
+//! (`std::yaml`, `std::cbor`, `std::msgpack`, `std::lz4`, `std::zip`, `std::md`, `std::git`)
+
+import std::yaml
+import std::cbor
+import std::msgpack
+import std::lz4
+import std::zip
+import std::md
+import std::git
+
+fn run_formats_suite() -> i64 {
+    // 1. YAML <-> JSON & dotted-path queries
+    let cfg = "service:\n  name: tektite-api\n  port: 8443\n  replicas: 4\n  features:\n    - cbor\n    - lz4\n    - zip\n"
+    let json = yaml_to_json(cfg)
+    assert(str_contains(json, "tektite-api") == 1)
+    assert(str_eq(yaml_get(cfg, "service.port"), "8443") == 1)
+    assert(str_eq(yaml_get(cfg, "service.features.1"), "lz4") == 1)
+    let back_yaml = json_to_yaml(json)
+    assert(str_contains(back_yaml, "name: tektite-api") == 1)
+
+    // 2. RFC 8949 CBOR roundtrip
+    let cbor_bytes = cbor_encode_json(json)
+    assert(bytes_len(cbor_bytes) > 0)
+    assert(bytes_len(cbor_bytes) < str_len(json))
+    assert(str_eq(cbor_decode_json(cbor_bytes), json) == 1)
+
+    // 3. MessagePack roundtrip
+    let mp_bytes = msgpack_encode_json(json)
+    assert(bytes_len(mp_bytes) > 0)
+    assert(bytes_len(mp_bytes) < str_len(json))
+    assert(str_eq(msgpack_decode_json(mp_bytes), json) == 1)
+
+    // 4. High-speed LZ4 block compression
+    let raw_str = "tektite-lz4-telemetry-event-payload-repeated-segment-repeated-segment-repeated-segment-0123456789!"
+    let raw = bytes_from_str(raw_str)
+    let comp = lz4_compress(raw)
+    assert(bytes_len(comp) < bytes_len(raw))
+    let decomp = lz4_decompress(comp)
+    assert(str_eq(bytes_to_str(decomp), raw_str) == 1)
+
+    // 5. PKZIP archive create + list + extract
+    let z = zip_new()
+    let _ = zip_add_str(z, "config.json", json)
+    let _ = zip_add_bytes(z, "payload.cbor", cbor_bytes)
+    let archive = zip_finish(z)
+    assert(bytes_len(archive) > 80)
+    let listing = zip_list_json(archive)
+    assert(str_contains(listing, "config.json") == 1)
+    assert(str_contains(listing, "payload.cbor") == 1)
+    assert(str_eq(zip_read_str(archive, "config.json"), json) == 1)
+    let extracted_cbor = zip_read_bytes(archive, "payload.cbor")
+    assert_eq(bytes_eq(extracted_cbor, cbor_bytes), 1)
+
+    // 6. Markdown -> HTML
+    let html = md_to_html("# Tektite\n\nFast **native** builds with `tektite run`.\n\n- Zero GC\n- Single binary\n")
+    assert(str_contains(html, "<h1>Tektite</h1>") == 1)
+    assert(str_contains(html, "<strong>native</strong>") == 1)
+    assert(str_contains(html, "<code>tektite run</code>") == 1)
+    assert(str_contains(html, "<li>Single binary</li>") == 1)
+
+    // 7. Git canonical blob SHA-1
+    let empty_hash = git_blob_hash(bytes_new())
+    assert(str_eq(empty_hash, "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391") == 1)
+
+    return bytes_len(archive)
+}
+
+test "yaml, cbor, msgpack, lz4, zip, markdown, and git hash roundtrip" {
+    let sz = run_formats_suite()
+    assert(sz > 80)
+}
+
+fn main() -> i64 {
+    let sz = run_formats_suite()
+    let _ = str_print(f"formats suite ok: zip archive={sz} bytes")
+    return 0
+}

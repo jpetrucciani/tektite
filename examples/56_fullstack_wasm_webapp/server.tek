@@ -1,0 +1,119 @@
+//! 56_fullstack_wasm_webapp / server.tek — Single-Binary Full-Stack `.tek` WASM + Native Backend!
+//!
+//! Compiles `frontend.tek` -> `.wasm` + Brotli-11 at build time via `embed_wasm(...)` and
+//! serves the HTML shell, shared Obsidian & Crimson design system (`/ui.css`, `/favicon.svg`),
+//! `/boot.js`, `/app.wasm`, and `/api/*` JSON endpoints from ONE single executable:
+//!
+//!   tektite build --release examples/56_fullstack_wasm_webapp/server.tek -o /tmp/tek-webapp
+//!   /tmp/tek-webapp --host 127.0.0.1 --port 8086
+//!   /tmp/tek-webapp -H $(tailscale ip -4) -p 8086
+
+import std::dom
+
+cmd(name = "tek-webapp", version = "0.2.0", about = "Single-binary full-stack pure-.tek WASM + native HTTP/1.1 webapp")
+derive(Cli)
+struct WebAppArgs {
+    arg(short = "H", env = "HOST", help = "Bind host address (e.g. 127.0.0.1, 0.0.0.0, or Tailscale IP)")
+    host: Str = "127.0.0.1",
+
+    arg(short = "p", env = "PORT", help = "TCP listen port")
+    port: i64 = 8086,
+
+    arg(short = "n", env = "MAX_REQUESTS", help = "Stop after serving N requests (0 = unlimited)")
+    max_requests: i64 = 0,
+}
+
+pub fn render_page() -> Str {
+    let logo = dom::brand_svg()
+    return f"<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\"><link rel=\"stylesheet\" href=\"/ui.css\"><title>Tektite Full-Stack WASM</title></head><body><header class=\"tk-topbar\"><div class=\"tk-top-left\"><span class=\"tk-brand\">{logo}Tektite</span><span class=\"tk-sep\">/</span><span class=\"tk-crumb\">Full-Stack WASM</span></div><div class=\"tk-top-right\"><span class=\"tk-pill tk-pill-static\">Zero-JS · Strict CSP</span><button id=\"theme-btn\" type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\" aria-label=\"Toggle color theme\">Light</button></div></header><main class=\"tk-center\"><section class=\"tk-panel tk-card-narrow\"><div class=\"tk-page-head\"><div><h1>Reactive WASM State</h1><p>Pure .tek frontend compiled to WebAssembly with event-scoped zero-leak memory and a single native .tek HTTP/1.1 server.</p></div></div><div class=\"tk-counter-row\"><div id=\"count\" class=\"tk-counter-val\">0</div><div class=\"tk-btn-group\"><button id=\"dec\" type=\"button\" class=\"tk-btn tk-btn-secondary\" aria-label=\"Decrement\">&#8722;</button><button id=\"inc\" type=\"button\" class=\"tk-btn tk-btn-primary\" aria-label=\"Increment\">+</button><button id=\"reset\" type=\"button\" class=\"tk-btn tk-btn-ghost\">Reset</button></div></div><input id=\"filter\" class=\"tk-input tk-full\" placeholder=\"Filter live in WASM (try &lt;img src=x onerror=alert(1)&gt;)...\"/><div id=\"summary\" class=\"tk-section-bar\"></div><div class=\"tk-section-bar\"><span>Backend telemetry (/api/status &middot; /api/ping)</span><button id=\"ping\" type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\">Ping backend</button></div><pre id=\"api-status\" class=\"tk-code-box\">connecting...</pre></section></main><script src=\"/boot.js\" defer></script></body></html>"
+}
+
+pub fn security_headers() -> Str {
+    return "Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+}
+
+pub fn main() -> i64 {
+    let args = WebAppArgs::parse()
+    let wasm_asset = embed_wasm("examples/56_fullstack_wasm_webapp/frontend.tek")
+    let max_reqs = args.max_requests
+
+    let addr = f"{args.host}:{args.port}"
+    let router = web_router_new()
+    let _ = web_route(router, "GET", "/", "home")
+    let _ = web_route(router, "GET", "/boot.js", "boot")
+    let _ = web_route(router, "GET", "/ui.css", "css")
+    let _ = web_route(router, "GET", "/favicon.svg", "favicon")
+    let _ = web_route(router, "GET", "/app.wasm", "wasm")
+    let _ = web_route(router, "GET", "/api/status", "api_status")
+    let _ = web_route(router, "POST", "/api/ping", "api_ping")
+
+    let listener = web_listen(addr)
+    if listener <= 0 {
+        let _ = str_print(f"failed to listen on {addr}")
+        return 1
+    }
+    let _ = stdout_write(f"tektite fullstack wasm ready on http://{addr}\n")
+    let _ = stdout_flush()
+
+    let page_html = render_page()
+    let boot_script = dom::boot_js("/app.wasm")
+    let ui_css = dom::ui_css()
+    let favicon_svg = dom::brand_svg()
+    let sec_hdrs = security_headers()
+    let cache_hdrs = "Cache-Control: public, max-age=3600\r\nX-Content-Type-Options: nosniff\r\n"
+    var pings = 0
+    var served = 0
+    while max_reqs <= 0 || served < max_reqs {
+        let conn = web_accept_dispatch(listener, router, 100)
+        if conn <= 0 {
+            continue
+        }
+        let tag = web_req_tag(conn)
+        if tag.eq("home") == 1 {
+            let _ = web_resp_send(conn, 200, "text/html; charset=utf-8", sec_hdrs, page_html)
+        } else if tag.eq("boot") == 1 {
+            let _ = web_resp_send(conn, 200, "application/javascript; charset=utf-8", cache_hdrs, boot_script)
+        } else if tag.eq("css") == 1 {
+            let _ = web_resp_send(conn, 200, "text/css; charset=utf-8", cache_hdrs, ui_css)
+        } else if tag.eq("favicon") == 1 {
+            let _ = web_resp_send(conn, 200, "image/svg+xml", cache_hdrs, favicon_svg)
+        } else if tag.eq("wasm") == 1 {
+            let _ = web_resp_asset_conn(conn, wasm_asset)
+        } else if tag.eq("api_status") == 1 {
+            let _ = web_resp_send(
+                conn,
+                200,
+                "application/json",
+                "",
+                f"{{\"engine\":\"tektite\",\"pings\":{pings}}}",
+            )
+        } else if tag.eq("api_ping") == 1 {
+            pings = pings + 1
+            let _ = web_resp_send(
+                conn,
+                200,
+                "application/json",
+                "",
+                f"{{\"engine\":\"tektite\",\"pings\":{pings}}}",
+            )
+        } else {
+            let _ = web_resp_send(conn, 404, "text/plain", "", "not found")
+        }
+        let _ = web_conn_close(conn)
+        served = served + 1
+    }
+    let _ = web_listener_close(listener)
+    return 0
+}
+
+test "server_cli_args_defaults_and_flags" {
+    let d = WebAppArgs::parse_argv("")
+    assert_str_eq(d.host, "127.0.0.1")
+    assert_eq(d.port, 8086)
+    assert_eq(d.max_requests, 0)
+
+    let custom = WebAppArgs::parse_argv("-H 100.77.205.38 -p 9090 -n 10")
+    assert_str_eq(custom.host, "100.77.205.38")
+    assert_eq(custom.port, 9090)
+    assert_eq(custom.max_requests, 10)
+}

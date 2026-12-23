@@ -80,7 +80,14 @@ impl<'a> Lexer<'a> {
                 b']' => TokenKind::RBracket,
                 b',' => TokenKind::Comma,
                 b';' => TokenKind::Semi,
-                b'?' => TokenKind::Question,
+                b'?' => {
+                    if self.peek() == Some(b'?') {
+                        self.pos += 1;
+                        TokenKind::QuestionQuestion
+                    } else {
+                        TokenKind::Question
+                    }
+                }
                 b'%' => TokenKind::Percent,
                 b'^' => TokenKind::Caret,
                 b':' => {

@@ -1,0 +1,123 @@
+==================
+Function with contracts, trusted block, and f-string
+==================
+
+import std::sys_raw
+
+pub const O_RDWR: i64 = 2
+
+total pub fn add_bounded(a: i64, b: i64) -> i64 where a >= 0, b >= 0 ensures result >= 0 {
+    let msg = f"sum={a + b}"
+    return a + b
+}
+
+pub fn open_dev() -> i64 needs { SysRaw } {
+    trusted requires(O_RDWR >= 0) {
+        return fd_open("/dev/null", O_RDWR, 0)
+    }
+}
+
+test "basic" {
+    assert_eq(add_bounded(2, 3), 5)
+}
+
+---
+
+(source_file
+  (import_declaration
+    path: (scoped_identifier
+      (identifier)
+      (identifier)))
+  (const_declaration
+    (visibility)
+    name: (identifier)
+    type: (primitive_type)
+    value: (integer_literal))
+  (function_declaration
+    (attribute)
+    (visibility)
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (primitive_type))
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    return_type: (primitive_type)
+    (where_clause
+      (binary_expression
+        left: (primary_expression
+          (identifier))
+        right: (primary_expression
+          (integer_literal)))
+      (binary_expression
+        left: (primary_expression
+          (identifier))
+        right: (primary_expression
+          (integer_literal))))
+    (ensures_clause
+      (binary_expression
+        left: (primary_expression
+          (identifier))
+        right: (primary_expression
+          (integer_literal))))
+    body: (block
+      (let_statement
+        name: (identifier)
+        value: (primary_expression
+          (fstring_literal
+            (fstring_interpolation
+              (binary_expression
+                left: (primary_expression
+                  (identifier))
+                right: (primary_expression
+                  (identifier)))))))
+      (return_statement
+        (binary_expression
+          left: (primary_expression
+            (identifier))
+          right: (primary_expression
+            (identifier))))))
+  (function_declaration
+    (visibility)
+    name: (identifier)
+    parameters: (parameter_list)
+    return_type: (primitive_type)
+    (needs_clause
+      (identifier))
+    body: (block
+      (trusted_block
+        (requires_clause
+          (binary_expression
+            left: (primary_expression
+              (identifier))
+            right: (primary_expression
+              (integer_literal))))
+        body: (block
+          (return_statement
+            (call_expression
+              function: (primary_expression
+                (identifier))
+              (primary_expression
+                (string_literal))
+              (primary_expression
+                (identifier))
+              (primary_expression
+                (integer_literal))))))))
+  (test_declaration
+    name: (string_literal)
+    body: (block
+      (expression_statement
+        (call_expression
+          function: (primary_expression
+            (identifier))
+          (call_expression
+            function: (primary_expression
+              (identifier))
+            (primary_expression
+              (integer_literal))
+            (primary_expression
+              (integer_literal)))
+          (primary_expression
+            (integer_literal)))))))

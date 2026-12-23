@@ -250,6 +250,12 @@ impl Formatter {
                 let _ = write!(self.out, "cmd({})", parts.join(", "));
             }
             Attr::Total(_) => self.out.push_str("total"),
+            Attr::Budget {
+                max_heap_allocs, ..
+            } => {
+                self.out
+                    .push_str(&format!("budget(max_heap_allocs = {max_heap_allocs})"));
+            }
         }
     }
 
@@ -838,6 +844,7 @@ impl Formatter {
                     self.out.push(')');
                 }
                 let op_s = match op {
+                    BinaryOp::Coalesce => " ?? ",
                     BinaryOp::Or => " || ",
                     BinaryOp::And => " && ",
                     BinaryOp::Eq => " == ",
@@ -972,11 +979,12 @@ const fn prec(op: BinaryOp) -> u8 {
         BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
             3
         }
-        BinaryOp::BitOr => 4,
-        BinaryOp::BitXor => 5,
-        BinaryOp::BitAnd => 6,
-        BinaryOp::Shl | BinaryOp::Shr => 7,
-        BinaryOp::Add | BinaryOp::Sub => 8,
-        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 9,
+        BinaryOp::Coalesce => 4,
+        BinaryOp::BitOr => 5,
+        BinaryOp::BitXor => 6,
+        BinaryOp::BitAnd => 7,
+        BinaryOp::Shl | BinaryOp::Shr => 8,
+        BinaryOp::Add | BinaryOp::Sub => 9,
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 10,
     }
 }

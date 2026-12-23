@@ -1,0 +1,535 @@
+//! 57_fullstack_auth_offline_wasm / server.tek — Multi-User RBAC DataTable + Offline-First Sync Server!
+//!
+//! Compiles `frontend.tek` -> `.wasm` + Brotli-11 at build time via `embed_wasm(...)` and serves:
+//! - Strict CSP (`script-src 'self' 'wasm-unsafe-eval'`, external `/boot.js`, zero inline JS)
+//! - Zero-FFI `epoll(7)` fast-path serving for `/boot.js` and Brotli-11 `/app.wasm`
+//! - Per-IP login rate limiting (`429 Too Many Requests`), Argon2id passwords, `HttpOnly; SameSite=Lax`
+//!   signed HS256 JWT cookies, session `jti` revocation, and `X-CSRF-Token` double-submit verification
+//! - Multi-user per-owner note isolation + fine-grained permission scopes:
+//!     * `alice` / `alice123` -> role `user`,  scope `notes:read:own notes:write:own`
+//!     * `bob`   / `bob123`   -> role `user`,  scope `notes:read:own notes:write:own`
+//!     * `admin` / `admin123` -> role `admin`, scope `notes:read:all notes:write:all notes:delete:all notes:purge:all`
+//! - Full CRUD API (`GET /api/notes`, `POST /api/notes`, `/api/notes/edit`, `/api/notes/toggle`,
+//!   `/api/notes/delete`, `/api/admin/purge`) with `X-Idempotency-Key` dedup & owner-or-admin checks!
+//!
+//! Build & run:
+//!   tektite build --release examples/57_fullstack_auth_offline_wasm/server.tek -o /tmp/tek-auth-app
+//!   /tmp/tek-auth-app --host 127.0.0.1 --port 8087
+
+import std::dom
+import std::dom_ui
+
+cmd(name = "tek-auth-app", version = "0.2.0", about = "Multi-user RBAC DataTable + Offline-First WASM full-stack .tek webapp")
+derive(Cli)
+struct AuthWebAppArgs {
+    arg(short = "H", env = "HOST", help = "Bind host address")
+    host: Str = "127.0.0.1",
+
+    arg(short = "p", env = "PORT", help = "TCP listen port")
+    port: i64 = 8087,
+
+    arg(short = "n", env = "MAX_REQUESTS", help = "Stop after serving N dynamic requests (0 = unlimited)")
+    max_requests: i64 = 0,
+
+    arg(short = "s", env = "SECURE_COOKIES", help = "Add Secure attribute to session cookies (enable under HTTPS)")
+    secure_cookies: bool = false,
+
+    arg(env = "REDIS_ADDR", help = "Optional Redis/Valkey host:port for multi-replica SSE Pub/Sub fan-out")
+    redis_addr: Str = "",
+
+    arg(env = "REDIS_CHANNEL", help = "Redis Pub/Sub channel name for SSE hub bridge")
+    redis_channel: Str = "tektite:notes",
+
+    arg(env = "PG_ADDR", help = "Optional PostgreSQL host:port for multi-replica LISTEN/NOTIFY SSE bridge")
+    pg_addr: Str = "",
+
+    arg(env = "PG_USER", help = "PostgreSQL user for LISTEN/NOTIFY bridge")
+    pg_user: Str = "postgres",
+
+    arg(env = "PG_DB", help = "PostgreSQL database for LISTEN/NOTIFY bridge")
+    pg_db: Str = "postgres",
+
+    arg(env = "PG_PASSWORD", help = "PostgreSQL password for LISTEN/NOTIFY bridge")
+    pg_pass: Str = "",
+
+    arg(env = "PG_CHANNEL", help = "PostgreSQL LISTEN/NOTIFY channel identifier")
+    pg_channel: Str = "tektite_notes",
+}
+
+pub fn esc_json(s: Str) -> Str {
+    return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", "")
+}
+
+pub fn publish_note_event(owner: Str, payload: Str) -> i64 {
+    let _ = web_hub_publish(f"user:{owner}", "note", payload)
+    let _ = web_hub_publish("role:admin", "note", payload)
+    return 1
+}
+
+pub fn render_page(csrf_tok: Str) -> Str {
+    let logo = dom::brand_svg()
+    let body = f"<div id=\"auth-gate\" class=\"tk-auth-gate\"><div class=\"tk-auth-card\"><div class=\"tk-auth-brand\">{logo}<span>Tektite Console</span></div><h1>Sign in to your workspace</h1><p class=\"tk-auth-sub\">Multi-user notes are isolated per account with Argon2id + HttpOnly JWT + CSRF. Pick a demo user or enter credentials.</p><div id=\"gate-pending-banner\" class=\"tk-auth-pending hidden\"></div><div class=\"tk-presets\"><button id=\"gate-alice\" type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\">alice (user)</button><button id=\"gate-bob\" type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\">bob (user)</button><button id=\"gate-admin\" type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\">admin (all)</button></div><form id=\"gate-login-form\"><div class=\"tk-field\"><label for=\"gate-user\">Username</label><input id=\"gate-user\" class=\"tk-input\" placeholder=\"alice, bob, or admin\" autocomplete=\"username\"/></div><div class=\"tk-field\"><label for=\"gate-pass\">Password</label><input id=\"gate-pass\" type=\"password\" class=\"tk-input\" placeholder=\"alice123 / bob123 / admin123\" autocomplete=\"current-password\"/></div><div id=\"gate-hint\" class=\"tk-modal-hint\"></div><button type=\"submit\" class=\"tk-btn tk-btn-primary tk-btn-lg tk-full\">Sign in</button></form><div class=\"tk-auth-foot\"><span>Argon2id &middot; HttpOnly JWT &middot; Strict CSP</span><button id=\"gate-theme-btn\" type=\"button\" class=\"tk-btn tk-btn-ghost tk-btn-sm\">Light</button></div></div></div><div id=\"app-shell\" class=\"hidden\"><header class=\"tk-topbar\"><div class=\"tk-top-left\"><span class=\"tk-brand\">{logo}Tektite Console</span><span class=\"tk-sep\">/</span><span id=\"crumb\" class=\"tk-crumb\">Notes DataTable</span></div><div class=\"tk-top-right\"><span id=\"live-badge\" class=\"tk-pill tk-pill-static hidden\"><span class=\"tk-dot-live\"></span>Live</span><button id=\"theme-btn\" type=\"button\" class=\"tk-btn tk-btn-ghost tk-btn-sm\" aria-label=\"Toggle color theme\">Light</button><button id=\"net-badge\" type=\"button\" class=\"tk-pill tk-pill-ok\" title=\"Click to sync now\">Online &middot; Synced</button><span id=\"auth-badge\" class=\"hidden\">Signed out</span><button id=\"user-menu-btn\" type=\"button\" class=\"tk-user-trigger\" aria-haspopup=\"menu\"><span id=\"user-avatar\" class=\"tk-avatar\">AL</span><span id=\"user-name-label\">alice</span><span id=\"role-pill\" class=\"tk-role-tag tk-pill-user\">user</span><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><polyline points=\"6 9 12 15 18 9\"/></svg></button></div></header><div id=\"user-dropdown\" class=\"tk-dropdown hidden\" role=\"menu\"><div class=\"tk-dd-head\"><div id=\"menu-user-name\" class=\"tk-dd-name\">alice</div><div id=\"menu-user-role\" class=\"tk-dd-sub\">Role: user</div><div id=\"menu-user-perms\" class=\"tk-dd-sub tk-mono\">notes:read:own, notes:write:own</div></div><button id=\"switch-alice-btn\" type=\"button\" class=\"tk-dd-item\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" aria-hidden=\"true\"><path d=\"M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2\"/><circle cx=\"12\" cy=\"7\" r=\"4\"/></svg>Switch to alice (user)</button><button id=\"switch-bob-btn\" type=\"button\" class=\"tk-dd-item\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" aria-hidden=\"true\"><path d=\"M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2\"/><circle cx=\"12\" cy=\"7\" r=\"4\"/></svg>Switch to bob (user)</button><button id=\"switch-admin-btn\" type=\"button\" class=\"tk-dd-item\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" aria-hidden=\"true\"><path d=\"M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z\"/></svg>Switch to admin (all users)</button><div class=\"tk-dd-sep\"></div><button id=\"logout-btn\" type=\"button\" class=\"tk-dd-item tk-dd-danger\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" aria-hidden=\"true\"><path d=\"M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4\"/><polyline points=\"16 17 21 12 16 7\"/><line x1=\"21\" y1=\"12\" x2=\"9\" y2=\"12\"/></svg>Sign out</button></div><div class=\"tk-layout\"><aside class=\"tk-sidebar\"><nav class=\"tk-nav-list\" aria-label=\"Workspace\"><button id=\"nav-notes\" type=\"button\" class=\"tk-nav-btn active\"><span class=\"tk-nav-btn-l\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" aria-hidden=\"true\"><path d=\"M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z\"/><polyline points=\"14 2 14 8 20 8\"/><line x1=\"16\" y1=\"13\" x2=\"8\" y2=\"13\"/><line x1=\"16\" y1=\"17\" x2=\"8\" y2=\"17\"/></svg>Notes Table</span><span id=\"nav-notes-count\" class=\"tk-nav-count\">0</span></button><button id=\"nav-sync\" type=\"button\" class=\"tk-nav-btn\"><span class=\"tk-nav-btn-l\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" aria-hidden=\"true\"><polyline points=\"23 4 23 10 17 10\"/><polyline points=\"1 20 1 14 7 14\"/><path d=\"M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15\"/></svg>Offline Sync</span><span id=\"nav-pending-count\" class=\"tk-nav-count\">0</span></button><button id=\"nav-admin\" type=\"button\" class=\"tk-nav-btn\"><span class=\"tk-nav-btn-l\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" aria-hidden=\"true\"><path d=\"M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z\"/></svg>Admin &amp; RBAC</span></button></nav><div class=\"tk-side-foot\"><strong>Per-User Permissions</strong><code>alice</code> / <code>bob</code>: own notes only<br/><code>admin</code>: read, edit, delete &amp; purge all</div></aside><main class=\"tk-main\"><section id=\"view-notes\"><div class=\"tk-page-head\"><div><h1>Notes DataTable</h1><p>Sortable, filterable, paginated WASM table with O(N) rendering and inline Edit, Done, and Delete.</p></div><button id=\"sync-btn\" type=\"button\" class=\"tk-btn tk-btn-secondary\">Sync (<span id=\"pending-count\">0</span>)</button></div><div class=\"tk-panel\"><form id=\"note-form\" class=\"tk-composer\"><input id=\"note-input\" class=\"tk-input\" placeholder=\"Add a new note (XSS-escaped, offline-first)...\"/><button type=\"submit\" class=\"tk-btn tk-btn-primary\">Add note</button></form><div id=\"filter-bar\" class=\"tk-toolbar\"><input id=\"note-search\" class=\"tk-input tk-input-sm tk-search\" placeholder=\"Search notes, IDs, or owners...\"/><div class=\"tk-filter-group\"><button id=\"st-all\" type=\"button\" class=\"tk-chip active\" data-action=\"status\" data-id=\"\">All</button><button id=\"st-open\" type=\"button\" class=\"tk-chip\" data-action=\"status\" data-id=\"0\">Open</button><button id=\"st-done\" type=\"button\" class=\"tk-chip\" data-action=\"status\" data-id=\"1\">Done</button></div><div id=\"owner-filters\" class=\"tk-filter-group hidden\"><button id=\"ow-all\" type=\"button\" class=\"tk-chip active\" data-action=\"owner\" data-id=\"\">All owners</button><button id=\"ow-alice\" type=\"button\" class=\"tk-chip\" data-action=\"owner\" data-id=\"alice\">alice</button><button id=\"ow-bob\" type=\"button\" class=\"tk-chip\" data-action=\"owner\" data-id=\"bob\">bob</button><button id=\"ow-admin\" type=\"button\" class=\"tk-chip\" data-action=\"owner\" data-id=\"admin\">admin</button></div><select id=\"page-size\" class=\"tk-select\" aria-label=\"Rows per page\"><option value=\"10\">10 / page</option><option value=\"25\">25 / page</option><option value=\"50\">50 / page</option></select></div><div class=\"tk-dt-wrap\"><table class=\"tk-dt\"><thead id=\"notes-thead\"><tr><th class=\"col-id\"><button type=\"button\" data-action=\"sort\" data-id=\"id\">ID <span id=\"sort-id\">&#8593;</span></button></th><th><button type=\"button\" data-action=\"sort\" data-id=\"text\">Note <span id=\"sort-text\"></span></button></th><th class=\"col-owner\"><button type=\"button\" data-action=\"sort\" data-id=\"owner\">Owner <span id=\"sort-owner\"></span></button></th><th class=\"col-status\"><button type=\"button\" data-action=\"sort\" data-id=\"done\">Status <span id=\"sort-done\"></span></button></th><th class=\"col-acts\">Actions</th></tr></thead><tbody id=\"notes-list\"></tbody></table></div><div id=\"table-pager\" class=\"tk-pager\"></div><div class=\"tk-dt-foot\"><span id=\"table-meta\">0 rows shown</span><span id=\"table-perms\" class=\"tk-mono\">Perms: signed out</span></div></div></section><section id=\"view-sync\" class=\"hidden\"><div class=\"tk-page-head\"><div><h1>Offline Sync &amp; Toasts</h1><p>Durable localStorage outbox with X-Idempotency-Key deduplication, plus configurable floating toast notifications.</p></div><button id=\"sync-view-btn\" type=\"button\" class=\"tk-btn tk-btn-primary\">Flush outbox</button></div><div class=\"tk-panel\"><div class=\"tk-kv-list\"><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Connectivity</span><span id=\"sync-conn-val\" class=\"tk-kv-v\">Online &middot; up to date</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Durable outbox queue</span><span id=\"sync-pending-val\" class=\"tk-kv-v\">0 queued</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Last upstream response</span><span id=\"sync-http-val\" class=\"tk-kv-v\">HTTP 200</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Toast placement</span><span class=\"tk-kv-v\"><button id=\"toast-pos-btn\" type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\">Position: Bottom-Right</button></span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Preview floating toasts</span><span id=\"toast-demo-bar\" class=\"tk-filter-group\"><button type=\"button\" class=\"tk-btn tk-btn-primary tk-btn-sm\" data-action=\"toast\" data-id=\"primary\">Primary</button><button type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\" data-action=\"toast\" data-id=\"ok\">Success</button><button type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\" data-action=\"toast\" data-id=\"warn\">Warning</button><button type=\"button\" class=\"tk-btn tk-btn-danger tk-btn-sm\" data-action=\"toast\" data-id=\"danger\">Danger</button></span></div></div></div></section><section id=\"view-admin\" class=\"hidden\"><div class=\"tk-page-head\"><div><h1>Admin &amp; RBAC</h1><p>Fine-grained server-enforced scopes (<code>notes:read:all</code>, <code>notes:write:all</code>, <code>notes:delete:all</code>, <code>notes:purge:all</code>) + CSRF + styled Confirm dialog.</p></div></div><div class=\"tk-panel tk-danger-panel\"><div class=\"tk-danger-row\"><div class=\"tk-danger-copy\"><h2>Purge all users&#39; notes</h2><p id=\"admin-access-note\">Currently signed out &mdash; action returns HTTP 401.</p></div><button id=\"purge-btn\" type=\"button\" class=\"tk-btn tk-btn-danger\">Purge all notes</button></div></div></section></main></div></div><div id=\"auth-modal\" class=\"tk-modal-wrap hidden\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"modal-title\"><div id=\"modal-backdrop\" class=\"tk-backdrop\"></div><div class=\"tk-modal\"><div class=\"tk-modal-hd\"><h2 id=\"modal-title\">Switch account</h2><button id=\"close-login-btn\" type=\"button\" class=\"tk-btn tk-btn-ghost\" aria-label=\"Close\">&#215;</button></div><p class=\"tk-modal-sub\">Verified with Argon2id on the server; replaces the HttpOnly JWT cookie and reloads scoped notes.</p><div class=\"tk-presets\"><button id=\"fill-alice\" type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\">alice (user)</button><button id=\"fill-bob\" type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\">bob (user)</button><button id=\"fill-admin\" type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\">admin</button></div><form id=\"login-form\"><div class=\"tk-field\"><label for=\"username\">Username</label><input id=\"username\" class=\"tk-input\" placeholder=\"alice, bob, or admin\" autocomplete=\"username\"/></div><div class=\"tk-field\"><label for=\"password\">Password</label><input id=\"password\" type=\"password\" class=\"tk-input\" placeholder=\"alice123 / bob123 / admin123\" autocomplete=\"current-password\"/></div><div id=\"modal-hint\" class=\"tk-modal-hint\"></div><button type=\"submit\" class=\"tk-btn tk-btn-primary tk-btn-lg tk-full\">Switch account</button></form></div></div>"
+    return dom_ui::page_shell("Tektite Console · Multi-User RBAC DataTable", csrf_tok, body)
+}
+
+pub fn check_session(conn: i64, secret: Str, revoked_jtis: StrMap) -> Str {
+    let raw = web_req_cookie(conn, "tk_session")
+    if str_len(raw) == 0 {
+        return ""
+    }
+    let claims = auth_jwt_verify(raw, secret)
+    if str_len(claims) == 0 {
+        return ""
+    }
+    let jti = web_json_get(claims, "jti")
+    if str_len(jti) == 0 || smap_has(revoked_jtis, jti) == 1 {
+        return ""
+    }
+    return claims
+}
+
+pub fn verify_csrf(conn: i64, claims: Str, secret: Str) -> i64 {
+    let jti = web_json_get(claims, "jti")
+    let tok = web_req_header(conn, "X-CSRF-Token")
+    if str_len(jti) == 0 || str_len(tok) == 0 {
+        return 0
+    }
+    return auth_csrf_verify(tok, jti, secret)
+}
+
+pub fn can_manage_note(claims: Str, owner: Str, scope_all: Str) -> i64 {
+    if auth_has_role(claims, "admin") == 1 && auth_has_scope(claims, scope_all) == 1 {
+        return 1
+    }
+    let sub = web_json_get(claims, "sub")
+    if str_len(sub) > 0 && str_eq(sub, owner) == 1 {
+        return 1
+    }
+    return 0
+}
+
+pub fn serialize_visible_notes(
+    claims: Str,
+    note_ids: StrVec,
+    notes_text: StrMap,
+    notes_owner: StrMap,
+    notes_done: StrMap,
+) -> Str {
+    let read_all = if auth_has_role(claims, "admin") == 1 && auth_has_scope(claims, "notes:read:all") == 1 { 1 } else { 0 }
+    let sub = web_json_get(claims, "sub")
+    let n = svec_len(note_ids)
+    var out = "["
+    var first = 1
+    var i = 0
+    while i < n {
+        let id = svec_get(note_ids, i)
+        if smap_has(notes_text, id) == 1 {
+            let owner = smap_get(notes_owner, id)
+            if read_all == 1 || str_eq(owner, sub) == 1 {
+                let txt = esc_json(smap_get(notes_text, id))
+                let done = smap_get(notes_done, id)
+                if first == 0 {
+                    out = f"{out},"
+                }
+                out = f"{out}{{\"id\":\"{id}\",\"owner\":\"{owner}\",\"done\":\"{done}\",\"text\":\"{txt}\"}}"
+                first = 0
+            }
+        }
+        i = i + 1
+    }
+    return f"{out}]"
+}
+
+pub fn seed_note(
+    note_ids: StrVec,
+    notes_text: StrMap,
+    notes_owner: StrMap,
+    notes_done: StrMap,
+    id: Str,
+    owner: Str,
+    done: Str,
+    txt: Str,
+) -> i64 {
+    let _ = svec_push(note_ids, id)
+    let _ = smap_set(notes_text, id, txt)
+    let _ = smap_set(notes_owner, id, owner)
+    let _ = smap_set(notes_done, id, done)
+    return 1
+}
+
+pub fn main() -> i64 {
+    let args = AuthWebAppArgs::parse()
+    let wasm_asset = embed_wasm("examples/57_fullstack_auth_offline_wasm/frontend.tek")
+
+    let env_secret = env_get("JWT_SECRET")
+    var jwt_secret = env_secret
+    if str_len(jwt_secret) == 0 {
+        jwt_secret = auth_hash_password_argon2("ephemeral-tek-auth-jwt-secret")
+    }
+    let alice_hash = auth_hash_password_argon2("alice123")
+    let bob_hash = auth_hash_password_argon2("bob123")
+    let admin_hash = auth_hash_password_argon2("admin123")
+    let login_rl = rate_limiter_new(20, 60)
+    let revoked_jtis = smap_new()
+    let seen_idem = smap_new()
+
+    // Per-user note store pre-seeded with realistic demo data for alice & bob
+    let note_ids = svec_new()
+    let notes_text = smap_new()
+    let notes_owner = smap_new()
+    let notes_done = smap_new()
+    let _ = seed_note(note_ids, notes_text, notes_owner, notes_done, "n1", "alice", "0", "Review Q3 rollout checklist")
+    let _ = seed_note(note_ids, notes_text, notes_owner, notes_done, "n2", "alice", "1", "Verify Argon2id + CSRF double-submit")
+    let _ = seed_note(note_ids, notes_text, notes_owner, notes_done, "n3", "bob", "0", "Benchmark AVX-512 JSON scanner")
+    let _ = seed_note(note_ids, notes_text, notes_owner, notes_done, "n4", "bob", "0", "Test offline outbox on spotty Wi-Fi")
+    var note_count = 4
+    var seq_jti = 1
+    var seq_note = 5
+
+    let sec_hdrs = dom_ui::security_headers()
+    let router = web_router_new()
+    let _ = dom_ui::static_routes(router, wasm_asset)
+    let _ = web_route(router, "GET", "/", "home")
+    let _ = web_route(router, "GET", "/api/me", "api_me")
+    let _ = web_route(router, "GET", "/api/csrf", "api_csrf")
+    let _ = web_route(router, "POST", "/api/login", "api_login")
+    let _ = web_route(router, "POST", "/api/logout", "api_logout")
+    let _ = web_route(router, "GET", "/api/notes", "api_notes_get")
+    let _ = web_route(router, "GET", "/api/events", "api_events")
+    let _ = web_route(router, "POST", "/api/notes", "api_notes_post")
+    let _ = web_route(router, "POST", "/api/notes/edit", "api_notes_edit")
+    let _ = web_route(router, "POST", "/api/notes/toggle", "api_notes_toggle")
+    let _ = web_route(router, "POST", "/api/notes/delete", "api_notes_delete")
+    let _ = web_route(router, "POST", "/api/admin/purge", "api_admin_purge")
+
+    let addr = f"{args.host}:{args.port}"
+    let listener = web_listen(addr)
+    if listener <= 0 {
+        let _ = str_print(f"failed to listen on {addr}")
+        return 1
+    }
+    if str_len(args.redis_addr) > 0 {
+        if web_hub_bridge_redis(args.redis_addr, args.redis_channel) == 1 {
+            let _ = stdout_write(f"multi-replica Redis SSE bridge active ({args.redis_addr} ch={args.redis_channel})\n")
+        } else {
+            let _ = str_print(f"warning: could not connect Redis SSE bridge at {args.redis_addr}")
+        }
+    } else if str_len(args.pg_addr) > 0 {
+        if web_hub_bridge_pg(args.pg_addr, args.pg_user, args.pg_db, args.pg_pass, args.pg_channel) == 1 {
+            let _ = stdout_write(f"multi-replica Postgres LISTEN/NOTIFY SSE bridge active ({args.pg_addr} ch={args.pg_channel})\n")
+        } else {
+            let _ = str_print(f"warning: could not connect Postgres SSE bridge at {args.pg_addr}")
+        }
+    }
+    let _ = stdout_write(f"tektite auth+offline wasm ready on http://{addr}\n")
+    let _ = stdout_flush()
+
+    var cookie_flags = "HttpOnly; SameSite=Lax; Path=/"
+    if args.secure_cookies {
+        cookie_flags = "HttpOnly; SameSite=Lax; Path=/; Secure"
+    }
+    let max_reqs = args.max_requests
+    var served = 0
+
+    while max_reqs <= 0 || served < max_reqs {
+        let conn = web_accept_dispatch(listener, router, 100)
+        if conn <= 0 {
+            continue
+        }
+        let tag = web_req_tag(conn)
+        if tag.eq("home") == 1 {
+            let claims = check_session(conn, jwt_secret, revoked_jtis)
+            var csrf_tok = ""
+            if str_len(claims) > 0 {
+                csrf_tok = auth_csrf_token(web_json_get(claims, "jti"), jwt_secret)
+            }
+            let _ = web_resp_send(conn, 200, "text/html; charset=utf-8", sec_hdrs, render_page(csrf_tok))
+        } else if tag.eq("api_me") == 1 {
+            let claims = check_session(conn, jwt_secret, revoked_jtis)
+            if str_len(claims) == 0 {
+                let _ = web_resp_send(conn, 401, "application/json", sec_hdrs, "{\"error\":\"unauthenticated\"}")
+            } else {
+                let u = web_json_get(claims, "sub")
+                let r = web_json_get(claims, "role")
+                let sc = web_json_get(claims, "scope")
+                let _ = web_resp_send(conn, 200, "application/json", sec_hdrs, f"{{\"user\":\"{u}\",\"role\":\"{r}\",\"scope\":\"{sc}\"}}")
+            }
+        } else if tag.eq("api_csrf") == 1 {
+            let claims = check_session(conn, jwt_secret, revoked_jtis)
+            if str_len(claims) == 0 {
+                let _ = web_resp_send(conn, 401, "text/plain", sec_hdrs, "")
+            } else {
+                let tok = auth_csrf_token(web_json_get(claims, "jti"), jwt_secret)
+                let _ = web_resp_send(conn, 200, "text/plain", sec_hdrs, tok)
+            }
+        } else if tag.eq("api_login") == 1 {
+            let client_ip = web_req_field(conn, "remote_ip", "")
+            if rate_limiter_allow_key(login_rl, client_ip) == 0 {
+                let _ = web_resp_send(conn, 429, "application/json", f"{sec_hdrs}Retry-After: 60\r\n", "{\"error\":\"too many login attempts\"}")
+                let _ = web_conn_close(conn)
+                served = served + 1
+                continue
+            }
+            let body = web_req_field(conn, "body", "")
+            let u = web_form_get(body, "username").trim()
+            let p = web_form_get(body, "password")
+            var role = ""
+            var scope = ""
+            if u.eq("alice") == 1 && auth_verify_password(p, alice_hash) == 1 {
+                role = "user"
+                scope = "notes:read:own notes:write:own"
+            } else if u.eq("bob") == 1 && auth_verify_password(p, bob_hash) == 1 {
+                role = "user"
+                scope = "notes:read:own notes:write:own"
+            } else if u.eq("admin") == 1 && auth_verify_password(p, admin_hash) == 1 {
+                role = "admin"
+                scope = "notes:read:all notes:write:all notes:delete:all notes:purge:all"
+            }
+            if str_len(role) == 0 {
+                let _ = web_resp_send(conn, 401, "application/json", sec_hdrs, "{\"error\":\"invalid credentials\"}")
+            } else {
+                let jti = f"s{seq_jti}"
+                seq_jti = seq_jti + 1
+                let sess_tok = auth_jwt_sign(
+                    f"{{\"sub\":\"{u}\",\"role\":\"{role}\",\"scope\":\"{scope}\",\"jti\":\"{jti}\"}}",
+                    jwt_secret,
+                    3600,
+                )
+                let _ = web_resp_cookie(conn, "tk_session", sess_tok, 3600, cookie_flags)
+                let _ = web_resp_send(conn, 200, "application/json", sec_hdrs, f"{{\"user\":\"{u}\",\"role\":\"{role}\",\"scope\":\"{scope}\"}}")
+            }
+        } else if tag.eq("api_logout") == 1 {
+            let claims = check_session(conn, jwt_secret, revoked_jtis)
+            if str_len(claims) > 0 {
+                if verify_csrf(conn, claims, jwt_secret) == 0 {
+                    let _ = web_resp_send(conn, 403, "text/plain", sec_hdrs, "invalid csrf")
+                    let _ = web_conn_close(conn)
+                    served = served + 1
+                    continue
+                }
+                let _ = smap_set(revoked_jtis, web_json_get(claims, "jti"), "1")
+            }
+            let _ = web_resp_clear_cookie(conn, "tk_session", cookie_flags)
+            let _ = web_resp_send(conn, 200, "text/plain", sec_hdrs, "ok")
+        } else if tag.eq("api_notes_get") == 1 {
+            let claims = check_session(conn, jwt_secret, revoked_jtis)
+            if str_len(claims) == 0 {
+                let _ = web_resp_send(conn, 401, "application/json", sec_hdrs, "{\"error\":\"unauthenticated\"}")
+            } else {
+                let arr = serialize_visible_notes(claims, note_ids, notes_text, notes_owner, notes_done)
+                let _ = web_resp_send(conn, 200, "application/json", sec_hdrs, arr)
+            }
+        } else if tag.eq("api_events") == 1 {
+            let claims = check_session(conn, jwt_secret, revoked_jtis)
+            if str_len(claims) == 0 {
+                let _ = web_resp_send(conn, 401, "application/json", sec_hdrs, "{\"error\":\"unauthenticated\"}")
+            } else {
+                let sub = web_json_get(claims, "sub")
+                let topic = if auth_has_role(claims, "admin") == 1 && auth_has_scope(claims, "notes:read:all") == 1 {
+                    "role:admin"
+                } else {
+                    f"user:{sub}"
+                }
+                let _ = web_sse_subscribe(conn, topic)
+            }
+        } else if tag.eq("api_notes_post") == 1 {
+            let claims = check_session(conn, jwt_secret, revoked_jtis)
+            if str_len(claims) == 0 {
+                let _ = web_resp_send(conn, 401, "application/json", sec_hdrs, "{\"error\":\"unauthenticated\"}")
+            } else if verify_csrf(conn, claims, jwt_secret) == 0 {
+                let _ = web_resp_send(conn, 403, "application/json", sec_hdrs, "{\"error\":\"invalid csrf\"}")
+            } else {
+                let body = web_req_field(conn, "body", "")
+                let txt = web_form_get(body, "text").trim()
+                var id = web_form_get(body, "id").trim()
+                if str_len(id) == 0 {
+                    id = f"n{seq_note}"
+                    seq_note = seq_note + 1
+                }
+                if str_len(txt) > 512 {
+                    let _ = web_resp_send(conn, 413, "application/json", sec_hdrs, "{\"error\":\"note exceeds 512 bytes\"}")
+                } else if note_count >= 200 && smap_has(notes_text, id) == 0 {
+                    let _ = web_resp_send(conn, 409, "application/json", sec_hdrs, "{\"error\":\"note limit reached\"}")
+                } else {
+                    let idem = web_req_header(conn, "X-Idempotency-Key")
+                    var is_dup = 0
+                    if str_len(idem) > 0 && str_len(idem) <= 128 {
+                        if smap_has(seen_idem, idem) == 1 {
+                            is_dup = 1
+                            id = smap_get(seen_idem, idem)
+                        } else {
+                            let _ = smap_set(seen_idem, idem, id)
+                        }
+                    }
+                    let u = web_json_get(claims, "sub")
+                    if is_dup == 0 && str_len(txt) > 0 {
+                        // Prevent regular user from colliding with another user's existing note ID
+                        if smap_has(notes_text, id) == 1 && can_manage_note(claims, smap_get(notes_owner, id), "notes:write:all") == 0 {
+                            let _ = web_resp_send(conn, 403, "application/json", sec_hdrs, "{\"error\":\"forbidden: note owned by another user\"}")
+                            let _ = web_conn_close(conn)
+                            served = served + 1
+                            continue
+                        }
+                        if smap_has(notes_text, id) == 0 {
+                            let _ = svec_push(note_ids, id)
+                            note_count = note_count + 1
+                        }
+                        let _ = smap_set(notes_text, id, txt)
+                        let _ = smap_set(notes_owner, id, u)
+                        let _ = smap_set(notes_done, id, "0")
+                    }
+                    let saved_txt = esc_json(smap_get(notes_text, id))
+                    let saved_owner = smap_get(notes_owner, id)
+                    let saved_done = smap_get(notes_done, id)
+                    let _ = web_resp_send(
+                        conn,
+                        200,
+                        "application/json",
+                        sec_hdrs,
+                        f"{{\"id\":\"{id}\",\"owner\":\"{saved_owner}\",\"done\":\"{saved_done}\",\"text\":\"{saved_txt}\",\"count\":{note_count}}}",
+                    )
+                    if is_dup == 0 && str_len(txt) > 0 {
+                        let _ = publish_note_event(
+                            saved_owner,
+                            f"{{\"op\":\"upsert\",\"id\":\"{id}\",\"owner\":\"{saved_owner}\",\"done\":\"{saved_done}\",\"text\":\"{saved_txt}\"}}",
+                        )
+                    }
+                }
+            }
+        } else if tag.eq("api_notes_edit") == 1 {
+            let claims = check_session(conn, jwt_secret, revoked_jtis)
+            if str_len(claims) == 0 {
+                let _ = web_resp_send(conn, 401, "application/json", sec_hdrs, "{\"error\":\"unauthenticated\"}")
+            } else if verify_csrf(conn, claims, jwt_secret) == 0 {
+                let _ = web_resp_send(conn, 403, "application/json", sec_hdrs, "{\"error\":\"invalid csrf\"}")
+            } else {
+                let body = web_req_field(conn, "body", "")
+                let id = web_form_get(body, "id").trim()
+                let txt = web_form_get(body, "text").trim()
+                if str_len(txt) == 0 || str_len(txt) > 512 {
+                    let _ = web_resp_send(conn, 413, "application/json", sec_hdrs, "{\"error\":\"invalid note length\"}")
+                } else if smap_has(notes_text, id) == 0 {
+                    let _ = web_resp_send(conn, 404, "application/json", sec_hdrs, "{\"error\":\"not found\"}")
+                } else {
+                    let owner = smap_get(notes_owner, id)
+                    if can_manage_note(claims, owner, "notes:write:all") == 0 {
+                        let _ = web_resp_send(conn, 403, "application/json", sec_hdrs, "{\"error\":\"forbidden: not owner or admin\"}")
+                    } else {
+                        let _ = smap_set(notes_text, id, txt)
+                        let saved_txt = esc_json(txt)
+                        let saved_done = smap_get(notes_done, id)
+                        let _ = web_resp_send(
+                            conn,
+                            200,
+                            "application/json",
+                            sec_hdrs,
+                            f"{{\"id\":\"{id}\",\"owner\":\"{owner}\",\"done\":\"{saved_done}\",\"text\":\"{saved_txt}\",\"count\":{note_count}}}",
+                        )
+                        let _ = publish_note_event(
+                            owner,
+                            f"{{\"op\":\"upsert\",\"id\":\"{id}\",\"owner\":\"{owner}\",\"done\":\"{saved_done}\",\"text\":\"{saved_txt}\"}}",
+                        )
+                    }
+                }
+            }
+        } else if tag.eq("api_notes_toggle") == 1 {
+            let claims = check_session(conn, jwt_secret, revoked_jtis)
+            if str_len(claims) == 0 {
+                let _ = web_resp_send(conn, 401, "application/json", sec_hdrs, "{\"error\":\"unauthenticated\"}")
+            } else if verify_csrf(conn, claims, jwt_secret) == 0 {
+                let _ = web_resp_send(conn, 403, "application/json", sec_hdrs, "{\"error\":\"invalid csrf\"}")
+            } else {
+                let body = web_req_field(conn, "body", "")
+                let id = web_form_get(body, "id").trim()
+                if smap_has(notes_text, id) == 0 {
+                    let _ = web_resp_send(conn, 404, "application/json", sec_hdrs, "{\"error\":\"not found\"}")
+                } else {
+                    let owner = smap_get(notes_owner, id)
+                    if can_manage_note(claims, owner, "notes:write:all") == 0 {
+                        let _ = web_resp_send(conn, 403, "application/json", sec_hdrs, "{\"error\":\"forbidden: not owner or admin\"}")
+                    } else {
+                        let next_done = if smap_get(notes_done, id).eq("1") == 1 { "0" } else { "1" }
+                        let _ = smap_set(notes_done, id, next_done)
+                        let saved_txt = esc_json(smap_get(notes_text, id))
+                        let _ = web_resp_send(
+                            conn,
+                            200,
+                            "application/json",
+                            sec_hdrs,
+                            f"{{\"id\":\"{id}\",\"owner\":\"{owner}\",\"done\":\"{next_done}\",\"text\":\"{saved_txt}\",\"count\":{note_count}}}",
+                        )
+                        let _ = publish_note_event(
+                            owner,
+                            f"{{\"op\":\"upsert\",\"id\":\"{id}\",\"owner\":\"{owner}\",\"done\":\"{next_done}\",\"text\":\"{saved_txt}\"}}",
+                        )
+                    }
+                }
+            }
+        } else if tag.eq("api_notes_delete") == 1 {
+            let claims = check_session(conn, jwt_secret, revoked_jtis)
+            if str_len(claims) == 0 {
+                let _ = web_resp_send(conn, 401, "application/json", sec_hdrs, "{\"error\":\"unauthenticated\"}")
+            } else if verify_csrf(conn, claims, jwt_secret) == 0 {
+                let _ = web_resp_send(conn, 403, "application/json", sec_hdrs, "{\"error\":\"invalid csrf\"}")
+            } else {
+                let body = web_req_field(conn, "body", "")
+                let id = web_form_get(body, "id").trim()
+                if smap_has(notes_text, id) == 0 {
+                    let _ = web_resp_send(conn, 404, "application/json", sec_hdrs, "{\"error\":\"not found\"}")
+                } else {
+                    let owner = smap_get(notes_owner, id)
+                    if can_manage_note(claims, owner, "notes:delete:all") == 0 {
+                        let _ = web_resp_send(conn, 403, "application/json", sec_hdrs, "{\"error\":\"forbidden: not owner or admin\"}")
+                    } else {
+                        let _ = smap_del(notes_text, id)
+                        let _ = smap_del(notes_owner, id)
+                        let _ = smap_del(notes_done, id)
+                        if note_count > 0 {
+                            note_count = note_count - 1
+                        }
+                        let _ = web_resp_send(conn, 200, "application/json", sec_hdrs, f"{{\"id\":\"{id}\",\"deleted\":\"1\",\"count\":{note_count}}}")
+                        let _ = publish_note_event(owner, f"{{\"op\":\"delete\",\"id\":\"{id}\",\"owner\":\"{owner}\"}}")
+                    }
+                }
+            }
+        } else if tag.eq("api_admin_purge") == 1 {
+            let claims = check_session(conn, jwt_secret, revoked_jtis)
+            if str_len(claims) == 0 {
+                let _ = web_resp_send(conn, 401, "text/plain", sec_hdrs, "unauthenticated")
+            } else if verify_csrf(conn, claims, jwt_secret) == 0 {
+                let _ = web_resp_send(conn, 403, "text/plain", sec_hdrs, "invalid csrf")
+            } else if auth_has_role(claims, "admin") == 0 || auth_has_scope(claims, "notes:purge:all") == 0 {
+                let _ = web_resp_send(conn, 403, "text/plain", sec_hdrs, "admin role required")
+            } else {
+                let n = svec_len(note_ids)
+                var i = 0
+                while i < n {
+                    let id = svec_get(note_ids, i)
+                    let _ = smap_del(notes_text, id)
+                    let _ = smap_del(notes_owner, id)
+                    let _ = smap_del(notes_done, id)
+                    i = i + 1
+                }
+                note_count = 0
+                let _ = web_resp_send(conn, 200, "text/plain", sec_hdrs, "purged")
+                let _ = web_hub_publish("user:alice", "note", "{\"op\":\"purge\"}")
+                let _ = web_hub_publish("user:bob", "note", "{\"op\":\"purge\"}")
+                let _ = web_hub_publish("role:admin", "note", "{\"op\":\"purge\"}")
+            }
+        } else {
+            let _ = web_resp_send(conn, 404, "text/plain", sec_hdrs, "not found")
+        }
+        let _ = web_conn_close(conn)
+        served = served + 1
+    }
+    let _ = web_listener_close(listener)
+    return 0
+}
+
+test "auth_webapp_cli_flags" {
+    let d = AuthWebAppArgs::parse_argv("")
+    assert_str_eq(d.host, "127.0.0.1")
+    assert_eq(d.port, 8087)
+    assert_eq(d.max_requests, 0)
+    assert_eq(d.secure_cookies, 0)
+}

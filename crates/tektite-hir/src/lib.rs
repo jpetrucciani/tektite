@@ -376,6 +376,9 @@ fn compute_interface_hash(item: &TopLevelItem, kind: &HirItemKind) -> String {
                 ..
             } => format!("cmd({name:?},{version:?},{about:?})"),
             Attr::Total(_) => "total".to_string(),
+            Attr::Budget {
+                max_heap_allocs, ..
+            } => format!("budget:{max_heap_allocs}"),
         };
         h.update(tag.as_bytes());
     }

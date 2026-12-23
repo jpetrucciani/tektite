@@ -1,0 +1,57 @@
+//! std::zip — Standard PKZIP archive writer and reader (Store & DEFLATE + CRC-32).
+
+pub fn new() -> i64 {
+    return zip_new()
+}
+
+pub fn add_str(z: i64, name: Str, content: Str) -> i64 {
+    return zip_add_str(z, name, content)
+}
+
+pub fn add_bytes(z: i64, name: Str, data: Bytes) -> i64 {
+    return zip_add_bytes(z, name, data)
+}
+
+pub fn finish(z: i64) -> Bytes {
+    return zip_finish(z)
+}
+
+pub fn list(archive: Bytes) -> Str {
+    return zip_list_json(archive)
+}
+
+pub fn read_bytes(archive: Bytes, name: Str) -> Bytes {
+    return zip_read_bytes(archive, name)
+}
+
+pub fn read_str(archive: Bytes, name: Str) -> Str {
+    return zip_read_str(archive, name)
+}
+
+pub fn zip_create() -> i64 {
+    return zip_new()
+}
+
+pub fn zip_write_str(z: i64, name: Str, content: Str) -> i64 {
+    return zip_add_str(z, name, content)
+}
+
+pub fn zip_write_bytes(z: i64, name: Str, data: Bytes) -> i64 {
+    return zip_add_bytes(z, name, data)
+}
+
+pub fn zip_build(z: i64) -> Bytes {
+    return zip_finish(z)
+}
+
+pub fn zip_entries_json(archive: Bytes) -> Str {
+    return zip_list_json(archive)
+}
+
+pub fn zip_extract_bytes(archive: Bytes, name: Str) -> Bytes {
+    return zip_read_bytes(archive, name)
+}
+
+pub fn zip_extract_str(archive: Bytes, name: Str) -> Str {
+    return zip_read_str(archive, name)
+}

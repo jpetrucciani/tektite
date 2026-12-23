@@ -1,0 +1,313 @@
+//! std::dom — Hardened WebAssembly browser DOM, reactive state, XSS escaping,
+//! `localStorage`, and offline-first idempotent sync bridge.
+//!
+//! Compile a frontend file with `tektite build --target wasm32-wasip2 frontend.tek -o app.wasm`
+//! or bake it directly into a Tektite web server binary via `embed_wasm("frontend.tek")`.
+
+pub fn escape_html(text: Str) -> Str {
+    return dom_escape_html(text)
+}
+
+pub fn url_encode(text: Str) -> Str {
+    return dom_url_encode(text)
+}
+
+pub fn set_text(selector: Str, text: Str) -> i64 {
+    return dom_set_text(selector, text)
+}
+
+pub fn set_html(selector: Str, html: Str) -> i64 {
+    return dom_set_html(selector, html)
+}
+
+pub fn set_attr(selector: Str, attr: Str, val: Str) -> i64 {
+    return dom_set_attr(selector, attr, val)
+}
+
+pub fn set_value(selector: Str, val: Str) -> i64 {
+    return dom_set_value(selector, val)
+}
+
+pub fn value(selector: Str) -> Str {
+    return dom_value(selector)
+}
+
+pub fn add_class(selector: Str, cls: Str) -> i64 {
+    return dom_add_class(selector, cls)
+}
+
+pub fn remove_class(selector: Str, cls: Str) -> i64 {
+    return dom_remove_class(selector, cls)
+}
+
+pub fn set_class(selector: Str, cls: Str, enabled: i64) -> i64 {
+    return dom_set_class(selector, cls, enabled)
+}
+
+pub fn set_visible(selector: Str, visible: i64) -> i64 {
+    return dom_set_visible(selector, visible)
+}
+
+pub fn on(selector: Str, event: Str, handler_export: Str) -> i64 {
+    return dom_on(selector, event, handler_export)
+}
+
+pub fn on_delegate(selector: Str, event: Str, handler_export: Str) -> i64 {
+    return dom_on_delegate(selector, event, handler_export)
+}
+
+pub fn event_action() -> Str {
+    return dom_event_action()
+}
+
+pub fn event_id() -> Str {
+    return dom_event_id()
+}
+
+pub fn set_event(action: Str, id: Str) -> i64 {
+    return dom_set_event(action, id)
+}
+
+pub fn route() -> Str {
+    return dom_route()
+}
+
+pub fn navigate(path: Str) -> i64 {
+    return dom_navigate(path)
+}
+
+pub fn store_put(table: Str, id: Str, json_val: Str) -> i64 {
+    return dom_store_put(table, id, json_val)
+}
+
+pub fn store_get(table: Str, id: Str) -> Str {
+    return dom_store_get(table, id)
+}
+
+pub fn store_del(table: Str, id: Str) -> i64 {
+    return dom_store_del(table, id)
+}
+
+pub fn store_len(table: Str) -> i64 {
+    return dom_store_len(table)
+}
+
+pub fn store_id_at(table: Str, idx: i64) -> Str {
+    return dom_store_id_at(table, idx)
+}
+
+pub fn store_clear(table: Str) -> i64 {
+    return dom_store_clear(table)
+}
+
+pub fn store_load_json(table: Str, json_array: Str) -> i64 {
+    return dom_store_load_json(table, json_array)
+}
+
+pub fn store_sort(table: Str, field: Str, asc: i64) -> i64 {
+    return dom_store_sort(table, field, asc)
+}
+
+pub fn store_filter(table: Str, query: Str, field_filters: Str) -> i64 {
+    return dom_store_filter(table, query, field_filters)
+}
+
+pub fn store_view_id_at(table: Str, idx: i64) -> Str {
+    return dom_store_view_id_at(table, idx)
+}
+
+pub fn store_field(table: Str, id: Str, field: Str) -> Str {
+    return dom_store_field(table, id, field)
+}
+
+pub fn copy_text(text: Str) -> i64 {
+    return dom_copy_text(text)
+}
+
+pub fn now_us() -> i64 {
+    return dom_now_us()
+}
+
+pub fn sse_open(url: Str, on_msg_export: Str) -> i64 {
+    return dom_sse_open(url, on_msg_export)
+}
+
+pub fn sse_close() -> i64 {
+    return dom_sse_close()
+}
+
+pub fn set_timeout(ms: i64, callback_export: Str) -> i64 {
+    return dom_set_timeout(ms, callback_export)
+}
+
+pub fn set_interval(ms: i64, callback_export: Str) -> i64 {
+    return dom_set_interval(ms, callback_export)
+}
+
+pub fn clear_timer(timer_id: i64) -> i64 {
+    return dom_clear_timer(timer_id)
+}
+
+pub fn checked(selector: Str) -> i64 {
+    return dom_checked(selector)
+}
+
+pub fn set_checked(selector: Str, flag: i64) -> i64 {
+    return dom_set_checked(selector, flag)
+}
+
+pub fn event_key() -> Str {
+    return dom_event_key()
+}
+
+pub fn popover_open(pop_sel: Str, anchor_sel: Str, placement: Str) -> i64 {
+    return dom_popover_open(pop_sel, anchor_sel, placement)
+}
+
+pub fn popover_close() -> i64 {
+    return dom_popover_close()
+}
+
+pub fn file_bind(selector: Str, on_files_export: Str) -> i64 {
+    return dom_file_bind(selector, on_files_export)
+}
+
+pub fn upload(selector: Str, url: Str, on_done_export: Str) -> i64 {
+    return dom_upload(selector, url, on_done_export)
+}
+
+pub fn download_text(filename: Str, mime: Str, content: Str) -> i64 {
+    return dom_download_text(filename, mime, content)
+}
+
+pub fn dnd_bind(root_selector: Str, on_drop_export: Str) -> i64 {
+    return dom_dnd_bind(root_selector, on_drop_export)
+}
+
+pub fn json_get(json: Str, key: Str) -> Str {
+    return dom_json_get(json, key)
+}
+
+pub fn fetch(url: Str, callback_export: Str) -> i64 {
+    return dom_fetch(url, callback_export)
+}
+
+pub fn post(url: Str, body: Str, callback_export: Str) -> i64 {
+    return dom_post(url, body, callback_export)
+}
+
+pub fn http_status() -> i64 {
+    return dom_http_status()
+}
+
+pub fn is_online() -> i64 {
+    return dom_is_online()
+}
+
+pub fn storage_get(key: Str) -> Str {
+    return dom_storage_get(key)
+}
+
+pub fn storage_set(key: Str, val: Str) -> i64 {
+    return dom_storage_set(key, val)
+}
+
+pub fn queue_sync(url: Str, body: Str, on_done: Str) -> i64 {
+    return dom_queue_sync(url, body, on_done)
+}
+
+pub fn sync_pending() -> i64 {
+    return dom_sync_pending()
+}
+
+pub fn sync_now() -> i64 {
+    return dom_sync_now()
+}
+
+pub fn focus(selector: Str) -> i64 {
+    return dom_focus(selector)
+}
+
+pub fn log(msg: Str) -> i64 {
+    return dom_log(msg)
+}
+
+pub fn state_get(slot: i64) -> i64 {
+    return dom_state_get(slot)
+}
+
+pub fn state_set(slot: i64, val: i64) -> i64 {
+    return dom_state_set(slot, val)
+}
+
+pub fn str_get(slot: i64) -> Str {
+    return dom_str_get(slot)
+}
+
+pub fn str_set(slot: i64, val: Str) -> i64 {
+    return dom_str_set(slot, val)
+}
+
+pub fn html_begin() -> i64 {
+    return dom_html_begin()
+}
+
+pub fn html_push(chunk: Str) -> i64 {
+    return dom_html_push(chunk)
+}
+
+pub fn html_push_esc(text: Str) -> i64 {
+    return dom_html_push_esc(text)
+}
+
+pub fn html_commit(selector: Str) -> i64 {
+    return dom_html_commit(selector)
+}
+
+pub fn toast(kind: Str, msg: Str, duration_ms: i64) -> i64 {
+    return dom_toast(kind, msg, duration_ms)
+}
+
+pub fn toast_pos(pos: Str) -> i64 {
+    return dom_toast_pos(pos)
+}
+
+pub fn last_toast() -> Str {
+    return dom_last_toast()
+}
+
+pub fn confirm(title: Str, msg: Str, ok_label: Str, on_ok_export: Str) -> i64 {
+    return dom_confirm(title, msg, ok_label, on_ok_export)
+}
+
+pub fn boot_js(wasm_url: Str) -> Str {
+    return dom_boot_js(wasm_url)
+}
+
+pub fn ui_css() -> Str {
+    return dom_ui_css()
+}
+
+pub fn brand_svg() -> Str {
+    return dom_brand_svg()
+}
+
+pub fn get_text(selector: Str) -> Str {
+    return dom_get_text(selector)
+}
+
+pub fn get_html(selector: Str) -> Str {
+    return dom_get_html(selector)
+}
+
+pub fn reset() -> i64 {
+    return dom_reset()
+}
+
+pub fn set_online(flag: i64) -> i64 {
+    return dom_set_online(flag)
+}
+
+pub fn set_http_status(code: i64) -> i64 {
+    return dom_set_http_status(code)
+}

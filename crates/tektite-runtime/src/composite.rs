@@ -13,6 +13,7 @@ use std::sync::{Mutex, OnceLock};
 static NEXT_COMP_ID: AtomicI64 = AtomicI64::new(1);
 
 fn alloc_id() -> i64 {
+    tektite_runtime_core::tasks_core::record_heap_alloc();
     NEXT_COMP_ID.fetch_add(1, Ordering::Relaxed)
 }
 

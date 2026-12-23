@@ -1,0 +1,35 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json",
+  "grammars": [
+    {
+      "name": "tektite",
+      "camelcase": "Tektite",
+      "scope": "source.tektite",
+      "file-types": ["tek"],
+      "first-line-regex": "^#!.*\\btektite\\b",
+      "highlights": "queries/highlights.scm",
+      "locals": "queries/locals.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.2.0",
+    "license": "MIT",
+    "description": "Tree-sitter grammar for the Tektite programming language (.tek)",
+    "authors": [
+      {
+        "name": "Jacobi Petrucciani"
+      }
+    ],
+    "links": {
+      "repository": "https://github.com/jpetrucciani/tree-sitter-tektite"
+    }
+  },
+  "bindings": {
+    "c": true,
+    "go": false,
+    "node": true,
+    "python": false,
+    "rust": true,
+    "swift": false
+  }
+}

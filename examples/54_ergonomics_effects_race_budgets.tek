@@ -1,0 +1,135 @@
+//! Example 54: Modern Language Ergonomics + Scoped Effect Handlers + Structured Concurrency + Budgets
+//!
+//! Demonstrates:
+//! - Coalescing operator `??` on `Option<T>` and `Result<T, E>` (right-associative & short-circuiting)
+//! - Pattern predicates `x is Pattern` and binding `if opt is Some(v) && v > 0 { ... }`
+//! - Guarded unwrap `let Some(v) = opt else { return -1 }`
+//! - Brace / trailing-block closures (`xs.filter { x => x > 0 }.map { x => x * 2 }`)
+//! - Compile-time zero-overhead effect dispatch (`with Store = FakeStore`) & `with MemFs`
+//! - Deterministic virtual-clock `task_race2`
+//! - Zero-allocation verification via `budget(max_heap_allocs = 0)`
+
+import std::tasks
+
+effect Store {
+    fn fetch(k: i64) -> i64
+}
+
+struct FakeStore {}
+
+impl FakeStore {
+    fn fetch(k: i64) -> i64 {
+        return k * 10 + 7
+    }
+}
+
+fn lookup_port(env_val: Option<i64>, fallback: Option<i64>) -> i64 {
+    return env_val ?? fallback ?? 8080
+}
+
+fn parse_positive(opt: Option<i64>) -> i64 {
+    let Some(v) = opt else {
+        return -1
+    }
+    if v <= 0 {
+        return -2
+    }
+    return v * 2
+}
+
+fn describe_result(res: Result<i64, i64>) -> i64 {
+    if res is Ok(v) && v >= 10 {
+        return v + 100
+    } else if res is Ok(v) {
+        return v
+    } else if res is Err(code) {
+        return -code
+    }
+    return 0
+}
+
+fn apply_twice(x: i64, f: i64) -> i64 {
+    let a = call_closure1(f, x)
+    return call_closure1(f, a)
+}
+
+fn slow_replica(seed: i64) -> i64 {
+    let _ = task_sleep_ms(200)
+    return seed + 1
+}
+
+fn fast_replica(seed: i64) -> i64 {
+    let _ = task_sleep_ms(15)
+    return seed + 99
+}
+
+fn hot_dot_sum(n: i64) -> i64 {
+    var acc = 0
+    var i = 0
+    while i < n {
+        acc = acc + i * i
+        i = i + 1
+    }
+    return acc
+}
+
+test "ergonomics: ??, is-pattern, let-else, and trailing-block closures" {
+    assert_eq(lookup_port(Some(9090), Some(3000)), 9090)
+    assert_eq(lookup_port(None, Some(3000)), 3000)
+    assert_eq(lookup_port(None, None), 8080)
+
+    let ok_val: Result<i64, i64> = Ok(42)
+    let err_val: Result<i64, i64> = Err(5)
+    assert_eq(ok_val ?? 0, 42)
+    assert_eq(err_val ?? 99, 99)
+
+    assert(Some(10) is Some(_))
+    assert(None is None)
+    assert(!(None is Some(_)))
+
+    assert_eq(parse_positive(Some(21)), 42)
+    assert_eq(parse_positive(None), -1)
+    assert_eq(parse_positive(Some(0)), -2)
+
+    assert_eq(describe_result(Ok(15)), 115)
+    assert_eq(describe_result(Ok(4)), 4)
+    assert_eq(describe_result(Err(7)), -7)
+
+    // Brace & trailing-block closures
+    let xs = [1, 2, 3, 4, 5, 6]
+    let total = xs.filter { x => x % 2 == 0 }.map { x => x * 10 }.fold(0) { acc, x => acc + x }
+    assert_eq(total, 120)
+
+    let bumped = apply_twice(5) { x => x + 3 }
+    assert_eq(bumped, 11)
+}
+
+test "scoped effects and deterministic virtual race2" {
+    with Store = FakeStore {
+        assert_eq(Store.fetch(4), 47)
+    }
+
+    with MemFs {
+        let _ = fs_write_str("/ergo/hello.txt", "zero-disk-io")
+        assert_str_eq(fs_read_str("/ergo/hello.txt"), "zero-disk-io")
+    }
+
+    with Deterministic {
+        let val = task_race2(slow_replica, 10, fast_replica, 20)
+        assert_eq(val, 119)
+        assert_eq(task_race2_winner(), 1)
+    }
+}
+
+budget(max_heap_allocs = 0)
+test "zero-allocation hot compute budget" {
+    assert_eq(hot_dot_sum(100), 328350)
+}
+
+fn main() -> i64 {
+    let p = lookup_port(None, Some(8088))
+    let xs = [1, 2, 3, 4]
+    let sum = xs.map { x => x * x }.fold(0) { a, b => a + b }
+    let _ = str_print(f"ergonomics ok: port={p} sum_sq={sum}")
+    return 0
+}

@@ -1,0 +1,16 @@
+id = "tektite"
+name = "Tektite"
+version = "0.2.0"
+schema_version = 1
+authors = ["Jacobi Petrucciani <j@cobi.dev>"]
+description = "Syntax highlighting and Language Server Protocol (`tektite lsp`) support for Tektite (.tek)"
+repository = "https://github.com/jpetrucciani/tektite"
+
+[grammars.tektite]
+repository = "https://github.com/jpetrucciani/tree-sitter-tektite"
+# Replace with the 40-char commit SHA after pushing `editors/tree-sitter-tektite` to GitHub.
+rev = "0000000000000000000000000000000000000000"
+
+[language_servers.tektite-lsp]
+name = "Tektite LSP"
+languages = ["Tektite"]

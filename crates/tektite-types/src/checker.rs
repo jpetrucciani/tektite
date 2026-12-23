@@ -279,6 +279,13 @@ pub fn check_module(
                         .insert((e.name.clone(), v.name.clone()), resolved);
                 }
             }
+        } else if let HirItemKind::Effect(ef) = &item.kind {
+            let mut ops = BTreeMap::new();
+            for op in &ef.methods {
+                let rty = op.ret_ty.as_ref().map_or(Ty::Unit, |t| env.resolve_type(t));
+                ops.insert(op.name.clone(), rty);
+            }
+            env.effects.insert(ef.name.clone(), ops);
         }
     }
 
@@ -1159,7 +1166,20 @@ impl<'a> FnChecker<'a> {
                 handler,
                 body,
             } => {
-                self.check_expr(handler);
+                let is_builtin_or_type_handler = matches!(
+                    &handler.kind,
+                    ExprKind::Ident(h)
+                        if matches!(h.as_str(), "MemFs" | "Loopback" | "Deterministic")
+                            || self.env.structs.contains_key(h)
+                            || self.env.traits.contains_key(h)
+                            || self.env.effects.contains_key(h)
+                            || self.env.functions.keys().any(|k| {
+                                k.starts_with(&format!("{h}__")) || k.starts_with(&format!("{h}_"))
+                            })
+                );
+                if !is_builtin_or_type_handler {
+                    self.check_expr(handler);
+                }
                 if effect == "SysRaw" {
                     self.diags.push(Diagnostic::error(
                         "E0601",
@@ -1173,7 +1193,18 @@ impl<'a> FnChecker<'a> {
                     self.check_block(body);
                 } else {
                     let inserted = self.handled_effects.insert(effect.clone());
+                    let extra_eff = match &handler.kind {
+                        ExprKind::Ident(h) if h == "MemFs" => Some("Fs"),
+                        ExprKind::Ident(h) if h == "Loopback" => Some("Net"),
+                        ExprKind::Ident(h) if h == "Deterministic" => Some("Clock"),
+                        _ => None,
+                    };
+                    let extra_inserted =
+                        extra_eff.is_some_and(|e| self.handled_effects.insert(e.to_string()));
                     self.check_block(body);
+                    if extra_inserted && let Some(e) = extra_eff {
+                        self.handled_effects.remove(e);
+                    }
                     if inserted {
                         self.handled_effects.remove(effect);
                     }
@@ -1884,6 +1915,22 @@ impl<'a> FnChecker<'a> {
                 let lt = self.check_expr(lhs);
                 let rt = self.check_expr(rhs);
                 match op {
+                    BinaryOp::Coalesce => match lt {
+                        Ty::Option(inner) | Ty::Result(inner, _) => {
+                            if *inner != Ty::Unknown {
+                                *inner
+                            } else {
+                                rt
+                            }
+                        }
+                        other => {
+                            if other != Ty::Unknown {
+                                other
+                            } else {
+                                rt
+                            }
+                        }
+                    },
                     BinaryOp::Or
                     | BinaryOp::And
                     | BinaryOp::Eq
@@ -1953,6 +2000,20 @@ impl<'a> FnChecker<'a> {
                     && self.env.enums.contains_key(ename)
                 {
                     return Ty::Enum(ename.clone());
+                }
+                // Qualified module constant `mod_name::CONST`
+                if let ExprKind::Ident(ns) = &base.kind
+                    && !self.locals.contains_key(ns)
+                    && !self.env.structs.contains_key(ns)
+                    && !self.env.enums.contains_key(ns)
+                    && !self.env.bitstructs.contains_key(ns)
+                    && let Some((cty, _)) = self
+                        .env
+                        .const_scalars
+                        .get(&format!("{ns}__{field}"))
+                        .or_else(|| self.env.const_scalars.get(field))
+                {
+                    return cty.clone();
                 }
                 let bty = self.check_expr(base);
                 match bty {
@@ -2098,7 +2159,18 @@ impl<'a> FnChecker<'a> {
                         | "mux_poll_control"
                         | "mux_tcp_roundtrip"
                         | "mux_stdio_roundtrip"
-                        | "io_read_chunk" => {
+                        | "io_read_chunk"
+                        | "ui_encode_png"
+                        | "img_encode_png"
+                        | "img_encode_bmp"
+                        | "img_encode_ppm"
+                        | "audio_encode_wav"
+                        | "cbor_encode_json"
+                        | "msgpack_encode_json"
+                        | "lz4_compress"
+                        | "lz4_decompress"
+                        | "zip_finish"
+                        | "zip_read_bytes" => {
                             return Ty::Struct("Bytes".to_string());
                         }
                         "fd_read" | "fd_read_exact" | "fd_pread" => {
@@ -2249,7 +2321,45 @@ impl<'a> FnChecker<'a> {
                         | "k8s_ephemeral_patch"
                         | "k8s_kubeconfig_server"
                         | "proc_read_line"
-                        | "sbuf_finish" => return Ty::Str,
+                        | "sbuf_finish"
+                        | "ui_last_event_id"
+                        | "ui_focused_id"
+                        | "ui_hovered_id"
+                        | "ui_last_key"
+                        | "ui_input_value"
+                        | "dom_value"
+                        | "dom_str_get"
+                        | "dom_escape_html"
+                        | "dom_url_encode"
+                        | "dom_storage_get"
+                        | "dom_event_action"
+                        | "dom_event_id"
+                        | "dom_event_key"
+                        | "dom_route"
+                        | "dom_store_get"
+                        | "dom_store_id_at"
+                        | "dom_store_view_id_at"
+                        | "dom_store_field"
+                        | "dom_json_get"
+                        | "dom_boot_js"
+                        | "dom_ui_css"
+                        | "dom_brand_svg"
+                        | "dom_last_toast"
+                        | "dom_get_text"
+                        | "dom_get_html"
+                        | "ui_export_svg"
+                        | "svg_to_str"
+                        | "yaml_to_json"
+                        | "json_to_yaml"
+                        | "yaml_get"
+                        | "cbor_decode_json"
+                        | "msgpack_decode_json"
+                        | "md_to_html"
+                        | "zip_list_json"
+                        | "zip_read_str"
+                        | "git_head_branch"
+                        | "git_head_commit"
+                        | "git_blob_hash" => return Ty::Str,
                         "sys_mount_9p_cmd"
                         | "sys_resolve_beneath_path"
                         | "proc_exec_stdout"
@@ -2318,6 +2428,19 @@ impl<'a> FnChecker<'a> {
                         | "test_mock_fs"
                         | "test_mock_reset"
                         | "test_fuzz_i64"
+                        | "test_alloc_count"
+                        | "test_budget_reset"
+                        | "assert_max_allocs"
+                        | "__effect_push"
+                        | "__effect_pop"
+                        | "task_scope_begin"
+                        | "task_scope_end"
+                        | "task_cancel"
+                        | "task_is_cancelled"
+                        | "task_sleep_ms"
+                        | "task_race2_winner"
+                        | "task_virtual_now_ms"
+                        | "task_set_deterministic"
                         | "rt_live_handles"
                         | "bytes_len"
                         | "bytes_push_u8"
@@ -2379,7 +2502,157 @@ impl<'a> FnChecker<'a> {
                         | "closure_free"
                         | "call_closure"
                         | "call_closure1"
-                        | "call_closure2" => return Ty::I64,
+                        | "call_closure2"
+                        | "ui_app_new"
+                        | "ui_set_theme"
+                        | "ui_begin_frame"
+                        | "ui_end_frame"
+                        | "ui_col_begin"
+                        | "ui_col_end"
+                        | "ui_row_begin"
+                        | "ui_row_end"
+                        | "ui_card_begin"
+                        | "ui_card_end"
+                        | "ui_heading"
+                        | "ui_label"
+                        | "ui_badge"
+                        | "ui_button"
+                        | "ui_switch"
+                        | "ui_progress"
+                        | "ui_slider"
+                        | "ui_slider_value"
+                        | "ui_split_begin"
+                        | "ui_split_end"
+                        | "ui_tabs"
+                        | "ui_tab_active"
+                        | "ui_checkbox"
+                        | "ui_radio"
+                        | "ui_kpi"
+                        | "ui_sparkline"
+                        | "ui_table_begin"
+                        | "ui_table_row"
+                        | "ui_table_end"
+                        | "ui_toast"
+                        | "ui_hover_at"
+                        | "ui_resize"
+                        | "ui_width"
+                        | "ui_height"
+                        | "ui_input"
+                        | "ui_scroll_begin"
+                        | "ui_scroll_end"
+                        | "ui_scroll_by"
+                        | "ui_focus_id"
+                        | "ui_type_text"
+                        | "ui_backspace"
+                        | "dom_set_text"
+                        | "dom_set_html"
+                        | "dom_set_attr"
+                        | "dom_set_value"
+                        | "dom_add_class"
+                        | "dom_remove_class"
+                        | "dom_on"
+                        | "dom_fetch"
+                        | "dom_post"
+                        | "dom_focus"
+                        | "dom_log"
+                        | "dom_state_get"
+                        | "dom_state_set"
+                        | "dom_str_set"
+                        | "dom_http_status"
+                        | "dom_is_online"
+                        | "dom_storage_set"
+                        | "dom_queue_sync"
+                        | "dom_sync_pending"
+                        | "dom_sync_now"
+                        | "dom_set_online"
+                        | "dom_set_http_status"
+                        | "dom_set_class"
+                        | "dom_set_visible"
+                        | "dom_on_delegate"
+                        | "dom_set_event"
+                        | "dom_navigate"
+                        | "dom_store_put"
+                        | "dom_store_del"
+                        | "dom_store_len"
+                        | "dom_store_clear"
+                        | "dom_store_load_json"
+                        | "dom_store_sort"
+                        | "dom_store_filter"
+                        | "dom_copy_text"
+                        | "dom_now_us"
+                        | "dom_sse_open"
+                        | "dom_sse_close"
+                        | "dom_set_timeout"
+                        | "dom_set_interval"
+                        | "dom_clear_timer"
+                        | "dom_checked"
+                        | "dom_set_checked"
+                        | "dom_popover_open"
+                        | "dom_popover_close"
+                        | "dom_file_bind"
+                        | "dom_upload"
+                        | "dom_download_text"
+                        | "dom_dnd_bind"
+                        | "dom_toast"
+                        | "dom_toast_pos"
+                        | "dom_confirm"
+                        | "dom_html_begin"
+                        | "dom_html_push"
+                        | "dom_html_push_esc"
+                        | "dom_html_commit"
+                        | "dom_reset"
+                        | "embed_wasm"
+                        | "ui_divider"
+                        | "ui_spacer"
+                        | "ui_click_at"
+                        | "ui_click_id"
+                        | "ui_widget_bounds_x"
+                        | "ui_widget_bounds_y"
+                        | "ui_last_event_kind"
+                        | "ui_widget_count"
+                        | "ui_pixel_at"
+                        | "ui_save_png"
+                        | "ui_window_open"
+                        | "ui_window_present"
+                        | "ui_window_poll_event"
+                        | "ui_window_close"
+                        | "ui_app_free"
+                        | "img_new"
+                        | "img_width"
+                        | "img_height"
+                        | "img_fill"
+                        | "img_set_pixel"
+                        | "img_get_pixel"
+                        | "img_fill_rect"
+                        | "img_fill_circle"
+                        | "img_draw_line"
+                        | "img_resize"
+                        | "img_decode_png"
+                        | "img_save_png"
+                        | "img_load_png"
+                        | "img_free"
+                        | "audio_new"
+                        | "audio_len"
+                        | "audio_sample_rate"
+                        | "audio_gen_sine"
+                        | "audio_gen_square"
+                        | "audio_mix"
+                        | "audio_apply_adsr"
+                        | "audio_peak"
+                        | "audio_decode_wav"
+                        | "audio_save_wav"
+                        | "audio_load_wav"
+                        | "audio_free"
+                        | "svg_new"
+                        | "svg_rect"
+                        | "svg_circle"
+                        | "svg_line"
+                        | "svg_text"
+                        | "svg_free"
+                        | "zip_new"
+                        | "zip_add_str"
+                        | "zip_add_bytes"
+                        | "git_is_repo" => return Ty::I64,
                         "thread_spawn" => {
                             if args.len() >= 2 {
                                 self.validate_callback_arg("thread_spawn", args, 0, 1, expr.span);
@@ -2399,6 +2672,15 @@ impl<'a> FnChecker<'a> {
                                     first.value.span,
                                 ));
                             }
+                            return Ty::I64;
+                        }
+                        "task_spawn" => {
+                            self.validate_callback_arg("task_spawn", args, 1, 1, expr.span);
+                            return Ty::I64;
+                        }
+                        "task_race2" => {
+                            self.validate_callback_arg("task_race2", args, 0, 1, expr.span);
+                            self.validate_callback_arg("task_race2", args, 2, 1, expr.span);
                             return Ty::I64;
                         }
                         "mux_new"
@@ -2528,6 +2810,11 @@ impl<'a> FnChecker<'a> {
                         | "web_resp_send"
                         | "web_sse_begin"
                         | "web_sse_send"
+                        | "web_sse_subscribe"
+                        | "web_hub_publish"
+                        | "web_hub_subscribers"
+                        | "web_hub_bridge_redis"
+                        | "web_hub_bridge_pg"
                         | "web_ws_accept"
                         | "web_ws_send"
                         | "web_conn_close"
@@ -2849,6 +3136,28 @@ impl<'a> FnChecker<'a> {
                             finfo.ret_ty.substitute(&subst)
                         };
                     }
+                    if !self.locals.contains_key(fname) {
+                        let suffix = format!("__{fname}");
+                        let mut matches: Vec<String> = self
+                            .env
+                            .functions
+                            .keys()
+                            .filter(|k| !k.starts_with("__priv_") && k.ends_with(&suffix))
+                            .map(|k| format!("{}::{fname}", &k[..k.len() - suffix.len()]))
+                            .collect();
+                        if matches.len() >= 2 {
+                            matches.sort();
+                            self.diags.push(Diagnostic::error(
+                                "E0218",
+                                Category::Type,
+                                format!(
+                                    "ambiguous call to `{fname}` (exported by multiple imported modules: {}); qualify the call with its module name",
+                                    matches.join(", ")
+                                ),
+                                expr.span,
+                            ));
+                        }
+                    }
                     return Ty::Unknown;
                 }
                 self.check_expr(callee);
@@ -2885,6 +3194,27 @@ impl<'a> FnChecker<'a> {
                 // Qualified module function call `mod_name::pub_fn(args...)`
                 if let ExprKind::Ident(ns) = &receiver.kind
                     && !self.locals.contains_key(ns)
+                    && !self.env.structs.contains_key(ns)
+                    && !self.env.enums.contains_key(ns)
+                    && !self.env.bitstructs.contains_key(ns)
+                    && !matches!(
+                        ns.as_str(),
+                        "Vec"
+                            | "Map"
+                            | "ByteBuf"
+                            | "IntArr"
+                            | "StrMap"
+                            | "StrVec"
+                            | "Bytes"
+                            | "Clock"
+                            | "Rand"
+                            | "Trace"
+                            | "Stdout"
+                            | "Stderr"
+                            | "Fs"
+                            | "Net"
+                            | "http"
+                    )
                     && let Some(finfo) = self
                         .env
                         .functions
@@ -2991,7 +3321,14 @@ impl<'a> FnChecker<'a> {
                             self.require_sys_raw_trusted("sys.raw_syscall", expr.span);
                             return Ty::I64;
                         }
-                        _ => {}
+                        _ => {
+                            if let Some(ops) = self.env.effects.get(ns)
+                                && let Some(rty) = ops.get(method)
+                            {
+                                self.require_effect(ns, expr.span);
+                                return rty.clone();
+                            }
+                        }
                     }
                     // Bitstruct `.view(buf)` checks `buf.len >= BitStruct.SIZE`!
                     if let Some(bs) = self.env.bitstructs.get(ns)
@@ -3360,7 +3697,11 @@ impl<'a> FnChecker<'a> {
                         MatchArmBody::Expr(e) => self.check_expr(e),
                         MatchArmBody::Block(b) => self.check_block_value(b),
                     };
-                    if result_ty == Ty::Unknown && arm_ty != Ty::Unknown && arm_ty != Ty::Never {
+                    if (result_ty == Ty::Unknown || result_ty == Ty::Unit)
+                        && arm_ty != Ty::Unknown
+                        && arm_ty != Ty::Never
+                        && arm_ty != Ty::Unit
+                    {
                         result_ty = arm_ty;
                     }
                     for (name, prev) in bound_names {

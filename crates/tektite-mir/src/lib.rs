@@ -9,6 +9,7 @@ pub mod opt;
 pub mod ssa_opt;
 pub mod verify;
 
+pub use analysis::register_wasm_embed_compiler;
 use analysis::*;
 pub use ir::*;
 
@@ -60,6 +61,7 @@ fn lower_to_mir_internal(
 ) -> MirModule {
     let mut functions = Vec::new();
     let mut tests = Vec::new();
+    let mut test_budgets: BTreeMap<String, u64> = BTreeMap::new();
     let mut benches = Vec::new();
     let mut struct_decls: BTreeMap<String, Vec<tektite_syntax::ast::FieldDecl>> = BTreeMap::new();
     let mut struct_cmds: BTreeMap<String, CmdAttrMeta> = BTreeMap::new();
@@ -122,6 +124,14 @@ fn lower_to_mir_internal(
             }
             HirItemKind::Test(t) => {
                 tests.push(t.name.clone());
+                for attr in &item.attrs {
+                    if let tektite_syntax::ast::Attr::Budget {
+                        max_heap_allocs, ..
+                    } = attr
+                    {
+                        test_budgets.insert(t.name.clone(), *max_heap_allocs);
+                    }
+                }
                 let synthetic_fn = FnDecl {
                     sig: tektite_syntax::ast::FnSig {
                         name: format!("__test_{}", sanitize_ident(&t.name)),
@@ -243,6 +253,7 @@ fn lower_to_mir_internal(
         bitstructs: env.bitstructs.clone(),
         const_arrays,
         tests,
+        test_budgets,
         benches,
     };
     if run_opt {
@@ -646,6 +657,8 @@ fn lower_fn(
         is_export: analysis.and_then(|a| a.export).is_some(),
         drop_scopes: Vec::new(),
         escaped_locals: BTreeSet::new(),
+        effect_handlers: Vec::new(),
+        active_effect_tags: Vec::new(),
     };
 
     let mut params = Vec::new();
@@ -799,6 +812,10 @@ struct MirBuilder<'a> {
     drop_scopes: Vec<Vec<(LocalId, i64)>>,
     /// Locals whose ownership escaped (returned, aliased, or stored inside another container).
     escaped_locals: BTreeSet<LocalId>,
+    /// Active compile-time `with Effect = Handler` mappings for zero-overhead static dispatch.
+    effect_handlers: Vec<(String, String)>,
+    /// Active runtime scoped effect tags (`1 = MemFs`, `2 = Loopback`, `3 = Deterministic`) to pop on exit/return.
+    active_effect_tags: Vec<i64>,
 }
 
 impl<'a> MirBuilder<'a> {
@@ -872,7 +889,18 @@ impl<'a> MirBuilder<'a> {
                         | "mux_poll_control"
                         | "mux_tcp_roundtrip"
                         | "mux_stdio_roundtrip"
-                        | "io_read_chunk" => return Some(3),
+                        | "io_read_chunk"
+                        | "ui_encode_png"
+                        | "img_encode_png"
+                        | "img_encode_bmp"
+                        | "img_encode_ppm"
+                        | "audio_encode_wav"
+                        | "cbor_encode_json"
+                        | "msgpack_encode_json"
+                        | "lz4_compress"
+                        | "lz4_decompress"
+                        | "zip_finish"
+                        | "zip_read_bytes" => return Some(3),
                         "bytebuf_new" | "bytebuf_from_str" | "bytebuf_read_file" => return Some(8),
                         "intarr_new" => return Some(9),
                         _ => {}
@@ -1048,10 +1076,56 @@ impl<'a> MirBuilder<'a> {
 
     fn infer_expr_full_ty(&self, expr: &Expr) -> Option<Ty> {
         match &expr.kind {
+            ExprKind::Int(_) => Some(Ty::I64),
+            ExprKind::Float(_) => Some(Ty::F64),
+            ExprKind::Bool(_) => Some(Ty::Bool),
+            ExprKind::Str(_) | ExprKind::FStr(_) => Some(Ty::Str),
             ExprKind::Ident(name) => self
                 .name_to_local
                 .get(name)
                 .and_then(|lid| self.local_full_tys.get(lid).cloned()),
+            ExprKind::Binary {
+                op: BinaryOp::Coalesce,
+                lhs,
+                rhs,
+            } => match self.infer_expr_full_ty(lhs) {
+                Some(Ty::Option(inner) | Ty::Result(inner, _)) if *inner != Ty::Unknown => {
+                    Some(*inner)
+                }
+                Some(other) if !matches!(other, Ty::Unknown | Ty::Option(_) | Ty::Result(_, _)) => {
+                    Some(other)
+                }
+                _ => self.infer_expr_full_ty(rhs),
+            },
+            ExprKind::Match { scrutinee, arms } => {
+                let scr_ty = self.infer_expr_full_ty(scrutinee);
+                for arm in arms {
+                    if let MatchArmBody::Expr(e) = &arm.body {
+                        if let ExprKind::Ident(id) = &e.kind
+                            && let Pattern::Variant { path, args, .. } = &arm.pattern
+                        {
+                            for (i, a) in args.iter().enumerate() {
+                                if let Pattern::Ident(aname, _) = a
+                                    && aname == id
+                                    && let Some(pty) = self.resolve_variant_payload_full_ty(
+                                        path,
+                                        i,
+                                        scr_ty.as_ref(),
+                                    )
+                                {
+                                    return Some(pty);
+                                }
+                            }
+                        }
+                        if let Some(t) = self.infer_expr_full_ty(e)
+                            && t != Ty::Unknown
+                        {
+                            return Some(t);
+                        }
+                    }
+                }
+                None
+            }
             ExprKind::Call { callee, args, .. } => {
                 if let ExprKind::Ident(fname) = &callee.kind {
                     match fname.as_str() {
@@ -1088,17 +1162,50 @@ impl<'a> MirBuilder<'a> {
             }
             ExprKind::MethodCall {
                 receiver, method, ..
-            } => match method.as_str() {
-                "unwrap" | "unwrap_or" => match self.infer_expr_full_ty(receiver)? {
-                    Ty::Option(inner) | Ty::Result(inner, _) => Some(*inner),
+            } => {
+                if let ExprKind::Ident(ns) = &receiver.kind
+                    && !self.name_to_local.contains_key(ns)
+                    && !self.env.structs.contains_key(ns)
+                    && !self.env.enums.contains_key(ns)
+                    && !self.env.bitstructs.contains_key(ns)
+                    && !matches!(
+                        ns.as_str(),
+                        "Vec"
+                            | "Map"
+                            | "ByteBuf"
+                            | "IntArr"
+                            | "StrMap"
+                            | "StrVec"
+                            | "Bytes"
+                            | "Clock"
+                            | "Rand"
+                            | "Trace"
+                            | "Stdout"
+                            | "Stderr"
+                            | "Fs"
+                            | "Net"
+                            | "http"
+                    )
+                    && let Some(fi) = self
+                        .env
+                        .functions
+                        .get(&format!("{ns}__{method}"))
+                        .or_else(|| self.env.functions.get(method))
+                {
+                    return Some(fi.ret_ty.substitute(self.type_subst));
+                }
+                match method.as_str() {
+                    "unwrap" | "unwrap_or" => match self.infer_expr_full_ty(receiver)? {
+                        Ty::Option(inner) | Ty::Result(inner, _) => Some(*inner),
+                        _ => None,
+                    },
+                    "unwrap_err" => match self.infer_expr_full_ty(receiver)? {
+                        Ty::Result(_, err) => Some(*err),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                "unwrap_err" => match self.infer_expr_full_ty(receiver)? {
-                    Ty::Result(_, err) => Some(*err),
-                    _ => None,
-                },
-                _ => None,
-            },
+                }
+            }
             ExprKind::Try(inner) => match self.infer_expr_full_ty(inner)? {
                 Ty::Result(ok, _) | Ty::Option(ok) => Some(*ok),
                 _ => None,
@@ -1397,6 +1504,7 @@ impl<'a> MirBuilder<'a> {
         wants_value: bool,
     ) -> (VReg, MirType) {
         let (sv, _) = self.lower_expr(scrutinee);
+        let scr_full_ty = self.infer_expr_full_ty(scrutinee);
         let merge_bb = self.new_block();
         let res_lid = if wants_value {
             Some(self.alloc_local("__match_expr", MirType::I64, true, false))
@@ -1436,9 +1544,7 @@ impl<'a> MirBuilder<'a> {
                         }
                     }
                     Pattern::Variant { path, .. } => {
-                        if path.len() >= 2
-                            && self.env.enum_has_payload.contains(&path[path.len() - 2])
-                        {
+                        if self.is_payload_enum_path(path) {
                             is_payload_enum = true;
                         }
                         if let Some(tag) = self.lookup_enum_tag(path) {
@@ -1498,7 +1604,10 @@ impl<'a> MirBuilder<'a> {
                 if is_payload_enum && let Pattern::Variant { path, args, .. } = &arm.pattern {
                     for (i, arg_pat) in args.iter().enumerate() {
                         if let Pattern::Ident(aname, _) = arg_pat {
-                            let pty = self.lookup_enum_payload_mir_ty(path, i);
+                            let pty =
+                                self.lookup_enum_payload_mir_ty(path, i, scr_full_ty.as_ref());
+                            let pfull =
+                                self.resolve_variant_payload_full_ty(path, i, scr_full_ty.as_ref());
                             let idx_v = self.new_vreg(MirType::I64);
                             self.push_inst(MirInst::ConstInt(idx_v, i as i64));
                             let fv = if matches!(pty, MirType::F64 | MirType::F32) {
@@ -1521,6 +1630,9 @@ impl<'a> MirBuilder<'a> {
                                 fv
                             };
                             let lid = self.alloc_local(aname, pty, false, false);
+                            if let Some(ft) = pfull {
+                                self.local_full_tys.insert(lid, ft);
+                            }
                             self.push_inst(MirInst::StoreLocal(lid, fv));
                         }
                     }
@@ -1601,7 +1713,7 @@ impl<'a> MirBuilder<'a> {
             for arm in arms {
                 let body_bb = self.new_block();
                 let next_bb = self.new_block();
-                let pat_match = self.lower_pattern_check(sv, &arm.pattern);
+                let pat_match = self.lower_pattern_check(sv, &arm.pattern, scr_full_ty.as_ref());
                 let final_cond = match (pat_match, &arm.guard) {
                     (Some(pm), Some(g)) => {
                         let (gv, _) = self.lower_expr(g);
@@ -1871,6 +1983,16 @@ impl<'a> MirBuilder<'a> {
                 }
                 let v = opt.as_ref().map(|e| self.lower_expr(e).0);
                 self.emit_defers();
+                for tag in self.active_effect_tags.clone().into_iter().rev() {
+                    let tv = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::ConstInt(tv, tag));
+                    let dst = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::Call {
+                        dst: Some(dst),
+                        callee: "__effect_pop".to_string(),
+                        args: vec![tv],
+                    });
+                }
                 self.emit_all_raii_drops();
                 if self.instrument {
                     let dst = self.new_vreg(MirType::I64);
@@ -2437,8 +2559,53 @@ impl<'a> MirBuilder<'a> {
                     }
                 }
             }
-            StmtKind::Trusted { body: b, .. } | StmtKind::With { body: b, .. } => {
+            StmtKind::Trusted { body: b, .. } => {
                 self.lower_block(b);
+            }
+            StmtKind::With {
+                effect,
+                handler,
+                body: b,
+            } => {
+                let handler_name = match &handler.kind {
+                    ExprKind::Ident(name) => Some(name.as_str()),
+                    _ => None,
+                };
+                let runtime_tag = match handler_name {
+                    Some("MemFs") => Some(1i64),
+                    Some("Loopback") => Some(2i64),
+                    Some("Deterministic") => Some(3i64),
+                    _ => None,
+                };
+                if let Some(tag) = runtime_tag {
+                    let tv = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::ConstInt(tv, tag));
+                    let dst = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::Call {
+                        dst: Some(dst),
+                        callee: "__effect_push".to_string(),
+                        args: vec![tv],
+                    });
+                    self.active_effect_tags.push(tag);
+                    self.lower_block(b);
+                    self.active_effect_tags.pop();
+                    let pop_tv = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::ConstInt(pop_tv, tag));
+                    let pop_dst = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::Call {
+                        dst: Some(pop_dst),
+                        callee: "__effect_pop".to_string(),
+                        args: vec![pop_tv],
+                    });
+                } else if let Some(hname) = handler_name {
+                    self.effect_handlers
+                        .push((effect.clone(), hname.to_string()));
+                    self.lower_block(b);
+                    self.effect_handlers.pop();
+                } else {
+                    let _ = self.lower_expr(handler);
+                    self.lower_block(b);
+                }
             }
             StmtKind::Expr(e) => {
                 self.lower_expr(e);
@@ -2446,12 +2613,21 @@ impl<'a> MirBuilder<'a> {
         }
     }
 
-    fn lower_pattern_check(&mut self, scrutinee: VReg, pat: &Pattern) -> Option<VReg> {
+    fn lower_pattern_check(
+        &mut self,
+        scrutinee: VReg,
+        pat: &Pattern,
+        scr_full_ty: Option<&Ty>,
+    ) -> Option<VReg> {
         match pat {
             Pattern::Wildcard(_) => None,
             Pattern::Ident(name, _) => {
                 // Bind identifier to scrutinee value
-                let lid = self.alloc_local(name, MirType::I64, false, false);
+                let sty = scr_full_ty.map_or(MirType::I64, MirType::from_ty);
+                let lid = self.alloc_local(name, sty, false, false);
+                if let Some(ft) = scr_full_ty {
+                    self.local_full_tys.insert(lid, ft.clone());
+                }
                 self.push_inst(MirInst::StoreLocal(lid, scrutinee));
                 None
             }
@@ -2471,8 +2647,7 @@ impl<'a> MirBuilder<'a> {
             }
             Pattern::Variant { path, args, .. } => {
                 let tag = self.lookup_enum_tag(path).unwrap_or(0);
-                let is_payload_enum =
-                    path.len() >= 2 && self.env.enum_has_payload.contains(&path[path.len() - 2]);
+                let is_payload_enum = self.is_payload_enum_path(path);
                 let tag_v = if is_payload_enum {
                     let tv = self.new_vreg(MirType::I64);
                     self.push_inst(MirInst::Call {
@@ -2482,7 +2657,8 @@ impl<'a> MirBuilder<'a> {
                     });
                     for (i, arg_pat) in args.iter().enumerate() {
                         if let Pattern::Ident(aname, _) = arg_pat {
-                            let pty = self.lookup_enum_payload_mir_ty(path, i);
+                            let pty = self.lookup_enum_payload_mir_ty(path, i, scr_full_ty);
+                            let pfull = self.resolve_variant_payload_full_ty(path, i, scr_full_ty);
                             let idx_v = self.new_vreg(MirType::I64);
                             self.push_inst(MirInst::ConstInt(idx_v, i as i64));
                             let fv = if matches!(pty, MirType::F64 | MirType::F32) {
@@ -2505,6 +2681,9 @@ impl<'a> MirBuilder<'a> {
                                 fv
                             };
                             let lid = self.alloc_local(aname, pty, false, false);
+                            if let Some(ft) = pfull {
+                                self.local_full_tys.insert(lid, ft);
+                            }
                             self.push_inst(MirInst::StoreLocal(lid, fv));
                         }
                     }
@@ -2525,7 +2704,33 @@ impl<'a> MirBuilder<'a> {
                 self.push_inst(MirInst::BinOp(eq, MirBinOp::Eq, scrutinee, c));
                 Some(eq)
             }
-            Pattern::Str(_, _) => None,
+            Pattern::Str(s, _) => {
+                let cs = self.new_vreg(MirType::Str);
+                self.push_inst(MirInst::ConstStr(cs, s.clone()));
+                let eq_i = self.new_vreg(MirType::I64);
+                self.push_inst(MirInst::Call {
+                    dst: Some(eq_i),
+                    callee: "str_eq".to_string(),
+                    args: vec![scrutinee, cs],
+                });
+                let z = self.new_vreg(MirType::I64);
+                self.push_inst(MirInst::ConstInt(z, 0));
+                let eq = self.new_vreg(MirType::Bool);
+                self.push_inst(MirInst::BinOp(eq, MirBinOp::Ne, eq_i, z));
+                Some(eq)
+            }
+        }
+    }
+
+    fn is_payload_enum_path(&self, path: &[String]) -> bool {
+        if path.len() >= 2 {
+            let ename = &path[path.len() - 2];
+            self.env.enum_has_payload.contains(ename)
+                || matches!(ename.as_str(), "Option" | "Result")
+        } else if path.len() == 1 {
+            matches!(path[0].as_str(), "Some" | "None" | "Ok" | "Err")
+        } else {
+            false
         }
     }
 
@@ -2536,22 +2741,59 @@ impl<'a> MirBuilder<'a> {
             if let Some(variants) = self.env.enums.get(ename) {
                 return variants.iter().position(|v| v == vname).map(|i| i as i64);
             }
+        } else if path.len() == 1 {
+            return match path[0].as_str() {
+                "Some" | "Ok" => Some(0),
+                "None" | "Err" => Some(1),
+                _ => None,
+            };
         }
         None
     }
 
-    fn lookup_enum_payload_mir_ty(&self, path: &[String], idx: usize) -> MirType {
+    fn resolve_variant_payload_full_ty(
+        &self,
+        path: &[String],
+        idx: usize,
+        scr_full_ty: Option<&Ty>,
+    ) -> Option<Ty> {
+        let vname = path.last()?.as_str();
+        if idx == 0 {
+            match scr_full_ty {
+                Some(Ty::Option(inner)) if vname == "Some" && **inner != Ty::Unknown => {
+                    return Some((**inner).clone());
+                }
+                Some(Ty::Result(ok, _)) if vname == "Ok" && **ok != Ty::Unknown => {
+                    return Some((**ok).clone());
+                }
+                Some(Ty::Result(_, err)) if vname == "Err" && **err != Ty::Unknown => {
+                    return Some((**err).clone());
+                }
+                _ => {}
+            }
+        }
         if path.len() >= 2 {
             let ename = &path[path.len() - 2];
-            let vname = &path[path.len() - 1];
             if let Some(ptys) = self
                 .env
                 .enum_variant_types
-                .get(&(ename.clone(), vname.clone()))
+                .get(&(ename.clone(), vname.to_string()))
                 && let Some(ty) = ptys.get(idx)
             {
-                return MirType::from_ty(ty);
+                return Some(ty.clone());
             }
+        }
+        None
+    }
+
+    fn lookup_enum_payload_mir_ty(
+        &self,
+        path: &[String],
+        idx: usize,
+        scr_full_ty: Option<&Ty>,
+    ) -> MirType {
+        if let Some(ft) = self.resolve_variant_payload_full_ty(path, idx, scr_full_ty) {
+            return MirType::from_ty(&ft);
         }
         MirType::I64
     }
@@ -2760,6 +3002,23 @@ impl<'a> MirBuilder<'a> {
                 }
             }
             ExprKind::Field { base, field } => {
+                // Qualified module constant `mod_name::CONST`
+                if let ExprKind::Ident(ns) = &base.kind
+                    && !self.name_to_local.contains_key(ns)
+                    && !self.env.structs.contains_key(ns)
+                    && !self.env.enums.contains_key(ns)
+                    && !self.env.bitstructs.contains_key(ns)
+                    && let Some((cty, val)) = self
+                        .env
+                        .const_scalars
+                        .get(&format!("{ns}__{field}"))
+                        .or_else(|| self.env.const_scalars.get(field))
+                {
+                    let mty = MirType::from_ty(cty);
+                    let r = self.new_vreg(mty.clone());
+                    self.push_inst(MirInst::ConstInt(r, *val));
+                    return (r, mty);
+                }
                 // BitStruct.SIZE compile-time constant
                 if let ExprKind::Ident(bs_name) = &base.kind
                     && field == "SIZE"
@@ -3071,6 +3330,112 @@ impl<'a> MirBuilder<'a> {
                 }
             },
             ExprKind::Binary { op, lhs, rhs } => {
+                // Short-circuiting null / Option / Result coalescing `lhs ?? rhs`
+                if *op == BinaryOp::Coalesce {
+                    let (lv, lty) = self.lower_expr(lhs);
+                    let lhs_full = self.infer_expr_full_ty(lhs);
+                    let rhs_full = self.infer_expr_full_ty(rhs);
+                    let is_opt_or_res =
+                        matches!(
+                            &lty,
+                            MirType::Enum(n) if n == "Option" || n == "Result"
+                        ) || matches!(&lhs_full, Some(Ty::Option(_) | Ty::Result(_, _)));
+                    let mut out_ty = match &lhs_full {
+                        Some(Ty::Option(inner) | Ty::Result(inner, _))
+                            if **inner != Ty::Unknown =>
+                        {
+                            MirType::from_ty(inner)
+                        }
+                        _ => rhs_full.as_ref().map_or_else(
+                            || {
+                                if is_opt_or_res {
+                                    MirType::I64
+                                } else {
+                                    lty.clone()
+                                }
+                            },
+                            MirType::from_ty,
+                        ),
+                    };
+                    let res_lid = self.alloc_local("__coalesce", out_ty.clone(), true, false);
+                    let some_bb = self.new_block();
+                    let none_bb = self.new_block();
+                    let merge_bb = self.new_block();
+                    if is_opt_or_res {
+                        let tag = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::Call {
+                            dst: Some(tag),
+                            callee: "__enum_tag".to_string(),
+                            args: vec![lv],
+                        });
+                        let z = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::ConstInt(z, 0));
+                        let is_ok = self.new_vreg(MirType::Bool);
+                        self.push_inst(MirInst::BinOp(is_ok, MirBinOp::Eq, tag, z));
+                        self.set_term(Terminator::Branch {
+                            cond: is_ok,
+                            then_bb: some_bb,
+                            else_bb: none_bb,
+                        });
+                    } else {
+                        let z = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::ConstInt(z, 0));
+                        let non_null = self.new_vreg(MirType::Bool);
+                        self.push_inst(MirInst::BinOp(non_null, MirBinOp::Ne, lv, z));
+                        self.set_term(Terminator::Branch {
+                            cond: non_null,
+                            then_bb: some_bb,
+                            else_bb: none_bb,
+                        });
+                    }
+                    // Fallback branch first so we know exact `rty` if `out_ty` was default I64
+                    self.cur_bb = none_bb;
+                    let (rv, rty) = self.lower_expr(rhs);
+                    if out_ty == MirType::I64 && rty != MirType::I64 && rty != MirType::Void {
+                        out_ty = rty.clone();
+                        self.locals[res_lid.0 as usize].ty = out_ty.clone();
+                    }
+                    self.push_inst(MirInst::StoreLocal(res_lid, rv));
+                    if matches!(
+                        self.blocks[self.cur_bb.0 as usize].term,
+                        Terminator::Return(None)
+                    ) {
+                        self.set_term(Terminator::Jump(merge_bb));
+                    }
+                    // Unwrap branch
+                    self.cur_bb = some_bb;
+                    if is_opt_or_res {
+                        let idx_v = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::ConstInt(idx_v, 0));
+                        let payload = if matches!(out_ty, MirType::F64 | MirType::F32) {
+                            let raw = self.new_vreg(MirType::I64);
+                            self.push_inst(MirInst::Call {
+                                dst: Some(raw),
+                                callee: "__enum_field".to_string(),
+                                args: vec![lv, idx_v],
+                            });
+                            let fv = self.new_vreg(MirType::F64);
+                            self.push_inst(MirInst::I64ToF64Bits(fv, raw));
+                            fv
+                        } else {
+                            let pv = self.new_vreg(out_ty.clone());
+                            self.push_inst(MirInst::Call {
+                                dst: Some(pv),
+                                callee: "__enum_field".to_string(),
+                                args: vec![lv, idx_v],
+                            });
+                            pv
+                        };
+                        self.push_inst(MirInst::StoreLocal(res_lid, payload));
+                    } else {
+                        self.push_inst(MirInst::StoreLocal(res_lid, lv));
+                    }
+                    self.set_term(Terminator::Jump(merge_bb));
+                    self.cur_bb = merge_bb;
+                    let out = self.new_vreg(out_ty.clone());
+                    self.push_inst(MirInst::LoadLocal(out, res_lid));
+                    return (out, out_ty);
+                }
                 // Recognize `haystack[start..end] == needle` slice-range equality!
                 if *op == BinaryOp::Eq
                     && let ExprKind::Index { base, index } = &lhs.kind
@@ -3159,6 +3524,7 @@ impl<'a> MirBuilder<'a> {
                     BinaryOp::Shl => (MirBinOp::Shl, int_ty),
                     BinaryOp::Shr if is_unsigned => (MirBinOp::UShr, MirType::U64),
                     BinaryOp::Shr => (MirBinOp::Shr, MirType::I64),
+                    BinaryOp::Coalesce => unreachable!("handled above"),
                 };
                 let r = self.new_vreg(out_ty.clone());
                 self.push_inst(MirInst::BinOp(r, mop, lv, rv));
@@ -3259,6 +3625,23 @@ impl<'a> MirBuilder<'a> {
                         && let ExprKind::Str(rel_path) = &args[0].value.kind
                     {
                         let (mime, etag, raw, gzip, brotli) = compile_time_embed_asset(rel_path);
+                        let r = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::ConstAsset {
+                            dst: r,
+                            path: rel_path.clone(),
+                            mime,
+                            etag,
+                            raw,
+                            gzip,
+                            brotli,
+                        });
+                        return (r, MirType::I64);
+                    }
+                    if fname == "embed_wasm"
+                        && args.len() == 1
+                        && let ExprKind::Str(rel_path) = &args[0].value.kind
+                    {
+                        let (mime, etag, raw, gzip, brotli) = compile_time_embed_wasm(rel_path);
                         let r = self.new_vreg(MirType::I64);
                         self.push_inst(MirInst::ConstAsset {
                             dst: r,
@@ -3867,13 +4250,59 @@ impl<'a> MirBuilder<'a> {
                     self.push_inst(MirInst::ConstInt(r, tag));
                     return (r, ety);
                 }
+                // Compile-time zero-overhead static dispatch for `with Effect = Handler { Effect.op(...) }`
+                if let ExprKind::Ident(ns) = &receiver.kind
+                    && let Some((_, hname)) =
+                        self.effect_handlers.iter().rev().find(|(eff, _)| eff == ns)
+                {
+                    let hname = hname.clone();
+                    let resolved_fn = [format!("{hname}__{method}"), format!("{hname}_{method}")]
+                        .into_iter()
+                        .find(|cand| self.env.functions.contains_key(cand));
+                    if let Some(target_name) = resolved_fn {
+                        let call_args: Vec<VReg> =
+                            args.iter().map(|a| self.lower_expr(&a.value).0).collect();
+                        let ret_ty = self
+                            .env
+                            .functions
+                            .get(&target_name)
+                            .map_or(MirType::I64, |fi| MirType::from_ty(&fi.ret_ty));
+                        let dst = if ret_ty == MirType::Void {
+                            None
+                        } else {
+                            Some(self.new_vreg(ret_ty.clone()))
+                        };
+                        self.push_inst(MirInst::Call {
+                            dst,
+                            callee: target_name,
+                            args: call_args,
+                        });
+                        return (dst.unwrap_or_else(|| self.new_vreg(MirType::Void)), ret_ty);
+                    }
+                }
                 // Qualified module function call `mod_name::pub_fn(args...)`
                 if let ExprKind::Ident(ns) = &receiver.kind
                     && !self.name_to_local.contains_key(ns)
+                    && !self.env.structs.contains_key(ns)
+                    && !self.env.enums.contains_key(ns)
                     && !self.env.bitstructs.contains_key(ns)
                     && !matches!(
                         ns.as_str(),
-                        "Clock" | "Rand" | "Trace" | "Stdout" | "Stderr" | "Fs" | "Net"
+                        "Vec"
+                            | "Map"
+                            | "ByteBuf"
+                            | "IntArr"
+                            | "StrMap"
+                            | "StrVec"
+                            | "Bytes"
+                            | "Clock"
+                            | "Rand"
+                            | "Trace"
+                            | "Stdout"
+                            | "Stderr"
+                            | "Fs"
+                            | "Net"
+                            | "http"
                     )
                     && let Some(target_name) = self
                         .env
@@ -4381,6 +4810,8 @@ impl<'a> MirBuilder<'a> {
             is_export: false,
             drop_scopes: Vec::new(),
             escaped_locals: BTreeSet::new(),
+            effect_handlers: self.effect_handlers.clone(),
+            active_effect_tags: Vec::new(),
         };
 
         let mut mir_params = Vec::with_capacity(1 + params.len());

@@ -1,0 +1,2008 @@
+//! 58_wasm_component_kitchen_sink / frontend.tek — Interactive Tektite WASM Component Studio!
+//!
+//! 100% pure `.tek` -> WebAssembly showcasing every native UI component + a live 1,000-row
+//! WASM speed lab (`dom::now_us()`, `dom::store_sort`, `dom::store_filter`, `dom::html_begin/push/commit`).
+//!
+//! State slots:
+//!   0: modal_open  1: drawer_open  2: cmd_open  3: sort_asc  4: page  5: page_size
+//!   6: skel_on     7: sw_offline   8: sw_audit  9: spinning  10: selected_count
+//!   str 0: sort_field  1: status_filter  2: active_tab
+
+import std::dom
+import std::dom_ui
+import std::dom_charts
+
+pub fn apply_theme(mode: Str) -> i64 {
+    let next = if str_eq(mode, "light") == 1 { "light" } else { "dark" }
+    let _ = dom::set_attr("html", "data-theme", next)
+    let _ = dom::storage_set("studio_theme", next)
+    let _ = dom::set_text("#theme-btn", if str_eq(next, "light") == 1 { "Dark" } else { "Light" })
+    return 0
+}
+
+pub fn apply_toast_pos(pos: Str) -> i64 {
+    let next = if str_eq(pos, "top-right") == 1 { "top-right" } else { "bottom-right" }
+    let _ = dom::toast_pos(next)
+    let _ = dom::storage_set("studio_tpos", next)
+    let _ = dom::set_text("#t-pos-btn", if str_eq(next, "top-right") == 1 { "Placement: Top-Right" } else { "Placement: Bottom-Right" })
+    return 0
+}
+
+fn parse_pos_i64(s: Str) -> i64 {
+    let n = str_len(s)
+    var i = 0
+    var acc = 0
+    while i < n {
+        let ch = str_byte_at(s, i)
+        if ch >= 48 && ch <= 57 {
+            acc = acc * 10 + (ch - 48)
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+pub fn render_tab() -> i64 {
+    let t = dom::str_get(2)
+    let _ = dom::set_class("#tab-arch", "active", str_eq(t, "arch"))
+    let _ = dom::set_class("#tab-sec", "active", str_eq(t, "sec"))
+    let _ = dom::set_class("#tab-dx", "active", str_eq(t, "dx"))
+    if str_eq(t, "sec") == 1 {
+        let c = dom_ui::callout("ok", "Strict CSP (script-src 'self' 'wasm-unsafe-eval'; style-src 'self'), automatic CSRF headers, XSS-safe DOM builders, and TLA+-verified arena isolation.")
+        let kv = "<div class=\"tk-kv-list\"><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Inline JS / CSS</span><span class=\"tk-kv-v\">0 bytes (strict CSP)</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Auth &amp; Session</span><span class=\"tk-kv-v\">Argon2id + HttpOnly JWT</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Formal Proofs</span><span class=\"tk-kv-v\">16 TLA+ specs · 22 kills</span></div></div>"
+        let _ = dom::set_html("#tab-body", f"{c}{kv}")
+    } else if str_eq(t, "dx") == 1 {
+        let c = dom_ui::callout("info", "Use std::dom_ui helpers + dom::ui_css() so an agent can ship a dark/light multi-page WASM app in ~150 lines of pure .tek with <10 ms headless tests.")
+        let kv = "<div class=\"tk-kv-list\"><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Frontend Toolchain</span><span class=\"tk-kv-v\">0 npm · 0 bundler</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Headless Unit Tests</span><span class=\"tk-kv-v\">tektite test (&lt;10 ms)</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Artifact Packaging</span><span class=\"tk-kv-v\">1 static binary (1.4 MB)</span></div></div>"
+        let _ = dom::set_html("#tab-body", f"{c}{kv}")
+    } else {
+        let c = dom_ui::callout("info", "Compiled .tek -> WASM runs inside a 256 KB event-scoped bump arena with 0 B leaks, O(1) store field access, and O(N) HTML buffer commits.")
+        let kv = "<div class=\"tk-kv-list\"><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">WASM Linear Memory</span><span class=\"tk-kv-v\">256 KB fixed · 0 B leak</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Wire Compression</span><span class=\"tk-kv-v\">Brotli-11 (43 KB)</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Realtime Transport</span><span class=\"tk-kv-v\">O(ready) epoll SSE Hub</span></div></div>"
+        let _ = dom::set_html("#tab-body", f"{c}{kv}")
+    }
+    return 0
+}
+
+pub fn render_cmd_list() -> i64 {
+    let q = dom::value("#cmd-input")
+    let _ = dom::html_begin()
+    if str_len(q) == 0 || str_contains("overview home architecture", q) == 1 {
+        let _ = dom::html_push("<button type=\"button\" class=\"tk-cmd-item\" data-action=\"go\" data-id=\"/overview\"><span>Go to Overview</span><span class=\"tk-cmd-hint\">#/overview</span></button>")
+    }
+    if str_len(q) == 0 || str_contains("forms controls buttons inputs switches slider", q) == 1 {
+        let _ = dom::html_push("<button type=\"button\" class=\"tk-cmd-item\" data-action=\"go\" data-id=\"/controls\"><span>Go to Forms &amp; Controls</span><span class=\"tk-cmd-hint\">#/controls</span></button>")
+    }
+    if str_len(q) == 0 || str_contains("overlays modal drawer confirm dialog", q) == 1 {
+        let _ = dom::html_push("<button type=\"button\" class=\"tk-cmd-item\" data-action=\"go\" data-id=\"/overlays\"><span>Go to Overlays &amp; Drawers</span><span class=\"tk-cmd-hint\">#/overlays</span></button>")
+    }
+    if str_len(q) == 0 || str_contains("datatable table perf benchmark 1000 rows", q) == 1 {
+        let _ = dom::html_push("<button type=\"button\" class=\"tk-cmd-item\" data-action=\"go\" data-id=\"/data\"><span>Go to DataTable &amp; Speed Lab</span><span class=\"tk-cmd-hint\">#/data</span></button>")
+    }
+    if str_len(q) == 0 || str_contains("charts svg area bar sparkline donut live telemetry", q) == 1 {
+        let _ = dom::html_push("<button type=\"button\" class=\"tk-cmd-item\" data-action=\"go\" data-id=\"/charts\"><span>Go to Pure-WASM SVG Charts</span><span class=\"tk-cmd-hint\">#/charts</span></button>")
+    }
+    if str_len(q) == 0 || str_contains("kanban workflows stepper timeline combobox dropzone tree", q) == 1 {
+        let _ = dom::html_push("<button type=\"button\" class=\"tk-cmd-item\" data-action=\"go\" data-id=\"/workflows\"><span>Go to Kanban &amp; Workflows</span><span class=\"tk-cmd-hint\">#/workflows</span></button>")
+    }
+    if str_len(q) == 0 || str_contains("toasts callouts notifications feedback", q) == 1 {
+        let _ = dom::html_push("<button type=\"button\" class=\"tk-cmd-item\" data-action=\"go\" data-id=\"/feedback\"><span>Go to Floating Toasts</span><span class=\"tk-cmd-hint\">#/feedback</span></button>")
+    }
+    if str_len(q) == 0 || str_contains("theme dark light obsidian pumice", q) == 1 {
+        let _ = dom::html_push("<button type=\"button\" class=\"tk-cmd-item\" data-action=\"cmd\" data-id=\"theme\"><span>Toggle Dark / Light Theme</span><span class=\"tk-cmd-hint\">Action</span></button>")
+    }
+    if str_len(q) == 0 || str_contains("benchmark 1000 speed test wasm", q) == 1 {
+        let _ = dom::html_push("<button type=\"button\" class=\"tk-cmd-item\" data-action=\"cmd\" data-id=\"bench\"><span>Run 1,000-Row WASM Benchmark</span><span class=\"tk-cmd-hint\">Perf</span></button>")
+    }
+    return dom::html_commit("#cmd-list")
+}
+
+pub fn render_ui() -> i64 {
+    let r = dom_ui::route_path(dom::route())
+    let is_ctrl = str_eq(r, "/controls")
+    let is_ovl = str_eq(r, "/overlays")
+    let is_data = str_eq(r, "/data")
+    let is_charts = str_eq(r, "/charts")
+    let is_wf = str_eq(r, "/workflows")
+    let is_fb = str_eq(r, "/feedback")
+    let is_home = if is_ctrl == 0 && is_ovl == 0 && is_data == 0 && is_charts == 0 && is_wf == 0 && is_fb == 0 { 1 } else { 0 }
+
+    let _ = dom::set_class("#nav-overview", "active", is_home)
+    let _ = dom::set_class("#nav-controls", "active", is_ctrl)
+    let _ = dom::set_class("#nav-overlays", "active", is_ovl)
+    let _ = dom::set_class("#nav-data", "active", is_data)
+    let _ = dom::set_class("#nav-charts", "active", is_charts)
+    let _ = dom::set_class("#nav-workflows", "active", is_wf)
+    let _ = dom::set_class("#nav-feedback", "active", is_fb)
+    let _ = dom::set_visible("#view-overview", is_home)
+    let _ = dom::set_visible("#view-controls", is_ctrl)
+    let _ = dom::set_visible("#view-overlays", is_ovl)
+    let _ = dom::set_visible("#view-data", is_data)
+    let _ = dom::set_visible("#view-charts", is_charts)
+    let _ = dom::set_visible("#view-workflows", is_wf)
+    let _ = dom::set_visible("#view-feedback", is_fb)
+    let crumb = if is_ctrl == 1 { "Forms & Controls" } else if is_ovl == 1 { "Overlays & ⌘K" } else if is_data == 1 { "DataTable & Speed Lab" } else if is_charts == 1 { "Charts & Live SVG" } else if is_wf == 1 { "Kanban & Workflows" } else if is_fb == 1 { "Toasts & Callouts" } else { "Overview" }
+    let _ = dom::set_text("#crumb", crumb)
+
+    let _ = dom::set_visible("#demo-modal", dom::state_get(0))
+    let _ = dom::set_visible("#demo-drawer", dom::state_get(1))
+    let _ = dom::set_visible("#cmd-palette", dom::state_get(2))
+    let _ = dom::set_class("#sw-offline", "on", dom::state_get(7))
+    let _ = dom::set_class("#sw-audit", "on", dom::state_get(8))
+    let _ = dom::set_visible("#btn-spin-ico", dom::state_get(9))
+    let _ = dom::set_text("#btn-spin-lbl", if dom::state_get(9) == 1 { "Saving changes..." } else { "Simulate async save" })
+
+    let sf = dom::str_get(0)
+    let asc = dom::state_get(3)
+    let _ = dom::set_html("#s-id", dom_ui::sort_icon(str_eq(sf, "id"), asc))
+    let _ = dom::set_html("#s-name", dom_ui::sort_icon(str_eq(sf, "name"), asc))
+    let _ = dom::set_html("#s-region", dom_ui::sort_icon(str_eq(sf, "region"), asc))
+    let _ = dom::set_html("#s-p95", dom_ui::sort_icon(str_eq(sf, "p95"), asc))
+    let _ = dom::set_html("#s-rps", dom_ui::sort_icon(str_eq(sf, "rps"), asc))
+    let _ = dom::set_html("#s-status", dom_ui::sort_icon(str_eq(sf, "status"), asc))
+
+    let dens = dom::state_get(37)
+    let _ = dom::set_class("#dens-compact", "active", if dens == 0 { 1 } else { 0 })
+    let _ = dom::set_class("#dens-std", "active", if dens == 1 { 1 } else { 0 })
+    let _ = dom::set_class("#dens-cozy", "active", if dens == 2 { 1 } else { 0 })
+
+    let fst = dom::str_get(1)
+    let _ = dom::set_class("#f-all", "active", if str_len(fst) == 0 { 1 } else { 0 })
+    let _ = dom::set_class("#f-ok", "active", str_eq(fst, "ready"))
+    let _ = dom::set_class("#f-deg", "active", str_eq(fst, "degraded"))
+    return 0
+}
+
+fn dt_filter_expr() -> Str {
+    let fst = dom::str_get(1)
+    let freg = dom::str_get(8)
+    if str_len(fst) > 0 && str_len(freg) > 0 {
+        return f"status={fst}&region={freg}"
+    }
+    if str_len(fst) > 0 {
+        return f"status={fst}"
+    }
+    if str_len(freg) > 0 {
+        return f"region={freg}"
+    }
+    return ""
+}
+
+pub fn render_table() -> i64 {
+    let total = dom::store_len("_svcs")
+    let _ = dom::set_text("#nav-rows-count", f"{total}")
+    let hide_reg = dom::state_get(17)
+    let hide_lat = dom::state_get(38)
+    let hide_rps = dom::state_get(39)
+    let hide_st = dom::state_get(40)
+    let cols = 8 - hide_reg - hide_lat - hide_rps - hide_st
+    let _ = dom::set_visible("#th-region", if hide_reg == 1 { 0 } else { 1 })
+    let _ = dom::set_visible("#th-lat", if hide_lat == 1 { 0 } else { 1 })
+    let _ = dom::set_visible("#th-rps", if hide_rps == 1 { 0 } else { 1 })
+    let _ = dom::set_visible("#th-status", if hide_st == 1 { 0 } else { 1 })
+
+    let dens = dom::state_get(37)
+    let _ = dom::set_class("#dt-table", "tk-dt-compact", if dens == 0 { 1 } else { 0 })
+    let _ = dom::set_class("#dt-table", "tk-dt-cozy", if dens == 2 { 1 } else { 0 })
+
+    let q = dom::value("#dt-search")
+    let fexpr = dt_filter_expr()
+    let has_filter = if str_len(q) > 0 || str_len(fexpr) > 0 { 1 } else { 0 }
+    let _ = dom::set_visible("#dt-reset-btn", has_filter)
+
+    if dom::state_get(6) == 1 {
+        let _ = dom::set_html("#dt-body", dom_ui::skeleton_rows(cols, 6))
+        let _ = dom::set_html("#dt-pager", "")
+        return 0
+    }
+    let matched = dom::store_filter("_svcs", q, fexpr)
+    if matched == 0 {
+        let _ = dom::set_checked("#dt-sel-all", 0)
+        let _ = dom::set_html("#dt-body", dom_ui::empty_row(cols, "No matching services", "Press Reset Filters or clear search to inspect all services."))
+        let _ = dom::set_html("#dt-pager", "")
+        return 0
+    }
+
+    let psize = if dom::state_get(5) > 0 { dom::state_get(5) } else { 10 }
+    var page = if dom::state_get(4) > 0 { dom::state_get(4) } else { 1 }
+    let total_pages = (matched + psize - 1) / psize
+    if page > total_pages {
+        page = total_pages
+        let _ = dom::state_set(4, page)
+    }
+    let start_idx = (page - 1) * psize
+    let end_idx = start_idx + psize
+    let page_rows = if matched < end_idx { matched - start_idx } else { psize }
+    var active_idx = dom::state_get(36)
+    if active_idx >= page_rows {
+        active_idx = if page_rows > 0 { page_rows - 1 } else { 0 }
+        let _ = dom::state_set(36, active_idx)
+    }
+
+    let sel_cnt = dom::store_len("_sel")
+    let _ = dom::set_visible("#bulk-bar", if sel_cnt > 0 { 1 } else { 0 })
+    let _ = dom::set_text("#bulk-count", f"{sel_cnt} selected")
+    let exp_id = dom::str_get(4)
+
+    let _ = dom::html_begin()
+    var i = start_idx
+    var shown = 0
+    var page_sel = 0
+    while i < matched && i < end_idx {
+        let id = dom::store_view_id_at("_svcs", i)
+        let name = dom::store_field("_svcs", id, "name")
+        let reg = dom::store_field("_svcs", id, "region")
+        let st = dom::store_field("_svcs", id, "status")
+        let p95_s = dom::store_field("_svcs", id, "p95")
+        let rps_s = dom::store_field("_svcs", id, "rps")
+        let p95_v = parse_pos_i64(p95_s)
+        let safe_id = dom::escape_html(id)
+        let safe_name = dom::escape_html(name)
+        let safe_rps = if str_len(rps_s) > 0 { dom::escape_html(rps_s) } else { "0" }
+        let is_sel = if str_len(dom::store_get("_sel", id)) > 0 { 1 } else { 0 }
+        if is_sel == 1 { page_sel = page_sel + 1 }
+        let chk = if is_sel == 1 { "checked" } else { "" }
+        let is_exp = str_eq(exp_id, id)
+        let is_act = if shown == active_idx { 1 } else { 0 }
+        let r_cls_alt = if shown % 2 == 1 { "row-alt" } else { "" }
+        let r_cls_sel = if is_sel == 1 { " row-selected" } else { "" }
+        let r_cls_act = if is_act == 1 { " row-active" } else { "" }
+        let reg_tag = dom_ui::tag(reg, if str_eq(reg, "eu-central") == 1 { "bob" } else if str_eq(reg, "ap-tokyo") == 1 { "admin" } else { "user" })
+        let reg_td = if hide_reg == 1 { "" } else { f"<td class=\"col-owner\">{reg_tag}</td>" }
+        let lat_html = dom_ui::latency_cell(p95_v)
+        let lat_td = if hide_lat == 1 { "" } else { f"<td class=\"col-num\">{lat_html}</td>" }
+        let rps_td = if hide_rps == 1 { "" } else { f"<td class=\"col-num\">{safe_rps}/s</td>" }
+        let st_tag = dom_ui::tag(if str_eq(st, "ready") == 1 { "Ready" } else { "Degraded" }, if str_eq(st, "ready") == 1 { "done" } else { "warn" })
+        let st_td = if hide_st == 1 { "" } else { f"<td class=\"col-status\">{st_tag}</td>" }
+        let b_exp = dom_ui::expand_btn(id, is_exp)
+        let b_copy = dom_ui::action_btn("Copy", "ghost", "copy_id", id)
+        let b_insp = dom_ui::action_btn("Inspect", "secondary", "inspect", id)
+        let b_tog = dom_ui::action_btn("Toggle", "ghost", "toggle", id)
+        let _ = dom::html_push(f"<tr class=\"{r_cls_alt}{r_cls_sel}{r_cls_act}\" data-action=\"focus_row\" data-id=\"{shown}\"><td class=\"col-chk\"><input type=\"checkbox\" class=\"tk-check\" data-action=\"sel\" data-id=\"{safe_id}\" {chk} aria-label=\"Select {safe_id}\"/></td><td class=\"col-id\">{safe_id}</td><td class=\"cell-txt\"><span class=\"tk-cell-main\">{b_exp}<span>{safe_name}</span></span></td>{reg_td}{lat_td}{rps_td}{st_td}<td class=\"col-acts\"><span class=\"tk-row-acts\">{b_copy}{b_insp}{b_tog}</span></td></tr>")
+        if is_exp == 1 {
+            let safe_reg = dom::escape_html(reg)
+            let safe_st = dom::escape_html(st)
+            let _ = dom::html_push(f"<tr class=\"tk-dt-expand\"><td colspan=\"{cols}\"><div class=\"tk-dt-detail-grid\"><div class=\"tk-dt-detail-item\"><span>Service &amp; Region</span><strong>{safe_name} · {safe_reg}</strong></div><div class=\"tk-dt-detail-item\"><span>P95 Latency / RPS</span><strong>{p95_v} us · {safe_rps} req/s</strong></div><div class=\"tk-dt-detail-item\"><span>Transport &amp; Crypto</span><strong>TLS 1.3 + ML-KEM-768</strong></div><div class=\"tk-dt-detail-item\"><span>Runtime State</span><strong>{safe_st} · epoll 4w · 128 SSE</strong></div></div></td></tr>")
+        }
+        shown = shown + 1
+        i = i + 1
+    }
+    let _ = dom::set_checked("#dt-sel-all", if shown > 0 && page_sel == shown { 1 } else { 0 })
+    let _ = dom::html_commit("#dt-body")
+    let _ = dom::set_html("#dt-pager", dom_ui::pager_rich(page, total_pages, shown, matched))
+    return shown
+}
+
+pub fn seed_initial_services() -> i64 {
+    let arr = "[{\"id\":\"s01\",\"name\":\"edge-gateway-us\",\"region\":\"us-east\",\"p95\":320,\"rps\":8420,\"status\":\"ready\"},{\"id\":\"s02\",\"name\":\"auth-argon2-worker\",\"region\":\"us-east\",\"p95\":890,\"rps\":1240,\"status\":\"ready\"},{\"id\":\"s03\",\"name\":\"parquet-ingest-eu\",\"region\":\"eu-central\",\"p95\":1420,\"rps\":3180,\"status\":\"ready\"},{\"id\":\"s04\",\"name\":\"vector-ivf-index\",\"region\":\"ap-tokyo\",\"p95\":3120,\"rps\":960,\"status\":\"degraded\"},{\"id\":\"s05\",\"name\":\"ninep-namespace-gw\",\"region\":\"us-east\",\"p95\":280,\"rps\":5410,\"status\":\"ready\"},{\"id\":\"s06\",\"name\":\"tls-mlkem768-proxy\",\"region\":\"eu-central\",\"p95\":460,\"rps\":7290,\"status\":\"ready\"},{\"id\":\"s07\",\"name\":\"wal-kv-compactor\",\"region\":\"ap-tokyo\",\"p95\":780,\"rps\":2850,\"status\":\"ready\"},{\"id\":\"s08\",\"name\":\"wasm-asset-cdn\",\"region\":\"us-east\",\"p95\":190,\"rps\":9640,\"status\":\"ready\"},{\"id\":\"s09\",\"name\":\"sync-outbox-relay\",\"region\":\"eu-central\",\"p95\":2840,\"rps\":1520,\"status\":\"degraded\"},{\"id\":\"s10\",\"name\":\"audit-trace-sink\",\"region\":\"ap-tokyo\",\"p95\":610,\"rps\":4190,\"status\":\"ready\"},{\"id\":\"s11\",\"name\":\"sqlite-replica-01\",\"region\":\"us-east\",\"p95\":510,\"rps\":6320,\"status\":\"ready\"},{\"id\":\"s12\",\"name\":\"cron-scheduler-core\",\"region\":\"eu-central\",\"p95\":370,\"rps\":2110,\"status\":\"ready\"}]"
+    let _ = dom::store_load_json("_svcs", arr)
+    return dom::store_sort("_svcs", "id", 1)
+}
+
+pub fn render_charts() -> i64 {
+    let v0 = dom::state_get(20)
+    let v1 = dom::state_get(21)
+    let v2 = dom::state_get(22)
+    let v3 = dom::state_get(23)
+    let v4 = dom::state_get(24)
+    let v5 = dom::state_get(25)
+    let v6 = dom::state_get(26)
+    let v7 = dom::state_get(27)
+    let ticks = dom::state_get(11)
+    let live = if dom::state_get(12) > 0 { 1 } else { 0 }
+    let _ = dom::set_html("#chart-area", dom_charts::area_chart_8(v0, v1, v2, v3, v4, v5, v6, v7, "k"))
+    let _ = dom::set_html("#chart-bar", dom_charts::bar_chart_6("us-e", 420 + (ticks % 40), "eu-c", 315, "ap-t", 268, "us-w", 384, "sa-e", 142, "me-c", 196))
+    let _ = dom::set_html("#chart-multi", dom_charts::multi_area_6("Tektite WASM", 42, 48, 54, 62, 71, 78 + (ticks % 12), "Legacy JS", 18, 21, 24, 23, 27, 29, "k"))
+    let _ = dom::set_html("#chart-hbar", dom_charts::hbar_chart_5("Tektite WASM", 331, "Native C11", 112, "SolidJS", 840, "Vue 3", 1420, "React 19", 2180, "us"))
+    let _ = dom::set_html("#chart-donut", dom_charts::donut_3("WASM Apps", 64 + (ticks % 8), "SSE Live Hub", 28, "API RPC", 18, "nodes"))
+    let _ = dom::set_html("#chart-gauge", dom_charts::gauge(74 + (ticks % 20), 100, "%", "Capacity Headroom"))
+    let _ = dom::set_html("#spark-lat", dom_charts::sparkline_6(168, 154, 149, 145, 138, 132 + (ticks % 18)))
+    let _ = dom::set_html("#spark-subs", dom_charts::sparkline_6(310, 360, 420, 465, 498, 512 + (ticks * 3 % 60)))
+    let _ = dom::set_text("#kpi-sse-lat", f"{132 + (ticks % 18)} us")
+    let _ = dom::set_text("#kpi-sse-subs", f"{512 + (ticks * 3 % 60)}")
+    let _ = dom::set_text("#kpi-ticks", f"{ticks}")
+    let _ = dom::set_text("#area-status", if live == 1 { "Live (1.2s interval)" } else { "Paused" })
+    let _ = dom::set_text("#chart-live-btn", if live == 1 { "Pause Live Stream" } else { "Start Live Stream" })
+    return 0
+}
+
+pub fn render_stepper() -> i64 {
+    let cur = dom::state_get(13)
+    let _ = dom::html_begin()
+    var i = 1
+    while i <= 4 {
+        let lbl = if i == 1 { "Schema & Types" } else if i == 2 { "Auth & RBAC" } else if i == 3 { "SSE Pub/Sub Hub" } else { "Static Deploy" }
+        let cls = if i < cur { "tk-step done" } else if i == cur { "tk-step active" } else { "tk-step" }
+        let mark = if i < cur { "&#10003;" } else { f"{i}" }
+        let _ = dom::html_push(f"<button type=\"button\" class=\"{cls}\" data-action=\"step\" data-id=\"{i}\"><span class=\"tk-step-num\">{mark}</span><span>{lbl}</span></button>")
+        i = i + 1
+    }
+    let _ = dom::html_commit("#stepper-bar")
+    let desc = if cur == 1 {
+        "Step 1/4: Define typed structs + refinement invariants in pure .tek with zero build.rs."
+    } else if cur == 2 {
+        "Step 2/4: Enable Argon2id + HttpOnly JWT + CSRF double-submit + per-user RBAC scopes."
+    } else if cur == 3 {
+        "Step 3/4: Wire GET /api/events with web_sse_subscribe() & web_hub_publish() (64 KiB bounded queues)."
+    } else {
+        "Step 4/4: Compile to one static musl/macOS binary with Brotli-11 embedded WASM (< 2 MB)."
+    }
+    let _ = dom::set_text("#step-body", desc)
+    return cur
+}
+
+pub fn render_kanban_col(lane_id: Str, title: Str, badge_var: Str) -> i64 {
+    let n = dom::store_len("kanban")
+    var cnt = 0
+    var i = 0
+    while i < n {
+        let id = dom::store_id_at("kanban", i)
+        if str_eq(dom::store_field("kanban", id, "lane"), lane_id) == 1 {
+            cnt = cnt + 1
+        }
+        i = i + 1
+    }
+    let _ = dom::html_push(f"<div class=\"tk-kanban-col\" data-drop-zone=\"{lane_id}\"><div class=\"tk-kanban-hd\"><span>{title}</span><span class=\"tk-nav-count\">{cnt}</span></div>")
+    var j = 0
+    while j < n {
+        let id = dom::store_id_at("kanban", j)
+        let lane = dom::store_field("kanban", id, "lane")
+        if str_eq(lane, lane_id) == 1 {
+            let safe_id = dom::escape_html(id)
+            let txt = dom::escape_html(dom::store_field("kanban", id, "title"))
+            let tag = dom_ui::tag(dom::store_field("kanban", id, "tag"), badge_var)
+            let prev_btn = if str_eq(lane_id, "todo") == 0 {
+                dom_ui::action_btn("←", "ghost", "kb_prev", id)
+            } else {
+                ""
+            }
+            let next_btn = if str_eq(lane_id, "done") == 0 {
+                dom_ui::action_btn("→", "secondary", "kb_next", id)
+            } else {
+                ""
+            }
+            let _ = dom::html_push(f"<div class=\"tk-kanban-card\" draggable=\"true\" data-drag-id=\"{safe_id}\"><div class=\"tk-kanban-card-top\"><div class=\"tk-kanban-card-title\">{txt}</div><svg class=\"tk-grip\" width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"currentColor\" aria-hidden=\"true\"><circle cx=\"5\" cy=\"4\" r=\"1.2\"/><circle cx=\"11\" cy=\"4\" r=\"1.2\"/><circle cx=\"5\" cy=\"8\" r=\"1.2\"/><circle cx=\"11\" cy=\"8\" r=\"1.2\"/><circle cx=\"5\" cy=\"12\" r=\"1.2\"/><circle cx=\"11\" cy=\"12\" r=\"1.2\"/></svg></div><div class=\"tk-kanban-card-meta\">{tag}<div>{prev_btn}{next_btn}</div></div></div>")
+        }
+        j = j + 1
+    }
+    let _ = dom::html_push("</div>")
+    return cnt
+}
+
+pub fn render_kanban() -> i64 {
+    let _ = dom::html_begin()
+    let _ = render_kanban_col("todo", "Backlog", "user")
+    let _ = render_kanban_col("doing", "In Progress", "bob")
+    let _ = render_kanban_col("done", "Shipped", "done")
+    return dom::html_commit("#kanban-board")
+}
+
+pub fn push_combo_opt(val: Str, desc: Str, q: Str, cur: Str) -> i64 {
+    if str_len(q) == 0 || str_contains(val, q) == 1 || str_contains(desc, q) == 1 {
+        let cls = if str_eq(val, cur) == 1 { "tk-combo-opt selected" } else { "tk-combo-opt" }
+        let sv = dom::escape_html(val)
+        let sd = dom::escape_html(desc)
+        let _ = dom::html_push(f"<button type=\"button\" class=\"{cls}\" data-action=\"pick\" data-id=\"{sv}\"><span>{sv}</span><span class=\"tk-cmd-hint\">{sd}</span></button>")
+    }
+    return 0
+}
+
+pub fn render_combo() -> i64 {
+    let q = dom::value("#combo-input")
+    let cur = dom::str_get(3)
+    let _ = dom::set_text("#combo-val", cur)
+    let _ = dom::html_begin()
+    let ms_n = dom::store_len("ms_tags")
+    var k = 0
+    while k < ms_n {
+        let tid = dom::store_id_at("ms_tags", k)
+        let _ = dom::html_push(dom_ui::chip_removable(tid, tid))
+        k = k + 1
+    }
+    if ms_n == 0 {
+        let _ = dom::html_push("<span class=\"tk-field-help\">Click targets below to add chips...</span>")
+    }
+    let _ = dom::html_commit("#ms-chips")
+
+    let _ = dom::html_begin()
+    let _ = push_combo_opt("wasm32-wasip2", "Browser WASM frontend", q, cur)
+    let _ = push_combo_opt("x86_64-linux-musl", "Static Linux binary", q, cur)
+    let _ = push_combo_opt("aarch64-linux-musl", "ARM64 Graviton static", q, cur)
+    let _ = push_combo_opt("aarch64-darwin", "Apple Silicon native", q, cur)
+    let _ = push_combo_opt("x86_64-windows", "Windows PE executable", q, cur)
+    return dom::html_commit("#combo-menu")
+}
+
+pub fn render_calendar() -> i64 {
+    let yr = dom::state_get(28)
+    let mo = dom::state_get(29)
+    let d1 = dom::state_get(30)
+    let d2 = dom::state_get(31)
+    let _ = dom::set_html("#cal-slot", dom_ui::calendar_month(yr, mo, d1, d2))
+    let txt = if d2 > d1 { f"{yr}-{mo}-{d1} to {yr}-{mo}-{d2}" } else { f"{yr}-{mo}-{d1}" }
+    let _ = dom::set_text("#cal-readout", txt)
+    return 0
+}
+
+pub fn render_wf_chrome() -> i64 {
+    let _ = dom::set_html("#wf-breadcrumb", dom_ui::breadcrumb_3("Workspace", "#/overview", "Studio", "#/controls", "Kanban & Workflows"))
+    let _ = dom::set_html("#wf-meter", dom_ui::meter_group_3("WASM Assets", 19, "Parquet WAL", 54, "Free Headroom", 27))
+    let _ = dom::set_html("#wf-divider", dom_ui::divider("Overlay Badges"))
+    let b1 = dom_ui::overlay_badge("<button type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\">Alerts</button>", 4)
+    let b2 = dom_ui::overlay_badge("<span class=\"tk-avatar\">AL</span>", 2)
+    let b3 = dom_ui::overlay_badge("<button type=\"button\" class=\"tk-btn tk-btn-primary tk-btn-sm\">Deploys</button>", 9)
+    let _ = dom::set_html("#wf-obadges", f"{b1}{b2}{b3}")
+    return 0
+}
+
+pub fn render_account_menu() -> i64 {
+    let hd = dom_ui::menu_header("jacobi", "jacobi@tektite.dev · Ed25519", "Owner")
+    let l1 = dom_ui::menu_label("Workspace")
+    let i1 = dom_ui::menu_item("acct", "profile", "Profile & SSH Keys", "G P", 0)
+    let i2 = dom_ui::menu_item("acct", "tokens", "API Tokens (JWT)", "G T", 0)
+    let i3 = dom_ui::menu_item("acct", "billing", "Usage & Quotas", "", 0)
+    let sep1 = dom_ui::menu_sep()
+    let l2 = dom_ui::menu_label("Preferences")
+    let i4 = dom_ui::menu_item("acct", "cmdk", "Command Palette", "⌘K", 0)
+    let i5 = dom_ui::menu_item("acct", "theme", "Switch Dark / Light", "", 0)
+    let sep2 = dom_ui::menu_sep()
+    let i6 = dom_ui::menu_item("acct", "signout", "Sign out session", "", 1)
+    return dom::set_html("#acct-menu", f"{hd}{l1}{i1}{i2}{i3}{sep1}{l2}{i4}{i5}{sep2}{i6}")
+}
+
+pub fn render_rich_select() -> i64 {
+    let cur = dom::str_get(5)
+    let lbl = if str_eq(cur, "edge") == 1 {
+        "Tektite Edge — Single-Node Epoll"
+    } else if str_eq(cur, "mesh") == 1 {
+        "Tektite Mesh — Postgres LISTEN/NOTIFY"
+    } else {
+        "Tektite Pro — Multi-Replica Redis SSE"
+    }
+    let _ = dom::set_text("#rich-sel-label", lbl)
+    let c0 = if str_eq(cur, "pro") == 1 { "tk-sel-opt selected" } else { "tk-sel-opt" }
+    let c1 = if str_eq(cur, "edge") == 1 { "tk-sel-opt selected" } else { "tk-sel-opt" }
+    let c2 = if str_eq(cur, "mesh") == 1 { "tk-sel-opt selected" } else { "tk-sel-opt" }
+    let k0 = if str_eq(cur, "pro") == 1 { "✓" } else { "" }
+    let k1 = if str_eq(cur, "edge") == 1 { "✓" } else { "" }
+    let k2 = if str_eq(cur, "mesh") == 1 { "✓" } else { "" }
+    let html = f"<button type=\"button\" class=\"{c0}\" data-action=\"rsel\" data-id=\"pro\"><span class=\"tk-sel-opt-copy\"><strong>Tektite Pro</strong><span>Multi-replica Redis Pub/Sub SSE hub</span></span><span>{k0}</span></button><button type=\"button\" class=\"{c1}\" data-action=\"rsel\" data-id=\"edge\"><span class=\"tk-sel-opt-copy\"><strong>Tektite Edge</strong><span>Single-node zero-dep epoll + SQLite</span></span><span>{k1}</span></button><button type=\"button\" class=\"{c2}\" data-action=\"rsel\" data-id=\"mesh\"><span class=\"tk-sel-opt-copy\"><strong>Tektite Mesh</strong><span>PostgreSQL SCRAM + LISTEN/NOTIFY</span></span><span>{k2}</span></button>"
+    return dom::set_html("#rich-sel-menu", html)
+}
+
+pub fn render_extra_controls() -> i64 {
+    let _ = dom::set_html("#seg-slot", dom_ui::select_button_3("compact", "Compact", "balanced", "Balanced", "spacious", "Spacious", dom::str_get(6)))
+    let r = dom::state_get(32)
+    let _ = dom::set_html("#rating-slot", dom_ui::rating(r, 5))
+    let _ = dom::set_text("#rate-val", f"{r}")
+    let pinned = dom::state_get(33)
+    let _ = dom::set_class("#tog-pin-btn", "pressed", pinned)
+    let _ = dom::set_text("#tog-pin-btn", if pinned == 1 { "Pinned ✓" } else { "Pin Workspace" })
+    let editing = dom::state_get(34)
+    let title = dom::escape_html(dom::str_get(7))
+    if editing == 1 {
+        let _ = dom::set_html("#inplace-slot", f"<span class=\"tk-row\"><input id=\"inplace-input\" class=\"tk-edit-input\" value=\"{title}\"/><button type=\"button\" class=\"tk-btn tk-btn-primary tk-btn-sm\" data-action=\"inp_save\" data-id=\"1\">Save</button></span>")
+    } else {
+        let _ = dom::set_html("#inplace-slot", f"<button type=\"button\" class=\"tk-inplace\" data-action=\"inp_edit\" data-id=\"1\">{title} <span class=\"tk-field-help\">(click to edit)</span></button>")
+    }
+    return 0
+}
+
+pub fn render_terminal() -> i64 {
+    let n = dom::store_len("term")
+    let _ = dom::html_begin()
+    var i = 0
+    while i < n {
+        let id = dom::store_id_at("term", i)
+        let kind = dom::store_field("term", id, "kind")
+        let txt = dom::escape_html(dom::store_field("term", id, "text"))
+        let cls = if str_eq(kind, "ok") == 1 { "tk-term-line tk-term-ok" } else if str_eq(kind, "warn") == 1 { "tk-term-line tk-term-warn" } else if str_eq(kind, "err") == 1 { "tk-term-line tk-term-err" } else { "tk-term-line tk-term-info" }
+        let _ = dom::html_push(f"<div class=\"{cls}\">{txt}</div>")
+        i = i + 1
+    }
+    return dom::html_commit("#term-body")
+}
+
+pub fn render_dropzone_files() -> i64 {
+    let cnt = dom::state_get(14)
+    let _ = dom::html_begin()
+    var i = 1
+    while i <= cnt {
+        let fname = if i % 3 == 1 { f"app-{i}.wasm (16 KB)" } else if i % 3 == 2 { f"events-{i}.parquet (420 KB)" } else { f"spec-{i}.tla (4 KB)" }
+        let _ = dom::html_push(dom_ui::tag(fname, "open"))
+        i = i + 1
+    }
+    return dom::html_commit("#dropzone-list")
+}
+
+pub fn mount() -> i64 {
+    let _ = dom::state_set(0, 0)
+    let _ = dom::state_set(1, 0)
+    let _ = dom::state_set(2, 0)
+    let _ = dom::state_set(3, 1)
+    let _ = dom::state_set(4, 1)
+    let _ = dom::state_set(5, 10)
+    let _ = dom::state_set(6, 0)
+    let _ = dom::state_set(7, 1)
+    let _ = dom::state_set(8, 0)
+    let _ = dom::state_set(9, 0)
+    let _ = dom::state_set(11, 0)
+    let _ = dom::state_set(12, 0)
+    let _ = dom::state_set(13, 2)
+    let _ = dom::state_set(14, 1)
+    let _ = dom::state_set(15, 4)
+    let _ = dom::state_set(16, 0)
+    let _ = dom::state_set(17, 0)
+    let _ = dom::state_set(18, 0)
+    let _ = dom::state_set(20, 118)
+    let _ = dom::state_set(21, 142)
+    let _ = dom::state_set(22, 134)
+    let _ = dom::state_set(23, 168)
+    let _ = dom::state_set(24, 195)
+    let _ = dom::state_set(25, 184)
+    let _ = dom::state_set(26, 224)
+    let _ = dom::state_set(27, 248)
+    let _ = dom::state_set(28, 2026)
+    let _ = dom::state_set(29, 12)
+    let _ = dom::state_set(30, 10)
+    let _ = dom::state_set(31, 18)
+    let _ = dom::state_set(32, 4)
+    let _ = dom::state_set(33, 0)
+    let _ = dom::state_set(34, 0)
+    let _ = dom::state_set(35, 3)
+    let _ = dom::state_set(36, 0)
+    let _ = dom::state_set(37, 0)
+    let _ = dom::state_set(38, 0)
+    let _ = dom::state_set(39, 0)
+    let _ = dom::state_set(40, 0)
+    let _ = dom::str_set(0, "id")
+    let _ = dom::str_set(1, "")
+    let _ = dom::str_set(2, "arch")
+    let _ = dom::str_set(3, "wasm32-wasip2")
+    let _ = dom::str_set(4, "")
+    let _ = dom::str_set(5, "pro")
+    let _ = dom::str_set(6, "balanced")
+    let _ = dom::str_set(7, "tektite-prod-cluster")
+    let _ = dom::str_set(8, "")
+    let _ = dom::store_put("ms_tags", "wasm32-wasip2", "1")
+    let _ = dom::store_put("ms_tags", "aarch64-darwin", "1")
+    let _ = dom::store_load_json("term", "[{\"id\":\"t1\",\"kind\":\"ok\",\"text\":\"[ok] Tektite Studio WASM runtime booted (0 B arena leak)\"},{\"id\":\"t2\",\"kind\":\"info\",\"text\":\"[info] 16 TLA+ models + 22 mutation kills verified; 50+ UI components ready\"}]")
+    let _ = apply_theme(dom::storage_get("studio_theme"))
+    let _ = apply_toast_pos(dom::storage_get("studio_tpos"))
+    let _ = seed_initial_services()
+    let _ = dom::store_load_json("kanban", "[{\"id\":\"k1\",\"lane\":\"todo\",\"title\":\"Add WebTransport QUIC gateway\",\"tag\":\"net\"},{\"id\":\"k2\",\"lane\":\"todo\",\"title\":\"Native macOS Metal widget theme\",\"tag\":\"ui\"},{\"id\":\"k3\",\"lane\":\"doing\",\"title\":\"Non-blocking epoll SSE Pub/Sub Hub\",\"tag\":\"realtime\"},{\"id\":\"k4\",\"lane\":\"doing\",\"title\":\"Pure-WASM SVG Charting Library\",\"tag\":\"wasm\"},{\"id\":\"k5\",\"lane\":\"done\",\"title\":\"15 TLA+ specs + 20 mutation kills\",\"tag\":\"verified\"}]")
+
+    // Nav & topbar
+    let _ = dom::on("#theme-btn", "click", "on_toggle_theme")
+    let _ = dom::on("#acct-btn", "click", "on_open_acct")
+    let _ = dom::on("#open-acct2-btn", "click", "on_open_acct2")
+    let _ = dom::on_delegate("#acct-menu", "click", "on_acct_pick")
+    let _ = dom::on("#rich-sel-btn", "click", "on_open_rich_sel")
+    let _ = dom::on_delegate("#rich-sel-menu", "click", "on_rich_sel_pick")
+    let _ = dom::on_delegate("#seg-slot", "click", "on_seg_pick")
+    let _ = dom::on_delegate("#rating-slot", "click", "on_rate_pick")
+    let _ = dom::on("#tog-pin-btn", "click", "on_toggle_pin")
+    let _ = dom::on_delegate("#inplace-slot", "click", "on_inplace_act")
+    let _ = dom::on("#term-form", "submit", "on_term_submit")
+    let _ = dom::on("#open-cmd-btn", "click", "on_cmd_k")
+    let _ = dom::on("#open-cmd2-btn", "click", "on_cmd_k")
+    let _ = dom::on("#nav-overview", "click", "on_go_overview")
+    let _ = dom::on("#nav-controls", "click", "on_go_controls")
+    let _ = dom::on("#nav-overlays", "click", "on_go_overlays")
+    let _ = dom::on("#nav-data", "click", "on_go_data")
+    let _ = dom::on("#nav-charts", "click", "on_go_charts")
+    let _ = dom::on("#nav-workflows", "click", "on_go_workflows")
+    let _ = dom::on("#nav-feedback", "click", "on_go_feedback")
+
+    // Overview
+    let _ = dom::on("#hero-toast-btn", "click", "on_hero_toast")
+    let _ = dom::on_delegate("#ov-tabs", "click", "on_tab_click")
+    let _ = dom::on("#copy-code-btn", "click", "on_copy_code")
+
+    // Controls & Forms
+    let _ = dom::on("#btn-demo-primary", "click", "on_btn_demo")
+    let _ = dom::on("#btn-demo-secondary", "click", "on_btn_demo")
+    let _ = dom::on("#btn-demo-danger", "click", "on_btn_demo")
+    let _ = dom::on("#btn-demo-ghost", "click", "on_btn_demo")
+    let _ = dom::on("#btn-spin-toggle", "click", "on_toggle_spin")
+    let _ = dom::on("#sw-offline", "click", "on_sw_offline")
+    let _ = dom::on("#sw-audit", "click", "on_sw_audit")
+    let _ = dom::on("#slider-pct", "input", "on_slider")
+    let _ = dom::on("#f-name", "input", "on_validate_name")
+    let _ = dom::on("#f-bio", "input", "on_bio_input")
+    let _ = dom::on("#studio-form", "submit", "on_form_submit")
+    let _ = dom::on("#if-clear-btn", "click", "on_if_clear")
+    let _ = dom::on("#pw-input", "input", "on_pw_input")
+    let _ = dom::on("#pw-eye-btn", "click", "on_pw_toggle")
+    let _ = dom::on("#num-dec", "click", "on_num_dec")
+    let _ = dom::on("#num-inc", "click", "on_num_inc")
+    let _ = dom::on_delegate("#otp-row", "keyup", "on_otp_key")
+
+    // Overlays, Popovers, SplitButton, BlockUI & Cmd+K
+    let _ = dom::on("#open-modal-btn", "click", "on_open_modal")
+    let _ = dom::on("#close-modal-btn", "click", "on_close_overlays")
+    let _ = dom::on("#close-modal-btn2", "click", "on_close_overlays")
+    let _ = dom::on("#demo-modal-bd", "click", "on_close_overlays")
+    let _ = dom::on("#open-drawer-btn", "click", "on_open_drawer")
+    let _ = dom::on("#close-drawer-btn", "click", "on_close_overlays")
+    let _ = dom::on("#demo-drawer-bd", "click", "on_close_overlays")
+    let _ = dom::on("#open-confirm-btn", "click", "on_open_confirm")
+    let _ = dom::on("#open-pop-btn", "click", "on_open_pop")
+    let _ = dom::on("#pop-close-btn", "click", "on_close_pop")
+    let _ = dom::on("#open-pop-confirm-btn", "click", "on_open_pop_confirm")
+    let _ = dom::on("#pop-conf-cancel", "click", "on_close_pop")
+    let _ = dom::on("#pop-conf-ok", "click", "on_pop_confirm_ok")
+    let _ = dom::on("#split-main-btn", "click", "on_split_main")
+    let _ = dom::on("#split-caret-btn", "click", "on_split_caret")
+    let _ = dom::on_delegate("#split-menu", "click", "on_split_pick")
+    let _ = dom::on("#block-toggle-btn", "click", "on_toggle_block_ui")
+    let _ = dom::on("#cmd-bd", "click", "on_close_overlays")
+    let _ = dom::on("#cmd-input", "input", "on_cmd_input")
+    let _ = dom::on_delegate("#cmd-list", "click", "on_cmd_pick")
+
+    // DataTable & Speed Lab
+    let _ = dom::on("#bench-1k-btn", "click", "on_bench_1k")
+    let _ = dom::on("#dt-reset-btn", "click", "on_dt_reset_filters")
+    let _ = dom::on("#dt-export-btn", "click", "on_open_export_pop")
+    let _ = dom::on_delegate("#dt-export-pop", "click", "on_export_pick")
+    let _ = dom::on("#dt-qhelp-btn", "click", "on_open_qhelp")
+    let _ = dom::on_delegate("#dt-qhelp-pop", "click", "on_qhelp_pick")
+    let _ = dom::on("#dt-cols-btn", "click", "on_open_cols_pop")
+    let _ = dom::on_delegate("#dt-cols-pop", "change", "on_dt_col_toggle")
+    let _ = dom::on("#dt-sel-all", "change", "on_dt_sel_all")
+    let _ = dom::on("#skel-toggle-btn", "click", "on_toggle_skel")
+    let _ = dom::on("#dt-search", "input", "on_dt_search")
+    let _ = dom::on("#dt-region", "change", "on_dt_region")
+    let _ = dom::on_delegate("#dt-density", "click", "on_dt_density")
+    let _ = dom::on("#dt-psize", "change", "on_dt_psize")
+    let _ = dom::on_delegate("#dt-toolbar", "click", "on_dt_filter")
+    let _ = dom::on_delegate("#dt-thead", "click", "on_dt_sort")
+    let _ = dom::on_delegate("#dt-body", "click", "on_dt_row")
+    let _ = dom::on_delegate("#dt-body", "contextmenu", "on_dt_ctx")
+    let _ = dom::on_delegate("#row-ctx-menu", "click", "on_ctx_pick")
+    let _ = dom::on_delegate("#dt-pager", "click", "on_dt_pager")
+    let _ = dom::on("#vscroll-host", "scroll", "on_vscroll")
+    let _ = dom::on_delegate("#df-auto-head", "click", "on_df_auto_sort")
+    let _ = dom::on("#bulk-clear-btn", "click", "on_bulk_clear")
+    let _ = dom::on("#bulk-ready-btn", "click", "on_bulk_ready")
+    let _ = dom::on("#bulk-export-btn", "click", "on_bulk_export_json")
+    let _ = dom::on("#bulk-del-btn", "click", "on_bulk_del")
+
+    // Charts & Workflows
+    let _ = dom::on("#chart-tick-btn", "click", "on_telemetry_tick")
+    let _ = dom::on("#chart-live-btn", "click", "on_toggle_live_charts")
+    let _ = dom::on("#step-prev-btn", "click", "on_step_prev")
+    let _ = dom::on("#step-next-btn", "click", "on_step_next")
+    let _ = dom::on_delegate("#stepper-bar", "click", "on_step_click")
+    let _ = dom::on_delegate("#kanban-board", "click", "on_kanban_move")
+    let _ = dom::dnd_bind("#kanban-board", "on_kanban_drop")
+    let _ = dom::on("#combo-input", "input", "on_combo_filter")
+    let _ = dom::on_delegate("#combo-menu", "click", "on_combo_pick")
+    let _ = dom::on_delegate("#ms-chips", "click", "on_chip_remove")
+    let _ = dom::on_delegate("#cal-slot", "click", "on_cal_click")
+    let _ = dom::file_bind("#dropzone-box", "on_files_picked")
+
+    // Toasts Lab
+    let _ = dom::on("#t-pos-btn", "click", "on_toggle_tpos")
+    let _ = dom::on_delegate("#toast-lab-bar", "click", "on_toast_lab")
+    let _ = dom::on("#t-custom-form", "submit", "on_custom_toast")
+
+    let _ = dom::state_set(41, -1)
+    let _ = hydrate_table_from_url()
+    let _ = render_tab()
+    let _ = render_cmd_list()
+    let _ = render_table()
+    let _ = render_vscroll(0)
+    let _ = render_df_auto()
+    let _ = render_charts()
+    let _ = render_stepper()
+    let _ = render_kanban()
+    let _ = render_combo()
+    let _ = render_calendar()
+    let _ = render_wf_chrome()
+    let _ = render_account_menu()
+    let _ = render_rich_select()
+    let _ = render_extra_controls()
+    let _ = render_terminal()
+    let _ = render_dropzone_files()
+    return render_ui()
+}
+
+pub fn on_route_change() -> i64 {
+    let _ = hydrate_table_from_url()
+    let _ = render_table()
+    return render_ui()
+}
+pub fn on_go_overview() -> i64 { let _ = dom::navigate("/overview"); return render_ui() }
+pub fn on_go_controls() -> i64 { let _ = dom::navigate("/controls"); return render_ui() }
+pub fn on_go_overlays() -> i64 { let _ = dom::navigate("/overlays"); return render_ui() }
+pub fn on_go_data() -> i64 { let _ = dom::navigate("/data"); return render_ui() }
+pub fn on_go_charts() -> i64 { let _ = dom::navigate("/charts"); return render_ui() }
+pub fn on_go_workflows() -> i64 { let _ = dom::navigate("/workflows"); return render_ui() }
+pub fn on_go_feedback() -> i64 { let _ = dom::navigate("/feedback"); return render_ui() }
+
+pub fn on_telemetry_tick() -> i64 {
+    let t = dom::state_get(11) + 1
+    let _ = dom::state_set(11, t)
+    let _ = dom::state_set(20, dom::state_get(21))
+    let _ = dom::state_set(21, dom::state_get(22))
+    let _ = dom::state_set(22, dom::state_get(23))
+    let _ = dom::state_set(23, dom::state_get(24))
+    let _ = dom::state_set(24, dom::state_get(25))
+    let _ = dom::state_set(25, dom::state_get(26))
+    let _ = dom::state_set(26, dom::state_get(27))
+    let next_v = 140 + ((t * 53 + 29) % 135)
+    let _ = dom::state_set(27, next_v)
+    return render_charts()
+}
+
+pub fn on_toggle_live_charts() -> i64 {
+    let tid = dom::state_get(12)
+    if tid > 0 {
+        let _ = dom::clear_timer(tid)
+        let _ = dom::state_set(12, 0)
+        let _ = render_charts()
+        return dom::toast("info", "Paused live SVG telemetry stream.", 2200)
+    }
+    let next_tid = dom::set_interval(1200, "on_telemetry_tick")
+    let _ = dom::state_set(12, next_tid)
+    let _ = on_telemetry_tick()
+    return dom::toast("ok", "Live WASM SVG stream started (1.2s timer).", 2600)
+}
+
+pub fn on_step_prev() -> i64 {
+    let cur = dom::state_get(13)
+    if cur > 1 { let _ = dom::state_set(13, cur - 1) }
+    return render_stepper()
+}
+
+pub fn on_step_next() -> i64 {
+    let cur = dom::state_get(13)
+    if cur < 4 { let _ = dom::state_set(13, cur + 1) }
+    return render_stepper()
+}
+
+pub fn on_step_click() -> i64 {
+    let id = dom::event_id()
+    let n = if str_eq(id, "1") == 1 { 1 } else if str_eq(id, "2") == 1 { 2 } else if str_eq(id, "3") == 1 { 3 } else if str_eq(id, "4") == 1 { 4 } else { 0 }
+    if n > 0 {
+        let _ = dom::state_set(13, n)
+        return render_stepper()
+    }
+    return 0
+}
+
+pub fn on_kanban_move() -> i64 {
+    let act = dom::event_action()
+    let id = dom::event_id()
+    if str_len(id) == 0 { return 0 }
+    let lane = dom::store_field("kanban", id, "lane")
+    let title = dom::store_field("kanban", id, "title")
+    let tag = dom::store_field("kanban", id, "tag")
+    var next = lane
+    if str_eq(act, "kb_next") == 1 {
+        next = if str_eq(lane, "todo") == 1 { "doing" } else { "done" }
+    } else if str_eq(act, "kb_prev") == 1 {
+        next = if str_eq(lane, "done") == 1 { "doing" } else { "todo" }
+    } else {
+        return 0
+    }
+    let _ = dom::store_put("kanban", id, f"{{\"id\":\"{id}\",\"lane\":\"{next}\",\"title\":\"{title}\",\"tag\":\"{tag}\"}}")
+    let _ = render_kanban()
+    return dom::toast("ok", f"Moved card to {next}.", 2200)
+}
+
+pub fn on_kanban_drop() -> i64 {
+    let next = dom::event_action()
+    let id = dom::event_id()
+    if str_len(id) == 0 || str_len(next) == 0 { return 0 }
+    let title = dom::store_field("kanban", id, "title")
+    let tag = dom::store_field("kanban", id, "tag")
+    if str_len(title) == 0 { return 0 }
+    let _ = dom::store_put("kanban", id, f"{{\"id\":\"{id}\",\"lane\":\"{next}\",\"title\":\"{title}\",\"tag\":\"{tag}\"}}")
+    let _ = render_kanban()
+    return dom::toast("ok", f"Dropped '{title}' into {next}.", 2400)
+}
+
+pub fn on_open_acct() -> i64 { return dom::popover_open("#acct-menu", "#acct-btn", "bottom-end") }
+pub fn on_open_acct2() -> i64 { return dom::popover_open("#acct-menu", "#open-acct2-btn", "bottom") }
+
+pub fn on_acct_pick() -> i64 {
+    let id = dom::event_id()
+    let _ = dom::popover_close()
+    if str_eq(id, "cmdk") == 1 { return on_cmd_k() }
+    if str_eq(id, "theme") == 1 { return on_toggle_theme() }
+    if str_eq(id, "signout") == 1 { return dom::toast("warn", "Signed out demo account session.", 2800) }
+    return dom::toast("primary", f"Account action: {id}", 2400)
+}
+
+pub fn on_open_rich_sel() -> i64 { return dom::popover_open("#rich-sel-menu", "#rich-sel-btn", "bottom") }
+
+pub fn on_rich_sel_pick() -> i64 {
+    let id = dom::event_id()
+    let _ = dom::popover_close()
+    if str_len(id) > 0 {
+        let _ = dom::str_set(5, id)
+        let _ = render_rich_select()
+        return dom::toast("ok", f"Switched topology profile: {id}", 2400)
+    }
+    return 0
+}
+
+pub fn on_seg_pick() -> i64 {
+    let id = dom::event_id()
+    if str_len(id) > 0 {
+        let _ = dom::str_set(6, id)
+        let _ = render_extra_controls()
+        return dom::toast("info", f"Density set to {id}.", 2000)
+    }
+    return 0
+}
+
+pub fn on_rate_pick() -> i64 {
+    let id = dom::event_id()
+    var v = 1
+    while v <= 5 {
+        if str_eq(id, f"{v}") == 1 { break }
+        v = v + 1
+    }
+    let _ = dom::state_set(32, v)
+    let _ = render_extra_controls()
+    return dom::toast("ok", f"Rated {v} / 5 stars.", 2000)
+}
+
+pub fn on_toggle_pin() -> i64 {
+    let next = if dom::state_get(33) == 0 { 1 } else { 0 }
+    let _ = dom::state_set(33, next)
+    return render_extra_controls()
+}
+
+pub fn on_inplace_act() -> i64 {
+    let act = dom::event_action()
+    if str_eq(act, "inp_edit") == 1 {
+        let _ = dom::state_set(34, 1)
+        let _ = render_extra_controls()
+        let _ = dom::focus("#inplace-input")
+        return 1
+    }
+    if str_eq(act, "inp_save") == 1 {
+        let v = dom::value("#inplace-input")
+        if str_len(v) > 0 { let _ = dom::str_set(7, v) }
+        let _ = dom::state_set(34, 0)
+        let _ = render_extra_controls()
+        return dom::toast("ok", f"Renamed workspace to {v}.", 2400)
+    }
+    return 0
+}
+
+pub fn on_term_submit() -> i64 {
+    let cmd = dom::value("#term-input")
+    if str_len(cmd) == 0 { return 0 }
+    let _ = dom::set_value("#term-input", "")
+    if str_eq(cmd, "clear") == 1 {
+        let _ = dom::store_clear("term")
+        return render_terminal()
+    }
+    let seq = dom::state_get(35)
+    let _ = dom::state_set(35, seq + 2)
+    let _ = dom::store_put("term", f"t{seq}", f"{{\"id\":\"t{seq}\",\"kind\":\"info\",\"text\":\"tek> {cmd}\"}}")
+    if str_eq(cmd, "help") == 1 {
+        let _ = dom::store_put("term", f"t{seq + 1}", f"{{\"id\":\"t{seq + 1}\",\"kind\":\"ok\",\"text\":\"Commands: help | status | theme | clear\"}}")
+    } else if str_eq(cmd, "status") == 1 {
+        let _ = dom::store_put("term", f"t{seq + 1}", f"{{\"id\":\"t{seq + 1}\",\"kind\":\"ok\",\"text\":\"epolld=healthy sse_subs=500 wasm_heap_leak=0B tla_models=16\"}}")
+    } else if str_eq(cmd, "theme") == 1 {
+        let _ = on_toggle_theme()
+        let _ = dom::store_put("term", f"t{seq + 1}", f"{{\"id\":\"t{seq + 1}\",\"kind\":\"ok\",\"text\":\"Toggled Obsidian Dark / Pumice Light theme.\"}}")
+    } else {
+        let _ = dom::store_put("term", f"t{seq + 1}", f"{{\"id\":\"t{seq + 1}\",\"kind\":\"warn\",\"text\":\"Unknown command (try: help, status, theme, clear)\"}}")
+    }
+    return render_terminal()
+}
+
+pub fn on_combo_filter() -> i64 { return render_combo() }
+
+pub fn on_combo_pick() -> i64 {
+    let id = dom::event_id()
+    if str_len(id) > 0 {
+        let _ = dom::str_set(3, id)
+        if str_len(dom::store_get("ms_tags", id)) > 0 {
+            let _ = dom::store_del("ms_tags", id)
+        } else {
+            let _ = dom::store_put("ms_tags", id, "1")
+        }
+        let _ = render_combo()
+        return dom::toast("primary", f"Toggled target chip: {id}", 2200)
+    }
+    return 0
+}
+
+pub fn on_chip_remove() -> i64 {
+    let id = dom::event_id()
+    if str_len(id) > 0 {
+        let _ = dom::store_del("ms_tags", id)
+        let _ = render_combo()
+        return dom::toast("info", f"Removed target {id}.", 2000)
+    }
+    return 0
+}
+
+pub fn on_cal_click() -> i64 {
+    let act = dom::event_action()
+    let id = dom::event_id()
+    var yr = dom::state_get(28)
+    var mo = dom::state_get(29)
+    if str_eq(act, "cal_prev") == 1 {
+        mo = mo - 1
+        if mo < 1 {
+            mo = 12
+            yr = yr - 1
+        }
+        let _ = dom::state_set(28, yr)
+        let _ = dom::state_set(29, mo)
+        return render_calendar()
+    }
+    if str_eq(act, "cal_next") == 1 {
+        mo = mo + 1
+        if mo > 12 {
+            mo = 1
+            yr = yr + 1
+        }
+        let _ = dom::state_set(28, yr)
+        let _ = dom::state_set(29, mo)
+        return render_calendar()
+    }
+    if str_eq(act, "cal_day") == 1 {
+        var day = 1
+        while day <= 31 {
+            if str_eq(id, f"{day}") == 1 {
+                break
+            }
+            day = day + 1
+        }
+        let d1 = dom::state_get(30)
+        let d2 = dom::state_get(31)
+        if d2 > 0 || day < d1 {
+            let _ = dom::state_set(30, day)
+            let _ = dom::state_set(31, 0)
+        } else {
+            let _ = dom::state_set(31, day)
+        }
+        return render_calendar()
+    }
+    return 0
+}
+
+pub fn on_files_picked(files_json: Str) -> i64 {
+    let _ = dom::state_set(14, dom::state_get(14) + 1)
+    let _ = render_dropzone_files()
+    let _ = dom::toast("ok", f"File picker ready: {files_json}", 3000)
+    return 1
+}
+
+pub fn on_if_clear() -> i64 {
+    let _ = dom::set_value("#if-search", "")
+    let _ = dom::focus("#if-search")
+    return 0
+}
+
+pub fn on_pw_input() -> i64 {
+    let v = dom::value("#pw-input")
+    let n = str_len(v)
+    let _ = dom::set_class("#pw-bar", "tk-pw-weak", if n > 0 && n < 6 { 1 } else { 0 })
+    let _ = dom::set_class("#pw-bar", "tk-pw-med", if n >= 6 && n < 12 { 1 } else { 0 })
+    let _ = dom::set_class("#pw-bar", "tk-pw-strong", if n >= 12 { 1 } else { 0 })
+    let lbl = if n == 0 { "Empty" } else if n < 6 { "Weak" } else if n < 12 { "Fair" } else { "Strong (Argon2id ready)" }
+    return dom::set_text("#pw-label", lbl)
+}
+
+pub fn on_pw_toggle() -> i64 {
+    let show = if dom::state_get(16) == 0 { 1 } else { 0 }
+    let _ = dom::state_set(16, show)
+    let _ = dom::set_attr("#pw-input", "type", if show == 1 { "text" } else { "password" })
+    return dom::set_text("#pw-eye-btn", if show == 1 { "Hide" } else { "Show" })
+}
+
+pub fn on_num_dec() -> i64 {
+    let cur = dom::state_get(15)
+    let next = if cur > 1 { cur - 1 } else { 1 }
+    let _ = dom::state_set(15, next)
+    return dom::set_value("#num-val", f"{next}")
+}
+
+pub fn on_num_inc() -> i64 {
+    let cur = dom::state_get(15)
+    let next = if cur < 64 { cur + 1 } else { 64 }
+    let _ = dom::state_set(15, next)
+    return dom::set_value("#num-val", f"{next}")
+}
+
+pub fn on_otp_key() -> i64 {
+    let id = dom::event_id()
+    let key = dom::event_key()
+    let cur_v = dom::value(f"#otp-{id}")
+    if str_eq(key, "Backspace") == 1 && str_len(cur_v) == 0 {
+        if str_eq(id, "1") == 1 { let _ = dom::focus("#otp-0") }
+        else if str_eq(id, "2") == 1 { let _ = dom::focus("#otp-1") }
+        else if str_eq(id, "3") == 1 { let _ = dom::focus("#otp-2") }
+        else if str_eq(id, "4") == 1 { let _ = dom::focus("#otp-3") }
+        else if str_eq(id, "5") == 1 { let _ = dom::focus("#otp-4") }
+    } else if str_len(cur_v) == 1 {
+        if str_eq(id, "0") == 1 { let _ = dom::focus("#otp-1") }
+        else if str_eq(id, "1") == 1 { let _ = dom::focus("#otp-2") }
+        else if str_eq(id, "2") == 1 { let _ = dom::focus("#otp-3") }
+        else if str_eq(id, "3") == 1 { let _ = dom::focus("#otp-4") }
+        else if str_eq(id, "4") == 1 { let _ = dom::focus("#otp-5") }
+    }
+    let d0 = dom::value("#otp-0")
+    let d1 = dom::value("#otp-1")
+    let d2 = dom::value("#otp-2")
+    let d3 = dom::value("#otp-3")
+    let d4 = dom::value("#otp-4")
+    let d5 = dom::value("#otp-5")
+    let code = f"{d0}{d1}{d2}{d3}{d4}{d5}"
+    if str_len(code) == 6 {
+        let _ = dom::set_text("#otp-status", f"Verified 6-digit code {code} in pure WASM!")
+        return dom::toast("ok", f"2FA OTP {code} verified.", 2600)
+    }
+    let _ = dom::set_text("#otp-status", f"{str_len(code)} / 6 digits entered")
+    return 0
+}
+
+pub fn on_open_pop() -> i64 { return dom::popover_open("#demo-popover", "#open-pop-btn", "bottom") }
+pub fn on_close_pop() -> i64 { return dom::popover_close() }
+pub fn on_open_pop_confirm() -> i64 { return dom::popover_open("#demo-pop-confirm", "#open-pop-confirm-btn", "bottom") }
+pub fn on_pop_confirm_ok() -> i64 {
+    let _ = dom::popover_close()
+    return dom::toast("ok", "Edge cache flushed across all 6 PoPs!", 2800)
+}
+pub fn on_split_main() -> i64 { return dom::toast("ok", "Deploying production release...", 2600) }
+pub fn on_split_caret() -> i64 { return dom::popover_open("#split-menu", "#split-caret-btn", "bottom-end") }
+pub fn on_split_pick() -> i64 {
+    let id = dom::event_id()
+    let _ = dom::popover_close()
+    if str_eq(id, "rollback") == 1 { return dom::toast("danger", "Triggered instant rollback to previous digest.", 3200) }
+    return dom::toast("info", f"Queued split-button action: {id}", 2600)
+}
+
+pub fn on_toggle_block_ui() -> i64 {
+    let on = if dom::state_get(18) == 0 { 1 } else { 0 }
+    let _ = dom::state_set(18, on)
+    let _ = dom::set_visible("#block-veil-slot", on)
+    if on == 1 {
+        let _ = dom::set_html("#block-veil-slot", dom_ui::block_veil("Syncing cluster state..."))
+    } else {
+        let _ = dom::set_html("#block-veil-slot", "")
+    }
+    return on
+}
+
+pub fn on_open_cols_pop() -> i64 { return dom::popover_open("#dt-cols-pop", "#dt-cols-btn", "bottom-end") }
+
+pub fn on_dt_col_toggle() -> i64 {
+    let id = dom::event_id()
+    if str_eq(id, "region") == 1 {
+        let _ = dom::state_set(17, if dom::checked("#col-chk-region") == 1 { 0 } else { 1 })
+    } else if str_eq(id, "lat") == 1 {
+        let _ = dom::state_set(38, if dom::checked("#col-chk-lat") == 1 { 0 } else { 1 })
+    } else if str_eq(id, "rps") == 1 {
+        let _ = dom::state_set(39, if dom::checked("#col-chk-rps") == 1 { 0 } else { 1 })
+    } else if str_eq(id, "status") == 1 {
+        let _ = dom::state_set(40, if dom::checked("#col-chk-status") == 1 { 0 } else { 1 })
+    }
+    return render_table()
+}
+
+pub fn on_dt_region() -> i64 {
+    let _ = dom::str_set(8, dom::value("#dt-region"))
+    let _ = dom::state_set(4, 1)
+    let _ = dom::state_set(36, 0)
+    let _ = sync_table_url()
+    return render_table()
+}
+
+pub fn on_dt_density() -> i64 {
+    let id = dom::event_id()
+    let next = if str_eq(id, "2") == 1 { 2 } else if str_eq(id, "1") == 1 { 1 } else { 0 }
+    let _ = dom::state_set(37, next)
+    let _ = render_table()
+    return render_ui()
+}
+
+pub fn on_dt_reset_filters() -> i64 {
+    let _ = dom::set_value("#dt-search", "")
+    let _ = dom::set_value("#dt-region", "")
+    let _ = dom::str_set(1, "")
+    let _ = dom::str_set(8, "")
+    let _ = dom::state_set(4, 1)
+    let _ = dom::state_set(36, 0)
+    let _ = sync_table_url()
+    let _ = render_table()
+    let _ = render_ui()
+    return dom::toast("info", "Cleared all table filters.", 2000)
+}
+
+pub fn on_dt_sel_all() -> i64 {
+    let check_all = dom::checked("#dt-sel-all")
+    let q = dom::value("#dt-search")
+    let matched = dom::store_filter("_svcs", q, dt_filter_expr())
+    let psize = if dom::state_get(5) > 0 { dom::state_get(5) } else { 10 }
+    let page = if dom::state_get(4) > 0 { dom::state_get(4) } else { 1 }
+    let start_idx = (page - 1) * psize
+    let end_idx = start_idx + psize
+    var i = start_idx
+    while i < matched && i < end_idx {
+        let id = dom::store_view_id_at("_svcs", i)
+        if check_all == 1 {
+            let _ = dom::store_put("_sel", id, "1")
+        } else {
+            let _ = dom::store_del("_sel", id)
+        }
+        i = i + 1
+    }
+    return render_table()
+}
+
+pub fn on_bulk_clear() -> i64 {
+    let _ = dom::store_clear("_sel")
+    return render_table()
+}
+
+pub fn on_key() -> i64 {
+    if str_eq(dom_ui::route_path(dom::route()), "/data") == 0 { return 0 }
+    if dom::state_get(0) == 1 || dom::state_get(1) == 1 || dom::state_get(2) == 1 { return 0 }
+    let k = dom::event_key()
+    if str_eq(k, "/") == 1 {
+        let _ = dom::focus("#dt-search")
+        return 1
+    }
+    let matched = dom::store_filter("_svcs", dom::value("#dt-search"), dt_filter_expr())
+    if matched <= 0 { return 0 }
+    let psize = if dom::state_get(5) > 0 { dom::state_get(5) } else { 10 }
+    let page = if dom::state_get(4) > 0 { dom::state_get(4) } else { 1 }
+    let start_idx = (page - 1) * psize
+    let page_rows = if matched - start_idx < psize { matched - start_idx } else { psize }
+    let cur = dom::state_get(36)
+    if str_eq(k, "j") == 1 || str_eq(k, "ArrowDown") == 1 {
+        let next = if cur + 1 < page_rows { cur + 1 } else { page_rows - 1 }
+        let _ = dom::state_set(36, next)
+        let _ = render_table()
+        return 1
+    }
+    if str_eq(k, "k") == 1 || str_eq(k, "ArrowUp") == 1 {
+        let next = if cur > 0 { cur - 1 } else { 0 }
+        let _ = dom::state_set(36, next)
+        let _ = render_table()
+        return 1
+    }
+    let row_id = dom::store_view_id_at("_svcs", start_idx + cur)
+    if str_len(row_id) == 0 { return 0 }
+    if str_eq(k, "x") == 1 {
+        if str_len(dom::store_get("_sel", row_id)) > 0 { let _ = dom::store_del("_sel", row_id) }
+        else { let _ = dom::store_put("_sel", row_id, "1") }
+        let _ = render_table()
+        return 1
+    }
+    if str_eq(k, "Enter") == 1 {
+        let cur_exp = dom::str_get(4)
+        let _ = dom::str_set(4, if str_eq(cur_exp, row_id) == 1 { "" } else { row_id })
+        let _ = render_table()
+        return 1
+    }
+    return 0
+}
+
+pub fn on_open_export_pop() -> i64 { return dom::popover_open("#dt-export-pop", "#dt-export-btn", "bottom-end") }
+
+pub fn on_open_qhelp() -> i64 { return dom::popover_open("#dt-qhelp-pop", "#dt-qhelp-btn", "bottom") }
+
+pub fn on_qhelp_pick() -> i64 {
+    let id = dom::event_id()
+    let _ = dom::popover_close()
+    let q = if str_eq(id, "regex") == 1 {
+        "service ~= \"edge|tls\""
+    } else if str_eq(id, "exact") == 1 {
+        "region == \"us-east\""
+    } else if str_eq(id, "num") == 1 {
+        "p95 > 1000"
+    } else if str_eq(id, "combo") == 1 {
+        "region != \"ap-tokyo\" p95 < 600"
+    } else {
+        ""
+    }
+    let _ = dom::set_value("#dt-search", q)
+    let _ = dom::state_set(4, 1)
+    let _ = dom::state_set(36, 0)
+    let _ = sync_table_url()
+    return render_table()
+}
+
+pub fn hydrate_table_from_url() -> i64 {
+    let r = dom::route()
+    if str_eq(dom_ui::route_path(r), "/data") == 0 { return 0 }
+    let uq = dom_ui::route_param(r, "q")
+    let ust = dom_ui::route_param(r, "status")
+    let ureg = dom_ui::route_param(r, "region")
+    let usort = dom_ui::route_param(r, "sort")
+    let udir = dom_ui::route_param(r, "dir")
+    let upage = dom_ui::route_param(r, "page")
+    if str_len(uq) > 0 { let _ = dom::set_value("#dt-search", uq) }
+    if str_len(ust) > 0 { let _ = dom::str_set(1, ust) }
+    if str_len(ureg) > 0 {
+        let _ = dom::str_set(8, ureg)
+        let _ = dom::set_value("#dt-region", ureg)
+    }
+    if str_len(usort) > 0 {
+        let asc = if str_eq(udir, "0") == 1 { 0 } else { 1 }
+        let _ = dom::str_set(0, usort)
+        let _ = dom::state_set(3, asc)
+        let _ = dom::store_sort("_svcs", usort, asc)
+    }
+    if str_len(upage) > 0 {
+        let p = parse_pos_i64(upage)
+        if p > 0 { let _ = dom::state_set(4, p) }
+    }
+    return 1
+}
+
+pub fn sync_table_url() -> i64 {
+    if str_eq(dom_ui::route_path(dom::route()), "/data") == 0 { return 0 }
+    let q = dom::value("#dt-search")
+    let fst = dom::str_get(1)
+    let freg = dom::str_get(8)
+    let sf = dom::str_get(0)
+    let asc = dom::state_get(3)
+    let page = if dom::state_get(4) > 0 { dom::state_get(4) } else { 1 }
+    let _ = sbuf_begin()
+    let _ = sbuf_push_str("/data")
+    var sep = "?"
+    if str_len(q) > 0 {
+        let _ = sbuf_push_str(sep)
+        let _ = sbuf_push_str("q=")
+        let _ = sbuf_push_str(dom::url_encode(q))
+        sep = "&"
+    }
+    if str_len(fst) > 0 {
+        let _ = sbuf_push_str(sep)
+        let _ = sbuf_push_str("status=")
+        let _ = sbuf_push_str(fst)
+        sep = "&"
+    }
+    if str_len(freg) > 0 {
+        let _ = sbuf_push_str(sep)
+        let _ = sbuf_push_str("region=")
+        let _ = sbuf_push_str(freg)
+        sep = "&"
+    }
+    if str_eq(sf, "id") == 0 || asc == 0 {
+        let _ = sbuf_push_str(sep)
+        let _ = sbuf_push_str("sort=")
+        let _ = sbuf_push_str(sf)
+        let _ = sbuf_push_str("&dir=")
+        let _ = sbuf_push_i64(asc)
+        sep = "&"
+    }
+    if page > 1 {
+        let _ = sbuf_push_str(sep)
+        let _ = sbuf_push_str("page=")
+        let _ = sbuf_push_i64(page)
+    }
+    let next_url = sbuf_finish()
+    return dom::navigate(next_url)
+}
+
+pub fn render_vscroll(top_idx: i64) -> i64 {
+    let t0 = dom::now_us()
+    let total = 50000
+    let win = 24
+    let start = if top_idx < 0 { 0 } else if top_idx > total - win { total - win } else { top_idx }
+    let _ = dom::html_begin()
+    var i = 0
+    while i < win {
+        let idx = start + i
+        let row_num = idx + 1
+        let reg = if idx % 3 == 0 { "us-east" } else if idx % 3 == 1 { "eu-central" } else { "ap-tokyo" }
+        let reg_v = if idx % 3 == 0 { "user" } else if idx % 3 == 1 { "bob" } else { "admin" }
+        let deg = if idx % 7 == 0 { 1 } else { 0 }
+        let p95 = if deg == 1 { 2600 + ((idx * 53) % 1400) } else { 180 + ((idx * 29) % 850) }
+        let rps = 350 + ((idx * 137) % 9400)
+        let rcls = if i % 2 == 1 { "tk-vscroll-row alt" } else { "tk-vscroll-row" }
+        let reg_t = dom_ui::tag(reg, reg_v)
+        let lat_h = dom_ui::latency_cell(p95)
+        let st_t = dom_ui::tag(if deg == 1 { "Degraded" } else { "Ready" }, if deg == 1 { "warn" } else { "done" })
+        let _ = dom::html_push(f"<div class=\"{rcls}\"><span class=\"col-id\">ev-{row_num}</span><span class=\"cell-txt\">morsel-stream-{row_num}</span><span>{reg_t}</span><span class=\"tk-vscroll-num\">{lat_h}</span><span class=\"tk-vscroll-num\">{rps}/s</span><span>{st_t}</span></div>")
+        i = i + 1
+    }
+    let _ = dom::html_commit("#vscroll-inner")
+    let dt = dom::now_us() - t0
+    let end_num = start + win
+    let first_num = start + 1
+    let _ = dom::set_text("#vs-meta", f"Rows {first_num}..{end_num} of 50,000 · 24 DOM nodes · {dt} us")
+    return win
+}
+
+pub fn on_vscroll() -> i64 {
+    let top = parse_pos_i64(dom::event_id())
+    return render_vscroll(top)
+}
+
+pub fn render_df_auto() -> i64 {
+    let schema = "id:ID:id,name:Service:str,region:Region:badge,p95:P95 Lat:lat,rps:RPS:num,status:Status:status"
+    let _ = dom_ui::df_auto_head("#df-auto-head", schema)
+    let _ = dom::store_filter("_svcs", "", "")
+    return dom_ui::df_auto_rows("#df-auto-body", "_svcs", schema, 0, 6)
+}
+
+pub fn on_df_auto_sort() -> i64 {
+    let f = dom::event_id()
+    if str_len(f) == 0 { return 0 }
+    let asc = if str_eq(dom::str_get(0), f) == 1 && dom::state_get(3) == 1 { 0 } else { 1 }
+    let _ = dom::str_set(0, f)
+    let _ = dom::state_set(3, asc)
+    let _ = dom::store_sort("_svcs", f, asc)
+    let _ = render_df_auto()
+    let _ = render_table()
+    return render_ui()
+}
+
+pub fn on_dt_ctx() -> i64 {
+    let act = dom::event_action()
+    let raw_id = dom::event_id()
+    var svc_id = raw_id
+    if str_eq(act, "focus_row") == 1 {
+        let idx = parse_pos_i64(raw_id)
+        let psize = if dom::state_get(5) > 0 { dom::state_get(5) } else { 10 }
+        let page = if dom::state_get(4) > 0 { dom::state_get(4) } else { 1 }
+        svc_id = dom::store_view_id_at("_svcs", (page - 1) * psize + idx)
+    }
+    if str_len(svc_id) == 0 { return 0 }
+    let _ = dom::str_set(9, svc_id)
+    let nm = dom::store_field("_svcs", svc_id, "name")
+    let reg = dom::store_field("_svcs", svc_id, "region")
+    let st = dom::store_field("_svcs", svc_id, "status")
+    let hd = dom_ui::menu_header(nm, f"{svc_id} · {reg}", st)
+    let l1 = dom_ui::menu_label("Row Actions")
+    let i1 = dom_ui::menu_item("ctx", "inspect", "Inspect Service", "Enter", 0)
+    let i2 = dom_ui::menu_item("ctx", "toggle", "Toggle Ready / Degraded", "T", 0)
+    let i3 = dom_ui::menu_item("ctx", "copy_id", "Copy Service ID", "C", 0)
+    let i4 = dom_ui::menu_item("ctx", "copy_json", "Copy Row JSON", "J", 0)
+    let sp = dom_ui::menu_sep()
+    let i5 = dom_ui::menu_item("ctx", "delete", "Delete Service", "Del", 1)
+    let _ = dom::set_html("#row-ctx-menu", f"{hd}{l1}{i1}{i2}{i3}{i4}{sp}{i5}")
+    return dom::popover_open("#row-ctx-menu", "@cursor", "")
+}
+
+pub fn on_ctx_pick() -> i64 {
+    let op = dom::event_id()
+    let id = dom::str_get(9)
+    let _ = dom::popover_close()
+    if str_len(id) == 0 { return 0 }
+    if str_eq(op, "inspect") == 1 {
+        let nm = dom::store_field("_svcs", id, "name")
+        let reg = dom::store_field("_svcs", id, "region")
+        let p95 = dom::store_field("_svcs", id, "p95")
+        let rps = dom::store_field("_svcs", id, "rps")
+        let _ = dom::set_text("#drawer-title", f"Service: {nm}")
+        let _ = dom::set_text("#drawer-sub", f"ID {id} · Region {reg} · P95 {p95} us · {rps} req/s")
+        let _ = dom::state_set(1, 1)
+        return render_ui()
+    }
+    if str_eq(op, "toggle") == 1 {
+        let nm = dom::store_field("_svcs", id, "name")
+        let reg = dom::store_field("_svcs", id, "region")
+        let p95 = dom::store_field("_svcs", id, "p95")
+        let rps = dom::store_field("_svcs", id, "rps")
+        let next = if str_eq(dom::store_field("_svcs", id, "status"), "ready") == 1 { "degraded" } else { "ready" }
+        let _ = dom::store_put("_svcs", id, f"{{\"id\":\"{id}\",\"name\":\"{nm}\",\"region\":\"{reg}\",\"p95\":{p95},\"rps\":{rps},\"status\":\"{next}\"}}")
+        let _ = render_table()
+        return dom::toast("ok", f"{nm} marked {next}.", 2400)
+    }
+    if str_eq(op, "copy_id") == 1 {
+        let _ = dom::copy_text(id)
+        return dom::toast("info", f"Copied service ID {id}.", 2000)
+    }
+    if str_eq(op, "copy_json") == 1 {
+        let raw = dom::store_get("_svcs", id)
+        let _ = dom::copy_text(raw)
+        return dom::toast("info", f"Copied JSON for {id} to clipboard.", 2200)
+    }
+    if str_eq(op, "delete") == 1 {
+        let _ = dom::store_del("_svcs", id)
+        let _ = dom::store_del("_sel", id)
+        let _ = render_table()
+        return dom::toast("warn", f"Deleted service {id}.", 2600)
+    }
+    return 0
+}
+
+pub fn export_format(fmt: Str, only_selected: i64) -> i64 {
+    let n = if only_selected == 1 {
+        dom::store_len("_sel")
+    } else {
+        dom::store_filter("_svcs", dom::value("#dt-search"), dt_filter_expr())
+    }
+    let lim = if n < 250 { n } else { 250 }
+    let _ = sbuf_begin()
+    if str_eq(fmt, "json") == 1 {
+        let _ = sbuf_push_str("[\n")
+    } else if str_eq(fmt, "md") == 1 {
+        let _ = sbuf_push_str("| ID | Service | Region | P95 (us) | RPS | Status |\n| --- | --- | --- | ---: | ---: | --- |\n")
+    } else if str_eq(fmt, "tsv") == 1 {
+        let _ = sbuf_push_str("id\tname\tregion\tp95_us\trps\tstatus\n")
+    } else if str_eq(fmt, "csv") == 1 {
+        let _ = sbuf_push_str("id,name,region,p95_us,rps,status\n")
+    }
+    var i = 0
+    while i < lim {
+        let id = if only_selected == 1 { dom::store_id_at("_sel", i) } else { dom::store_view_id_at("_svcs", i) }
+        let nm = dom::store_field("_svcs", id, "name")
+        let reg = dom::store_field("_svcs", id, "region")
+        let p95 = dom::store_field("_svcs", id, "p95")
+        let rps = dom::store_field("_svcs", id, "rps")
+        let st = dom::store_field("_svcs", id, "status")
+        if str_eq(fmt, "json") == 1 {
+            if i > 0 { let _ = sbuf_push_str(",\n") }
+            let _ = sbuf_push_str("  {\"id\":\"")
+            let _ = sbuf_push_str(id)
+            let _ = sbuf_push_str("\",\"name\":\"")
+            let _ = sbuf_push_str(nm)
+            let _ = sbuf_push_str("\",\"region\":\"")
+            let _ = sbuf_push_str(reg)
+            let _ = sbuf_push_str("\",\"p95\":")
+            let _ = sbuf_push_str(p95)
+            let _ = sbuf_push_str(",\"rps\":")
+            let _ = sbuf_push_str(rps)
+            let _ = sbuf_push_str(",\"status\":\"")
+            let _ = sbuf_push_str(st)
+            let _ = sbuf_push_str("\"}")
+        } else if str_eq(fmt, "ndjson") == 1 {
+            let _ = sbuf_push_str("{\"id\":\"")
+            let _ = sbuf_push_str(id)
+            let _ = sbuf_push_str("\",\"name\":\"")
+            let _ = sbuf_push_str(nm)
+            let _ = sbuf_push_str("\",\"region\":\"")
+            let _ = sbuf_push_str(reg)
+            let _ = sbuf_push_str("\",\"p95\":")
+            let _ = sbuf_push_str(p95)
+            let _ = sbuf_push_str(",\"rps\":")
+            let _ = sbuf_push_str(rps)
+            let _ = sbuf_push_str(",\"status\":\"")
+            let _ = sbuf_push_str(st)
+            let _ = sbuf_push_str("\"}\n")
+        } else if str_eq(fmt, "md") == 1 {
+            let _ = sbuf_push_str("| ")
+            let _ = sbuf_push_str(id)
+            let _ = sbuf_push_str(" | ")
+            let _ = sbuf_push_str(nm)
+            let _ = sbuf_push_str(" | ")
+            let _ = sbuf_push_str(reg)
+            let _ = sbuf_push_str(" | ")
+            let _ = sbuf_push_str(p95)
+            let _ = sbuf_push_str(" | ")
+            let _ = sbuf_push_str(rps)
+            let _ = sbuf_push_str(" | ")
+            let _ = sbuf_push_str(st)
+            let _ = sbuf_push_str(" |\n")
+        } else if str_eq(fmt, "tsv") == 1 {
+            let _ = sbuf_push_str(id)
+            let _ = sbuf_push_str("\t")
+            let _ = sbuf_push_str(nm)
+            let _ = sbuf_push_str("\t")
+            let _ = sbuf_push_str(reg)
+            let _ = sbuf_push_str("\t")
+            let _ = sbuf_push_str(p95)
+            let _ = sbuf_push_str("\t")
+            let _ = sbuf_push_str(rps)
+            let _ = sbuf_push_str("\t")
+            let _ = sbuf_push_str(st)
+            let _ = sbuf_push_str("\n")
+        } else {
+            let _ = sbuf_push_str(id)
+            let _ = sbuf_push_str(",")
+            let _ = sbuf_push_str(nm)
+            let _ = sbuf_push_str(",")
+            let _ = sbuf_push_str(reg)
+            let _ = sbuf_push_str(",")
+            let _ = sbuf_push_str(p95)
+            let _ = sbuf_push_str(",")
+            let _ = sbuf_push_str(rps)
+            let _ = sbuf_push_str(",")
+            let _ = sbuf_push_str(st)
+            let _ = sbuf_push_str("\n")
+        }
+        i = i + 1
+    }
+    if str_eq(fmt, "json") == 1 {
+        let _ = sbuf_push_str("\n]\n")
+    }
+    let payload = sbuf_finish()
+    if str_eq(fmt, "tsv") == 1 {
+        let _ = dom::copy_text(payload)
+        return dom::toast("ok", f"Copied {lim} rows as TSV to clipboard.", 2800)
+    }
+    let fname = if str_eq(fmt, "json") == 1 { "tektite-services.json" } else if str_eq(fmt, "ndjson") == 1 { "tektite-services.ndjson" } else if str_eq(fmt, "md") == 1 { "tektite-services.md" } else { "tektite-services.csv" }
+    let mime = if str_eq(fmt, "json") == 1 { "application/json" } else if str_eq(fmt, "ndjson") == 1 { "application/x-ndjson" } else if str_eq(fmt, "md") == 1 { "text/markdown;charset=utf-8" } else { "text/csv;charset=utf-8" }
+    let bytes = dom::download_text(fname, mime, payload)
+    return dom::toast("ok", f"Exported {lim} rows ({bytes} bytes {fmt}).", 3000)
+}
+
+pub fn on_export_pick() -> i64 {
+    let fmt = dom::event_id()
+    let _ = dom::popover_close()
+    return export_format(fmt, 0)
+}
+
+pub fn on_bulk_export_json() -> i64 {
+    return export_format("json", 1)
+}
+
+pub fn on_export_csv() -> i64 {
+    return export_format("csv", 0)
+}
+
+pub fn on_dropzone_add() -> i64 {
+    let next = dom::state_get(14) + 1
+    let _ = dom::state_set(14, next)
+    let _ = render_dropzone_files()
+    return dom::toast("ok", f"Attached artifact #{next} (SHA-256 verified).", 2400)
+}
+
+pub fn on_toggle_theme() -> i64 {
+    let cur = dom::storage_get("studio_theme")
+    return apply_theme(if str_eq(cur, "light") == 1 { "dark" } else { "light" })
+}
+
+pub fn on_cmd_k() -> i64 {
+    let next = if dom::state_get(2) == 0 { 1 } else { 0 }
+    let _ = dom::state_set(2, next)
+    let _ = render_ui()
+    if next == 1 {
+        let _ = dom::set_value("#cmd-input", "")
+        let _ = render_cmd_list()
+        let _ = dom::focus("#cmd-input")
+    }
+    return next
+}
+
+pub fn on_cmd_input() -> i64 { return render_cmd_list() }
+
+pub fn on_cmd_pick() -> i64 {
+    let act = dom::event_action()
+    let id = dom::event_id()
+    let _ = dom::state_set(2, 0)
+    if str_eq(act, "go") == 1 {
+        let _ = dom::navigate(id)
+    } else if str_eq(id, "theme") == 1 {
+        let _ = on_toggle_theme()
+    } else if str_eq(id, "bench") == 1 {
+        let _ = dom::navigate("/data")
+        let _ = on_bench_1k()
+    }
+    return render_ui()
+}
+
+pub fn on_escape() -> i64 {
+    if dom::state_get(0) == 1 || dom::state_get(1) == 1 || dom::state_get(2) == 1 {
+        return on_close_overlays()
+    }
+    if str_eq(dom_ui::route_path(dom::route()), "/data") == 1 && dom::store_len("_sel") > 0 {
+        return on_bulk_clear()
+    }
+    return on_close_overlays()
+}
+
+pub fn on_close_overlays() -> i64 {
+    let _ = dom::state_set(0, 0)
+    let _ = dom::state_set(1, 0)
+    let _ = dom::state_set(2, 0)
+    return render_ui()
+}
+
+pub fn on_open_modal() -> i64 { let _ = dom::state_set(0, 1); return render_ui() }
+pub fn on_open_drawer() -> i64 { let _ = dom::state_set(1, 1); return render_ui() }
+
+pub fn on_open_confirm() -> i64 {
+    return dom::confirm("Reset service catalog?", "This restores the 12 default services in the DataTable.", "Reset catalog", "on_confirm_reset")
+}
+
+pub fn on_confirm_reset() -> i64 {
+    let _ = dom::store_clear("_sel")
+    let _ = seed_initial_services()
+    let _ = render_table()
+    return dom::toast("ok", "Service catalog restored to 12 defaults.", 3200)
+}
+
+pub fn on_hero_toast() -> i64 {
+    return dom::toast("primary", "Pure .tek WASM floating toast — auto-fades cleanly!", 3600)
+}
+
+pub fn on_tab_click() -> i64 {
+    let _ = dom::str_set(2, dom::event_id())
+    return render_tab()
+}
+
+pub fn on_copy_code() -> i64 {
+    let _ = dom::copy_text("let _ = dom::toast(\"ok\", \"Shipped!\", 3500)\nlet _ = dom::confirm(\"Reset?\", \"Clear items?\", \"Reset\", \"on_reset\")")
+    return dom::toast("ok", "Copied .tek snippet to clipboard.", 2600)
+}
+
+pub fn on_btn_demo() -> i64 { return dom::toast("info", "Button event handled in WebAssembly (0 B leak).", 2400) }
+pub fn on_toggle_spin() -> i64 { let _ = dom::state_set(9, if dom::state_get(9) == 0 { 1 } else { 0 }); return render_ui() }
+pub fn on_sw_offline() -> i64 { let _ = dom::state_set(7, if dom::state_get(7) == 0 { 1 } else { 0 }); return render_ui() }
+pub fn on_sw_audit() -> i64 { let _ = dom::state_set(8, if dom::state_get(8) == 0 { 1 } else { 0 }); return render_ui() }
+
+pub fn on_slider() -> i64 {
+    let v = dom::value("#slider-pct")
+    let _ = dom::set_text("#slider-val", f"{v}%")
+    return dom::set_attr("#progress-bar", "value", v)
+}
+
+pub fn on_validate_name() -> i64 {
+    let v = dom::value("#f-name")
+    let bad = if str_len(v) < 3 { 1 } else { 0 }
+    let _ = dom::set_class("#f-name", "is-invalid", bad)
+    let _ = dom::set_visible("#f-name-err", bad)
+    return bad
+}
+
+pub fn on_bio_input() -> i64 {
+    let bio = dom::value("#f-bio")
+    return dom::set_text("#f-bio-count", f"{str_len(bio)}")
+}
+
+pub fn on_form_submit() -> i64 {
+    if on_validate_name() == 1 {
+        return dom::toast("danger", "Fix validation error: project name needs 3+ chars.", 3600)
+    }
+    let name = dom::value("#f-name")
+    let reg = dom::value("#f-region")
+    return dom::toast("ok", f"Validated '{name}' for {reg} in WASM.", 3400)
+}
+
+pub fn on_toggle_tpos() -> i64 {
+    let cur = dom::storage_get("studio_tpos")
+    let next = if str_eq(cur, "top-right") == 1 { "bottom-right" } else { "top-right" }
+    let _ = apply_toast_pos(next)
+    return dom::toast("primary", f"Toast stack anchored to {next}.", 2600)
+}
+
+pub fn on_toast_lab() -> i64 {
+    let k = dom::event_id()
+    let dv = dom::value("#t-dur")
+    let ms = if str_eq(dv, "0") == 1 { 0 } else if str_eq(dv, "1800") == 1 { 1800 } else { 3600 }
+    if str_eq(k, "ok") == 1 { return dom::toast("ok", "Deployment healthy across all regions.", ms) }
+    if str_eq(k, "info") == 1 { return dom::toast("info", "WASM module compiled in 0.4 ms.", ms) }
+    if str_eq(k, "warn") == 1 { return dom::toast("warn", "Offline — mutations queued with idempotency key.", ms) }
+    if str_eq(k, "danger") == 1 { return dom::toast("danger", "Permission denied (403) — admin scope required.", ms) }
+    return dom::toast("primary", "Obsidian & Crimson primary notification.", ms)
+}
+
+pub fn on_custom_toast() -> i64 {
+    let msg = dom::value("#t-custom-msg")
+    if str_len(msg) == 0 { return 0 }
+    let dv = dom::value("#t-dur")
+    let ms = if str_eq(dv, "0") == 1 { 0 } else if str_eq(dv, "1800") == 1 { 1800 } else { 3600 }
+    return dom::toast("ok", msg, ms)
+}
+
+pub fn on_toggle_skel() -> i64 {
+    let _ = dom::state_set(6, if dom::state_get(6) == 0 { 1 } else { 0 })
+    return render_table()
+}
+
+pub fn on_dt_search() -> i64 { let _ = dom::state_set(4, 1); let _ = sync_table_url(); return render_table() }
+
+pub fn on_dt_psize() -> i64 {
+    let v = dom::value("#dt-psize")
+    let _ = dom::state_set(5, if str_eq(v, "50") == 1 { 50 } else if str_eq(v, "25") == 1 { 25 } else { 10 })
+    let _ = dom::state_set(4, 1)
+    let _ = sync_table_url()
+    return render_table()
+}
+
+pub fn on_dt_filter() -> i64 {
+    if str_eq(dom::event_action(), "st") == 1 {
+        let _ = dom::str_set(1, dom::event_id())
+        let _ = dom::state_set(4, 1)
+        let _ = sync_table_url()
+        let _ = render_table()
+        return render_ui()
+    }
+    return 0
+}
+
+pub fn on_dt_sort() -> i64 {
+    let f = dom::event_id()
+    if str_len(f) == 0 { return 0 }
+    let asc = if str_eq(dom::str_get(0), f) == 1 && dom::state_get(3) == 1 { 0 } else { 1 }
+    let _ = dom::str_set(0, f)
+    let _ = dom::state_set(3, asc)
+    let _ = dom::store_sort("_svcs", f, asc)
+    let _ = sync_table_url()
+    let _ = render_table()
+    return render_ui()
+}
+
+pub fn on_dt_pager() -> i64 {
+    let id = dom::event_id()
+    let total = dom::store_len("_svcs")
+    let psize = if dom::state_get(5) > 0 { dom::state_get(5) } else { 10 }
+    let total_pages = (total + psize - 1) / psize
+    var p = 1
+    while p <= total_pages {
+        if str_eq(id, f"{p}") == 1 {
+            let _ = dom::state_set(4, p)
+            let _ = sync_table_url()
+            return render_table()
+        }
+        p = p + 1
+    }
+    return render_table()
+}
+
+pub fn on_dt_row() -> i64 {
+    let act = dom::event_action()
+    let id = dom::event_id()
+    if str_len(id) == 0 { return 0 }
+    if str_eq(act, "focus_row") == 1 {
+        let idx = parse_pos_i64(id)
+        if idx != dom::state_get(36) {
+            let _ = dom::state_set(36, idx)
+            return render_table()
+        }
+        return 0
+    }
+    if str_eq(act, "copy_id") == 1 {
+        let _ = dom::copy_text(id)
+        return dom::toast("info", f"Copied service ID {id} to clipboard.", 2000)
+    }
+    if str_eq(act, "expand") == 1 {
+        let cur = dom::str_get(4)
+        let _ = dom::str_set(4, if str_eq(cur, id) == 1 { "" } else { id })
+        return render_table()
+    }
+    if str_eq(act, "sel") == 1 {
+        let matched = dom::store_filter("_svcs", dom::value("#dt-search"), dt_filter_expr())
+        var cur_idx = -1
+        var scan = 0
+        while scan < matched {
+            if str_eq(dom::store_view_id_at("_svcs", scan), id) == 1 {
+                cur_idx = scan
+                break
+            }
+            scan = scan + 1
+        }
+        let prev_idx = dom::state_get(41)
+        if str_eq(dom::event_key(), "Shift") == 1 && prev_idx >= 0 && cur_idx >= 0 {
+            let lo = if prev_idx < cur_idx { prev_idx } else { cur_idx }
+            let hi = if prev_idx > cur_idx { prev_idx } else { cur_idx }
+            var k = lo
+            while k <= hi {
+                let rid = dom::store_view_id_at("_svcs", k)
+                if str_len(rid) > 0 { let _ = dom::store_put("_sel", rid, "1") }
+                k = k + 1
+            }
+            let _ = dom::state_set(41, cur_idx)
+            let _ = render_table()
+            let cnt = hi - lo + 1
+            return dom::toast("info", f"Range-selected {cnt} rows via Shift+Click.", 2200)
+        }
+        if str_len(dom::store_get("_sel", id)) > 0 { let _ = dom::store_del("_sel", id) }
+        else { let _ = dom::store_put("_sel", id, "1") }
+        let _ = dom::state_set(41, cur_idx)
+        return render_table()
+    }
+    if str_eq(act, "inspect") == 1 {
+        let nm = dom::store_field("_svcs", id, "name")
+        let reg = dom::store_field("_svcs", id, "region")
+        let p95 = dom::store_field("_svcs", id, "p95")
+        let rps = dom::store_field("_svcs", id, "rps")
+        let _ = dom::set_text("#drawer-title", f"Service: {nm}")
+        let _ = dom::set_text("#drawer-sub", f"ID {id} · Region {reg} · P95 {p95} us · {rps} req/s")
+        let _ = dom::state_set(1, 1)
+        return render_ui()
+    }
+    if str_eq(act, "toggle") == 1 {
+        let nm = dom::store_field("_svcs", id, "name")
+        let reg = dom::store_field("_svcs", id, "region")
+        let p95 = dom::store_field("_svcs", id, "p95")
+        let rps = dom::store_field("_svcs", id, "rps")
+        let next = if str_eq(dom::store_field("_svcs", id, "status"), "ready") == 1 { "degraded" } else { "ready" }
+        let _ = dom::store_put("_svcs", id, f"{{\"id\":\"{id}\",\"name\":\"{nm}\",\"region\":\"{reg}\",\"p95\":{p95},\"rps\":{rps},\"status\":\"{next}\"}}")
+        let _ = render_table()
+        return dom::toast("ok", f"{nm} marked {next}.", 2400)
+    }
+    return 0
+}
+
+pub fn on_bulk_ready() -> i64 {
+    let n = dom::store_len("_sel")
+    var i = 0
+    while i < n {
+        let id = dom::store_id_at("_sel", i)
+        let nm = dom::store_field("_svcs", id, "name")
+        let reg = dom::store_field("_svcs", id, "region")
+        let p95 = dom::store_field("_svcs", id, "p95")
+        let rps = dom::store_field("_svcs", id, "rps")
+        if str_len(nm) > 0 {
+            let _ = dom::store_put("_svcs", id, f"{{\"id\":\"{id}\",\"name\":\"{nm}\",\"region\":\"{reg}\",\"p95\":{p95},\"rps\":{rps},\"status\":\"ready\"}}")
+        }
+        i = i + 1
+    }
+    let _ = dom::store_clear("_sel")
+    let _ = render_table()
+    return dom::toast("ok", f"Marked {n} selected service(s) Ready.", 3000)
+}
+
+pub fn on_bulk_del() -> i64 {
+    let n = dom::store_len("_sel")
+    var i = 0
+    while i < n {
+        let id = dom::store_id_at("_sel", i)
+        let _ = dom::store_del("_svcs", id)
+        i = i + 1
+    }
+    let _ = dom::store_clear("_sel")
+    let _ = render_table()
+    return dom::toast("warn", f"Deleted {n} selected service(s).", 3000)
+}
+
+pub fn on_bench_1k() -> i64 {
+    let _ = dom::toast("info", "Loading 1,000-row dataset into WASM...", 1600)
+    return dom::fetch("./seed1k.json", "on_bench_1k_loaded")
+}
+
+pub fn on_bench_1k_loaded(json_arr: Str) -> i64 {
+    let _ = dom::store_clear("_sel")
+    let t0 = dom::now_us()
+    let n = dom::store_load_json("_svcs", json_arr)
+    let t1 = dom::now_us()
+    let _ = dom::store_sort("_svcs", "name", 1)
+    let t2 = dom::now_us()
+    let matched = dom::store_filter("_svcs", "worker-node-5", "")
+    let t3 = dom::now_us()
+    let _ = dom::state_set(4, 1)
+    let _ = render_table()
+    let t4 = dom::now_us()
+    let load_us = t1 - t0
+    let sort_us = t2 - t1
+    let filt_us = t3 - t2
+    let rnd_us = t4 - t3
+    let msg = f"{n}-row WASM Bench: hydrate={load_us} us · sort={sort_us} us · filter({matched} hits)={filt_us} us · render={rnd_us} us (0 B leak)"
+    let _ = dom::set_visible("#bench-result", 1)
+    let _ = dom::set_text("#bench-result", msg)
+    let _ = dom::set_text("#kpi-bench", f"{sort_us} us")
+    return dom::toast("ok", msg, 5200)
+}
+
+test "component_studio_kitchen_sink_headless" {
+    let _ = dom::reset()
+    let _ = mount()
+    assert_eq(dom::store_len("_svcs"), 12)
+    let _ = on_cmd_k()
+    assert_eq(dom::state_get(2), 1)
+    let _ = on_escape()
+    assert_eq(dom::state_get(2), 0)
+    let _ = dom::set_value("#f-name", "ab")
+    assert_eq(on_validate_name(), 1)
+    let _ = dom::set_value("#f-name", "tektite")
+    assert_eq(on_validate_name(), 0)
+    let _ = dom::set_event("sel", "s01")
+    let _ = on_dt_row()
+    assert_eq(dom::store_len("_sel"), 1)
+    let _ = on_bulk_ready()
+    assert_eq(dom::store_len("_sel"), 0)
+    let _ = on_open_confirm()
+    let _ = on_copy_code()
+    let _ = on_toggle_tpos()
+    assert(str_contains(dom::last_toast(), "top-right") == 1)
+
+    // Verify pure-WASM SVG charts, live timer, stepper, kanban, combobox & dropzone
+    assert(str_contains(dom::get_html("#chart-area"), "<svg") == 1)
+    assert(str_contains(dom::get_html("#chart-bar"), "<rect") == 1)
+    assert(str_contains(dom::get_html("#chart-donut"), "stroke-dasharray") == 1)
+    let _ = on_toggle_live_charts()
+    assert_eq(dom::state_get(11), 1)
+    let _ = on_toggle_live_charts()
+    assert_eq(dom::state_get(12), 0)
+    let _ = on_step_next()
+    assert_eq(dom::state_get(13), 3)
+    let _ = dom::set_event("kb_next", "k1")
+    let _ = on_kanban_move()
+    assert_eq(str_eq(dom::store_field("kanban", "k1", "lane"), "doing"), 1)
+    let _ = dom::set_event("pick", "aarch64-darwin")
+    let _ = on_combo_pick()
+    assert_eq(str_eq(dom::get_text("#combo-val"), "aarch64-darwin"), 1)
+    let _ = on_dropzone_add()
+    assert_eq(dom::state_get(14), 2)
+
+    // Verify Tier 1 PrimeVue suite: Charts v2, DatePicker, Password, InputNumber, Popover, BlockUI, Expandable Row, CSV Export
+    assert(str_contains(dom::get_html("#chart-gauge"), "tk-gauge-arc") == 1)
+    assert(str_contains(dom::get_html("#chart-hbar"), "tk-hbar-fill") == 1)
+    assert(str_contains(dom::get_html("#chart-multi"), "tk-chart-line-2") == 1)
+    assert(str_contains(dom::get_html("#cal-slot"), "December 2026") == 1)
+    assert(str_contains(dom::get_html("#wf-meter"), "tk-meter-bar") == 1)
+    assert(str_contains(dom::get_html("#wf-breadcrumb"), "Breadcrumb") == 1)
+    let _ = dom::set_value("#pw-input", "super-strong-passphrase")
+    let _ = on_pw_input()
+    assert(str_contains(dom::get_text("#pw-label"), "Strong") == 1)
+    let _ = on_num_inc()
+    assert_eq(dom::state_get(15), 5)
+    assert_eq(on_open_pop(), 1)
+    assert_eq(on_toggle_block_ui(), 1)
+    assert(str_contains(dom::get_html("#block-veil-slot"), "tk-block-veil") == 1)
+    let _ = dom::set_event("expand", "s01")
+    let _ = on_dt_row()
+    assert(str_contains(dom::get_html("#dt-body"), "tk-dt-expand") == 1)
+    let _ = on_export_csv()
+    assert(str_contains(dom::last_toast(), "Exported 12 rows") == 1)
+    let _ = dom::set_checked("#f-agree", 1)
+    assert_eq(dom::checked("#f-agree"), 1)
+
+    // Verify Drag-and-Drop Kanban, Account Dropdown, Rich Selector, SelectButton, Rating, Inplace, Terminal, & Chart Hover Tooltips
+    assert(str_contains(dom::get_html("#chart-area"), "data-chart-tip=") == 1)
+    assert(str_contains(dom::get_html("#kanban-board"), "draggable=\"true\"") == 1)
+    let _ = dom::set_event("done", "k2")
+    let _ = on_kanban_drop()
+    assert_eq(str_eq(dom::store_field("kanban", "k2", "lane"), "done"), 1)
+    assert_eq(on_open_acct(), 1)
+    assert(str_contains(dom::get_html("#acct-menu"), "jacobi@tektite.dev") == 1)
+    let _ = dom::set_event("rsel", "mesh")
+    let _ = on_rich_sel_pick()
+    assert(str_contains(dom::get_text("#rich-sel-label"), "Mesh") == 1)
+    let _ = dom::set_event("rate", "5")
+    let _ = on_rate_pick()
+    assert_eq(dom::state_get(32), 5)
+    let _ = dom::set_value("#term-input", "status")
+    let _ = on_term_submit()
+    assert(str_contains(dom::get_html("#term-body"), "tla_models=16") == 1)
+
+    // Verify Power-User DataGrid: SVG sort/expand, latency micro-bar, Master Select-All, Region Facet, Density, Columns Popover
+    assert(str_contains(dom::get_html("#dt-body"), "tk-lat-bar") == 1)
+    assert(str_contains(dom::get_html("#dt-body"), "tk-exp-btn") == 1)
+    assert(str_contains(dom::get_html("#s-id"), "<svg") == 1)
+    let _ = dom::set_checked("#dt-sel-all", 1)
+    let _ = on_dt_sel_all()
+    assert_eq(dom::store_len("_sel"), 10)
+    let _ = on_bulk_clear()
+    assert_eq(dom::store_len("_sel"), 0)
+    let _ = dom::set_value("#dt-region", "ap-tokyo")
+    let _ = on_dt_region()
+    assert_eq(dom::store_filter("_svcs", "", dt_filter_expr()), 3)
+    let _ = on_dt_reset_filters()
+    assert_eq(dom::store_filter("_svcs", "", dt_filter_expr()), 12)
+    let _ = dom::set_event("dens", "2")
+    let _ = on_dt_density()
+    assert_eq(dom::state_get(37), 2)
+    let _ = dom::set_checked("#col-chk-rps", 0)
+    let _ = dom::set_event("col", "rps")
+    let _ = on_dt_col_toggle()
+    assert_eq(dom::state_get(39), 1)
+
+    // Verify Advanced Query Filter DSL (`~=`, `==`, `!=`, `>`, `<`) & Multi-Format Export (`json`, `ndjson`, `md`, `tsv`)
+    assert_eq(dom::store_filter("_svcs", "service ~= \"edge|tls\"", ""), 2)
+    assert_eq(dom::store_filter("_svcs", "region == \"us-east\"", ""), 5)
+    assert_eq(dom::store_filter("_svcs", "p95 > 1000", ""), 3)
+    assert_eq(dom::store_filter("_svcs", "region != \"ap-tokyo\" p95 < 600", ""), 6)
+    let _ = export_format("json", 0)
+    assert(str_contains(dom::last_toast(), "bytes json") == 1)
+    let _ = export_format("ndjson", 0)
+    assert(str_contains(dom::last_toast(), "bytes ndjson") == 1)
+    let _ = export_format("md", 0)
+    assert(str_contains(dom::last_toast(), "bytes md") == 1)
+    let _ = export_format("tsv", 0)
+    assert(str_contains(dom::last_toast(), "as TSV") == 1)
+
+    // Verify Numeric-Aware Sort, URL Query Sync, DataFrame Auto-Table, 50K VirtualScroller, & Right-Click ContextMenu
+    let _ = dom::store_sort("_svcs", "p95", 1)
+    assert_eq(str_eq(dom::store_id_at("_svcs", 0), "s08"), 1)
+    assert_eq(str_eq(dom_ui::route_path("/data?q=p95%3E1000&sort=p95&dir=0"), "/data"), 1)
+    assert_eq(str_eq(dom_ui::route_param("/data?q=p95%3E1000&sort=p95&dir=0", "q"), "p95>1000"), 1)
+    assert_eq(str_eq(dom_ui::route_param("/data?q=p95%3E1000&sort=p95&dir=0", "sort"), "p95"), 1)
+    assert_eq(render_df_auto(), 6)
+    assert(str_contains(dom::get_html("#df-auto-head"), "tk-col-resizer") == 1)
+    assert(str_contains(dom::get_html("#df-auto-body"), "tk-lat-bar") == 1)
+    assert_eq(render_vscroll(25000), 24)
+    assert(str_contains(dom::get_html("#vscroll-inner"), "ev-25001") == 1)
+    let _ = dom::set_event("sel", "s08")
+    assert_eq(on_dt_ctx(), 1)
+    assert(str_contains(dom::get_html("#row-ctx-menu"), "Copy Row JSON") == 1)
+}

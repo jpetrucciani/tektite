@@ -1,0 +1,30 @@
+{
+  "name": "tree-sitter-tektite",
+  "version": "0.2.0",
+  "description": "Tree-sitter grammar for the Tektite programming language (.tek)",
+  "keywords": [
+    "incremental",
+    "parsing",
+    "tree-sitter",
+    "tektite"
+  ],
+  "homepage": "https://tektite.gemologic.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jpetrucciani/tree-sitter-tektite.git"
+  },
+  "license": "MIT",
+  "files": [
+    "grammar.js",
+    "src/*",
+    "queries/*"
+  ],
+  "scripts": {
+    "generate": "tree-sitter generate",
+    "test": "tree-sitter test",
+    "parse": "tree-sitter parse"
+  },
+  "devDependencies": {
+    "tree-sitter-cli": "^0.25.0"
+  }
+}

@@ -1,0 +1,260 @@
+//! std::ui — Zero-dependency native Desktop GUI engine (Elm-style layout, SDF anti-aliased
+//! rasterizer, PNG/SVG export, headless hit-testing, and Linux X11 wire-protocol windowing).
+
+pub const EVENT_NONE: i64 = 0
+pub const EVENT_CLICK: i64 = 1
+pub const EVENT_TOGGLE: i64 = 2
+pub const EVENT_SLIDER: i64 = 3
+pub const EVENT_INPUT: i64 = 4
+pub const EVENT_CLOSE: i64 = 5
+pub const EVENT_SCROLL: i64 = 6
+pub const EVENT_TAB: i64 = 7
+pub const EVENT_KEY: i64 = 8
+pub const EVENT_RESIZE: i64 = 9
+pub const EVENT_HOVER: i64 = 10
+
+pub const BADGE_NEUTRAL: i64 = 0
+pub const BADGE_PRIMARY: i64 = 1
+pub const BADGE_SUCCESS: i64 = 2
+pub const BADGE_WARN: i64 = 3
+pub const BADGE_DANGER: i64 = 4
+
+pub fn new(title: Str, width: i64, height: i64) -> i64 {
+    return ui_app_new(title, width, height)
+}
+
+pub fn app_new(title: Str, width: i64, height: i64) -> i64 {
+    return ui_app_new(title, width, height)
+}
+
+pub fn set_dark_theme(app: i64, dark: i64) -> i64 {
+    return ui_set_theme(app, dark)
+}
+
+pub fn begin_frame(app: i64) -> i64 {
+    return ui_begin_frame(app)
+}
+
+pub fn end_frame(app: i64) -> i64 {
+    return ui_end_frame(app)
+}
+
+pub fn col_begin(app: i64, gap: i64, pad: i64) -> i64 {
+    return ui_col_begin(app, gap, pad)
+}
+
+pub fn col_end(app: i64) -> i64 {
+    return ui_col_end(app)
+}
+
+pub fn row_begin(app: i64, gap: i64, pad: i64) -> i64 {
+    return ui_row_begin(app, gap, pad)
+}
+
+pub fn row_end(app: i64) -> i64 {
+    return ui_row_end(app)
+}
+
+pub fn card_begin(app: i64, radius: i64, pad: i64) -> i64 {
+    return ui_card_begin(app, radius, pad)
+}
+
+pub fn card_end(app: i64) -> i64 {
+    return ui_card_end(app)
+}
+
+pub fn heading(app: i64, text: Str) -> i64 {
+    return ui_heading(app, text)
+}
+
+pub fn label(app: i64, text: Str) -> i64 {
+    return ui_label(app, text)
+}
+
+pub fn badge(app: i64, text: Str, kind: i64) -> i64 {
+    return ui_badge(app, text, kind)
+}
+
+pub fn button(app: i64, id: Str, text: Str, primary: i64) -> i64 {
+    return ui_button(app, id, text, primary)
+}
+
+pub fn switch(app: i64, id: Str, text: Str, checked: i64) -> i64 {
+    return ui_switch(app, id, text, checked)
+}
+
+pub fn progress(app: i64, val: i64, max_val: i64) -> i64 {
+    return ui_progress(app, val, max_val)
+}
+
+pub fn slider(app: i64, id: Str, val: i64, min_v: i64, max_v: i64) -> i64 {
+    return ui_slider(app, id, val, min_v, max_v)
+}
+
+pub fn slider_value(app: i64, id: Str) -> i64 {
+    return ui_slider_value(app, id)
+}
+
+pub fn split_begin(app: i64, left_w: i64, gap: i64) -> i64 {
+    return ui_split_begin(app, left_w, gap)
+}
+
+pub fn split_end(app: i64) -> i64 {
+    return ui_split_end(app)
+}
+
+pub fn tabs(app: i64, id: Str, labels_csv: Str, active_idx: i64) -> i64 {
+    return ui_tabs(app, id, labels_csv, active_idx)
+}
+
+pub fn tab_active(app: i64, id: Str) -> i64 {
+    return ui_tab_active(app, id)
+}
+
+pub fn checkbox(app: i64, id: Str, label: Str, checked: i64) -> i64 {
+    return ui_checkbox(app, id, label, checked)
+}
+
+pub fn radio(app: i64, id: Str, label: Str, selected: i64) -> i64 {
+    return ui_radio(app, id, label, selected)
+}
+
+pub fn kpi(app: i64, label: Str, value: Str, sub: Str) -> i64 {
+    return ui_kpi(app, label, value, sub)
+}
+
+pub fn sparkline(app: i64, title: Str, vals_csv: Str, kind: i64) -> i64 {
+    return ui_sparkline(app, title, vals_csv, kind)
+}
+
+pub fn table_begin(app: i64, id: Str, headers_csv: Str) -> i64 {
+    return ui_table_begin(app, id, headers_csv)
+}
+
+pub fn table_row(app: i64, row_id: Str, cells_pipe_sep: Str, selected: i64) -> i64 {
+    return ui_table_row(app, row_id, cells_pipe_sep, selected)
+}
+
+pub fn table_end(app: i64) -> i64 {
+    return ui_table_end(app)
+}
+
+pub fn toast(app: i64, kind: i64, msg: Str) -> i64 {
+    return ui_toast(app, kind, msg)
+}
+
+pub fn hover_at(app: i64, x: i64, y: i64) -> i64 {
+    return ui_hover_at(app, x, y)
+}
+
+pub fn hovered_id(app: i64) -> Str {
+    return ui_hovered_id(app)
+}
+
+pub fn last_key(app: i64) -> Str {
+    return ui_last_key(app)
+}
+
+pub fn resize(app: i64, w: i64, h: i64) -> i64 {
+    return ui_resize(app, w, h)
+}
+
+pub fn width(app: i64) -> i64 {
+    return ui_width(app)
+}
+
+pub fn height(app: i64) -> i64 {
+    return ui_height(app)
+}
+
+pub fn input(app: i64, id: Str, value: Str, placeholder: Str) -> i64 {
+    return ui_input(app, id, value, placeholder)
+}
+
+pub fn scroll_begin(app: i64, id: Str, max_h: i64, scroll_y: i64) -> i64 {
+    return ui_scroll_begin(app, id, max_h, scroll_y)
+}
+
+pub fn scroll_end(app: i64) -> i64 {
+    return ui_scroll_end(app)
+}
+
+pub fn scroll_by(app: i64, id: Str, dy: i64) -> i64 {
+    return ui_scroll_by(app, id, dy)
+}
+
+pub fn focus_id(app: i64, id: Str) -> i64 {
+    return ui_focus_id(app, id)
+}
+
+pub fn focused_id(app: i64) -> Str {
+    return ui_focused_id(app)
+}
+
+pub fn type_text(app: i64, text: Str) -> i64 {
+    return ui_type_text(app, text)
+}
+
+pub fn backspace(app: i64) -> i64 {
+    return ui_backspace(app)
+}
+
+pub fn input_value(app: i64, id: Str) -> Str {
+    return ui_input_value(app, id)
+}
+
+pub fn divider(app: i64) -> i64 {
+    return ui_divider(app)
+}
+
+pub fn spacer(app: i64, px: i64) -> i64 {
+    return ui_spacer(app, px)
+}
+
+pub fn click_at(app: i64, x: i64, y: i64) -> i64 {
+    return ui_click_at(app, x, y)
+}
+
+pub fn click_id(app: i64, id: Str) -> i64 {
+    return ui_click_id(app, id)
+}
+
+pub fn last_event_kind(app: i64) -> i64 {
+    return ui_last_event_kind(app)
+}
+
+pub fn last_event_id(app: i64) -> Str {
+    return ui_last_event_id(app)
+}
+
+pub fn save_png(app: i64, path: Str) -> i64 {
+    return ui_save_png(app, path)
+}
+
+pub fn encode_png(app: i64) -> Bytes {
+    return ui_encode_png(app)
+}
+
+pub fn export_svg(app: i64) -> Str {
+    return ui_export_svg(app)
+}
+
+pub fn window_open(app: i64) -> i64 {
+    return ui_window_open(app)
+}
+
+pub fn window_present(app: i64) -> i64 {
+    return ui_window_present(app)
+}
+
+pub fn window_poll_event(app: i64, timeout_ms: i64) -> i64 {
+    return ui_window_poll_event(app, timeout_ms)
+}
+
+pub fn window_close(app: i64) -> i64 {
+    return ui_window_close(app)
+}
+
+pub fn app_free(app: i64) -> i64 {
+    return ui_app_free(app)
+}

@@ -1,0 +1,17 @@
+//! std::msgpack — MessagePack binary encoder/decoder (interoperable with JSON).
+
+pub fn encode(json: Str) -> Bytes {
+    return msgpack_encode_json(json)
+}
+
+pub fn decode(data: Bytes) -> Str {
+    return msgpack_decode_json(data)
+}
+
+pub fn msgpack_from_json(json: Str) -> Bytes {
+    return msgpack_encode_json(json)
+}
+
+pub fn msgpack_to_json(data: Bytes) -> Str {
+    return msgpack_decode_json(data)
+}

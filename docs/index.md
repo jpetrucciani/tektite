@@ -10,13 +10,14 @@ hero:
     alt: tektite
   actions:
     - theme: brand
+      text: Live WASM Studio
+      link: /studio/index.html
+      target: _self
+    - theme: alt
       text: Get Started
       link: /getting-started
     - theme: alt
-      text: App Platform
-      link: /app-platform
-    - theme: alt
-      text: Examples (01–49)
+      text: Examples (01–59)
       link: /examples
     - theme: alt
       text: Benchmarks
@@ -51,9 +52,14 @@ features:
     details: Built-in multi-node cluster DST (tektite sim at ~852k steps/s), WAL crash fuzzing, static SQL verification, built-in TLA+ export + BFS model checking (tektite verify), and everystate-verified runtime specs.
     link: /VERIFICATION
     linkText: Verification ledger
+  - icon: 🧩
+    title: Pure-.tek Full-Stack WASM & Native Desktop UI
+    details: Build zero-JS WebAssembly webapps (55+ Obsidian components, Power-User DataGrid, 50k-row 60 FPS VirtualScroller, pure-WASM SVG charts, localStorage persistence, static GitHub Pages export via --target wasm-site) AND zero-dep 3-OS Native Desktop GUIs (std::ui, 548 FPS @ 1080p).
+    link: /studio/index.html
+    linkText: Try Live WASM Studio →
   - icon: 🛠️
     title: Complete Single-Binary Toolchain & LSP
-    details: tektite new, add, check, build (--standalone & 5-target cross), run, test, bench, fmt, lint, fix, doc, lsp, highlight, repl, dev, top, sim, verify, inspect, codegen, schema, completions, and wasm32-wasip2 — plus TextMate, Neovim, Vim, and Helix grammars out of the box.
+    details: tektite new (--template wasm-app|native-gui), check (~1.6 ms), build (--standalone, --target wasm-site & 5-target cross), run, test, bench, fmt, lint, doc, map, show, lsp, top, sim, verify, inspect, and VS Code / Zed / Tree-sitter / Forge highlighters.
     link: /tooling-and-lsp
     linkText: CLI & editor setup
 ---

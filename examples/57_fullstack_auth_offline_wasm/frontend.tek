@@ -1,0 +1,814 @@
+//! 57_fullstack_auth_offline_wasm / frontend.tek — Auth-Gated Multi-User RBAC DataTable!
+//!
+//! Concise pure-`.tek` WASM frontend powered by `std::dom` + `std::dom_ui`:
+//! - Auth Gate: hides the entire workspace/DataTable until signed in; displays a pending-sync
+//!   notice inside the sign-in card if offline edits are queued (`pending > 0`)
+//! - Floating Toasts (`dom::toast` / `dom::toast_pos`): configurable top-right / bottom-right
+//!   with `primary`, `ok`, `warn`, `danger` variants, auto-fade bar, and manual dismiss
+//! - Styled Confirm Dialog (`dom::confirm`) before destructive admin purge
+//! - O(N) HTML Builder (`dom::html_begin`/`html_push`/`html_commit`) + Pagination (10/25/50)
+//!
+//! State slots:
+//!   0: switch_modal_open  1: user_menu_open  2: next_local_id  3: sort_asc (1|0)
+//!   4: current_page (1..) 5: page_size (10|25|50)
+//!   str 0: user  1: role  2: edit_id  3: sort_field  4: filter_status  5: filter_owner  6: scope
+
+import std::dom
+import std::dom_ui
+
+pub fn apply_theme(mode: Str) -> i64 {
+    let next = if str_eq(mode, "light") == 1 { "light" } else { "dark" }
+    let lbl = if str_eq(next, "light") == 1 { "Dark" } else { "Light" }
+    let _ = dom::set_attr("html", "data-theme", next)
+    let _ = dom::storage_set("theme", next)
+    let _ = dom::set_text("#theme-btn", lbl)
+    let _ = dom::set_text("#gate-theme-btn", lbl)
+    return 0
+}
+
+pub fn apply_toast_pos(pos: Str) -> i64 {
+    let next = if str_eq(pos, "top-right") == 1 { "top-right" } else { "bottom-right" }
+    let _ = dom::toast_pos(next)
+    let _ = dom::storage_set("toast_pos", next)
+    let lbl = if str_eq(next, "top-right") == 1 { "Position: Top-Right" } else { "Position: Bottom-Right" }
+    let _ = dom::set_text("#toast-pos-btn", lbl)
+    return 0
+}
+
+pub fn on_toggle_theme() -> i64 {
+    let cur = dom::storage_get("theme")
+    return apply_theme(if str_eq(cur, "light") == 1 { "dark" } else { "light" })
+}
+
+pub fn on_toggle_toast_pos() -> i64 {
+    let cur = dom::storage_get("toast_pos")
+    let next = if str_eq(cur, "top-right") == 1 { "bottom-right" } else { "top-right" }
+    let _ = apply_toast_pos(next)
+    return dom::toast("primary", f"Toasts moved to {next}.", 2600)
+}
+
+pub fn on_toast_demo() -> i64 {
+    let kind = dom::event_id()
+    if str_eq(kind, "ok") == 1 {
+        return dom::toast("ok", "Synced with upstream server (200 OK).", 3400)
+    } else if str_eq(kind, "warn") == 1 {
+        return dom::toast("warn", "Offline — edits are queued safely in localStorage.", 4200)
+    } else if str_eq(kind, "danger") == 1 {
+        return dom::toast("danger", "Forbidden (403) — requires admin permission scope.", 4500)
+    }
+    return dom::toast("primary", "Tektite Obsidian & Crimson floating toast.", 3400)
+}
+
+pub fn on_escape() -> i64 {
+    if dom::state_get(0) == 1 {
+        let _ = dom::state_set(0, 0)
+        return render_ui()
+    }
+    if dom::state_get(1) == 1 {
+        let _ = dom::state_set(1, 0)
+        return render_ui()
+    }
+    if str_len(dom::str_get(2)) > 0 {
+        let _ = dom::str_set(2, "")
+        return render_table()
+    }
+    return 0
+}
+
+pub fn render_ui() -> i64 {
+    let user = dom::str_get(0)
+    let role = dom::str_get(1)
+    let scope = dom::str_get(6)
+    let authed = if str_len(user) > 0 { 1 } else { 0 }
+    let pending = dom::sync_pending()
+
+    // Gate entire workspace/DataTable behind authentication!
+    let _ = dom::set_visible("#auth-gate", if authed == 0 { 1 } else { 0 })
+    let _ = dom::set_visible("#app-shell", authed)
+    let _ = dom::set_visible("#gate-pending-banner", if authed == 0 && pending > 0 { 1 } else { 0 })
+    if authed == 0 && pending > 0 {
+        let _ = dom::set_text(
+            "#gate-pending-banner",
+            f"{pending} unsynced offline edit(s) saved locally — sign in to sync them.",
+        )
+    }
+
+    let route = dom::route()
+    let is_sync = str_eq(route, "/sync")
+    let is_admin_view = str_eq(route, "/admin")
+    let is_notes = if is_sync == 0 && is_admin_view == 0 { 1 } else { 0 }
+
+    let _ = dom::set_class("#nav-notes", "active", is_notes)
+    let _ = dom::set_class("#nav-sync", "active", is_sync)
+    let _ = dom::set_class("#nav-admin", "active", is_admin_view)
+    let _ = dom::set_visible("#view-notes", is_notes)
+    let _ = dom::set_visible("#view-sync", is_sync)
+    let _ = dom::set_visible("#view-admin", is_admin_view)
+    let crumb = if is_sync == 1 { "Offline Sync" } else if is_admin_view == 1 { "Admin & RBAC" } else { "Notes DataTable" }
+    let _ = dom::set_text("#crumb", crumb)
+
+    let is_role_admin = str_eq(role, "admin")
+    let is_bob = str_eq(user, "bob")
+    let _ = dom::set_visible("#auth-modal", dom::state_get(0))
+    let _ = dom::set_visible("#user-dropdown", if authed == 1 && dom::state_get(1) == 1 { 1 } else { 0 })
+    let _ = dom::set_visible("#owner-filters", is_role_admin)
+
+    if authed == 1 {
+        let initials = if is_role_admin == 1 { "AD" } else if is_bob == 1 { "BO" } else { "AL" }
+        let _ = dom::set_text("#user-name-label", user)
+        let _ = dom::set_text("#menu-user-name", user)
+        let _ = dom::set_text("#menu-user-role", f"Role: {role} · HttpOnly JWT")
+        let _ = dom::set_text("#menu-user-perms", scope)
+        let _ = dom::set_text("#auth-badge", f"{user} · {role}")
+        let _ = dom::set_text("#role-pill", role)
+        let _ = dom::set_text("#table-perms", f"Perms: {scope}")
+        let _ = dom::set_text("#user-avatar", initials)
+        let _ = dom::set_class("#user-avatar", "tk-avatar-admin", is_role_admin)
+        let _ = dom::set_class("#user-avatar", "tk-avatar-bob", is_bob)
+        let _ = dom::set_class("#role-pill", "tk-pill-admin", is_role_admin)
+        let _ = dom::set_class("#role-pill", "tk-pill-bob", is_bob)
+        let _ = dom::set_class("#role-pill", "tk-pill-user", if is_role_admin == 0 && is_bob == 0 { 1 } else { 0 })
+        let note = if is_role_admin == 1 {
+            "Signed in as admin (notes:purge:all) — purge authorized (200 OK)."
+        } else {
+            f"Signed in as {user} (own notes only) — purge rejected with 403 Forbidden."
+        }
+        let _ = dom::set_text("#admin-access-note", note)
+    } else {
+        let _ = dom::set_text("#auth-badge", "Signed out")
+    }
+
+    // Filter chips & sort arrows
+    let fst = dom::str_get(4)
+    let fow = dom::str_get(5)
+    let _ = dom::set_class("#st-all", "active", if str_len(fst) == 0 { 1 } else { 0 })
+    let _ = dom::set_class("#st-open", "active", str_eq(fst, "0"))
+    let _ = dom::set_class("#st-done", "active", str_eq(fst, "1"))
+    let _ = dom::set_class("#ow-all", "active", if str_len(fow) == 0 { 1 } else { 0 })
+    let _ = dom::set_class("#ow-alice", "active", str_eq(fow, "alice"))
+    let _ = dom::set_class("#ow-bob", "active", str_eq(fow, "bob"))
+    let _ = dom::set_class("#ow-admin", "active", str_eq(fow, "admin"))
+
+    let sf = dom::str_get(3)
+    let arrow = if dom::state_get(3) == 1 { "↑" } else { "↓" }
+    let _ = dom::set_text("#sort-id", if str_eq(sf, "id") == 1 { arrow } else { "" })
+    let _ = dom::set_text("#sort-text", if str_eq(sf, "text") == 1 { arrow } else { "" })
+    let _ = dom::set_text("#sort-owner", if str_eq(sf, "owner") == 1 { arrow } else { "" })
+    let _ = dom::set_text("#sort-done", if str_eq(sf, "done") == 1 { arrow } else { "" })
+
+    // Connectivity & outbox telemetry
+    let online = dom::is_online()
+    let st = dom::http_status()
+    let _ = dom::set_class("#net-badge", "tk-pill-ok", if online == 1 && pending == 0 { 1 } else { 0 })
+    let _ = dom::set_class("#net-badge", "tk-pill-warn", if online == 0 { 1 } else { 0 })
+    let _ = dom::set_class("#net-badge", "tk-pill-sync", if online == 1 && pending > 0 { 1 } else { 0 })
+    if online == 0 {
+        let _ = dom::set_text("#net-badge", f"Offline · {pending} queued")
+        let _ = dom::set_text("#sync-conn-val", "Offline (saving locally)")
+    } else if pending > 0 {
+        let _ = dom::set_text("#net-badge", f"Syncing · {pending} pending")
+        let _ = dom::set_text("#sync-conn-val", "Online (flushing outbox)")
+    } else {
+        let _ = dom::set_text("#net-badge", "Online · Synced")
+        let _ = dom::set_text("#sync-conn-val", "Online · up to date")
+    }
+    let _ = dom::set_text("#pending-count", f"{pending}")
+    let _ = dom::set_text("#nav-pending-count", f"{pending}")
+    let _ = dom::set_text("#sync-pending-val", f"{pending} queued")
+    let _ = dom::set_text("#sync-http-val", if st == 0 { "Offline / timeout (0)" } else { f"HTTP {st}" })
+    return pending
+}
+
+pub fn render_table() -> i64 {
+    let total = dom::store_len("notes")
+    let _ = dom::set_text("#nav-notes-count", f"{total}")
+    let q = dom::value("#note-search")
+    let fst = dom::str_get(4)
+    let fow = dom::str_get(5)
+    let edit_id = dom::str_get(2)
+    let psize = if dom::state_get(5) > 0 { dom::state_get(5) } else { 10 }
+    var page = if dom::state_get(4) > 0 { dom::state_get(4) } else { 1 }
+
+    if total == 0 {
+        let _ = dom::set_html(
+            "#notes-list",
+            dom_ui::empty_row(5, "No notes yet", "Add your first note above — edits save offline and sync automatically."),
+        )
+        let _ = dom::set_html("#table-pager", "")
+        let _ = dom::set_text("#table-meta", "0 rows shown")
+        return 0
+    }
+
+    let filters = f"done={fst}&owner={fow}"
+    let matched = dom::store_filter("notes", q, filters)
+
+    if matched == 0 {
+        let _ = dom::set_html(
+            "#notes-list",
+            dom_ui::empty_row(5, "No matching rows", "Adjust your search, status, or owner filter to see all records."),
+        )
+        let _ = dom::set_html("#table-pager", "")
+        let _ = dom::set_text("#table-meta", f"Showing 0 of {total} notes")
+        return 0
+    }
+
+    let total_pages = (matched + psize - 1) / psize
+    if page > total_pages {
+        page = total_pages
+        let _ = dom::state_set(4, page)
+    }
+    let start_idx = (page - 1) * psize
+    let end_idx = start_idx + psize
+
+    // Single O(page_size) pass over cached filtered view + O(1) parsed field reads + O(N) HTML buffer!
+    let _ = dom::html_begin()
+    var i = start_idx
+    var shown = 0
+    while i < matched && i < end_idx {
+        let id = dom::store_view_id_at("notes", i)
+        let txt = dom::store_field("notes", id, "text")
+        let owner = dom::store_field("notes", id, "owner")
+        let done = dom::store_field("notes", id, "done")
+        let safe_id = dom::escape_html(id)
+        let safe_txt = dom::escape_html(txt)
+        let is_done = str_eq(done, "1")
+        let is_edit = str_eq(edit_id, id)
+        let tr_cls = if is_edit == 1 {
+            if is_done == 1 { "note-done row-editing" } else { "row-editing" }
+        } else if is_done == 1 {
+            "note-done"
+        } else {
+            ""
+        }
+        let own_var = if str_eq(owner, "admin") == 1 { "admin" } else if str_eq(owner, "bob") == 1 { "bob" } else { "user" }
+        let own_tag = dom_ui::tag(owner, own_var)
+        let st_tag = if is_done == 1 { dom_ui::tag("Done", "done") } else { dom_ui::tag("Open", "open") }
+
+        if is_edit == 1 {
+            let b_save = dom_ui::action_btn("Save", "primary", "save", id)
+            let b_can = dom_ui::action_btn("Cancel", "ghost", "cancel", id)
+            let _ = dom::html_push(f"<tr class=\"{tr_cls}\"><td class=\"col-id\">{safe_id}</td><td><input id=\"edit-input\" class=\"tk-edit-input\" value=\"{safe_txt}\"/></td><td class=\"col-owner\">{own_tag}</td><td class=\"col-status\">{st_tag}</td><td class=\"col-acts\">{b_save}{b_can}</td></tr>")
+        } else {
+            let b_ed = dom_ui::action_btn("Edit", "secondary", "edit", id)
+            let b_tog = dom_ui::action_btn(if is_done == 1 { "Undo" } else { "Done" }, "secondary", "toggle", id)
+            let b_del = dom_ui::action_btn("Delete", "ghost", "delete", id)
+            let _ = dom::html_push(f"<tr class=\"{tr_cls}\"><td class=\"col-id\">{safe_id}</td><td class=\"cell-txt\">{safe_txt}</td><td class=\"col-owner\">{own_tag}</td><td class=\"col-status\">{st_tag}</td><td class=\"col-acts\">{b_ed}{b_tog}{b_del}</td></tr>")
+        }
+        shown = shown + 1
+        i = i + 1
+    }
+    let _ = dom::html_commit("#notes-list")
+    if total_pages > 1 {
+        let _ = dom::set_html("#table-pager", dom_ui::pager_html(page, total_pages, shown, matched))
+    } else {
+        let _ = dom::set_html("#table-pager", "")
+    }
+    let _ = dom::set_text("#table-meta", f"Showing {shown} of {matched} notes")
+    return shown
+}
+
+pub fn mount() -> i64 {
+    let _ = dom::state_set(0, 0)
+    let _ = dom::state_set(1, 0)
+    let _ = dom::state_set(2, 100)
+    let _ = dom::state_set(3, 1)
+    let _ = dom::state_set(4, 1)
+    let _ = dom::state_set(5, 10)
+    let _ = dom::str_set(2, "")
+    let _ = dom::str_set(3, "id")
+    let _ = dom::str_set(4, "")
+    let _ = dom::str_set(5, "")
+
+    let _ = apply_theme(dom::storage_get("theme"))
+    let _ = apply_toast_pos(dom::storage_get("toast_pos"))
+
+    // Auth gate
+    let _ = dom::on("#gate-login-form", "submit", "on_gate_login")
+    let _ = dom::on("#gate-alice", "click", "on_gate_alice")
+    let _ = dom::on("#gate-bob", "click", "on_gate_bob")
+    let _ = dom::on("#gate-admin", "click", "on_gate_admin")
+    let _ = dom::on("#gate-theme-btn", "click", "on_toggle_theme")
+
+    // Shell navigation & topbar
+    let _ = dom::on("#theme-btn", "click", "on_toggle_theme")
+    let _ = dom::on("#nav-notes", "click", "on_nav_notes")
+    let _ = dom::on("#nav-sync", "click", "on_nav_sync")
+    let _ = dom::on("#nav-admin", "click", "on_nav_admin")
+    let _ = dom::on("#close-login-btn", "click", "on_close_login")
+    let _ = dom::on("#modal-backdrop", "click", "on_close_login")
+    let _ = dom::on("#user-menu-btn", "click", "on_toggle_menu")
+    let _ = dom::on("#switch-alice-btn", "click", "on_switch_alice")
+    let _ = dom::on("#switch-bob-btn", "click", "on_switch_bob")
+    let _ = dom::on("#switch-admin-btn", "click", "on_switch_admin")
+    let _ = dom::on("#logout-btn", "click", "on_logout")
+
+    // Switch-account modal
+    let _ = dom::on("#login-form", "submit", "on_login")
+    let _ = dom::on("#fill-alice", "click", "on_fill_alice")
+    let _ = dom::on("#fill-bob", "click", "on_fill_bob")
+    let _ = dom::on("#fill-admin", "click", "on_fill_admin")
+
+    // DataTable + Pagination
+    let _ = dom::on("#note-form", "submit", "on_add_note")
+    let _ = dom::on("#note-search", "input", "on_search_notes")
+    let _ = dom::on("#page-size", "change", "on_page_size")
+    let _ = dom::on_delegate("#filter-bar", "click", "on_filter_chip")
+    let _ = dom::on_delegate("#notes-thead", "click", "on_sort_col")
+    let _ = dom::on_delegate("#notes-list", "click", "on_row_action")
+    let _ = dom::on_delegate("#table-pager", "click", "on_pager_click")
+
+    // Sync, Toasts & Admin Confirm
+    let _ = dom::on("#sync-btn", "click", "on_sync_now")
+    let _ = dom::on("#sync-view-btn", "click", "on_sync_now")
+    let _ = dom::on("#net-badge", "click", "on_sync_now")
+    let _ = dom::on("#toast-pos-btn", "click", "on_toggle_toast_pos")
+    let _ = dom::on_delegate("#toast-demo-bar", "click", "on_toast_demo")
+    let _ = dom::on("#purge-btn", "click", "on_admin_purge")
+
+    let _ = dom::fetch("/api/me", "on_me_reply")
+    return render_ui()
+}
+
+pub fn on_route_change() -> i64 {
+    let _ = dom::state_set(1, 0)
+    return render_ui()
+}
+
+pub fn on_nav_notes() -> i64 {
+    let _ = dom::state_set(1, 0)
+    let _ = dom::navigate("/notes")
+    return render_ui()
+}
+
+pub fn on_nav_sync() -> i64 {
+    let _ = dom::state_set(1, 0)
+    let _ = dom::navigate("/sync")
+    return render_ui()
+}
+
+pub fn on_nav_admin() -> i64 {
+    let _ = dom::state_set(1, 0)
+    let _ = dom::navigate("/admin")
+    return render_ui()
+}
+
+pub fn on_close_login() -> i64 {
+    let _ = dom::state_set(0, 0)
+    return render_ui()
+}
+
+pub fn on_toggle_menu() -> i64 {
+    let _ = dom::state_set(1, if dom::state_get(1) == 0 { 1 } else { 0 })
+    return render_ui()
+}
+
+pub fn fill_gate(u: Str, p: Str, hint: Str) -> i64 {
+    let _ = dom::set_value("#gate-user", u)
+    let _ = dom::set_value("#gate-pass", p)
+    return dom::set_text("#gate-hint", hint)
+}
+
+pub fn on_gate_alice() -> i64 { return fill_gate("alice", "alice123", "alice (user): private notes only.") }
+pub fn on_gate_bob() -> i64 { return fill_gate("bob", "bob123", "bob (user): private notes only.") }
+pub fn on_gate_admin() -> i64 { return fill_gate("admin", "admin123", "admin: full cross-user view, edit, delete & purge.") }
+
+pub fn open_preset_login(u: Str, p: Str, hint: Str) -> i64 {
+    let _ = dom::set_value("#username", u)
+    let _ = dom::set_value("#password", p)
+    let _ = dom::set_text("#modal-hint", hint)
+    let _ = dom::state_set(1, 0)
+    let _ = dom::state_set(0, 1)
+    return render_ui()
+}
+
+pub fn on_switch_alice() -> i64 { return open_preset_login("alice", "alice123", "Switch to alice (user: own notes only).") }
+pub fn on_switch_bob() -> i64 { return open_preset_login("bob", "bob123", "Switch to bob (user: own notes only).") }
+pub fn on_switch_admin() -> i64 { return open_preset_login("admin", "admin123", "Switch to admin (all users + purge).") }
+pub fn on_fill_alice() -> i64 { let _ = dom::set_value("#username", "alice"); let _ = dom::set_value("#password", "alice123"); return dom::set_text("#modal-hint", "alice: own notes only.") }
+pub fn on_fill_bob() -> i64 { let _ = dom::set_value("#username", "bob"); let _ = dom::set_value("#password", "bob123"); return dom::set_text("#modal-hint", "bob: own notes only.") }
+pub fn on_fill_admin() -> i64 { let _ = dom::set_value("#username", "admin"); let _ = dom::set_value("#password", "admin123"); return dom::set_text("#modal-hint", "admin: full cross-user access.") }
+
+pub fn submit_login(u: Str, p: Str, hint_sel: Str) -> i64 {
+    if str_len(u) == 0 || str_len(p) == 0 {
+        let _ = dom::set_text(hint_sel, "Enter username & password, or pick a demo account.")
+        return 0
+    }
+    let _ = dom::set_text(hint_sel, "Verifying Argon2id credentials...")
+    let _ = dom::post("/api/login", f"username={dom::url_encode(u)}&password={dom::url_encode(p)}", "on_login_reply")
+    return 1
+}
+
+pub fn on_gate_login() -> i64 {
+    return submit_login(dom::value("#gate-user"), dom::value("#gate-pass"), "#gate-hint")
+}
+
+pub fn on_login() -> i64 {
+    return submit_login(dom::value("#username"), dom::value("#password"), "#modal-hint")
+}
+
+pub fn on_login_reply(body: Str) -> i64 {
+    let st = dom::http_status()
+    if st != 200 {
+        let msg = if st == 0 { "Offline — cannot sign in." } else if st == 429 { "Rate limited (HTTP 429) — wait 60s." } else { f"Sign-in failed (HTTP {st}): {body}" }
+        let _ = dom::set_text("#gate-hint", msg)
+        let _ = dom::set_text("#modal-hint", msg)
+        let _ = dom::toast("danger", msg, 4500)
+        return st
+    }
+    let u = dom::json_get(body, "user")
+    let r = dom::json_get(body, "role")
+    let sc = dom::json_get(body, "scope")
+    let _ = dom::set_value("#password", "")
+    let _ = dom::set_value("#gate-pass", "")
+    let _ = dom::set_text("#gate-hint", "")
+    let _ = dom::set_text("#modal-hint", "")
+    let _ = dom::state_set(0, 0)
+    let _ = dom::state_set(1, 0)
+    let _ = dom::state_set(4, 1)
+    let _ = dom::str_set(0, u)
+    let _ = dom::str_set(1, r)
+    let _ = dom::str_set(2, "")
+    let _ = dom::str_set(5, "")
+    let _ = dom::str_set(6, sc)
+    let _ = dom::store_clear("notes")
+    let _ = render_table()
+    let _ = dom::toast("ok", f"Signed in as {u} ({r}).", 3400)
+    let _ = dom::sse_open("/api/events", "on_live_event")
+    let _ = dom::set_visible("#live-badge", 1)
+    let _ = dom::fetch("/api/csrf", "on_csrf_reply")
+    let _ = dom::fetch("/api/notes", "on_notes_reply")
+    return render_ui()
+}
+
+pub fn on_csrf_reply(token: Str) -> i64 {
+    if dom::http_status() == 200 && str_len(token) > 0 {
+        let _ = dom::set_attr("meta[name=\"csrf-token\"]", "content", token)
+        let _ = dom::sync_now()
+    }
+    return render_ui()
+}
+
+pub fn on_me_reply(body: Str) -> i64 {
+    let st = dom::http_status()
+    if st == 200 {
+        let _ = dom::str_set(0, dom::json_get(body, "user"))
+        let _ = dom::str_set(1, dom::json_get(body, "role"))
+        let _ = dom::str_set(6, dom::json_get(body, "scope"))
+        let _ = dom::sse_open("/api/events", "on_live_event")
+        let _ = dom::set_visible("#live-badge", 1)
+        let _ = dom::fetch("/api/notes", "on_notes_reply")
+    } else if st == 401 {
+        let _ = dom::sse_close()
+        let _ = dom::set_visible("#live-badge", 0)
+        let _ = dom::str_set(0, "")
+        let _ = dom::str_set(1, "")
+        let _ = dom::str_set(6, "")
+        let _ = dom::store_clear("notes")
+    }
+    return render_ui()
+}
+
+pub fn on_logout() -> i64 {
+    let _ = dom::state_set(1, 0)
+    let _ = dom::post("/api/logout", "", "on_logout_reply")
+    return render_ui()
+}
+
+pub fn on_logout_reply(_body: Str) -> i64 {
+    let _ = dom::sse_close()
+    let _ = dom::set_visible("#live-badge", 0)
+    let _ = dom::str_set(0, "")
+    let _ = dom::str_set(1, "")
+    let _ = dom::str_set(2, "")
+    let _ = dom::str_set(5, "")
+    let _ = dom::str_set(6, "")
+    let _ = dom::state_set(1, 0)
+    let _ = dom::set_attr("meta[name=\"csrf-token\"]", "content", "")
+    let _ = dom::store_clear("notes")
+    let _ = render_table()
+    let _ = dom::toast("primary", "Signed out — session revoked & local cache cleared.", 3200)
+    return render_ui()
+}
+
+pub fn on_connectivity_change() -> i64 {
+    if dom::is_online() == 1 {
+        let _ = dom::toast("ok", "Back online — syncing queued changes...", 3200)
+        if str_len(dom::str_get(0)) > 0 {
+            let _ = dom::fetch("/api/notes", "on_notes_reply")
+        }
+    } else {
+        let _ = dom::toast("warn", "Offline — edits queue locally and auto-sync on reconnect.", 4500)
+    }
+    return render_ui()
+}
+
+pub fn on_search_notes() -> i64 {
+    let _ = dom::state_set(4, 1)
+    return render_table()
+}
+
+pub fn on_page_size() -> i64 {
+    let v = dom::value("#page-size")
+    let n = if str_eq(v, "50") == 1 { 50 } else if str_eq(v, "25") == 1 { 25 } else { 10 }
+    let _ = dom::state_set(5, n)
+    let _ = dom::state_set(4, 1)
+    return render_table()
+}
+
+pub fn on_pager_click() -> i64 {
+    let id = dom::event_id()
+    let cur = dom::state_get(4)
+    if str_eq(id, f"{cur - 1}") == 1 && cur > 1 {
+        let _ = dom::state_set(4, cur - 1)
+    } else if str_eq(id, f"{cur + 1}") == 1 {
+        let _ = dom::state_set(4, cur + 1)
+    }
+    return render_table()
+}
+
+pub fn on_filter_chip() -> i64 {
+    let act = dom::event_action()
+    let val = dom::event_id()
+    if str_eq(act, "status") == 1 {
+        let _ = dom::str_set(4, val)
+    } else if str_eq(act, "owner") == 1 {
+        let _ = dom::str_set(5, val)
+    }
+    let _ = dom::state_set(4, 1)
+    let _ = render_table()
+    return render_ui()
+}
+
+pub fn on_sort_col() -> i64 {
+    let field = dom::event_id()
+    if str_len(field) == 0 {
+        return 0
+    }
+    let prev = dom::str_get(3)
+    var asc = 1
+    if str_eq(prev, field) == 1 {
+        asc = if dom::state_get(3) == 1 { 0 } else { 1 }
+    }
+    let _ = dom::str_set(3, field)
+    let _ = dom::state_set(3, asc)
+    let _ = dom::store_sort("notes", field, asc)
+    let _ = render_table()
+    return render_ui()
+}
+
+pub fn on_add_note() -> i64 {
+    let note = dom::value("#note-input")
+    if str_len(note) == 0 {
+        return 0
+    }
+    if str_len(note) > 512 {
+        let _ = dom::toast("danger", "Note too long (max 512 bytes).", 3800)
+        return 0
+    }
+    let seq = dom::state_get(2)
+    let _ = dom::state_set(2, seq + 1)
+    let id = f"n{seq}"
+    let who = if str_len(dom::str_get(0)) > 0 { dom::str_get(0) } else { "local" }
+    let _ = dom::store_put("notes", id, f"{{\"id\":\"{id}\",\"owner\":\"{who}\",\"done\":\"0\",\"text\":\"{note}\"}}")
+    let _ = dom::store_sort("notes", dom::str_get(3), dom::state_get(3))
+    let _ = dom::set_value("#note-input", "")
+    let _ = render_table()
+    let pending = dom::queue_sync("/api/notes", f"id={dom::url_encode(id)}&text={dom::url_encode(note)}", "on_sync_reply")
+    if dom::is_online() == 0 {
+        let _ = dom::toast("warn", f"Saved offline ({pending} queued for auto-sync).", 3800)
+    }
+    return render_ui()
+}
+
+pub fn on_row_action() -> i64 {
+    let act = dom::event_action()
+    let id = dom::event_id()
+    if str_len(id) == 0 {
+        return 0
+    }
+    if str_eq(act, "edit") == 1 {
+        let _ = dom::str_set(2, id)
+        let _ = render_table()
+        let _ = dom::focus("#edit-input")
+        return 1
+    }
+    if str_eq(act, "cancel") == 1 {
+        let _ = dom::str_set(2, "")
+        return render_table()
+    }
+    if str_eq(act, "save") == 1 {
+        let next_txt = dom::value("#edit-input")
+        if str_len(next_txt) == 0 || str_len(next_txt) > 512 {
+            let _ = dom::toast("danger", "Edited note must be 1..512 bytes.", 3800)
+            return 0
+        }
+        let rec = dom::store_get("notes", id)
+        let owner = dom::json_get(rec, "owner")
+        let done = dom::json_get(rec, "done")
+        let _ = dom::store_put("notes", id, f"{{\"id\":\"{id}\",\"owner\":\"{owner}\",\"done\":\"{done}\",\"text\":\"{next_txt}\"}}")
+        let _ = dom::str_set(2, "")
+        let _ = dom::store_sort("notes", dom::str_get(3), dom::state_get(3))
+        let _ = render_table()
+        let _ = dom::queue_sync("/api/notes/edit", f"id={dom::url_encode(id)}&text={dom::url_encode(next_txt)}", "on_sync_reply")
+        let _ = dom::toast("ok", f"Saved edit to #{id}.", 2800)
+        return render_ui()
+    }
+    if str_eq(act, "delete") == 1 {
+        let _ = dom::store_del("notes", id)
+        if str_eq(dom::str_get(2), id) == 1 {
+            let _ = dom::str_set(2, "")
+        }
+        let _ = render_table()
+        let _ = dom::queue_sync("/api/notes/delete", f"id={dom::url_encode(id)}", "on_sync_reply")
+        let _ = dom::toast("primary", f"Deleted #{id}.", 2800)
+        return render_ui()
+    }
+    if str_eq(act, "toggle") == 1 {
+        let rec = dom::store_get("notes", id)
+        if str_len(rec) > 0 {
+            let owner = dom::json_get(rec, "owner")
+            let txt = dom::json_get(rec, "text")
+            let next_done = if str_eq(dom::json_get(rec, "done"), "1") == 1 { "0" } else { "1" }
+            let _ = dom::store_put("notes", id, f"{{\"id\":\"{id}\",\"owner\":\"{owner}\",\"done\":\"{next_done}\",\"text\":\"{txt}\"}}")
+            let _ = dom::store_sort("notes", dom::str_get(3), dom::state_get(3))
+            let _ = render_table()
+            let _ = dom::queue_sync("/api/notes/toggle", f"id={dom::url_encode(id)}", "on_sync_reply")
+            let _ = dom::toast("ok", f"Updated status on #{id}.", 2400)
+        }
+        return render_ui()
+    }
+    return 0
+}
+
+pub fn on_sync_now() -> i64 {
+    let pending = dom::sync_now()
+    if pending == 0 {
+        let _ = dom::fetch("/api/notes", "on_notes_reply")
+        let _ = dom::toast("ok", "Synced DataTable with server.", 2600)
+    } else {
+        let _ = dom::toast("primary", f"Sync triggered ({pending} pending)...", 2800)
+    }
+    return render_ui()
+}
+
+pub fn on_sync_reply(body: Str) -> i64 {
+    let st = dom::http_status()
+    if st == 200 {
+        let id = dom::json_get(body, "id")
+        if str_len(id) > 0 && str_eq(dom::json_get(body, "deleted"), "1") == 0 {
+            let _ = dom::store_put("notes", id, body)
+            let _ = dom::store_sort("notes", dom::str_get(3), dom::state_get(3))
+        }
+        let _ = render_table()
+    } else if st == 401 {
+        let _ = dom::toast("warn", "Session expired (401) — queued edits preserved locally.", 4500)
+    } else if st == 403 {
+        let _ = dom::toast("danger", f"Forbidden (403) — permission denied: {body}", 4800)
+        let _ = dom::fetch("/api/notes", "on_notes_reply")
+    } else if st == 413 {
+        let _ = dom::toast("danger", "Rejected (413 Payload Too Large) — dropped from outbox.", 4500)
+    } else if st == 0 {
+        let _ = dom::toast("warn", "Offline / timeout — will auto-sync on reconnect.", 4000)
+    } else {
+        let _ = dom::toast("warn", f"Upstream error (HTTP {st}) — retrying with backoff.", 4000)
+    }
+    return render_ui()
+}
+
+pub fn on_live_event(data: Str) -> i64 {
+    if str_len(dom::str_get(0)) == 0 {
+        return 0
+    }
+    let op = dom::json_get(data, "op")
+    if str_eq(op, "upsert") == 1 {
+        let id = dom::json_get(data, "id")
+        if str_len(id) == 0 {
+            return 0
+        }
+        let owner = dom::json_get(data, "owner")
+        let done = dom::json_get(data, "done")
+        let txt = dom::json_get(data, "text")
+        let prev_txt = dom::store_field("notes", id, "text")
+        let prev_done = dom::store_field("notes", id, "done")
+        let is_same = if str_eq(prev_txt, txt) == 1 && str_eq(prev_done, done) == 1 && str_len(dom::store_get("notes", id)) > 0 { 1 } else { 0 }
+        let _ = dom::store_put("notes", id, data)
+        if is_same == 0 {
+            let _ = dom::store_sort("notes", dom::str_get(3), dom::state_get(3))
+            let _ = render_table()
+            let _ = dom::toast("info", f"Live sync: {owner} updated #{id}.", 2400)
+        }
+        return 1
+    }
+    if str_eq(op, "delete") == 1 {
+        let id = dom::json_get(data, "id")
+        if str_len(id) > 0 && str_len(dom::store_get("notes", id)) > 0 {
+            let _ = dom::store_del("notes", id)
+            let _ = render_table()
+            let _ = dom::toast("info", f"Live sync: deleted #{id}.", 2400)
+            return 1
+        }
+        return 0
+    }
+    if str_eq(op, "purge") == 1 {
+        if dom::store_len("notes") > 0 {
+            let _ = dom::store_clear("notes")
+            let _ = render_table()
+            let _ = dom::toast("warn", "Live sync: workspace purged by admin.", 3200)
+            return 1
+        }
+        return 0
+    }
+    return 0
+}
+
+pub fn on_notes_reply(body: Str) -> i64 {
+    if dom::http_status() == 200 && dom::sync_pending() == 0 {
+        let _ = dom::store_load_json("notes", body)
+        let _ = dom::store_sort("notes", dom::str_get(3), dom::state_get(3))
+        let _ = render_table()
+    }
+    return render_ui()
+}
+
+pub fn on_admin_purge() -> i64 {
+    return dom::confirm(
+        "Purge all users' notes?",
+        "This permanently deletes every note across alice, bob, and admin. Requires admin role + notes:purge:all scope.",
+        "Purge all notes",
+        "on_admin_purge_confirmed",
+    )
+}
+
+pub fn on_admin_purge_confirmed() -> i64 {
+    let _ = dom::post("/api/admin/purge", "", "on_purge_reply")
+    return 0
+}
+
+pub fn on_purge_reply(body: Str) -> i64 {
+    let st = dom::http_status()
+    if st == 200 {
+        let _ = dom::store_clear("notes")
+        let _ = render_table()
+        let _ = dom::toast("ok", "Admin purge succeeded (200 OK) — all notes cleared.", 3600)
+    } else if st == 403 {
+        let _ = dom::toast("danger", "Access denied (403 Forbidden): requires admin + notes:purge:all.", 4500)
+    } else if st == 401 {
+        let _ = dom::toast("warn", "Unauthenticated (401): sign in first.", 3800)
+    } else {
+        let _ = dom::toast("danger", f"Purge failed (HTTP {st}): {body}", 4200)
+    }
+    return st
+}
+
+test "auth_gate_toasts_confirm_and_linear_datatable_headless" {
+    let _ = dom::reset()
+    let _ = mount()
+
+    // Signed out -> auth gate visible, app shell hidden
+    assert_eq(str_eq(dom::get_text("#auth-badge"), "Signed out"), 1)
+
+    // Login as admin + hydrate multi-user notes
+    let _ = dom::set_http_status(200)
+    let _ = on_login_reply("{\"user\":\"admin\",\"role\":\"admin\",\"scope\":\"notes:read:all notes:write:all notes:delete:all notes:purge:all\"}")
+    assert(str_contains(dom::last_toast(), "Signed in as admin") == 1)
+    let _ = on_notes_reply("[{\"id\":\"n1\",\"owner\":\"alice\",\"done\":\"0\",\"text\":\"Zebra task\"},{\"id\":\"n2\",\"owner\":\"bob\",\"done\":\"1\",\"text\":\"Alpha task\"}]")
+    assert_eq(dom::store_len("notes"), 2)
+
+    // Sort by text ascending -> Alpha (n2) before Zebra (n1)
+    let _ = dom::set_event("sort", "text")
+    let _ = on_sort_col()
+    assert_eq(str_eq(dom::store_id_at("notes", 0), "n2"), 1)
+    assert_eq(str_eq(dom::store_id_at("notes", 1), "n1"), 1)
+
+    // Filter by owner = bob -> 1 row shown
+    let _ = dom::set_event("owner", "bob")
+    let _ = on_filter_chip()
+    assert(str_contains(dom::get_text("#table-meta"), "Showing 1 of 1") == 1)
+    let _ = dom::set_event("owner", "")
+    let _ = on_filter_chip()
+
+    // Inline Edit + Save on bob's note (n2) with XSS payload escaped
+    let _ = dom::set_event("edit", "n2")
+    let _ = on_row_action()
+    let _ = dom::set_value("#edit-input", "<script>owned</script> updated")
+    let _ = dom::set_event("save", "n2")
+    let _ = on_row_action()
+    assert(str_contains(dom::get_html("#notes-list"), "&lt;script&gt;owned&lt;/script&gt;") == 1)
+    assert(str_contains(dom::get_html("#notes-list"), "<script>") == 0)
+
+    // Live SSE push events update local store instantaneously
+    let _ = on_live_event("{\"op\":\"upsert\",\"id\":\"n99\",\"owner\":\"alice\",\"done\":\"0\",\"text\":\"Live SSE pushed note\"}")
+    assert_eq(dom::store_len("notes"), 3)
+    assert(str_contains(dom::last_toast(), "Live sync:") == 1)
+    let _ = on_live_event("{\"op\":\"delete\",\"id\":\"n99\",\"owner\":\"alice\"}")
+    assert_eq(dom::store_len("notes"), 2)
+
+    // Toast position toggle, Confirm dialog, Theme toggle & Logout clears store
+    let _ = on_toggle_toast_pos()
+    assert(str_contains(dom::last_toast(), "top-right") == 1)
+    assert_eq(on_admin_purge(), 1)
+    let _ = on_toggle_theme()
+    assert_eq(str_eq(dom::storage_get("theme"), "light"), 1)
+    let _ = on_logout_reply("ok")
+    assert_eq(dom::store_len("notes"), 0)
+}

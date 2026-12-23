@@ -1,0 +1,47 @@
+#!/usr/bin/env tektite
+//! Sample Tektite program for syntax highlighter test suites.
+
+import std::sys_raw
+import std::bytes
+
+pub const MAX_FRAME: i64 = 0x1000
+
+endian(big) bitstruct FrameHeader {
+    magic: u16,
+    flags: u16,
+    length: u32,
+}
+
+pub enum Status {
+    Ok(i64),
+    Err(Str),
+}
+
+/* Multi-line /* nested */ block comment */
+total pub fn sum_positive(xs: Slice<i64>) -> i64
+    where xs.len >= 0
+    ensures result >= 0
+{
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < xs.len invariant i >= 0 decreases xs.len - i {
+        if xs[i] > 0 {
+            acc += xs[i]
+        }
+        i += 1
+    }
+    return acc
+}
+
+pub fn open_null() -> i64 needs { SysRaw } {
+    trusted requires(O_RDONLY == 0) {
+        let fd = fd_open("/dev/null", O_RDONLY, 0)
+        defer { let _ = fd_close(fd) }
+        return fd
+    }
+}
+
+test "frame_and_fstring" {
+    let label = f"max={MAX_FRAME}, mask={0b1010_0101}"
+    assert(str_len(label) > 0)
+}

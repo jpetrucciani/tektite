@@ -2,9 +2,12 @@
   "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
   "name": "Tektite",
   "scopeName": "source.tektite",
+  "fileTypes": ["tek"],
+  "firstLineMatch": "^#!.*\\btektite\\b",
   "patterns": [
     { "include": "#directives" },
     { "include": "#comments" },
+    { "include": "#fstrings" },
     { "include": "#strings" },
     { "include": "#numbers" },
     { "include": "#decorators" },
@@ -17,12 +20,16 @@
     "directives": {
       "patterns": [
         {
-          "name": "meta.shebang.tektite",
+          "name": "comment.line.shebang.tektite",
           "match": "^#!.*$"
         },
         {
-          "name": "meta.preprocessor.directive.tektite",
+          "name": "comment.line.documentation.tektite",
           "match": "^\\s*//!.*$"
+        },
+        {
+          "name": "comment.line.documentation.tektite",
+          "match": "///.*$"
         }
       ]
     },
@@ -35,7 +42,45 @@
         {
           "name": "comment.block.tektite",
           "begin": "/\\*",
-          "end": "\\*/"
+          "end": "\\*/",
+          "patterns": [
+            { "include": "#comments" }
+          ]
+        }
+      ]
+    },
+    "fstrings": {
+      "patterns": [
+        {
+          "name": "string.interpolated.tektite",
+          "begin": "\\bf\"",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.string.begin.tektite" }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.tektite" }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.tektite",
+              "match": "(\\{\\{|\\}\\}|\\\\x[0-9a-fA-F]{2}|\\\\.)"
+            },
+            {
+              "name": "meta.interpolation.tektite",
+              "begin": "\\{",
+              "beginCaptures": {
+                "0": { "name": "punctuation.section.interpolation.begin.tektite" }
+              },
+              "end": "\\}",
+              "endCaptures": {
+                "0": { "name": "punctuation.section.interpolation.end.tektite" }
+              },
+              "patterns": [
+                { "include": "$self" }
+              ]
+            }
+          ]
         }
       ]
     },
@@ -44,11 +89,17 @@
         {
           "name": "string.quoted.double.tektite",
           "begin": "\"",
+          "beginCaptures": {
+            "0": { "name": "punctuation.definition.string.begin.tektite" }
+          },
           "end": "\"",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.tektite" }
+          },
           "patterns": [
             {
               "name": "constant.character.escape.tektite",
-              "match": "\\\\."
+              "match": "(\\\\x[0-9a-fA-F]{2}|\\\\[nrt\\\\\"0e]|\\\\.)"
             }
           ]
         }
@@ -58,11 +109,15 @@
       "patterns": [
         {
           "name": "constant.numeric.hex.tektite",
-          "match": "\\b0x[0-9a-fA-F_]+\\b"
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.tektite",
+          "match": "\\b0[bB][01_]+\\b"
         },
         {
           "name": "constant.numeric.float.tektite",
-          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?\\b"
+          "match": "\\b[0-9][0-9_]*(\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?|[eE][+-]?[0-9_]+)\\b"
         },
         {
           "name": "constant.numeric.integer.tektite",
@@ -74,7 +129,7 @@
       "patterns": [
         {
           "name": "entity.name.tag.decorator.tektite",
-          "match": "\\b(derive|endian|export|repr)(?=\\s*\\()"
+          "match": "\\b(derive|endian|export|repr|cmd|budget)(?=\\s*\\()"
         }
       ]
     },
@@ -86,11 +141,11 @@
         },
         {
           "name": "keyword.declaration.tektite",
-          "match": "\\b(pub|fn|struct|linear|bitstruct|enum|type|effect|import|as|let|var)\\b"
+          "match": "\\b(pub|fn|const|struct|linear|bitstruct|enum|type|effect|trait|impl|extern|import|as|let|var)\\b"
         },
         {
-          "name": "keyword.other.capability.tektite",
-          "match": "\\b(needs|where|inout|sink|trusted)\\b"
+          "name": "keyword.other.contract.tektite",
+          "match": "\\b(needs|where|inout|sink|trusted|total|requires|ensures|invariant|decreases|old)\\b"
         },
         {
           "name": "constant.language.tektite",
@@ -102,7 +157,11 @@
       "patterns": [
         {
           "name": "storage.type.primitive.tektite",
-          "match": "\\b(i8|i16|i32|i64|isize|u8|u16|u32|u64|usize|f32|f64|bool|Str|Path|Slice|Vec|Map)\\b"
+          "match": "\\b(i8|i16|i32|i64|isize|u8|u16|u32|u64|usize|f32|f64|bool|Str|Path|Slice|Vec|Map|Bytes|ByteBuf|IntArr|StrMap|StrVec|Option|Result|Table)\\b"
+        },
+        {
+          "name": "constant.other.caps.tektite",
+          "match": "\\b[A-Z][A-Z0-9_]{2,}\\b"
         },
         {
           "name": "entity.name.type.tektite",
@@ -114,7 +173,7 @@
       "patterns": [
         {
           "name": "entity.name.function.tektite",
-          "match": "\\b[a-z_][A-Za-z0-9_]*(?=\\s*\\()"
+          "match": "\\b[a-z_][A-Za-z0-9_]*(?=\\s*(<[^>]+>\\s*)?\\()"
         }
       ]
     },
@@ -122,7 +181,7 @@
       "patterns": [
         {
           "name": "keyword.operator.tektite",
-          "match": "(->|=>|::|\\.\\.=?|==|!=|<=|>=|&&|\\|\\||<<|>>|\\+=|-=|\\*=|/=|[=+\\-*/%!<>&|^?])"
+          "match": "(->|=>|::|\\.\\.=?|\\?\\?|==|!=|<=|>=|&&|\\|\\||<<|>>|\\+=|-=|\\*=|/=|[=+\\-*/%!<>&|^?])"
         }
       ]
     }

@@ -1,0 +1,58 @@
+//! std::audio — Zero-dependency PCM audio synthesis, ADSR envelopes, mixing,
+//! and 16-bit RIFF/WAVE encode & decode.
+
+pub fn new(sample_rate: i64, channels: i64) -> i64 {
+    return audio_new(sample_rate, channels)
+}
+
+pub fn new_audio(sample_rate: i64, channels: i64) -> i64 {
+    return audio_new(sample_rate, channels)
+}
+
+pub fn sample_count(a: i64) -> i64 {
+    return audio_len(a)
+}
+
+pub fn sample_rate(a: i64) -> i64 {
+    return audio_sample_rate(a)
+}
+
+pub fn gen_sine(a: i64, freq_hz: i64, dur_ms: i64, amp_permille: i64) -> i64 {
+    return audio_gen_sine(a, freq_hz, dur_ms, amp_permille)
+}
+
+pub fn gen_square(a: i64, freq_hz: i64, dur_ms: i64, amp_permille: i64) -> i64 {
+    return audio_gen_square(a, freq_hz, dur_ms, amp_permille)
+}
+
+pub fn mix(dst: i64, src: i64, gain_permille: i64) -> i64 {
+    return audio_mix(dst, src, gain_permille)
+}
+
+pub fn apply_adsr(a: i64, attack_ms: i64, decay_ms: i64, sustain_permille: i64, release_ms: i64) -> i64 {
+    return audio_apply_adsr(a, attack_ms, decay_ms, sustain_permille, release_ms)
+}
+
+pub fn peak(a: i64) -> i64 {
+    return audio_peak(a)
+}
+
+pub fn encode_wav(a: i64) -> Bytes {
+    return audio_encode_wav(a)
+}
+
+pub fn decode_wav(b: Bytes) -> i64 {
+    return audio_decode_wav(b)
+}
+
+pub fn save_wav(a: i64, path: Str) -> i64 {
+    return audio_save_wav(a, path)
+}
+
+pub fn load_wav(path: Str) -> i64 {
+    return audio_load_wav(path)
+}
+
+pub fn free_audio(a: i64) -> i64 {
+    return audio_free(a)
+}

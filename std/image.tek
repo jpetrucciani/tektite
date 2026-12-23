@@ -1,0 +1,78 @@
+//! std::image — Zero-dependency RGBA image canvas, raster drawing, bilinear resize,
+//! and RFC 2083 PNG / BMP / PPM encode & decode.
+
+pub fn rgba(r: i64, g: i64, b: i64, a: i64) -> i64 {
+    return ((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255)
+}
+
+pub fn new(w: i64, h: i64) -> i64 {
+    return img_new(w, h)
+}
+
+pub fn new_image(w: i64, h: i64) -> i64 {
+    return img_new(w, h)
+}
+
+pub fn width(im: i64) -> i64 {
+    return img_width(im)
+}
+
+pub fn height(im: i64) -> i64 {
+    return img_height(im)
+}
+
+pub fn fill(im: i64, color: i64) -> i64 {
+    return img_fill(im, color)
+}
+
+pub fn set_pixel(im: i64, x: i64, y: i64, color: i64) -> i64 {
+    return img_set_pixel(im, x, y, color)
+}
+
+pub fn get_pixel(im: i64, x: i64, y: i64) -> i64 {
+    return img_get_pixel(im, x, y)
+}
+
+pub fn fill_rect(im: i64, x: i64, y: i64, w: i64, h: i64, color: i64) -> i64 {
+    return img_fill_rect(im, x, y, w, h, color)
+}
+
+pub fn fill_circle(im: i64, cx: i64, cy: i64, r: i64, color: i64) -> i64 {
+    return img_fill_circle(im, cx, cy, r, color)
+}
+
+pub fn draw_line(im: i64, x0: i64, y0: i64, x1: i64, y1: i64, color: i64) -> i64 {
+    return img_draw_line(im, x0, y0, x1, y1, color)
+}
+
+pub fn resize(im: i64, nw: i64, nh: i64) -> i64 {
+    return img_resize(im, nw, nh)
+}
+
+pub fn encode_png(im: i64) -> Bytes {
+    return img_encode_png(im)
+}
+
+pub fn decode_png(b: Bytes) -> i64 {
+    return img_decode_png(b)
+}
+
+pub fn save_png(im: i64, path: Str) -> i64 {
+    return img_save_png(im, path)
+}
+
+pub fn load_png(path: Str) -> i64 {
+    return img_load_png(path)
+}
+
+pub fn encode_bmp(im: i64) -> Bytes {
+    return img_encode_bmp(im)
+}
+
+pub fn encode_ppm(im: i64) -> Bytes {
+    return img_encode_ppm(im)
+}
+
+pub fn free_image(im: i64) -> i64 {
+    return img_free(im)
+}

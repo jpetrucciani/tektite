@@ -68,33 +68,34 @@ pub enum TokenKind {
     Dot,
     DotDot,
     DotDotEq,
-    Arrow,    // ->
-    FatArrow, // =>
-    Question, // ?
-    Bang,     // !
-    Eq,       // =
-    EqEq,     // ==
-    BangEq,   // !=
-    Lt,       // <
-    LtEq,     // <=
-    Gt,       // >
-    GtEq,     // >=
-    Plus,     // +
-    PlusEq,   // +=
-    Minus,    // -
-    MinusEq,  // -=
-    Star,     // *
-    StarEq,   // *=
-    Slash,    // /
-    SlashEq,  // /=
-    Percent,  // %
-    Amp,      // &
-    AmpAmp,   // &&
-    Pipe,     // |
-    PipePipe, // ||
-    Caret,    // ^
-    Shl,      // <<
-    Shr,      // >>
+    Arrow,            // ->
+    FatArrow,         // =>
+    Question,         // ?
+    QuestionQuestion, // ??
+    Bang,             // !
+    Eq,               // =
+    EqEq,             // ==
+    BangEq,           // !=
+    Lt,               // <
+    LtEq,             // <=
+    Gt,               // >
+    GtEq,             // >=
+    Plus,             // +
+    PlusEq,           // +=
+    Minus,            // -
+    MinusEq,          // -=
+    Star,             // *
+    StarEq,           // *=
+    Slash,            // /
+    SlashEq,          // /=
+    Percent,          // %
+    Amp,              // &
+    AmpAmp,           // &&
+    Pipe,             // |
+    PipePipe,         // ||
+    Caret,            // ^
+    Shl,              // <<
+    Shr,              // >>
 
     Eof,
 }

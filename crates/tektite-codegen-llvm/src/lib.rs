@@ -1496,6 +1496,7 @@ mod tests {
             bitstructs: Default::default(),
             const_arrays: Default::default(),
             tests: Vec::new(),
+            test_budgets: Default::default(),
             benches: Vec::new(),
         };
         let ir = emit_llvm_ir(&mir, LlvmTarget::X86_64LinuxMusl);
@@ -1625,6 +1626,7 @@ mod tests {
             bitstructs: Default::default(),
             const_arrays,
             tests: Vec::new(),
+            test_budgets: Default::default(),
             benches: Vec::new(),
         };
 
@@ -1721,6 +1723,7 @@ mod tests {
             bitstructs: Default::default(),
             const_arrays: Default::default(),
             tests: Vec::new(),
+            test_budgets: Default::default(),
             benches: Vec::new(),
         };
 

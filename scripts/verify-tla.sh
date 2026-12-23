@@ -60,4 +60,34 @@ run_expect_fail 12 tla/GenerationalHandleRaiiBrokenNoEscape.cfg tla/Generational
 run_pass tla/SyncMpmcChannel.tla tla/SyncMpmcChannel.cfg
 run_expect_fail 12 tla/SyncMpmcChannelBrokenNoBroadcast.cfg tla/SyncMpmcChannel.tla
 
-echo "All TLA+ model checks and mutation-kill checks passed."
+run_pass tla/WasmArenaSafety.tla tla/WasmArenaSafety.cfg
+run_expect_fail 12 tla/WasmArenaSafetyBrokenResetPersist.cfg tla/WasmArenaSafety.tla
+
+run_pass tla/WasmOfflineSync.tla tla/WasmOfflineSync.cfg
+run_expect_fail 12 tla/WasmOfflineSyncBrokenNoIdempotency.cfg tla/WasmOfflineSync.tla
+run_expect_fail 12 tla/WasmOfflineSyncBrokenNoGenGuard.cfg tla/WasmOfflineSync.tla
+
+run_pass tla/WebConnLifecycle.tla tla/WebConnLifecycle.cfg
+run_expect_fail 12 tla/WebConnLifecycleBrokenNoClose.cfg tla/WebConnLifecycle.tla
+
+run_pass tla/WasmStoreRouter.tla tla/WasmStoreRouter.cfg
+run_expect_fail 12 tla/WasmStoreRouterBrokenStaleResurrect.cfg tla/WasmStoreRouter.tla
+run_expect_fail 12 tla/WasmStoreRouterBrokenLogoutLeak.cfg tla/WasmStoreRouter.tla
+
+run_pass tla/AuthMultiTenantNotes.tla tla/AuthMultiTenantNotes.cfg
+run_expect_fail 12 tla/AuthMultiTenantNotesBrokenNoReadIsolation.cfg tla/AuthMultiTenantNotes.tla
+run_expect_fail 12 tla/AuthMultiTenantNotesBrokenNoOwnerCheck.cfg tla/AuthMultiTenantNotes.tla
+
+run_pass tla/WebHubSseFanout.tla tla/WebHubSseFanout.cfg
+run_expect_fail 12 tla/WebHubSseFanoutBrokenCrossTopicLeak.cfg tla/WebHubSseFanout.tla
+run_expect_fail 12 tla/WebHubSseFanoutBrokenNoBackpressureEvict.cfg tla/WebHubSseFanout.tla
+
+run_pass tla/WebHubMultiReplicaBridge.tla tla/WebHubMultiReplicaBridge.cfg
+run_expect_fail 12 tla/WebHubMultiReplicaBridgeBrokenEchoLoop.cfg tla/WebHubMultiReplicaBridge.tla
+run_expect_fail 12 tla/WebHubMultiReplicaBridgeBrokenCrossTenant.cfg tla/WebHubMultiReplicaBridge.tla
+
+run_pass tla/WasmEphemeralReload.tla tla/WasmEphemeralReload.cfg
+run_expect_fail 12 tla/WasmEphemeralReloadBrokenPersistEph.cfg tla/WasmEphemeralReload.tla
+run_expect_fail 12 tla/WasmEphemeralReloadBrokenLogoutLeak.cfg tla/WasmEphemeralReload.tla
+
+echo "All 17 TLA+ model checks and 24 mutation-kill checks passed."

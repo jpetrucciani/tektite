@@ -1,0 +1,46 @@
+//! Example 55: Compact Pure-Compute WebAssembly Module (`wasm32-wasip2`)
+//!
+//! Zero-runtime, zero-GC pure arithmetic/DSP/hashing compute kernel compiled cleanly to
+//! native AOT or compact WebAssembly (`tektite build --target wasm32-wasip2`).
+
+pub fn fnv1a_step(hash: i64, byte: i64) -> i64 {
+    let x = hash ^ byte
+    return x * 1099511628211
+}
+
+pub fn fib_iter(n: i64) -> i64 {
+    var a = 0
+    var b = 1
+    var i = 0
+    while i < n {
+        let next = a + b
+        a = b
+        b = next
+        i = i + 1
+    }
+    return a
+}
+
+pub fn gcd(a_in: i64, b_in: i64) -> i64 {
+    var a = a_in
+    var b = b_in
+    while b != 0 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    return a
+}
+
+test "wasm compute kernels" {
+    assert_eq(fib_iter(10), 55)
+    assert_eq(fib_iter(30), 832040)
+    assert_eq(gcd(1071, 462), 21)
+    assert_ne(fnv1a_step(2166136261, 65), 0)
+}
+
+fn main() -> i64 {
+    let f = fib_iter(30)
+    let g = gcd(1071, 462)
+    return if f == 832040 && g == 21 { 0 } else { 1 }
+}

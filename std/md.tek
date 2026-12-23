@@ -1,0 +1,13 @@
+//! std::md — Zero-dependency Markdown to HTML renderer.
+
+pub fn to_html(markdown: Str) -> Str {
+    return md_to_html(markdown)
+}
+
+pub fn render(markdown: Str) -> Str {
+    return md_to_html(markdown)
+}
+
+pub fn markdown_to_html(markdown: Str) -> Str {
+    return md_to_html(markdown)
+}

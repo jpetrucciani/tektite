@@ -122,6 +122,9 @@ enum Commands {
         /// Enable Link-Time Optimization (`-flto=auto` / `-flto=thin`) on `--release` builds
         #[arg(long)]
         lto: bool,
+        /// Strip symbol tables and debug info from release binaries
+        #[arg(long)]
+        strip: bool,
         /// Emit Profile-Guided Optimization instrumentation (`-fprofile-generate=<dir>`)
         #[arg(long = "pgo-gen")]
         pgo_gen: Option<PathBuf>,
@@ -349,13 +352,45 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Scaffold a new Tektite project (`tektite.toml`, `src/main.tek`, `.gitignore`)
+    /// Query a compact symbol/signature map for a `.tek` file or directory (live code index)
+    Map {
+        /// Source file or directory (defaults to current directory)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Include leading `//!` and `///` doc comments
+        #[arg(long)]
+        docs: bool,
+        /// Include private items in addition to `pub` exports
+        #[arg(long)]
+        all: bool,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the live signature, contracts, and doc comments for a single symbol
+    Show {
+        /// Symbol name (e.g. `sum_to` or `std::tasks::sleep_ms`)
+        symbol: String,
+        /// Source file or directory to search (defaults to current directory)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Include leading doc comments
+        #[arg(long)]
+        docs: bool,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scaffold a new Tektite project (`default`, `wasm-app`, or `native-gui`)
     New {
         /// Directory for the new project
         dir: PathBuf,
         /// Optional package name (defaults to directory name)
         #[arg(long)]
         name: Option<String>,
+        /// Project template: `default`, `wasm-app`, or `native-gui`
+        #[arg(long, default_value = "default")]
+        template: String,
     },
     /// Add a path or git dependency to `tektite.toml` and update `tektite.lock`
     Add {
@@ -401,6 +436,7 @@ pub(crate) struct CompiledUnit {
 }
 
 fn main() -> ExitCode {
+    tektite_mir::register_wasm_embed_compiler(compile_tek_for_embed_wasm);
     #[cfg(windows)]
     {
         // Windows MSVC defaults the main thread to a 1 MiB stack, which unoptimized Cranelift
@@ -548,6 +584,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             static_link,
             standalone,
             lto,
+            strip,
             pgo_gen,
             pgo_use,
             sanitize,
@@ -584,7 +621,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                     }
                 });
             let normalized_target = target.as_deref().map(|t| {
-                if t == "python" || t.starts_with("wasm32") {
+                if t == "python" || t.starts_with("wasm32") || t == "wasm-site" {
                     t.to_string()
                 } else {
                     normalize_target_triple(t)
@@ -592,6 +629,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             });
             let mut link_opts = LinkOptions {
                 debug_info: debug,
+                strip,
                 static_link: static_link
                     || normalized_target
                         .as_deref()
@@ -611,7 +649,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             if let Some((_, manifest)) = found_manifest {
                 let manifest_path = project_root.join("tektite.toml");
                 link_opts.debug_info = link_opts.debug_info || manifest.build.debug;
-                link_opts.strip = manifest.build.strip;
+                link_opts.strip = link_opts.strip || manifest.build.strip;
                 if !manifest.ffi.libs.is_empty() || !manifest.ffi.search_paths.is_empty() {
                     if !manifest.package.capabilities.iter().any(|c| c == "sys_raw") {
                         return Err(format!(
@@ -739,7 +777,46 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                 let mod_name = unit.hir.name.clone();
                 let bin_stem = resolved_bin_name.as_deref().unwrap_or(&mod_name);
 
-                // Python target (`--target=python`) with compiled `.abi3.so` when Python.h is present!
+                // Static zero-backend WebAssembly site bundle (`--target=wasm-site`)
+                // Emits `app.wasm`, `boot.js`, `ui.css`, `favicon.svg` (and starter `index.html`
+                // if none exists in the output directory) for GitHub Pages / S3 / static hosting.
+                if target.as_deref() == Some("wasm-site") {
+                    let wasm_bytes = emit_wasm_module(&unit.mir)?;
+                    let out_dir = output.clone().unwrap_or_else(|| {
+                        PathBuf::from(profile_dir).join(format!("{mod_name}-site"))
+                    });
+                    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+                    std::fs::write(out_dir.join("app.wasm"), &wasm_bytes)
+                        .map_err(|e| e.to_string())?;
+                    let boot = tektite_runtime::core::dom_core::dom_boot_js("./app.wasm");
+                    let css = tektite_runtime::core::dom_core::dom_ui_css();
+                    let svg = tektite_runtime::core::dom_core::dom_brand_svg();
+                    std::fs::write(out_dir.join("boot.js"), &boot).map_err(|e| e.to_string())?;
+                    std::fs::write(out_dir.join("ui.css"), &css).map_err(|e| e.to_string())?;
+                    std::fs::write(out_dir.join("favicon.svg"), &svg).map_err(|e| e.to_string())?;
+                    let idx_dst = out_dir.join("index.html");
+                    if let Some(src_dir) = build_entry.parent()
+                        && src_dir.join("index.html").exists()
+                    {
+                        std::fs::copy(src_dir.join("index.html"), &idx_dst)
+                            .map_err(|e| e.to_string())?;
+                    } else if !idx_dst.exists() {
+                        let starter = format!(
+                            "<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"./favicon.svg\"><link rel=\"stylesheet\" href=\"./ui.css\"><title>{mod_name}</title></head><body><main id=\"app\" class=\"tk-main\"></main><script src=\"./boot.js\" defer></script></body></html>"
+                        );
+                        std::fs::write(&idx_dst, starter).map_err(|e| e.to_string())?;
+                    }
+                    println!(
+                        "built static wasm-site bundle: {} (app.wasm: {} bytes, boot.js: {} bytes, ui.css: {} bytes)",
+                        out_dir.display(),
+                        wasm_bytes.len(),
+                        boot.len(),
+                        css.len()
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+
+                // Standalone WebAssembly module (`--target=wasm32-wasip2`)
                 if target.as_deref().is_some_and(|t| t.starts_with("wasm32")) {
                     let wasm_bytes = emit_wasm_module(&unit.mir)?;
                     let out = output.clone().unwrap_or_else(|| {
@@ -1813,7 +1890,114 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Commands::New { dir, name } => {
+        Commands::Map {
+            path,
+            docs: show_docs,
+            all,
+            json: as_json,
+        } => {
+            let files = docgen::discover_doc_files(&path)?;
+            let mut modules = Vec::new();
+            for f in &files {
+                if let Ok(m) = docgen::extract_module_doc_with_opts(f, all) {
+                    modules.push(m);
+                }
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&modules).map_err(|e| e.to_string())?
+                );
+            } else {
+                for m in &modules {
+                    println!("{}", m.file);
+                    if show_docs && !m.module_docs.is_empty() {
+                        for line in m.module_docs.lines() {
+                            println!("  //! {line}");
+                        }
+                    }
+                    for item in &m.items {
+                        if show_docs && !item.docs.is_empty() {
+                            for line in item.docs.lines() {
+                                println!("  /// {line}");
+                            }
+                        }
+                        println!("  L{:<4} {}", item.line, item.signature);
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Show {
+            symbol,
+            path,
+            docs: show_docs,
+            json: as_json,
+        } => {
+            let target_sym = symbol
+                .rsplit("::")
+                .next()
+                .unwrap_or(symbol.as_str())
+                .rsplit('.')
+                .next()
+                .unwrap_or(symbol.as_str());
+            let files = docgen::discover_doc_files(&path)?;
+            let mut matches = Vec::new();
+            for f in &files {
+                if let Ok(m) = docgen::extract_module_doc_with_opts(f, true) {
+                    for item in m.items {
+                        if item.name == target_sym || item.name == symbol {
+                            matches.push(json!({
+                                "file": m.file,
+                                "line": item.line,
+                                "kind": item.kind,
+                                "name": item.name,
+                                "signature": item.signature,
+                                "docs": item.docs,
+                            }));
+                        }
+                    }
+                }
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&matches).map_err(|e| e.to_string())?
+                );
+            } else if matches.is_empty() {
+                eprintln!("symbol `{symbol}` not found under `{}`", path.display());
+                return Ok(ExitCode::FAILURE);
+            } else {
+                for m in &matches {
+                    println!(
+                        "{}:{}  {}",
+                        m["file"].as_str().unwrap_or(""),
+                        m["line"].as_u64().unwrap_or(0),
+                        m["signature"].as_str().unwrap_or("")
+                    );
+                    if show_docs {
+                        let d = m["docs"].as_str().unwrap_or("");
+                        if !d.is_empty() {
+                            for line in d.lines() {
+                                println!("  /// {line}");
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(if matches.is_empty() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
+
+        Commands::New {
+            dir,
+            name,
+            template,
+        } => {
             let pkg_name = name.unwrap_or_else(|| {
                 dir.file_name()
                     .and_then(|s| s.to_str())
@@ -1829,28 +2013,220 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                     "invalid package name `{pkg_name}` (only ASCII letters, digits, `_`, `-` are allowed)"
                 ));
             }
+            if !matches!(template.as_str(), "default" | "wasm-app" | "native-gui") {
+                return Err(format!(
+                    "unknown template `{template}` (expected `default`, `wasm-app`, or `native-gui`)"
+                ));
+            }
             std::fs::create_dir_all(dir.join("src")).map_err(|e| e.to_string())?;
-            std::fs::create_dir_all(dir.join("tests")).map_err(|e| e.to_string())?;
             let toml_pkg_name =
                 serde_json::to_string(&pkg_name).unwrap_or_else(|_| "\"tektite_app\"".to_string());
             let manifest = format!(
                 "[package]\nname = {toml_pkg_name}\nversion = \"0.1.0\"\n\n[dependencies]\n"
             );
-            let main_tek = format!(
-                "#!/usr/bin/env -S tektite run\nimport std::ns\n\npub fn run_app() -> i64 {{\n    let ns = ns_new()\n    let _ = ns_write_str(ns, \"/kv/app\", \"{pkg_name}\")\n    let name = ns_read_str(ns, \"/kv/app\")\n    let _ = str_print(name)\n    return 0\n}}\n\npub fn main() -> i64 {{\n    return run_app()\n}}\n\ntest \"app_smoke\" {{\n    assert_eq(run_app(), 0)\n}}\n"
-            );
-            let e2e_tek = format!(
-                "import std::test\n\ntest \"e2e_cli_runs_cleanly\" {{\n    let run = test_run_tek(\"src/main.tek\", \"\")\n    assert_eq(test_proc_exit(run), 0)\n    assert_contains(test_proc_stdout(run), \"{pkg_name}\")\n}}\n"
-            );
             std::fs::write(dir.join("tektite.toml"), manifest).map_err(|e| e.to_string())?;
-            std::fs::write(dir.join("src").join("main.tek"), main_tek)
-                .map_err(|e| e.to_string())?;
-            std::fs::write(dir.join("tests").join("e2e_test.tek"), e2e_tek)
-                .map_err(|e| e.to_string())?;
             std::fs::write(dir.join(".gitignore"), "target/\n.tektite-cache/\n")
                 .map_err(|e| e.to_string())?;
+
+            match template.as_str() {
+                "wasm-app" => {
+                    let frontend_tek = format!(
+                        r##"//! Pure-`.tek` WebAssembly frontend for `{pkg_name}`.
+import std::dom
+import std::dom_ui
+
+fn render() -> i64 {{
+    let count = dom::state_get(0)
+    let _ = dom::set_text("#count-val", f"{{count}}")
+    return 0
+}}
+
+pub fn init() -> i64 {{
+    let _ = dom::on("#btn-inc", "click", "on_inc")
+    let _ = dom::on("#btn-reset", "click", "on_reset")
+    return render()
+}}
+
+pub fn on_inc() -> i64 {{
+    let next = dom::state_get(0) + 1
+    let _ = dom::state_set(0, next)
+    let _ = dom::toast("ok", f"Count incremented to {{next}}", 2400)
+    return render()
+}}
+
+pub fn on_reset() -> i64 {{
+    let _ = dom::state_set(0, 0)
+    let _ = dom::toast("info", "Counter reset to 0", 2000)
+    return render()
+}}
+
+test "frontend_counter_headless" {{
+    let _ = dom::reset()
+    assert_eq(init(), 0)
+    assert_eq(on_inc(), 0)
+    assert_eq(on_inc(), 0)
+    assert(str_eq(dom::get_text("#count-val"), "2") == 1)
+    assert_eq(on_reset(), 0)
+    assert(str_eq(dom::get_text("#count-val"), "0") == 1)
+}}
+"##
+                    );
+                    let server_tek = format!(
+                        r#"//! Full-stack pure-`.tek` WASM server for `{pkg_name}`.
+//! Run: `tektite build --release src/main.tek -o {pkg_name} && ./{pkg_name}`
+import std::web_router
+import std::dom_ui
+
+derive(Cli)
+struct ServerArgs {{
+    host: Str = "127.0.0.1",
+    port: i64 = 8080,
+    max_requests: i64 = 0,
+}}
+
+fn handle_index(req: i64) -> i64 {{
+    let _ = req
+    let body = "<main class=\"tk-main\"><section class=\"tk-card\"><div class=\"tk-row\"><h1>{pkg_name}</h1><span class=\"tk-badge tk-badge-ok\">WASM Ready</span></div><p class=\"tk-muted\">Zero-JS Obsidian &amp; Crimson full-stack Tektite WebAssembly app.</p><div class=\"tk-kpi\"><div class=\"tk-kpi-label\">LIVE COUNTER</div><div id=\"count-val\" class=\"tk-kpi-val\">0</div></div><div class=\"tk-row\"><button id=\"btn-inc\" class=\"tk-btn tk-btn-primary\">Increment</button><button id=\"btn-reset\" class=\"tk-btn\">Reset</button></div></section></main>"
+    return web_resp_html(200, dom_ui::page_shell("{pkg_name}", "", body))
+}}
+
+pub fn main() -> i64 {{
+    let args = ServerArgs::parse()
+    let wasm = embed_wasm("frontend.tek")
+    let r = web_router_new()
+    let _ = dom_ui::static_routes(r, wasm)
+    let _ = web_route_get(r, "/", handle_index)
+    let _ = str_print(f"listening on http://{{args.host}}:{{args.port}}")
+    return web_serve_router_limit(args.host, args.port, r, args.max_requests)
+}}
+"#
+                    );
+                    std::fs::write(dir.join("src").join("frontend.tek"), frontend_tek)
+                        .map_err(|e| e.to_string())?;
+                    std::fs::write(dir.join("src").join("main.tek"), server_tek)
+                        .map_err(|e| e.to_string())?;
+                }
+                "native-gui" => {
+                    let gui_tek = format!(
+                        r#"//! Zero-dependency Native Desktop GUI app (`std::ui`) for `{pkg_name}`.
+//! Run headless: `tektite run src/main.tek` | Live OS window: `./{pkg_name} --window 1`
+import std::ui
+
+derive(Cli)
+struct AppArgs {{
+    window: i64 = 0,
+    light: i64 = 0,
+    png: Str = "",
+}}
+
+fn render_frame(app: i64, dark: i64, tab: i64, workers: i64, msg: Str) -> i64 {{
+    let _ = ui::set_dark_theme(app, dark)
+    let _ = ui::begin_frame(app)
+    let _ = ui::split_begin(app, 220, 14)
+    let _ = ui::card_begin(app, 12, 16)
+    let _ = ui::heading(app, "{pkg_name}")
+    let _ = ui::badge(app, "NATIVE UI", ui::BADGE_PRIMARY)
+    let _ = ui::divider(app)
+    let _ = ui::radio(app, "theme_dark", "Obsidian Dark", dark)
+    let _ = ui::radio(app, "theme_light", "Warm Pumice", 1 - dark)
+    let _ = ui::divider(app)
+    let _ = ui::button(app, "btn_ping", "Trigger Toast", 1)
+    let _ = ui::card_end(app)
+    let _ = ui::col_begin(app, 12, 0)
+    let _ = ui::tabs(app, "nav", "Overview,Settings", tab)
+    if tab == 0 {{
+        let _ = ui::row_begin(app, 12, 0)
+        let _ = ui::kpi(app, "WORKERS", f"{{workers}}", "Active threads")
+        let _ = ui::kpi(app, "STATUS", "READY", "Zero dependencies")
+        let _ = ui::row_end(app)
+        let _ = ui::sparkline(app, "Activity", "14,22,19,28,35,31,44,49", 1)
+    }} else {{
+        let _ = ui::card_begin(app, 12, 16)
+        let _ = ui::label(app, f"Worker Concurrency: {{workers}} / 32")
+        let _ = ui::slider(app, "sld_workers", workers, 1, 32)
+        let _ = ui::progress(app, workers, 32)
+        let _ = ui::card_end(app)
+    }}
+    let _ = ui::col_end(app)
+    let _ = ui::split_end(app)
+    if str_len(msg) > 0 {{
+        let _ = ui::toast(app, ui::BADGE_SUCCESS, msg)
+    }}
+    return ui::end_frame(app)
+}}
+
+test "native_gui_smoke" {{
+    let app = ui::new("{pkg_name}", 800, 520)
+    assert(render_frame(app, 1, 0, 8, "Ready") >= 10)
+    assert_eq(ui::click_id(app, "nav:1"), 1)
+    assert_eq(ui::tab_active(app, "nav"), 1)
+    let _ = ui::app_free(app)
+}}
+
+pub fn main() -> i64 {{
+    let args = AppArgs::parse()
+    let app = ui::new("{pkg_name}", 800, 520)
+    var dark = if args.light != 0 {{ 0 }} else {{ 1 }}
+    var tab = 0
+    var workers = 8
+    var msg = "{pkg_name} ready"
+    let _ = render_frame(app, dark, tab, workers, msg)
+    if str_len(args.png) > 0 {{
+        let _ = ui::save_png(app, args.png)
+    }}
+    if args.window != 0 && ui::window_open(app) == 0 {{
+        let _ = ui::window_present(app)
+        var running = 1
+        while running != 0 {{
+            let ev = ui::window_poll_event(app, 50)
+            if ev == ui::EVENT_CLOSE {{
+                running = 0
+            }} else if ev != ui::EVENT_NONE {{
+                let eid = ui::last_event_id(app)
+                if ev == ui::EVENT_TAB && str_eq(eid, "nav") == 1 {{
+                    tab = ui::tab_active(app, "nav")
+                }} else if ev == ui::EVENT_SLIDER && str_eq(eid, "sld_workers") == 1 {{
+                    workers = ui::slider_value(app, "sld_workers")
+                }} else if str_eq(eid, "theme_dark") == 1 {{
+                    dark = 1
+                }} else if str_eq(eid, "theme_light") == 1 {{
+                    dark = 0
+                }} else if str_eq(eid, "btn_ping") == 1 {{
+                    msg = "Hello from pure Tektite Native GUI!"
+                }}
+                let _ = render_frame(app, dark, tab, workers, msg)
+                let _ = ui::window_present(app)
+            }}
+        }}
+        let _ = ui::window_close(app)
+    }} else {{
+        let png = ui::encode_png(app)
+        let _ = str_print(f"{pkg_name} native gui ok: {{bytes_len(png)}} bytes PNG")
+    }}
+    let _ = ui::app_free(app)
+    return 0
+}}
+"#
+                    );
+                    std::fs::write(dir.join("src").join("main.tek"), gui_tek)
+                        .map_err(|e| e.to_string())?;
+                }
+                _ => {
+                    std::fs::create_dir_all(dir.join("tests")).map_err(|e| e.to_string())?;
+                    let main_tek = format!(
+                        "#!/usr/bin/env -S tektite run\nimport std::ns\n\npub fn run_app() -> i64 {{\n    let ns = ns_new()\n    let _ = ns_write_str(ns, \"/kv/app\", \"{pkg_name}\")\n    let name = ns_read_str(ns, \"/kv/app\")\n    let _ = str_print(name)\n    return 0\n}}\n\npub fn main() -> i64 {{\n    return run_app()\n}}\n\ntest \"app_smoke\" {{\n    assert_eq(run_app(), 0)\n}}\n"
+                    );
+                    let e2e_tek = format!(
+                        "import std::test\n\ntest \"e2e_cli_runs_cleanly\" {{\n    let run = test_run_tek(\"src/main.tek\", \"\")\n    assert_eq(test_proc_exit(run), 0)\n    assert_contains(test_proc_stdout(run), \"{pkg_name}\")\n}}\n"
+                    );
+                    std::fs::write(dir.join("src").join("main.tek"), main_tek)
+                        .map_err(|e| e.to_string())?;
+                    std::fs::write(dir.join("tests").join("e2e_test.tek"), e2e_tek)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             println!(
-                "created new Tektite project `{pkg_name}` in `{}`",
+                "created new Tektite project `{pkg_name}` (template: `{template}`) in `{}`",
                 dir.display()
             );
             Ok(ExitCode::SUCCESS)
@@ -2279,12 +2655,20 @@ fn inject_transparent_schemas(
         }
     }
 
-    // Also resolve local multi-file `.tek` imports (`import foo` / `import foo::bar`, skipping `std::*`).
+    // Also resolve local & `std::*` `.tek` imports with true module namespace isolation.
     let mut visited = std::collections::BTreeSet::new();
-    let mut existing_fn_names = std::collections::BTreeSet::new();
+    let mut root_fn_names = std::collections::BTreeSet::new();
+    for item in &program.items {
+        if let tektite_syntax::ast::ItemKind::Fn(f) = &item.kind {
+            root_fn_names.insert(f.sig.name.clone());
+        }
+    }
     if let Ok(canon) = std::fs::canonicalize(entry) {
         visited.insert(canon);
     }
+    let mut imported_mods: Vec<(String, Vec<tektite_syntax::ast::TopLevelItem>)> = Vec::new();
+    let mut module_aliases = std::collections::BTreeMap::new();
+    let mut selective_imports = std::collections::BTreeMap::new();
     resolve_local_imports(
         base_dir,
         dep_opts,
@@ -2292,11 +2676,94 @@ fn inject_transparent_schemas(
         policy,
         &program.items,
         &mut visited,
-        &mut existing_fn_names,
         sources,
-        &mut extra_items,
+        &mut imported_mods,
+        &mut module_aliases,
+        &mut selective_imports,
         diags,
     )?;
+
+    // Count how many imported modules export each `pub fn` bare name so colliding
+    // public functions (e.g. `cbor::encode` vs `msgpack::encode`, or `mod_a::init`
+    // vs `mod_b::init`) are cleanly isolated as `{mod_ns}__{fn_name}` with zero `E0201`!
+    let mut pub_fn_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for (_, mod_items) in &imported_mods {
+        for it in mod_items {
+            if it.visibility == tektite_syntax::ast::Visibility::Pub
+                && let tektite_syntax::ast::ItemKind::Fn(f) = &it.kind
+                && f.sig.name != "main"
+            {
+                *pub_fn_counts.entry(f.sig.name.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut seen_fn_names = root_fn_names.clone();
+    let mut selective_rewrites: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for (mod_ns, mut mod_items) in imported_mods {
+        let mut rename_map = std::collections::BTreeMap::new();
+        for it in &mod_items {
+            if let tektite_syntax::ast::ItemKind::Fn(f) = &it.kind
+                && f.sig.name != "main"
+            {
+                if it.visibility == tektite_syntax::ast::Visibility::Private {
+                    if seen_fn_names.contains(&f.sig.name)
+                        || pub_fn_counts.contains_key(&f.sig.name)
+                    {
+                        rename_map.insert(
+                            f.sig.name.clone(),
+                            format!("__priv_{mod_ns}__{}", f.sig.name),
+                        );
+                    }
+                } else {
+                    let count = pub_fn_counts.get(&f.sig.name).copied().unwrap_or(0);
+                    if count > 1 || root_fn_names.contains(&f.sig.name) {
+                        let qualified = format!("{mod_ns}__{}", f.sig.name);
+                        rename_map.insert(f.sig.name.clone(), qualified.clone());
+                        if selective_imports.get(&f.sig.name).map(String::as_str)
+                            == Some(mod_ns.as_str())
+                        {
+                            selective_rewrites.insert(f.sig.name.clone(), qualified);
+                        }
+                    }
+                }
+            }
+        }
+        if !rename_map.is_empty() {
+            for it in &mut mod_items {
+                if let tektite_syntax::ast::ItemKind::Fn(f) = &mut it.kind {
+                    if let Some(new_name) = rename_map.get(&f.sig.name) {
+                        f.sig.name = new_name.clone();
+                    }
+                    rewrite_block_idents(&mut f.body, &rename_map);
+                }
+            }
+        }
+        for sub_item in mod_items {
+            let is_imported_main = matches!(
+                &sub_item.kind,
+                tektite_syntax::ast::ItemKind::Fn(f) if f.sig.name == "main"
+            );
+            if !is_imported_main
+                && !matches!(
+                    sub_item.kind,
+                    tektite_syntax::ast::ItemKind::Test(_)
+                        | tektite_syntax::ast::ItemKind::Bench(_)
+                        | tektite_syntax::ast::ItemKind::Import(_)
+                )
+            {
+                if let tektite_syntax::ast::ItemKind::Fn(f) = &sub_item.kind {
+                    seen_fn_names.insert(f.sig.name.clone());
+                }
+                extra_items.push(sub_item);
+            }
+        }
+    }
+
+    // Rewrite module aliases (`import std::cbor as cb` -> `cb::encode`), `std::mod::fn(...)`
+    // paths, and selective colliding imports (`import mod_a::{init}`) in the root module.
+    rewrite_program_module_refs(&mut program.items, &module_aliases, &selective_rewrites);
 
     if !extra_items.is_empty() {
         extra_items.append(&mut program.items);
@@ -2340,6 +2807,46 @@ fn find_workspace_manifest(start: &Path) -> Option<(PathBuf, Manifest)> {
         cur = dir.parent().map(Path::to_path_buf);
     }
     None
+}
+
+fn compile_tek_for_embed_wasm(rel_path: &str) -> Option<Vec<u8>> {
+    let p = Path::new(rel_path);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let root = std::env::current_dir().ok()?.canonicalize().ok()?;
+    let canon = root.join(p).canonicalize().ok()?;
+    if !canon.starts_with(&root) || !canon.is_file() {
+        return None;
+    }
+    let src = std::fs::read_to_string(&canon).ok()?;
+    let mut sources = SourceMap::new();
+    let mut diags = DiagBag::new();
+    let fid = sources.add_path(&canon, src.clone());
+    let mut ast = parse(fid, &src, &mut diags);
+    let mut policy = CapabilityPolicy::default();
+    let _ = inject_transparent_schemas(
+        &canon,
+        &ResolveOptions::default(),
+        &mut policy,
+        &mut sources,
+        &mut ast,
+        &mut diags,
+    );
+    if diags.has_errors() {
+        return None;
+    }
+    let mod_name = module_name_from_path(&canon);
+    let hir = lower(&mod_name, &ast, &mut diags);
+    let (env, rep) = check_module(&hir, &policy, &mut diags);
+    if diags.has_errors() {
+        return None;
+    }
+    let mir = lower_to_mir(&hir, &env, &rep);
+    tektite_codegen_clif::wasm_emit::emit_wasm_module(&mir).ok()
 }
 
 fn find_std_module(base_dir: &Path, sub_path: &str) -> Option<PathBuf> {
@@ -2395,14 +2902,29 @@ fn find_std_module(base_dir: &Path, sub_path: &str) -> Option<PathBuf> {
 
 fn embedded_std_module(sub_path: &str) -> Option<&'static str> {
     match sub_path {
+        "audio" => Some(include_str!("../../../std/audio.tek")),
         "bytes" => Some(include_str!("../../../std/bytes.tek")),
+        "cbor" => Some(include_str!("../../../std/cbor.tek")),
         "crypto" => Some(include_str!("../../../std/crypto.tek")),
+        "dom" => Some(include_str!("../../../std/dom.tek")),
+        "dom_charts" => Some(include_str!("../../../std/dom_charts.tek")),
+        "dom_ui" => Some(include_str!("../../../std/dom_ui.tek")),
         "fs" => Some(include_str!("../../../std/fs.tek")),
+        "git" => Some(include_str!("../../../std/git.tek")),
+        "image" => Some(include_str!("../../../std/image.tek")),
+        "lz4" => Some(include_str!("../../../std/lz4.tek")),
+        "md" => Some(include_str!("../../../std/md.tek")),
+        "msgpack" => Some(include_str!("../../../std/msgpack.tek")),
         "net" => Some(include_str!("../../../std/net.tek")),
+        "svg" => Some(include_str!("../../../std/svg.tek")),
         "sys_raw" => Some(include_str!("../../../std/sys_raw.tek")),
+        "tasks" => Some(include_str!("../../../std/tasks.tek")),
         "tui" => Some(include_str!("../../../std/tui.tek")),
+        "ui" => Some(include_str!("../../../std/ui.tek")),
         "web_http" => Some(include_str!("../../../std/web_http.tek")),
         "web_router" => Some(include_str!("../../../std/web_router.tek")),
+        "yaml" => Some(include_str!("../../../std/yaml.tek")),
+        "zip" => Some(include_str!("../../../std/zip.tek")),
         _ => None,
     }
 }
@@ -2415,9 +2937,10 @@ fn resolve_local_imports(
     policy: &mut CapabilityPolicy,
     items: &[tektite_syntax::ast::TopLevelItem],
     visited: &mut std::collections::BTreeSet<PathBuf>,
-    existing_fn_names: &mut std::collections::BTreeSet<String>,
     sources: &mut SourceMap,
-    extra_items: &mut Vec<tektite_syntax::ast::TopLevelItem>,
+    imported_mods: &mut Vec<(String, Vec<tektite_syntax::ast::TopLevelItem>)>,
+    module_aliases: &mut std::collections::BTreeMap<String, String>,
+    selective_imports: &mut std::collections::BTreeMap<String, String>,
     diags: &mut DiagBag,
 ) -> Result<(), String> {
     let mut workspace: Option<Option<(PathBuf, Manifest)>> = None;
@@ -2429,15 +2952,24 @@ fn resolve_local_imports(
         if imp.path.is_empty() {
             continue;
         }
+        let mod_ns = imp.path.last().cloned().unwrap_or_default();
+        if let Some(ref alias) = imp.alias
+            && !alias.is_empty()
+            && !mod_ns.is_empty()
+        {
+            module_aliases.insert(alias.clone(), mod_ns.clone());
+        }
+        for sym in &imp.items {
+            if !mod_ns.is_empty() {
+                selective_imports.insert(sym.clone(), mod_ns.clone());
+            }
+        }
         let mut child_sys_raw = inherited_sys_raw;
         let mut embedded_src: Option<(&'static str, String)> = None;
         let found = if imp.path.first().map(String::as_str) == Some("std") {
             let sub = imp.path[1..].join("/");
             // Load pure-.tek stdlib implementations directly into native compilation units!
-            if matches!(
-                sub.as_str(),
-                "bytes" | "crypto" | "fs" | "net" | "sys_raw" | "web_http" | "web_router" | "tui"
-            ) {
+            if embedded_std_module(&sub).is_some() {
                 match find_std_module(base_dir, &sub) {
                     Some(p) => Some(p),
                     None => {
@@ -2508,19 +3040,7 @@ fn resolve_local_imports(
             }
             let fid = sources.add_file(vname, src.to_string());
             let parsed = parse(fid, src, diags);
-            for sub_item in parsed.items {
-                if !matches!(
-                    sub_item.kind,
-                    tektite_syntax::ast::ItemKind::Test(_)
-                        | tektite_syntax::ast::ItemKind::Bench(_)
-                        | tektite_syntax::ast::ItemKind::Import(_)
-                ) {
-                    if let tektite_syntax::ast::ItemKind::Fn(f) = &sub_item.kind {
-                        existing_fn_names.insert(f.sig.name.clone());
-                    }
-                    extra_items.push(sub_item);
-                }
-            }
+            imported_mods.push((mod_ns, parsed.items));
             continue;
         }
         let Some(found) = found else {
@@ -2536,8 +3056,10 @@ fn resolve_local_imports(
         if let Some(allowed) = child_sys_raw {
             policy.per_file_sys_raw.insert(fid.0, allowed);
         }
-        let mut parsed = parse(fid, &mod_src, diags);
+        let parsed = parse(fid, &mod_src, diags);
         let child_dir = found.parent().unwrap_or(base_dir);
+        let mut child_aliases = std::collections::BTreeMap::new();
+        let mut child_selective = std::collections::BTreeMap::new();
         resolve_local_imports(
             child_dir,
             dep_opts,
@@ -2545,57 +3067,287 @@ fn resolve_local_imports(
             policy,
             &parsed.items,
             visited,
-            existing_fn_names,
             sources,
-            extra_items,
+            imported_mods,
+            &mut child_aliases,
+            &mut child_selective,
             diags,
         )?;
-        // Isolate colliding private function names across sibling imported modules (`mod_a` vs `mod_b`)
-        let mod_prefix = module_name_from_path(&found);
-        let mut rename_map = std::collections::BTreeMap::new();
-        for it in &parsed.items {
-            if it.visibility == tektite_syntax::ast::Visibility::Private
-                && let tektite_syntax::ast::ItemKind::Fn(f) = &it.kind
-                && f.sig.name != "main"
-                && existing_fn_names.contains(&f.sig.name)
-            {
-                rename_map.insert(
-                    f.sig.name.clone(),
-                    format!("__priv_{mod_prefix}__{}", f.sig.name),
-                );
-            }
-        }
-        if !rename_map.is_empty() {
-            for it in &mut parsed.items {
-                if let tektite_syntax::ast::ItemKind::Fn(f) = &mut it.kind {
-                    if let Some(new_name) = rename_map.get(&f.sig.name) {
-                        f.sig.name = new_name.clone();
-                    }
-                    rewrite_block_idents(&mut f.body, &rename_map);
-                }
-            }
-        }
-        for sub_item in parsed.items {
-            let is_imported_main = matches!(
-                &sub_item.kind,
-                tektite_syntax::ast::ItemKind::Fn(f) if f.sig.name == "main"
-            );
-            if !is_imported_main
-                && !matches!(
-                    sub_item.kind,
-                    tektite_syntax::ast::ItemKind::Test(_)
-                        | tektite_syntax::ast::ItemKind::Bench(_)
-                        | tektite_syntax::ast::ItemKind::Import(_)
-                )
-            {
-                if let tektite_syntax::ast::ItemKind::Fn(f) = &sub_item.kind {
-                    existing_fn_names.insert(f.sig.name.clone());
-                }
-                extra_items.push(sub_item);
-            }
-        }
+        let ns = if mod_ns.is_empty() {
+            module_name_from_path(&found)
+        } else {
+            mod_ns
+        };
+        imported_mods.push((ns, parsed.items));
     }
     Ok(())
+}
+
+fn rewrite_program_module_refs(
+    items: &mut [tektite_syntax::ast::TopLevelItem],
+    module_aliases: &std::collections::BTreeMap<String, String>,
+    selective_rewrites: &std::collections::BTreeMap<String, String>,
+) {
+    use tektite_syntax::ast::ItemKind;
+    for item in items {
+        match &mut item.kind {
+            ItemKind::Fn(f) => {
+                rewrite_block_module_refs(&mut f.body, module_aliases, selective_rewrites);
+            }
+            ItemKind::Test(t) => {
+                rewrite_block_module_refs(&mut t.body, module_aliases, selective_rewrites);
+            }
+            ItemKind::Bench(b) => {
+                rewrite_block_module_refs(&mut b.body, module_aliases, selective_rewrites);
+            }
+            ItemKind::Impl(im) => {
+                for m in &mut im.methods {
+                    rewrite_block_module_refs(&mut m.body, module_aliases, selective_rewrites);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rewrite_block_module_refs(
+    block: &mut tektite_syntax::ast::Block,
+    module_aliases: &std::collections::BTreeMap<String, String>,
+    selective_rewrites: &std::collections::BTreeMap<String, String>,
+) {
+    use tektite_syntax::ast::{DeferBody, ElseBranch, MatchArmBody, StmtKind};
+    for stmt in &mut block.stmts {
+        match &mut stmt.kind {
+            StmtKind::Let { value, .. } | StmtKind::Var { value, .. } | StmtKind::Expr(value) => {
+                rewrite_expr_module_refs(value, module_aliases, selective_rewrites);
+            }
+            StmtKind::Return(Some(e)) => {
+                rewrite_expr_module_refs(e, module_aliases, selective_rewrites);
+            }
+            StmtKind::Assign { target, value, .. } => {
+                rewrite_expr_module_refs(target, module_aliases, selective_rewrites);
+                rewrite_expr_module_refs(value, module_aliases, selective_rewrites);
+            }
+            StmtKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                rewrite_expr_module_refs(cond, module_aliases, selective_rewrites);
+                rewrite_block_module_refs(then_block, module_aliases, selective_rewrites);
+                if let Some(eb) = else_branch {
+                    match eb.as_mut() {
+                        ElseBranch::Block(b) => {
+                            rewrite_block_module_refs(b, module_aliases, selective_rewrites);
+                        }
+                        ElseBranch::If(s) => {
+                            let mut tmp = tektite_syntax::ast::Block {
+                                stmts: vec![s.clone()],
+                                span: s.span,
+                            };
+                            rewrite_block_module_refs(&mut tmp, module_aliases, selective_rewrites);
+                            if let Some(updated) = tmp.stmts.into_iter().next() {
+                                *s = updated;
+                            }
+                        }
+                    }
+                }
+            }
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
+                rewrite_expr_module_refs(cond, module_aliases, selective_rewrites);
+                for inv in invariants {
+                    rewrite_expr_module_refs(inv, module_aliases, selective_rewrites);
+                }
+                if let Some(dec) = decreases {
+                    rewrite_expr_module_refs(dec, module_aliases, selective_rewrites);
+                }
+                rewrite_block_module_refs(body, module_aliases, selective_rewrites);
+            }
+            StmtKind::For {
+                iter,
+                invariants,
+                decreases,
+                body,
+                ..
+            } => {
+                rewrite_expr_module_refs(iter, module_aliases, selective_rewrites);
+                for inv in invariants {
+                    rewrite_expr_module_refs(inv, module_aliases, selective_rewrites);
+                }
+                if let Some(dec) = decreases {
+                    rewrite_expr_module_refs(dec, module_aliases, selective_rewrites);
+                }
+                rewrite_block_module_refs(body, module_aliases, selective_rewrites);
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                rewrite_expr_module_refs(scrutinee, module_aliases, selective_rewrites);
+                for arm in arms {
+                    if let Some(g) = &mut arm.guard {
+                        rewrite_expr_module_refs(g, module_aliases, selective_rewrites);
+                    }
+                    match &mut arm.body {
+                        MatchArmBody::Expr(e) => {
+                            rewrite_expr_module_refs(e, module_aliases, selective_rewrites);
+                        }
+                        MatchArmBody::Block(b) => {
+                            rewrite_block_module_refs(b, module_aliases, selective_rewrites);
+                        }
+                    }
+                }
+            }
+            StmtKind::Defer(body) => match body {
+                DeferBody::Expr(e) => {
+                    rewrite_expr_module_refs(e, module_aliases, selective_rewrites);
+                }
+                DeferBody::Block(b) => {
+                    rewrite_block_module_refs(b, module_aliases, selective_rewrites);
+                }
+            },
+            StmtKind::Trusted { requires, body } => {
+                for r in requires {
+                    rewrite_expr_module_refs(r, module_aliases, selective_rewrites);
+                }
+                rewrite_block_module_refs(body, module_aliases, selective_rewrites);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rewrite_expr_module_refs(
+    expr: &mut tektite_syntax::ast::Expr,
+    module_aliases: &std::collections::BTreeMap<String, String>,
+    selective_rewrites: &std::collections::BTreeMap<String, String>,
+) {
+    use tektite_syntax::ast::{CatchHandler, ClosureBody, ExprKind, FStrPart, MatchArmBody};
+    match &mut expr.kind {
+        ExprKind::Call { callee, args, .. } => {
+            if let ExprKind::Ident(s) = &mut callee.kind
+                && let Some(target) = selective_rewrites.get(s)
+            {
+                *s = target.clone();
+            } else {
+                rewrite_expr_module_refs(callee, module_aliases, selective_rewrites);
+            }
+            for a in args {
+                rewrite_expr_module_refs(&mut a.value, module_aliases, selective_rewrites);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            // Rewrite `std::cbor::encode(...)` -> `cbor::encode(...)`
+            if let ExprKind::Field { base, field } = &receiver.kind
+                && let ExprKind::Ident(root) = &base.kind
+                && root == "std"
+            {
+                let mod_name = field.clone();
+                receiver.kind = ExprKind::Ident(mod_name);
+            }
+            // Rewrite `alias::fn(...)` -> `canonical_mod::fn(...)`
+            if let ExprKind::Ident(ns) = &mut receiver.kind
+                && let Some(canon) = module_aliases.get(ns)
+            {
+                *ns = canon.clone();
+            } else {
+                rewrite_expr_module_refs(receiver, module_aliases, selective_rewrites);
+            }
+            for a in args {
+                rewrite_expr_module_refs(&mut a.value, module_aliases, selective_rewrites);
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Range {
+            start: lhs,
+            end: rhs,
+            ..
+        } => {
+            rewrite_expr_module_refs(lhs, module_aliases, selective_rewrites);
+            rewrite_expr_module_refs(rhs, module_aliases, selective_rewrites);
+        }
+        ExprKind::Unary { expr: inner, .. } | ExprKind::Try(inner) | ExprKind::Unwrap(inner) => {
+            rewrite_expr_module_refs(inner, module_aliases, selective_rewrites);
+        }
+        ExprKind::Catch {
+            expr: inner,
+            handler,
+            ..
+        } => {
+            rewrite_expr_module_refs(inner, module_aliases, selective_rewrites);
+            match handler {
+                CatchHandler::Expr(e) => {
+                    rewrite_expr_module_refs(e, module_aliases, selective_rewrites);
+                }
+                CatchHandler::Block(b) => {
+                    rewrite_block_module_refs(b, module_aliases, selective_rewrites);
+                }
+            }
+        }
+        ExprKind::Index { base, index } => {
+            rewrite_expr_module_refs(base, module_aliases, selective_rewrites);
+            rewrite_expr_module_refs(index, module_aliases, selective_rewrites);
+        }
+        ExprKind::FStr(parts) => {
+            for p in parts {
+                if let FStrPart::Expr(e) = p {
+                    rewrite_expr_module_refs(e, module_aliases, selective_rewrites);
+                }
+            }
+        }
+        ExprKind::Field { base, .. } => {
+            rewrite_expr_module_refs(base, module_aliases, selective_rewrites);
+        }
+        ExprKind::StructLit { fields, .. } | ExprKind::Record(fields) => {
+            for (_, v) in fields {
+                rewrite_expr_module_refs(v, module_aliases, selective_rewrites);
+            }
+        }
+        ExprKind::Array(elems) | ExprKind::Tuple(elems) => {
+            for e in elems {
+                rewrite_expr_module_refs(e, module_aliases, selective_rewrites);
+            }
+        }
+        ExprKind::Block(b) => {
+            rewrite_block_module_refs(b, module_aliases, selective_rewrites);
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            rewrite_expr_module_refs(cond, module_aliases, selective_rewrites);
+            rewrite_block_module_refs(then_block, module_aliases, selective_rewrites);
+            rewrite_block_module_refs(else_block, module_aliases, selective_rewrites);
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            rewrite_expr_module_refs(scrutinee, module_aliases, selective_rewrites);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    rewrite_expr_module_refs(g, module_aliases, selective_rewrites);
+                }
+                match &mut arm.body {
+                    MatchArmBody::Expr(e) => {
+                        rewrite_expr_module_refs(e, module_aliases, selective_rewrites);
+                    }
+                    MatchArmBody::Block(b) => {
+                        rewrite_block_module_refs(b, module_aliases, selective_rewrites);
+                    }
+                }
+            }
+        }
+        ExprKind::Closure { body, .. } => match body {
+            ClosureBody::Expr(e) => {
+                rewrite_expr_module_refs(e, module_aliases, selective_rewrites);
+            }
+            ClosureBody::Block(b) => {
+                rewrite_block_module_refs(b, module_aliases, selective_rewrites);
+            }
+        },
+        _ => {}
+    }
 }
 
 fn rewrite_block_idents(

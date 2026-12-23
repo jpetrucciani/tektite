@@ -1,0 +1,27 @@
+#!/usr/bin/env tektite
+//! Sample Tektite file for GitHub Linguist (`samples/Tektite/sample.tek`).
+
+import std::sys_raw
+
+pub const BUF_SIZE: i64 = 4096
+
+pub struct Point {
+    pub x: i64,
+    pub y: i64,
+}
+
+total
+pub fn add_nonneg(a: i64, b: i64) -> i64
+    where a >= 0, b >= 0
+    ensures result >= 0
+{
+    return a + b
+}
+
+pub fn main() -> i64 {
+    let x = 3
+    let y = 4
+    let _ = Point { x: x, y: y }
+    let _ = str_print(f"dist={add_nonneg(x, y)}")
+    return 0
+}

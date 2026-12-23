@@ -1,0 +1,21 @@
+[package]
+name = "tree-sitter-tektite"
+description = "Tree-sitter grammar for the Tektite programming language (.tek)"
+version = "0.2.0"
+authors = ["Jacobi Petrucciani"]
+license = "MIT"
+readme = "README.md"
+keywords = ["incremental", "parsing", "tree-sitter", "tektite"]
+categories = ["parsing", "text-editors"]
+repository = "https://github.com/jpetrucciani/tree-sitter-tektite"
+edition = "2021"
+build = "bindings/rust/build.rs"
+
+[lib]
+path = "bindings/rust/lib.rs"
+
+[dependencies]
+tree-sitter-language = "0.1"
+
+[build-dependencies]
+cc = "1.2"

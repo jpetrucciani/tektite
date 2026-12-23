@@ -1,0 +1,91 @@
+//! Example 51: Native Desktop GUI Release Checklist (`std::ui`)
+//!
+//! Zero-dependency Elm-architecture GUI with Flexbox layout, anti-aliased SDF rounded cards,
+//! interactive toggle switches, live progress bar, deterministic hit-testing, PNG & SVG export,
+//! and native Linux X11 wire-protocol windowing (no libX11 / GTK / Qt / Electron).
+
+import std::ui
+
+fn render_checklist(app: i64, s1: i64, s2: i64, s3: i64, s4: i64, published: i64) -> i64 {
+    let done = s1 + s2 + s3 + s4
+    let pct = done * 25
+    let _ = ui_begin_frame(app)
+    let _ = ui_card_begin(app, 14, 20)
+    let _ = ui_heading(app, "Tektite Release Checklist")
+    let _ = ui_label(app, f"Zero-dependency native UI | Progress: {pct}%")
+    let _ = ui_divider(app)
+    let _ = ui_switch(app, "sw_tests", "Workspace tests & clippy clean", s1)
+    let _ = ui_switch(app, "sw_bench", "Cross-language benchmarks updated", s2)
+    let _ = ui_switch(app, "sw_docs", "Stdlib & examples docs synced", s3)
+    let _ = ui_switch(app, "sw_tag", "Release archive signed & ready", s4)
+    let _ = ui_spacer(app, 6)
+    let _ = ui_progress(app, done, 4)
+    let _ = ui_row_begin(app, 12, 4)
+    if published != 0 {
+        let _ = ui_badge(app, "PUBLISHED", 2)
+    } else if done == 4 {
+        let _ = ui_badge(app, "READY TO SHIP", 1)
+    } else {
+        let _ = ui_badge(app, f"{done}/4 COMPLETE", 3)
+    }
+    let _ = ui_button(app, "btn_publish", "Publish Release", 1)
+    let _ = ui_row_end(app)
+    let _ = ui_card_end(app)
+    return ui_end_frame(app)
+}
+
+fn run_headless_session() -> i64 {
+    let app = ui_app_new("Tektite Release Checklist", 640, 440)
+    let _ = ui_set_theme(app, 1)
+    var s1 = 1
+    var s2 = 0
+    var s3 = 0
+    var s4 = 0
+    var published = 0
+
+    let widgets = render_checklist(app, s1, s2, s3, s4, published)
+    assert(widgets >= 10)
+
+    // Deterministic pixel hit-test: look up real laid-out coordinates of switches & click them
+    let x2 = ui_widget_bounds_x(app, "sw_bench")
+    let y2 = ui_widget_bounds_y(app, "sw_bench")
+    assert(ui_click_at(app, x2, y2) == 1)
+    assert_eq(ui_last_event_kind(app), 2)
+    assert(str_eq(ui_last_event_id(app), "sw_bench") == 1)
+    s2 = 1
+
+    assert(ui_click_id(app, "sw_docs") == 1)
+    s3 = 1
+    assert(ui_click_id(app, "sw_tag") == 1)
+    s4 = 1
+
+    let _ = render_checklist(app, s1, s2, s3, s4, published)
+    assert(ui_click_id(app, "btn_publish") == 1)
+    assert_eq(ui_last_event_kind(app), 1)
+    assert(str_eq(ui_last_event_id(app), "btn_publish") == 1)
+    published = 1
+
+    let _ = render_checklist(app, s1, s2, s3, s4, published)
+    let png = ui_encode_png(app)
+    assert(bytes_len(png) > 500)
+    assert_eq(bytes_get_u8(png, 0), 137)
+    assert_eq(bytes_get_u8(png, 1), 80)
+
+    let svg = ui_export_svg(app)
+    assert(str_contains(svg, "Tektite Release Checklist") == 1)
+    assert(str_contains(svg, "PUBLISHED") == 1)
+
+    let _ = ui_app_free(app)
+    return bytes_len(png)
+}
+
+test "native gui checklist layout, hit-testing, PNG and SVG export" {
+    let png_bytes = run_headless_session()
+    assert(png_bytes > 500)
+}
+
+fn main() -> i64 {
+    let png_bytes = run_headless_session()
+    let _ = str_print(f"gui checklist ok: rendered PNG ({png_bytes} bytes) + SVG")
+    return 0
+}

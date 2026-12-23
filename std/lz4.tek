@@ -1,0 +1,17 @@
+//! std::lz4 — High-speed LZ4 block compressor and decompressor.
+
+pub fn compress(data: Bytes) -> Bytes {
+    return lz4_compress(data)
+}
+
+pub fn decompress(data: Bytes) -> Bytes {
+    return lz4_decompress(data)
+}
+
+pub fn lz4_pack(data: Bytes) -> Bytes {
+    return lz4_compress(data)
+}
+
+pub fn lz4_unpack(data: Bytes) -> Bytes {
+    return lz4_decompress(data)
+}

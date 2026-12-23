@@ -371,6 +371,8 @@ pub struct MirModule {
     #[serde(default)]
     pub const_arrays: BTreeMap<String, Vec<i64>>,
     pub tests: Vec<String>,
+    #[serde(default)]
+    pub test_budgets: BTreeMap<String, u64>,
     pub benches: Vec<String>,
 }
 
