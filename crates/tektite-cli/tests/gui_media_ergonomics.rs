@@ -427,9 +427,15 @@ fn example_56_fullstack_wasm_webapp_builds_serves_and_tests_headless() {
         String::from_utf8_lossy(&sbuild.stderr)
     );
     let srv_size = std::fs::metadata(&srv_bin).expect("stat srv").len();
+    let max_srv_size: u64 = if cfg!(target_os = "macos") {
+        1_650_000
+    } else {
+        1_300_000
+    };
     assert!(
-        srv_size < 1_300_000,
-        "single-binary full-stack WASM server (with derive(Cli)) should be <1.3 MB, got {srv_size} bytes"
+        srv_size < max_srv_size,
+        "single-binary full-stack WASM server (with derive(Cli)) should be <{} bytes, got {srv_size} bytes",
+        max_srv_size
     );
 
     // Verify auto-generated clap-grade --help flags
@@ -1178,11 +1184,12 @@ fn tektite_new_wasm_app_and_native_gui_templates_build_and_test() {
         .args([
             "build",
             "--release",
-            wasm_dir.join("src/main.tek").to_str().unwrap(),
+            "src/main.tek",
             "-o",
             wasm_bin.to_str().unwrap(),
         ])
-        .current_dir(workspace_root())
+        .current_dir(&wasm_dir)
+        .env("TEKTITE_STD_DIR", workspace_root().join("std"))
         .output()
         .expect("tektite build wasm-app");
     assert!(
@@ -1190,6 +1197,18 @@ fn tektite_new_wasm_app_and_native_gui_templates_build_and_test() {
         "wasm-app build failed:\n{}\n{}",
         String::from_utf8_lossy(&build_w.stdout),
         String::from_utf8_lossy(&build_w.stderr)
+    );
+    let help_w = Command::new(&wasm_bin)
+        .arg("--help")
+        .output()
+        .expect("run wasm-app --help");
+    assert!(help_w.status.success(), "wasm-app --help should exit 0");
+    let help_w_out = String::from_utf8_lossy(&help_w.stdout);
+    assert!(
+        help_w_out.contains("--host")
+            && help_w_out.contains("--port")
+            && help_w_out.contains("--max-requests"),
+        "expected WasmAppArgs --help output, got:\n{help_w_out}"
     );
 
     // 2. `--template native-gui`

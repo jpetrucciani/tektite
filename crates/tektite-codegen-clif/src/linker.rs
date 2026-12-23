@@ -892,19 +892,23 @@ int main(int argc, char** argv) {{
 "#
                 );
                 std::fs::write(&c_path, c_src)?;
-                let status = Command::new("cc")
-                    .args([
-                        if opt_speed { "-O2" } else { "-O0" },
-                        "-Wl,--gc-sections",
-                        "-o",
-                        &out_path.display().to_string(),
-                        &c_path.display().to_string(),
-                        &rt_lib.display().to_string(),
-                        "-lpthread",
-                        "-ldl",
-                        "-lm",
-                    ])
-                    .status()?;
+                let mut cmd = Command::new("cc");
+                cmd.arg(if opt_speed { "-O2" } else { "-O0" });
+                if cfg!(target_os = "macos") {
+                    cmd.arg("-Wl,-dead_strip");
+                } else {
+                    cmd.arg("-Wl,--gc-sections");
+                }
+                cmd.args([
+                    "-o",
+                    &out_path.display().to_string(),
+                    &c_path.display().to_string(),
+                    &rt_lib.display().to_string(),
+                ]);
+                if !cfg!(target_os = "macos") {
+                    cmd.args(["-lpthread", "-ldl", "-lm"]);
+                }
+                let status = cmd.status()?;
                 let _ = std::fs::remove_file(&c_path);
                 if status.success() {
                     return Ok(());

@@ -2074,30 +2074,61 @@ test "frontend_counter_headless" {{
                     let server_tek = format!(
                         r#"//! Full-stack pure-`.tek` WASM server for `{pkg_name}`.
 //! Run: `tektite build --release src/main.tek -o {pkg_name} && ./{pkg_name}`
-import std::web_router
+import std::dom
 import std::dom_ui
 
+cmd(name = "{pkg_name}", version = "0.1.0", about = "Full-stack pure-.tek WASM + native HTTP/1.1 app")
 derive(Cli)
-struct ServerArgs {{
+struct WasmAppArgs {{
+    arg(short = "H", env = "HOST", help = "Bind host address")
     host: Str = "127.0.0.1",
+
+    arg(short = "p", env = "PORT", help = "TCP listen port")
     port: i64 = 8080,
+
+    arg(short = "n", env = "MAX_REQUESTS", help = "Stop after serving N requests (0 = unlimited)")
     max_requests: i64 = 0,
 }}
 
-fn handle_index(req: i64) -> i64 {{
-    let _ = req
+fn render_page() -> Str {{
     let body = "<main class=\"tk-main\"><section class=\"tk-card\"><div class=\"tk-row\"><h1>{pkg_name}</h1><span class=\"tk-badge tk-badge-ok\">WASM Ready</span></div><p class=\"tk-muted\">Zero-JS Obsidian &amp; Crimson full-stack Tektite WebAssembly app.</p><div class=\"tk-kpi\"><div class=\"tk-kpi-label\">LIVE COUNTER</div><div id=\"count-val\" class=\"tk-kpi-val\">0</div></div><div class=\"tk-row\"><button id=\"btn-inc\" class=\"tk-btn tk-btn-primary\">Increment</button><button id=\"btn-reset\" class=\"tk-btn\">Reset</button></div></section></main>"
-    return web_resp_html(200, dom_ui::page_shell("{pkg_name}", "", body))
+    return dom_ui::page_shell("{pkg_name}", "", body)
 }}
 
 pub fn main() -> i64 {{
-    let args = ServerArgs::parse()
-    let wasm = embed_wasm("frontend.tek")
+    let args = WasmAppArgs::parse()
+    let wasm = embed_wasm("src/frontend.tek")
     let r = web_router_new()
     let _ = dom_ui::static_routes(r, wasm)
-    let _ = web_route_get(r, "/", handle_index)
-    let _ = str_print(f"listening on http://{{args.host}}:{{args.port}}")
-    return web_serve_router_limit(args.host, args.port, r, args.max_requests)
+    let _ = web_route(r, "GET", "/", "home")
+    let addr = f"{{args.host}}:{{args.port}}"
+    let listener = web_listen(addr)
+    if listener <= 0 {{
+        let _ = str_print(f"failed to listen on {{addr}}")
+        return 1
+    }}
+    let _ = stdout_write(f"{pkg_name} listening on http://{{addr}}\n")
+    let _ = stdout_flush()
+    let page_html = render_page()
+    let sec_hdrs = dom_ui::security_headers()
+    let max_reqs = args.max_requests
+    var served = 0
+    while max_reqs <= 0 || served < max_reqs {{
+        let conn = web_accept_dispatch(listener, r, 100)
+        if conn <= 0 {{
+            continue
+        }}
+        let tag = web_req_tag(conn)
+        if tag.eq("home") == 1 {{
+            let _ = web_resp_send(conn, 200, "text/html; charset=utf-8", sec_hdrs, page_html)
+        }} else {{
+            let _ = web_resp_send(conn, 404, "text/plain", "", "not found")
+        }}
+        let _ = web_conn_close(conn)
+        served = served + 1
+    }}
+    let _ = web_listener_close(listener)
+    return 0
 }}
 "#
                     );
@@ -2484,7 +2515,9 @@ fn try_handle_cli_mcp(spec: &CliCommandSpec, args: &[String]) -> Result<Option<E
 }
 
 fn detect_cli_app_tag(unit: &CompiledUnit, has_args: bool) -> Option<&'static str> {
-    if unit.report.structs.contains_key("ServerArgs") {
+    if unit.report.structs.contains_key("ServerArgs")
+        && unit.report.structs.contains_key("InventoryStats")
+    {
         Some("server")
     } else if unit.report.structs.contains_key("ParquetEditArgs") {
         Some("parquet_edit")
