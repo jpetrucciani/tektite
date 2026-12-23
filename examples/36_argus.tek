@@ -145,10 +145,10 @@ pub fn handle_argus_request(req: i64) -> i64 {
         ct = "text/plain"
     }
 
-    let _ = http_respond(req, resp_status, ct, resp_hdrs, body)
     if disable_metrics == 0 {
         let _ = statuses.inc(f"{resp_status}", 1)
     }
+    let _ = http_respond(req, resp_status, ct, resp_hdrs, body)
     return 0
 }
 
