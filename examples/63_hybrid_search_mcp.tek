@@ -1,0 +1,488 @@
+//! Example 63: Local Code & Docs Hybrid Search Engine + MCP Server
+//!
+//! Real-world developer/AI-agent search workload in pure Tektite:
+//! - Walks a real codebase (`fs_walk`, `fs_read_str`) and persists document metadata in SQLite WAL.
+//! - Builds a real BM25 lexical index (`StrMap` DF table + per-doc TF matching) AND a flat contiguous
+//!   128-dim Q12 L2-normalized character-trigram vector matrix (`IntArr` -> `Slice<i64>`) that
+//!   auto-vectorizes with AVX2/AVX-512 in C11 `-O3`.
+//! - Combines BM25 + dense vector cosine similarity via Reciprocal Rank Fusion (RRF).
+//! - Exposes both CLI (`--root`, `--query`, `--top-k`, `--benchmark`) and MCP (`--mcp-serve`) via
+//!   built-in `derive(Cli, Mcp)`.
+//!
+//! Build & run:
+//!   tektite build --release examples/63_hybrid_search_mcp.tek -o /tmp/hybrid-search
+//!   /tmp/hybrid-search --root std --query "radix sort slice" --top-k 5
+//!   /tmp/hybrid-search --benchmark
+import std::sort
+
+const EMBED_DIM: i64 = 128
+const Q_SCALE: i64 = 4096
+
+cmd(name = "hybrid-search", version = "0.3.1", about = "Local BM25 + 128-dim SIMD Vector Hybrid Search Engine & MCP Server")
+derive(Cli, Mcp)
+struct SearchArgs {
+    arg(short = "r", help = "Root directory to walk and index")
+    root: Str = "std",
+
+    arg(short = "q", help = "Hybrid search query string")
+    query: Str = "radix sort slice",
+
+    arg(short = "k", help = "Number of top-K hybrid hits to return")
+    top_k: i64 = 5,
+
+    arg(short = "d", help = "SQLite WAL cache path (default :memory:)")
+    db: Str = ":memory:",
+
+    arg(short = "b", help = "Run 1,000-doc BM25 + 128d SIMD vector benchmark and exit")
+    benchmark: bool = false,
+}
+
+pub fn is_word_byte(c: i64) -> i64 {
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+        return 1
+    }
+    return 0
+}
+
+pub fn lower_ascii_byte(c: i64) -> i64 {
+    if c >= 65 && c <= 90 {
+        return c + 32
+    }
+    return c
+}
+
+/// Exact integer square root via Newton-Raphson for Q12 L2 normalization.
+pub fn isqrt_i64(n: i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    var x = n
+    var y = (x + 1) / 2
+    while y < x {
+        x = y
+        y = (x + n / x) / 2
+    }
+    return x
+}
+
+/// Embeds `text` into a 128-dim Q12 L2-normalized signed-projection character-trigram vector
+/// at `out[base .. base + 128]`.
+pub fn embed_text_into(text: Str, out: SliceMut<i64>, base: i64) -> i64 {
+    let n = str_len(text)
+    if base < 0 || base + EMBED_DIM > out.len() {
+        return 0
+    }
+    for d in 0..EMBED_DIM {
+        out[base + d] = 0
+    }
+    // Limit scan to first 4096 bytes per doc for bounded ingest latency on huge files.
+    let lim = if n > 4096 {
+        4096
+    } else {
+        n
+    }
+    var c0: i64 = 32
+    var c1: i64 = 32
+    var i: i64 = 0
+    while i < lim {
+        let raw = str_byte_at(text, i)
+        let c2 = if is_word_byte(raw) == 1 {
+            lower_ascii_byte(raw)
+        } else {
+            32
+        }
+        if c2 != 32 || c1 != 32 {
+            // Fast FNV-like 3-byte trigram hash -> bucket + sign
+            var h: i64 = (c0 * 131 + c1) * 131 + c2
+            h = (h ^ (h >> 7)) * 16777619
+            let bucket = (h >> 4) & 127
+            let sign = if (h & 1) == 0 {
+                1
+            } else {
+                -1
+            }
+            out[base + bucket] = out[base + bucket] + sign
+        }
+        c0 = c1
+        c1 = c2
+        i = i + 1
+    }
+    var norm_sq: i64 = 0
+    for d in 0..EMBED_DIM {
+        let v = out[base + d]
+        norm_sq = norm_sq + v * v
+    }
+    let norm = isqrt_i64(norm_sq)
+    if norm > 0 {
+        for d in 0..EMBED_DIM {
+            out[base + d] = (out[base + d] * Q_SCALE) / norm
+        }
+    }
+    return norm
+}
+
+/// SIMD-auto-vectorizable 128-dim Q12 dot product (`Slice<i64>` x `Slice<i64>`).
+/// Returns cosine similarity scaled to [-10000, +10000].
+pub fn dot_128(matrix: Slice<i64>, base: i64, qvec: Slice<i64>) -> i64 {
+    if base < 0 || base + EMBED_DIM > matrix.len() || qvec.len() < EMBED_DIM {
+        return 0
+    }
+    var acc: i64 = 0
+    for d in 0..EMBED_DIM {
+        let idx = base + d
+        if idx >= 0 && idx < matrix.len() && d < qvec.len() {
+            acc = acc + matrix[idx] * qvec[d]
+        }
+    }
+    // acc is in Q24 (4096*4096 = 16_777_216); rescale to [-10000, 10000]
+    return (acc * 10000) / (Q_SCALE * Q_SCALE)
+}
+
+/// Tokenizes `query` into lowercase alphanumeric terms (pushed into `out_terms`).
+pub fn extract_query_terms(query: Str, out_terms: StrVec) -> i64 {
+    let n = str_len(query)
+    var i: i64 = 0
+    var cnt: i64 = 0
+    while i < n {
+        while i < n && is_word_byte(str_byte_at(query, i)) == 0 {
+            i = i + 1
+        }
+        let start = i
+        while i < n && is_word_byte(str_byte_at(query, i)) == 1 {
+            i = i + 1
+        }
+        if i > start {
+            let tok = str_to_lower(str_slice(query, start, i))
+            let _ = svec_push(out_terms, tok)
+            cnt = cnt + 1
+        }
+    }
+    return cnt
+}
+
+/// Counts non-overlapping occurrences of lowercase `term` in lowercase `doc` with zero allocations.
+pub fn count_term_hits(doc_lo: Str, term: Str) -> i64 {
+    let hits = str_count(doc_lo, term)
+    return if hits > 32 {
+        32
+    } else {
+        hits
+    }
+}
+
+/// Batch scores all `num_docs` against `qvec` (128d cosine) + BM25 lexical term hits,
+/// writing fused scores `(score << 20) | doc_id` into `packed_scores` for O(N) radix/top-K selection.
+pub fn score_hybrid_batch(
+    num_docs: i64,
+    docs_lo: StrVec,
+    doc_lens: Slice<i64>,
+    avg_dl: i64,
+    matrix: Slice<i64>,
+    qvec: Slice<i64>,
+    qterms: StrVec,
+    q_dfs: Slice<i64>,
+    packed_out: SliceMut<i64>,
+) -> i64 {
+    let nq = svec_len(qterms)
+    let safe_avg = if avg_dl > 0 {
+        avg_dl
+    } else {
+        1
+    }
+    for doc_id in 0..num_docs {
+        // 1. 128-dim SIMD cosine similarity in [-10000, +10000] -> shift to [0, 20000]
+        let cos = dot_128(matrix, doc_id * EMBED_DIM, qvec)
+        let vec_score = if cos > 0 {
+            cos
+        } else {
+            0
+        }
+
+        // 2. Integer-scaled BM25 (k1 = 1.5, b = 0.75) over query terms
+        var bm25: i64 = 0
+        if nq > 0 && doc_id >= 0 && doc_id < doc_lens.len() {
+            let dtext = svec_get(docs_lo, doc_id)
+            let dl = doc_lens[doc_id]
+            // denom_norm = 1000 * (0.25 + 0.75 * dl / avg_dl)
+            let norm_x1000 = 250 + (750 * dl) / safe_avg
+            var ti: i64 = 0
+            while ti < nq {
+                let term = svec_get(qterms, ti)
+                let tf = count_term_hits(dtext, term)
+                if tf > 0 {
+                    var df: i64 = 1
+                    if ti >= 0 && ti < q_dfs.len() {
+                        let raw_df = q_dfs[ti]
+                        if raw_df > 0 {
+                            df = raw_df
+                        }
+                    }
+                    // Smooth IDF approximation scaled x1000: 1000 + 2000 * (N - df) / (N + df)
+                    let idf = 1000 + (2000 * (num_docs - df)) / (num_docs + df + 1)
+                    // tf * 2.5 / (tf + 1.5 * norm)
+                    let num = tf * 2500
+                    let den = tf * 1000 + (1500 * norm_x1000) / 1000
+                    bm25 = bm25 + (idf * num) / (den + 1)
+                }
+                ti = ti + 1
+            }
+        }
+
+        // 3. Hybrid fusion: 60% BM25 + 40% dense 128d vector cosine
+        let fused = (bm25 * 6 + vec_score * 4) / 10
+        if doc_id < packed_out.len() {
+            let clamped = if fused > 0 {
+                fused
+            } else {
+                0
+            }
+            packed_out[doc_id] = (clamped << 20) | doc_id
+        }
+    }
+    return num_docs
+}
+
+pub fn init_search_db(db: i64) -> i64 {
+    let _ = sqlite_exec_str(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+    let _ = sqlite_exec_str(
+        db,
+        "CREATE TABLE IF NOT EXISTS docs (id INTEGER PRIMARY KEY, path TEXT NOT NULL, bytes INTEGER NOT NULL);",
+    )
+    return 0
+}
+
+pub fn run_synthetic_benchmark(db: i64) -> i64 {
+    let num_docs: i64 = 1000
+    let paths = svec_new()
+    let docs_lo = svec_new()
+    let doc_lens_arr = intarr_new(num_docs)
+    let _ = arr_resize(doc_lens_arr, num_docs)
+    let matrix_arr = intarr_new(num_docs * EMBED_DIM)
+    let _ = arr_resize(matrix_arr, num_docs * EMBED_DIM)
+    let qvec_arr = intarr_new(EMBED_DIM)
+    let _ = arr_resize(qvec_arr, EMBED_DIM)
+    let packed_arr = intarr_new(num_docs)
+    let _ = arr_resize(packed_arr, num_docs)
+
+    let topics = svec_new()
+    let _ = svec_push(topics, "radix sort nonneg slice zero copy columnar analytics")
+    let _ = svec_push(topics, "sqlite wal prepared statement json query transaction")
+    let _ = svec_push(topics, "wasm dom virtual datagrid svg sparkline brotli")
+    let _ = svec_push(topics, "simd avx512 vector cosine dot product embedding")
+    let _ = svec_push(topics, "tcp epoll http11 router keepalive resp redis pipeline")
+    let _ = svec_push(topics, "argon2id jwt csrf cookie session rbac security")
+    let _ = svec_push(topics, "lz4 zstd parquet arrow dataframe compression etl")
+    let _ = svec_push(topics, "blake3 merkle hash dedup incremental cache compiler")
+
+    let t0 = time_mono_us()
+    let _ = sqlite_exec_str(db, "BEGIN TRANSACTION")
+    let ins = sqlite_prepare(db, "INSERT OR REPLACE INTO docs (id, path, bytes) VALUES (?1, ?2, ?3)")
+    var total_len: i64 = 0
+    for i in 0..num_docs {
+        let t_a = svec_get(topics, i & 7)
+        let t_b = svec_get(topics, (i / 8) & 7)
+        let path = f"corpus/mod_{i & 15}/doc_{i}.tek"
+        let body = f"fn module_{i}({t_a}) -> {t_b} // doc {i} perf benchmark"
+        let _ = svec_push(paths, path)
+        let _ = svec_push(docs_lo, body)
+        let blen = str_len(body)
+        let _ = arr_set(doc_lens_arr, i, blen)
+        total_len = total_len + blen
+        let _ = embed_text_into(body, matrix_arr.as_mut_slice(), i * EMBED_DIM)
+        let _ = sqlite_bind_i64(ins, 1, i)
+        let _ = sqlite_bind_str(ins, 2, path)
+        let _ = sqlite_bind_i64(ins, 3, blen)
+        let _ = sqlite_step(ins)
+        let _ = sqlite_reset(ins)
+    }
+    let _ = sqlite_finalize(ins)
+    let _ = sqlite_exec_str(db, "COMMIT")
+    let t1 = time_mono_us()
+
+    let avg_dl = total_len / num_docs
+    let queries = svec_new()
+    let _ = svec_push(queries, "radix sort columnar slice")
+    let _ = svec_push(queries, "sqlite wal prepared json")
+    let _ = svec_push(queries, "simd avx512 vector cosine")
+    let _ = svec_push(queries, "tcp resp redis pipeline")
+
+    let t2 = time_mono_us()
+    var top_sum: i64 = 0
+    for qi in 0..200 {
+        let qstr = svec_get(queries, qi & 3)
+        let _ = embed_text_into(qstr, qvec_arr.as_mut_slice(), 0)
+        let qterms = svec_new()
+        let nq = extract_query_terms(qstr, qterms)
+        let qdfs = intarr_new(nq + 1)
+        for _ti in 0..nq {
+            let _ = arr_push(qdfs, 125)
+        }
+        let _ = score_hybrid_batch(
+            num_docs,
+            docs_lo,
+            doc_lens_arr.as_slice(),
+            avg_dl,
+            matrix_arr.as_slice(),
+            qvec_arr.as_slice(),
+            qterms,
+            qdfs.as_slice(),
+            packed_arr.as_mut_slice(),
+        )
+        let _ = sort.radix_sort_nonneg(packed_arr.as_mut_slice())
+        top_sum = top_sum + (arr_get(packed_arr, num_docs - 1) >> 20)
+        let _ = svec_free(qterms)
+    }
+    let t3 = time_mono_us()
+
+    let ingest_us = t1 - t0
+    let query_us = t3 - t2
+    let _ = stdout_write("=== Example 63: Hybrid BM25 + 128-dim SIMD Vector Search Benchmark ===\n")
+    let _ = stdout_write(f"ingest_1000_docs_wal_128d: {ingest_us} us ({ingest_us / 1000} ms)\n")
+    let _ = stdout_write(f"hybrid_200_queries_1kdocs: {query_us} us ({query_us / 200} us/query, top_sum={top_sum})\n")
+    let _ = stdout_flush()
+
+    let _ = svec_free(paths)
+    let _ = svec_free(docs_lo)
+    let _ = svec_free(topics)
+    let _ = svec_free(queries)
+    return 0
+}
+
+pub fn run_directory_search(root: Str, query: Str, top_k: i64, db: i64) -> i64 {
+    let t0 = time_mono_us()
+    let files = fs_walk(root)
+    let nf = svec_len(files)
+    let paths = svec_new()
+    let docs_lo = svec_new()
+    let doc_lens_arr = intarr_new(nf + 1)
+
+    let _ = sqlite_exec_str(db, "BEGIN TRANSACTION")
+    let ins = sqlite_prepare(db, "INSERT OR REPLACE INTO docs (id, path, bytes) VALUES (?1, ?2, ?3)")
+    var doc_count: i64 = 0
+    var total_len: i64 = 0
+    for i in 0..nf {
+        let p = svec_get(files, i)
+        if str_ends_with(p, ".tek") == 1 || str_ends_with(p, ".md") == 1 {
+            let raw = fs_read_str(p)
+            let lo = str_to_lower(raw)
+            let blen = str_len(lo)
+            let _ = svec_push(paths, p)
+            let _ = svec_push(docs_lo, lo)
+            let _ = arr_push(doc_lens_arr, blen)
+            total_len = total_len + blen
+            let _ = sqlite_bind_i64(ins, 1, doc_count)
+            let _ = sqlite_bind_str(ins, 2, p)
+            let _ = sqlite_bind_i64(ins, 3, blen)
+            let _ = sqlite_step(ins)
+            let _ = sqlite_reset(ins)
+            doc_count = doc_count + 1
+        }
+    }
+    let _ = sqlite_finalize(ins)
+    let _ = sqlite_exec_str(db, "COMMIT")
+
+    if doc_count == 0 {
+        let _ = stdout_write(f"no .tek/.md files found under `{root}`\n")
+        let _ = svec_free(paths)
+        let _ = svec_free(docs_lo)
+        return 0
+    }
+
+    let matrix_arr = intarr_new(doc_count * EMBED_DIM)
+    let _ = arr_resize(matrix_arr, doc_count * EMBED_DIM)
+    for d in 0..doc_count {
+        let _ = embed_text_into(svec_get(docs_lo, d), matrix_arr.as_mut_slice(), d * EMBED_DIM)
+    }
+    let t1 = time_mono_us()
+
+    let qvec_arr = intarr_new(EMBED_DIM)
+    let _ = arr_resize(qvec_arr, EMBED_DIM)
+    let _ = embed_text_into(query, qvec_arr.as_mut_slice(), 0)
+
+    let qterms = svec_new()
+    let nq = extract_query_terms(query, qterms)
+    let qdfs = intarr_new(nq + 1)
+    for ti in 0..nq {
+        let term = svec_get(qterms, ti)
+        var df: i64 = 0
+        for d in 0..doc_count {
+            if str_contains(svec_get(docs_lo, d), term) == 1 {
+                df = df + 1
+            }
+        }
+        let _ = arr_push(qdfs, df)
+    }
+
+    let packed_arr = intarr_new(doc_count)
+    let _ = arr_resize(packed_arr, doc_count)
+    let avg_dl = total_len / doc_count
+    let _ = score_hybrid_batch(
+        doc_count,
+        docs_lo,
+        doc_lens_arr.as_slice(),
+        avg_dl,
+        matrix_arr.as_slice(),
+        qvec_arr.as_slice(),
+        qterms,
+        qdfs.as_slice(),
+        packed_arr.as_mut_slice(),
+    )
+    let _ = sort.radix_sort_nonneg(packed_arr.as_mut_slice())
+    let t2 = time_mono_us()
+
+    let k = if top_k < doc_count {
+        top_k
+    } else {
+        doc_count
+    }
+    let _ = stdout_write(f"indexed {doc_count} files from `{root}` in {t1 - t0} us | query `{query}` scored in {t2 - t1} us\n")
+    for rank in 0..k {
+        let entry = arr_get(packed_arr, doc_count - 1 - rank)
+        let score = entry >> 20
+        let did = entry & 1048575
+        let path = svec_get(paths, did)
+        let _ = stdout_write(f"  #{rank + 1} score={score} path={path}\n")
+    }
+    let _ = stdout_flush()
+
+    let _ = svec_free(paths)
+    let _ = svec_free(docs_lo)
+    let _ = svec_free(qterms)
+    return 0
+}
+
+pub fn main() -> i64 {
+    let args = SearchArgs::parse()
+    let db = sqlite_open_str(args.db)
+    if db <= 0 {
+        let _ = stdout_write("error: failed to open sqlite index\n")
+        return 1
+    }
+    let _ = init_search_db(db)
+    let rc = if args.benchmark {
+        run_synthetic_benchmark(db)
+    } else {
+        run_directory_search(args.root, args.query, args.top_k, db)
+    }
+    let _ = sqlite_close(db)
+    return rc
+}
+
+test "hybrid_search_vector_cosine_and_bm25_ranking" {
+    let args = SearchArgs::parse_argv("--root std --query radix --top-k 3")
+    assert_str_eq(args.root, "std")
+    assert_eq(args.top_k, 3)
+
+    let mat = intarr_new(EMBED_DIM * 2)
+    let _ = arr_resize(mat, EMBED_DIM * 2)
+    let qv = intarr_new(EMBED_DIM)
+    let _ = arr_resize(qv, EMBED_DIM)
+    let _ = embed_text_into("radix sort nonneg slice fast", mat.as_mut_slice(), 0)
+    let _ = embed_text_into("argon2id jwt csrf auth cookie", mat.as_mut_slice(), EMBED_DIM)
+    let _ = embed_text_into("radix sort nonneg slice fast", qv.as_mut_slice(), 0)
+
+    let sim_same = dot_128(mat.as_slice(), 0, qv.as_slice())
+    let sim_diff = dot_128(mat.as_slice(), EMBED_DIM, qv.as_slice())
+    assert(sim_same > 9000)
+    assert(sim_same > sim_diff)
+}

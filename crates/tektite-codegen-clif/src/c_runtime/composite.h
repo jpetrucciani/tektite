@@ -78,6 +78,10 @@ static TK_NOINLINE int64_t tk_obj_new(int64_t nfields) {
     return (int64_t)((((uint64_t)gen) << 32) | (uint64_t)idx);
 }
 
+TK_INLINE int64_t* tk_obj_fields_ptr(TkObj* o) {
+    return o ? (o->ext ? o->ext : o->inline_fields) : NULL;
+}
+
 static inline int64_t tk_obj_get(int64_t h, int64_t idx) {
     TkObj* o = tk_obj_lookup(h);
     if (__builtin_expect(o && (uint64_t)idx < (uint64_t)o->len, 1)) {

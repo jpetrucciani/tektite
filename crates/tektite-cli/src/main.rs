@@ -3142,6 +3142,7 @@ fn embedded_std_module(sub_path: &str) -> Option<&'static str> {
         "hash" => Some(include_str!("../../../std/hash.tek")),
         "image" => Some(include_str!("../../../std/image.tek")),
         "lz4" => Some(include_str!("../../../std/lz4.tek")),
+        "regex" => Some(include_str!("../../../std/regex.tek")),
         "md" => Some(include_str!("../../../std/md.tek")),
         "msgpack" => Some(include_str!("../../../std/msgpack.tek")),
         "net" => Some(include_str!("../../../std/net.tek")),

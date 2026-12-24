@@ -571,6 +571,28 @@ pub extern "C" fn tk_rt_str_contains(hay: i64, pat: i64) -> i64 {
     with_str2(hay, pat, |h, p| i64::from(h.contains(p))).unwrap_or(0)
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_cmp(a: i64, b: i64) -> i64 {
+    if a == b && a > 0 {
+        return 0;
+    }
+    with_str2(a, b, |sa, sb| match sa.as_bytes().cmp(sb.as_bytes()) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    })
+    .unwrap_or(0)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_count(hay: i64, pat: i64) -> i64 {
+    with_str2(hay, pat, |h, p| {
+        if p.is_empty() {
+            return 0;
+        }
+        h.matches(p).count() as i64
+    })
+    .unwrap_or(0)
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_str_slice(id: i64, start: i64, end: i64) -> i64 {
     insert_str_with(|out| {
         let _ = with_str(id, |s| {
@@ -2324,6 +2346,40 @@ mod web_http_abi {
         };
         insert_str(out)
     }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_http_client_fetch(
+        method: i64,
+        url: i64,
+        headers: i64,
+        body: i64,
+    ) -> i64 {
+        let m = get_str(method).unwrap_or_else(|| "GET".to_string());
+        let u = get_str(url).unwrap_or_default();
+        let h = get_str(headers).unwrap_or_default();
+        let b = get_str(body).unwrap_or_default();
+        crate::http_data_core::http_client_fetch(&m, &u, &h, &b)
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_http_resp_status(resp: i64) -> i64 {
+        crate::http_data_core::http_resp_status(resp)
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_http_resp_headers_json(resp: i64) -> i64 {
+        insert_str(crate::http_data_core::http_resp_headers_json(resp))
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_http_resp_header(resp: i64, name: i64) -> i64 {
+        let n = get_str(name).unwrap_or_default();
+        insert_str(crate::http_data_core::http_resp_header(resp, &n))
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_http_resp_body(resp: i64) -> i64 {
+        insert_str(crate::http_data_core::http_resp_body(resp))
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_http_resp_free(resp: i64) -> i64 {
+        crate::http_data_core::http_resp_free(resp)
+    }
 } // mod web_http_abi
 
 #[unsafe(no_mangle)]
@@ -2399,11 +2455,16 @@ pub extern "C" fn tk_rt_smap_named(name: i64) -> i64 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_smap_set(id: i64, k: i64, v: i64) -> i64 {
-    crate::http_data_core::smap_set(
-        id,
-        get_str(k).unwrap_or_default(),
-        get_str(v).unwrap_or_default(),
-    )
+    with_str2(k, v, |ks, vs| {
+        crate::http_data_core::smap_set_ref(id, ks, vs)
+    })
+    .unwrap_or_else(|| {
+        crate::http_data_core::smap_set(
+            id,
+            get_str(k).unwrap_or_default(),
+            get_str(v).unwrap_or_default(),
+        )
+    })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_smap_set_i64(id: i64, k: i64, v: i64) -> i64 {
@@ -3033,6 +3094,24 @@ mod web_platform_abi {
         insert_str_with(|out| {
             let _ = with_str(key, |k| crate::app_platform_core::web_param_into(k, out));
         })
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_web_route_id(r: i64, method: i64, pattern: i64, id: i64) -> i64 {
+        with_str2(method, pattern, |m, p| {
+            crate::app_platform_core::web_route_id(r, m, p, id)
+        })
+        .unwrap_or(0)
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_web_match_id(r: i64, method: i64, path: i64) -> i64 {
+        with_str2(method, path, |m, p| {
+            crate::app_platform_core::web_match_id(r, m, p)
+        })
+        .unwrap_or(-1)
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_web_params_json() -> i64 {
+        insert_str(crate::app_platform_core::web_params_json())
     }
     #[unsafe(no_mangle)]
     pub extern "C" fn tk_rt_web_query(url: i64, key: i64) -> i64 {

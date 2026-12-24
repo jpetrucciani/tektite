@@ -1,0 +1,398 @@
+//! Example 65: 1,000,000-Row Multi-Threaded Parallel Columnar Analytics Engine
+//!
+//! Real-world multi-core data engineering stress test in 100% pure Tektite:
+//! - Generates 1,000,000 columnar telemetry/order rows (64 MB contiguous `IntArr` / `SliceMut<i64>`)
+//!   across 4 parallel OS threads (`thread_spawn`) with disjoint cache-line-aligned partitions.
+//! - Runs 4-thread parallel vectorized derived-column transform (`notional = price * qty`) +
+//!   lock-free thread-local 8-service group-by aggregation (count, sum_notional, sum_latency,
+//!   max_latency, SLO breaches) + O(1) reduction merge.
+//! - Computes exact 1,000,000-row p50 / p95 / p99 via pure-`.tek` `std::sort::radix_sort_nonneg`.
+//! - Compares 1-thread vs 4-thread scaling live and exports LZ4-compressed CSV + JSON summary.
+//!
+//! Build & run:
+//!   tektite build --release examples/65_parallel_analytics_1m.tek -o /tmp/par-analytics-1m
+//!   /tmp/par-analytics-1m --rows 1000000
+import std::lz4
+import std::sort
+
+const NUM_SERVICES: i64 = 8
+const AGG_STRIDE: i64 = 5
+
+cmd(name = "par-analytics-1m", version = "0.3.1", about = "1M-row multi-threaded parallel columnar analytics benchmark")
+derive(Cli)
+struct AnalyticsArgs {
+    arg(short = "r", help = "Number of rows to generate and analyze")
+    rows: i64 = 1000000,
+
+    arg(short = "q", help = "Quiet summary output (JSON only)")
+    json: bool = false,
+}
+
+pub fn service_name(id: i64) -> Str {
+    return match id {
+        0 => "api",
+        1 => "auth",
+        2 => "billing",
+        3 => "edge",
+        4 => "ingest",
+        5 => "ml",
+        6 => "search",
+        7 => "storage",
+        _ => "other",
+    }
+}
+
+/// Fills `[start..end)` of all 6 columns using a deterministic per-partition LCG seed.
+pub fn generate_chunk(
+    start: i64,
+    end: i64,
+    seed_init: i64,
+    svc: SliceMut<i64>,
+    region: SliceMut<i64>,
+    price: SliceMut<i64>,
+    qty: SliceMut<i64>,
+    latency: SliceMut<i64>,
+    status: SliceMut<i64>,
+) -> i64 {
+    var seed: i64 = seed_init
+    var i: i64 = start
+    while i < end {
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        let s_id = (seed >> 16) & 7
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        let r_id = (seed >> 16) & 3
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        let p = 500 + ((seed >> 8) % 25000)
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        let q = 1 + ((seed >> 12) % 50)
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        let base_lat = 250 + ((seed >> 8) % 12000)
+        let lat = if (i & 63) == 0 {
+            base_lat * 4
+        } else {
+            base_lat
+        }
+        let code = if (i & 127) == 0 {
+            503
+        } else if (i & 31) == 0 {
+            429
+        } else {
+            200
+        }
+        if i >= 0 && i < svc.len() && i < region.len() && i < price.len() && i < qty.len() && i < latency.len() && i < status.len() {
+            svc[i] = s_id
+            region[i] = r_id
+            price[i] = p
+            qty[i] = q
+            latency[i] = lat
+            status[i] = code
+        }
+        i = i + 1
+    }
+    return end - start
+}
+
+/// Computes `notional[i] = price[i] * qty[i]` and per-service group aggregations over `[start..end)`
+/// into a thread-private `agg` slice (zero locks, zero atomic contention!).
+pub fn transform_agg_chunk(
+    start: i64,
+    end: i64,
+    svc: Slice<i64>,
+    price: Slice<i64>,
+    qty: Slice<i64>,
+    latency: Slice<i64>,
+    status: Slice<i64>,
+    notional: SliceMut<i64>,
+    agg: SliceMut<i64>,
+) -> i64 {
+    var breaches: i64 = 0
+    if start >= 0 && end >= start && end <= svc.len() && end <= price.len() && end <= qty.len() && end <= latency.len() && end <= status.len() && end <= notional.len() && agg.len() >= NUM_SERVICES * AGG_STRIDE {
+        for i in start..end {
+            let sid = svc[i]
+            let notl = price[i] * qty[i]
+            let lat = latency[i]
+            let st = status[i]
+            notional[i] = notl
+            let is_err = st >= 500 || lat > 15000
+            if is_err {
+                breaches = breaches + 1
+            }
+            let base = sid * AGG_STRIDE
+            if base >= 0 && base + 4 < agg.len() {
+                agg[base] = agg[base] + 1
+                agg[base + 1] = agg[base + 1] + notl
+                agg[base + 2] = agg[base + 2] + lat
+                if lat > agg[base + 3] {
+                    agg[base + 3] = lat
+                }
+                if is_err {
+                    agg[base + 4] = agg[base + 4] + 1
+                }
+            }
+        }
+    }
+    return breaches
+}
+
+pub fn merge_agg(dst: SliceMut<i64>, src: Slice<i64>) -> i64 {
+    for sid in 0..NUM_SERVICES {
+        let base = sid * AGG_STRIDE
+        if base >= 0 && base + 4 < dst.len() && base + 4 < src.len() {
+            dst[base] = dst[base] + src[base]
+            dst[base + 1] = dst[base + 1] + src[base + 1]
+            dst[base + 2] = dst[base + 2] + src[base + 2]
+            if src[base + 3] > dst[base + 3] {
+                dst[base + 3] = src[base + 3]
+            }
+            dst[base + 4] = dst[base + 4] + src[base + 4]
+        }
+    }
+    return NUM_SERVICES
+}
+
+pub fn copy_chunk(start: i64, end: i64, src: Slice<i64>, dst: SliceMut<i64>) -> i64 {
+    var i: i64 = start
+    while i < end {
+        if i >= 0 && i < src.len() && i < dst.len() {
+            dst[i] = src[i]
+        }
+        i = i + 1
+    }
+    return end - start
+}
+
+pub fn gen_worker(
+    start: i64,
+    end: i64,
+    seed: i64,
+    svc: IntArr,
+    region: IntArr,
+    price: IntArr,
+    qty: IntArr,
+    latency: IntArr,
+    status: IntArr,
+) -> i64 {
+    return generate_chunk(
+        start,
+        end,
+        seed,
+        svc.as_mut_slice(),
+        region.as_mut_slice(),
+        price.as_mut_slice(),
+        qty.as_mut_slice(),
+        latency.as_mut_slice(),
+        status.as_mut_slice(),
+    )
+}
+
+pub fn agg_worker(
+    start: i64,
+    end: i64,
+    svc: IntArr,
+    price: IntArr,
+    qty: IntArr,
+    latency: IntArr,
+    status: IntArr,
+    notional: IntArr,
+    agg: IntArr,
+) -> i64 {
+    return transform_agg_chunk(
+        start,
+        end,
+        svc.as_slice(),
+        price.as_slice(),
+        qty.as_slice(),
+        latency.as_slice(),
+        status.as_slice(),
+        notional.as_mut_slice(),
+        agg.as_mut_slice(),
+    )
+}
+
+pub fn export_sample_csv_lz4(
+    sample_n: i64,
+    svc: Slice<i64>,
+    region: Slice<i64>,
+    notional: Slice<i64>,
+    latency: Slice<i64>,
+    status: Slice<i64>,
+) -> i64 {
+    let n = if sample_n < svc.len() {
+        sample_n
+    } else {
+        svc.len()
+    }
+    let out = bytebuf_new(n * 36)
+    let _ = buf_push_str(out, "row,service,region,notional,latency_us,status\n")
+    for i in 0..n {
+        if i >= 0 && i < svc.len() && i < region.len() && i < notional.len() && i < latency.len() && i < status.len() {
+            let _ = buf_push_i64(out, i)
+            let _ = buf_push(out, 44)
+            let _ = buf_push_i64(out, svc[i])
+            let _ = buf_push(out, 44)
+            let _ = buf_push_i64(out, region[i])
+            let _ = buf_push(out, 44)
+            let _ = buf_push_i64(out, notional[i])
+            let _ = buf_push(out, 44)
+            let _ = buf_push_i64(out, latency[i])
+            let _ = buf_push(out, 44)
+            let _ = buf_push_i64(out, status[i])
+            let _ = buf_push(out, 10)
+        }
+    }
+    let csv_s = buf_to_str(out, 0, buf_len(out))
+    let raw = bytes_from_str(csv_s)
+    let packed = lz4.compress(raw)
+    let unpacked = lz4.decompress(packed)
+    assert_eq(bytes_len(unpacked), bytes_len(raw))
+    return bytes_len(packed)
+}
+
+pub fn run_pipeline(n: i64, json_only: bool) -> i64 {
+    let q1 = n / 4
+    let q2 = n / 2
+    let q3 = (n * 3) / 4
+
+    let svc = intarr_new(n)
+    let region = intarr_new(n)
+    let price = intarr_new(n)
+    let qty = intarr_new(n)
+    let latency = intarr_new(n)
+    let status = intarr_new(n)
+    let notional = intarr_new(n)
+    let lat_sorted = intarr_new(n)
+    let _ = arr_resize(svc, n)
+    let _ = arr_resize(region, n)
+    let _ = arr_resize(price, n)
+    let _ = arr_resize(qty, n)
+    let _ = arr_resize(latency, n)
+    let _ = arr_resize(status, n)
+    let _ = arr_resize(notional, n)
+    let _ = arr_resize(lat_sorted, n)
+
+    // 1. 4-thread parallel column generation
+    let t0 = time_mono_us()
+    let g0 = thread_spawn(|| gen_worker(0, q1, 123456789, svc, region, price, qty, latency, status))
+    let g1 = thread_spawn(|| gen_worker(q1, q2, 223456789, svc, region, price, qty, latency, status))
+    let g2 = thread_spawn(|| gen_worker(q2, q3, 323456789, svc, region, price, qty, latency, status))
+    let g3 = thread_spawn(|| gen_worker(q3, n, 423456789, svc, region, price, qty, latency, status))
+    let _ = thread_join(g0)
+    let _ = thread_join(g1)
+    let _ = thread_join(g2)
+    let _ = thread_join(g3)
+    let t1 = time_mono_us()
+
+    // 2. Single-thread baseline transform + group-by aggregation
+    let agg_st = intarr_new(NUM_SERVICES * AGG_STRIDE)
+    let _ = arr_resize(agg_st, NUM_SERVICES * AGG_STRIDE)
+    let t2 = time_mono_us()
+    let breaches_st = transform_agg_chunk(
+        0,
+        n,
+        svc.as_slice(),
+        price.as_slice(),
+        qty.as_slice(),
+        latency.as_slice(),
+        status.as_slice(),
+        notional.as_mut_slice(),
+        agg_st.as_mut_slice(),
+    )
+    let t3 = time_mono_us()
+
+    // 3. 4-thread parallel lock-free transform + group-by aggregation + reduction
+    let agg0 = intarr_new(NUM_SERVICES * AGG_STRIDE)
+    let agg1 = intarr_new(NUM_SERVICES * AGG_STRIDE)
+    let agg2 = intarr_new(NUM_SERVICES * AGG_STRIDE)
+    let agg3 = intarr_new(NUM_SERVICES * AGG_STRIDE)
+    let agg_par = intarr_new(NUM_SERVICES * AGG_STRIDE)
+    let _ = arr_resize(agg0, NUM_SERVICES * AGG_STRIDE)
+    let _ = arr_resize(agg1, NUM_SERVICES * AGG_STRIDE)
+    let _ = arr_resize(agg2, NUM_SERVICES * AGG_STRIDE)
+    let _ = arr_resize(agg3, NUM_SERVICES * AGG_STRIDE)
+    let _ = arr_resize(agg_par, NUM_SERVICES * AGG_STRIDE)
+
+    let t4 = time_mono_us()
+    let w1 = thread_spawn(|| agg_worker(q1, q2, svc, price, qty, latency, status, notional, agg1))
+    let w2 = thread_spawn(|| agg_worker(q2, q3, svc, price, qty, latency, status, notional, agg2))
+    let w3 = thread_spawn(|| agg_worker(q3, n, svc, price, qty, latency, status, notional, agg3))
+    let b0 = agg_worker(0, q1, svc, price, qty, latency, status, notional, agg0)
+    let b1 = thread_join(w1)
+    let b2 = thread_join(w2)
+    let b3 = thread_join(w3)
+    let breaches_par = b0 + b1 + b2 + b3
+    let _ = merge_agg(agg_par.as_mut_slice(), agg0.as_slice())
+    let _ = merge_agg(agg_par.as_mut_slice(), agg1.as_slice())
+    let _ = merge_agg(agg_par.as_mut_slice(), agg2.as_slice())
+    let _ = merge_agg(agg_par.as_mut_slice(), agg3.as_slice())
+    let t5 = time_mono_us()
+
+    // Verify 4-thread parallel result matches 1-thread baseline bit-for-bit!
+    assert_eq(breaches_par, breaches_st)
+    for k in 0..(NUM_SERVICES * AGG_STRIDE) {
+        assert_eq(arr_get(agg_par, k), arr_get(agg_st, k))
+    }
+
+    // 4. Exact 1M-row radix sort for p50 / p95 / p99
+    let t6 = time_mono_us()
+    let _ = copy_chunk(0, n, latency.as_slice(), lat_sorted.as_mut_slice())
+    let _ = sort.radix_sort_nonneg(lat_sorted.as_mut_slice())
+    let t7 = time_mono_us()
+    assert(sort.is_sorted(lat_sorted.as_slice()))
+    let p50 = arr_get(lat_sorted, n / 2)
+    let p95 = arr_get(lat_sorted, (n * 95) / 100)
+    let p99 = arr_get(lat_sorted, (n * 99) / 100)
+
+    // 5. Sample 50k CSV + LZ4 block export
+    let t8 = time_mono_us()
+    let lz4_bytes = export_sample_csv_lz4(50000, svc.as_slice(), region.as_slice(), notional.as_slice(), latency.as_slice(), status.as_slice())
+    let t9 = time_mono_us()
+
+    let gen_us = t1 - t0
+    let st_us = t3 - t2
+    let par_us = if t5 > t4 {
+        t5 - t4
+    } else {
+        1
+    }
+    let sort_us = t7 - t6
+    let exp_us = t9 - t8
+    let speedup_x100 = (st_us * 100) / par_us
+    let total_notional = arr_get(agg_par, 1) + arr_get(agg_par, 6) + arr_get(agg_par, 11) + arr_get(agg_par, 16) + arr_get(agg_par, 21) + arr_get(agg_par, 26) + arr_get(agg_par, 31) + arr_get(agg_par, 36)
+
+    if json_only {
+        let _ = stdout_write(f"{{\"rows\":{n},\"gen_us\":{gen_us},\"agg_1t_us\":{st_us},\"agg_4t_us\":{par_us},\"speedup_x100\":{speedup_x100},\"radix_sort_us\":{sort_us},\"csv_lz4_us\":{exp_us},\"lz4_bytes\":{lz4_bytes},\"breaches\":{breaches_par},\"p50\":{p50},\"p95\":{p95},\"p99\":{p99},\"total_notional\":{total_notional}}}\n")
+    } else {
+        let _ = stdout_write(f"=== Example 65: {n}-Row Multi-Threaded Parallel Columnar Analytics ===\n")
+        let _ = stdout_write(f"par4_generate:     {gen_us} us ({gen_us / 1000} ms)\n")
+        let _ = stdout_write(f"agg_1_thread:      {st_us} us ({st_us / 1000} ms)\n")
+        let _ = stdout_write(f"agg_4_threads:     {par_us} us ({par_us / 1000} ms, {speedup_x100 / 100}.{speedup_x100 % 100:02}x speedup, bit-exact=OK)\n")
+        let _ = stdout_write(f"radix_sort_1m:     {sort_us} us ({sort_us / 1000} ms, p50={p50}us p95={p95}us p99={p99}us)\n")
+        let _ = stdout_write(f"csv_50k_lz4_rt:    {exp_us} us ({lz4_bytes} LZ4 bytes, verified=OK)\n")
+        let _ = stdout_write(f"breaches={breaches_par} total_notional={total_notional}\n")
+        for sid in 0..NUM_SERVICES {
+            let b = sid * AGG_STRIDE
+            let sname = service_name(sid)
+            let cnt = arr_get(agg_par, b)
+            let s_notl = arr_get(agg_par, b + 1)
+            let max_lat = arr_get(agg_par, b + 3)
+            let s_err = arr_get(agg_par, b + 4)
+            let _ = stdout_write(f"  {sname}: rows={cnt} notional={s_notl} max_lat={max_lat}us breaches={s_err}\n")
+        }
+    }
+    let _ = stdout_flush()
+    return 0
+}
+
+pub fn main() -> i64 {
+    let args = AnalyticsArgs::parse()
+    var n = args.rows
+    if n < 16 {
+        n = 16
+    }
+    return run_pipeline(n, args.json)
+}
+
+test "parallel_analytics_4t_matches_1t_exact" {
+    let rc = run_pipeline(4096, true)
+    assert_eq(rc, 0)
+}

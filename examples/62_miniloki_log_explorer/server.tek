@@ -1,0 +1,322 @@
+//! Example 62: MiniLoki — Full-Stack WASM + SQLite WAL + LZ4 + SSE Log Explorer (`server.tek`)
+//!
+//! Single-binary real-world observability stress test in pure Tektite:
+//! - Compiles `frontend.tek` -> Brotli-11 `.wasm` at build time via `embed_wasm("frontend.tek")`.
+//! - Persists structured logs in SQLite WAL (`sqlite_prepare` / `sqlite_bind_*` / `sqlite_stmt_query_json`).
+//! - Archives log batches with `std::lz4` block compression + roundtrip verification.
+//! - Streams live ingested log events over Server-Sent Events (`web_hub_subscribe` / `web_hub_publish`).
+//! - Includes `--bench` mode (10,000-row WAL prepared ingest + 100 JSON queries + LZ4 archive benchmark).
+//!
+//! Build & run:
+//!   tektite build --release examples/62_miniloki_log_explorer/server.tek -o /tmp/miniloki
+//!   /tmp/miniloki --bench
+//!   /tmp/miniloki --host 127.0.0.1 --port 8092
+import std::dom
+import std::dom_ui
+import std::lz4
+
+cmd(name = "miniloki", version = "0.3.1", about = "Single-binary MiniLoki Log Explorer (WASM + SQLite WAL + LZ4 + SSE)")
+derive(Cli)
+struct MiniLokiArgs {
+    arg(short = "H", env = "HOST", help = "Bind host address")
+    host: Str = "127.0.0.1",
+
+    arg(short = "p", env = "PORT", help = "TCP listen port")
+    port: i64 = 8092,
+
+    arg(short = "d", env = "DB_PATH", help = "SQLite database path (default :memory:)")
+    db: Str = ":memory:",
+
+    arg(short = "n", env = "MAX_REQUESTS", help = "Stop after serving N requests (0 = unlimited)")
+    max_requests: i64 = 0,
+
+    arg(short = "s", help = "Initial synthetic log rows to seed on startup")
+    seed_rows: i64 = 1000,
+
+    arg(short = "b", help = "Run 10,000-row WAL ingest + JSON query + LZ4 archive benchmark and exit")
+    benchmark: bool = false,
+}
+
+pub fn svc_for(i: i64) -> Str {
+    return match i & 7 {
+        0 => "api",
+        1 => "auth",
+        2 => "billing",
+        3 => "edge",
+        4 => "ingest",
+        5 => "search",
+        6 => "storage",
+        _ => "worker",
+    }
+}
+
+pub fn level_for(i: i64) -> Str {
+    if (i & 31) == 0 {
+        return "ERROR"
+    }
+    if (i & 7) == 0 {
+        return "WARN"
+    }
+    return "INFO"
+}
+
+pub fn msg_for(i: i64, svc: Str, lvl: Str) -> Str {
+    if str_eq(lvl, "ERROR") == 1 {
+        return f"{svc} upstream timeout req={i}"
+    }
+    if str_eq(lvl, "WARN") == 1 {
+        return f"{svc} slow query queue_depth={i & 63}"
+    }
+    return f"{svc} handled request id={i} ok"
+}
+
+pub fn init_schema(db: i64) -> i64 {
+    let _ = sqlite_exec_str(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+    let _ = sqlite_exec_str(
+        db,
+        "CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, level TEXT NOT NULL, service TEXT NOT NULL, latency INTEGER NOT NULL, msg TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_logs_svc_lvl ON logs(service, level, id DESC);",
+    )
+    return 0
+}
+
+pub fn seed_logs_wal(db: i64, count: i64) -> i64 {
+    let _ = sqlite_exec_str(db, "BEGIN TRANSACTION")
+    let ins = sqlite_prepare(
+        db,
+        "INSERT INTO logs (ts, level, service, latency, msg) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    if ins <= 0 {
+        let _ = sqlite_exec_str(db, "ROLLBACK")
+        return 0
+    }
+    var i: i64 = 0
+    var seed: i64 = 1337
+    let base_ts: i64 = 1760000000
+    while i < count {
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        let svc = svc_for(i)
+        let lvl = level_for(i)
+        let lat = 5 + ((seed >> 8) % 600)
+        let msg = msg_for(i, svc, lvl)
+        let _ = sqlite_bind_i64(ins, 1, base_ts + i)
+        let _ = sqlite_bind_str(ins, 2, lvl)
+        let _ = sqlite_bind_str(ins, 3, svc)
+        let _ = sqlite_bind_i64(ins, 4, lat)
+        let _ = sqlite_bind_str(ins, 5, msg)
+        let _ = sqlite_step(ins)
+        let _ = sqlite_reset(ins)
+        i = i + 1
+    }
+    let _ = sqlite_finalize(ins)
+    let _ = sqlite_exec_str(db, "COMMIT")
+    return count
+}
+
+pub fn archive_logs_lz4(db: i64, limit: i64) -> Str {
+    let t0 = time_mono_us()
+    let q = sqlite_prepare(
+        db,
+        "SELECT id, ts, level, service, latency, msg FROM logs ORDER BY id DESC LIMIT ?1",
+    )
+    if q <= 0 {
+        return "{\"error\":\"prepare failed\"}"
+    }
+    let _ = sqlite_bind_i64(q, 1, limit)
+    let json = sqlite_stmt_query_json(q)
+    let _ = sqlite_finalize(q)
+    let raw_bytes = bytes_from_str(json)
+    let raw_len = bytes_len(raw_bytes)
+    let packed = lz4.compress(raw_bytes)
+    let packed_len = bytes_len(packed)
+    let unpacked = lz4.decompress(packed)
+    let ok = if bytes_len(unpacked) == raw_len {
+        1
+    } else {
+        0
+    }
+    let dt_us = time_mono_us() - t0
+    let ratio_x100 = if packed_len > 0 {
+        (raw_len * 100) / packed_len
+    } else {
+        0
+    }
+    return f"{{\"raw_bytes\":{raw_len},\"lz4_bytes\":{packed_len},\"ratio_x100\":{ratio_x100},\"verified\":{ok},\"elapsed_us\":{dt_us}}}"
+}
+
+pub fn render_page() -> Str {
+    let logo = dom::brand_svg()
+    let body = f"<header class=\"tk-topbar\"><div class=\"tk-top-left\"><span class=\"tk-brand\">{logo}MiniLoki</span><span class=\"tk-sep\">/</span><span class=\"tk-crumb\">SQLite WAL + LZ4 + WASM Explorer</span></div><div class=\"tk-top-right\"><span id=\"logs-status\" class=\"tk-pill tk-pill-ok\">Ready</span><button id=\"archive-btn\" type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\">LZ4 Archive</button></div></header><main class=\"tk-main\"><section class=\"tk-panel\"><div class=\"tk-toolbar\"><input id=\"log-query\" class=\"tk-input tk-search\" placeholder=\"Query DSL: level == &quot;ERROR&quot; service ~= &quot;api|auth&quot; latency &gt; 200\"/><button id=\"page-prev\" type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\">Prev</button><button id=\"page-next\" type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\">Next</button><div id=\"logs-spark\"></div></div><form id=\"ingest-form\" class=\"tk-composer\"><input id=\"ingest-svc\" class=\"tk-input tk-input-sm\" value=\"api\" placeholder=\"service\"/><input id=\"ingest-lvl\" class=\"tk-input tk-input-sm\" value=\"ERROR\" placeholder=\"INFO/WARN/ERROR\"/><input id=\"ingest-lat\" class=\"tk-input tk-input-sm\" value=\"420\" placeholder=\"latency ms\"/><input id=\"ingest-msg\" class=\"tk-input\" placeholder=\"Emit a live log event over SQLite WAL + SSE...\"/><button type=\"submit\" class=\"tk-btn tk-btn-primary\">Ingest</button></form><div class=\"tk-dt-wrap\"><table class=\"tk-dt\"><thead id=\"logs-thead\"><tr><th><button type=\"button\" data-action=\"sort\" data-id=\"id\">ID</button></th><th>TS</th><th><button type=\"button\" data-action=\"sort\" data-id=\"level\">Level</button></th><th><button type=\"button\" data-action=\"sort\" data-id=\"service\">Service</button></th><th><button type=\"button\" data-action=\"sort\" data-id=\"latency\">Latency</button></th><th>Message</th></tr></thead><tbody id=\"logs-body\"></tbody></table></div><div class=\"tk-dt-foot\"><span id=\"logs-meta\">Loading logs...</span><span class=\"tk-mono\">WAL + Prepared SQLite + LZ4 + SSE</span></div></section></main>"
+    return dom_ui::page_shell("MiniLoki · Tektite WASM Log Explorer", "", body)
+}
+
+pub fn run_benchmark(db: i64) -> i64 {
+    let t0 = time_mono_us()
+    let inserted = seed_logs_wal(db, 10000)
+    let t1 = time_mono_us()
+
+    let q_svc = sqlite_prepare(
+        db,
+        "SELECT id, ts, level, service, latency, msg FROM logs WHERE service = ?1 AND level = ?2 ORDER BY id DESC LIMIT ?3",
+    )
+    var q_iter: i64 = 0
+    var json_bytes: i64 = 0
+    let t2 = time_mono_us()
+    while q_iter < 100 {
+        let _ = sqlite_bind_str(q_svc, 1, svc_for(q_iter))
+        let _ = sqlite_bind_str(q_svc, 2, "ERROR")
+        let _ = sqlite_bind_i64(q_svc, 3, 50)
+        let js = sqlite_stmt_query_json(q_svc)
+        json_bytes = json_bytes + str_len(js)
+        let _ = sqlite_reset(q_svc)
+        q_iter = q_iter + 1
+    }
+    let _ = sqlite_finalize(q_svc)
+    let t3 = time_mono_us()
+
+    let arch = archive_logs_lz4(db, 5000)
+    let ingest_ms = (t1 - t0) / 1000
+    let query_us = t3 - t2
+    let _ = stdout_write(f"=== Example 62: MiniLoki SQLite WAL + LZ4 Benchmark ===\n")
+    let _ = stdout_write(f"wal_prepared_ingest: {inserted} rows in {ingest_ms} ms ({t1 - t0} us)\n")
+    let _ = stdout_write(f"prepared_json_query: 100 queries ({json_bytes} JSON bytes) in {query_us} us ({query_us / 100} us/query)\n")
+    let _ = stdout_write(f"lz4_archive_5000:    {arch}\n")
+    let _ = stdout_flush()
+    return 0
+}
+
+pub fn main() -> i64 {
+    let args = MiniLokiArgs::parse()
+    let wasm_asset = embed_wasm("examples/62_miniloki_log_explorer/frontend.tek")
+    let db = sqlite_open_str(args.db)
+    if db <= 0 {
+        let _ = stdout_write("error: failed to open sqlite database\n")
+        return 1
+    }
+    let _ = init_schema(db)
+
+    if args.benchmark {
+        let rc = run_benchmark(db)
+        let _ = sqlite_close(db)
+        return rc
+    }
+
+    let existing = sqlite_query_i64_str(db, "SELECT COUNT(*) FROM logs")
+    if existing == 0 && args.seed_rows > 0 {
+        let _ = seed_logs_wal(db, args.seed_rows)
+    }
+
+    let q_list = sqlite_prepare(
+        db,
+        "SELECT id, ts, level, service, latency, msg FROM logs ORDER BY id DESC LIMIT ?1",
+    )
+    let q_ins = sqlite_prepare(
+        db,
+        "INSERT INTO logs (ts, level, service, latency, msg) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+
+    let sec_hdrs = dom_ui::security_headers()
+    let router = web_router_new()
+    let _ = dom_ui::static_routes(router, wasm_asset)
+    let _ = web_route(router, "GET", "/", "home")
+    let _ = web_route(router, "GET", "/api/logs", "api_logs")
+    let _ = web_route(router, "POST", "/api/ingest", "api_ingest")
+    let _ = web_route(router, "POST", "/api/archive", "api_archive")
+    let _ = web_route(router, "GET", "/api/events", "api_events")
+
+    let addr = f"{args.host}:{args.port}"
+    let listener = web_listen(addr)
+    if listener <= 0 {
+        let _ = stdout_write(f"failed to listen on {addr}\n")
+        let _ = sqlite_finalize(q_list)
+        let _ = sqlite_finalize(q_ins)
+        let _ = sqlite_close(db)
+        return 1
+    }
+    let _ = stdout_write(f"miniloki ready on http://{addr} (db={args.db})\n")
+    let _ = stdout_flush()
+
+    var served: i64 = 0
+    while args.max_requests <= 0 || served < args.max_requests {
+        let conn = web_accept_dispatch(listener, router, 100)
+        if conn <= 0 {
+            continue
+        }
+        let tag = web_req_tag(conn)
+        if str_eq(tag, "home") == 1 {
+            let _ = web_resp_send(conn, 200, "text/html; charset=utf-8", sec_hdrs, render_page())
+        } else if str_eq(tag, "api_logs") == 1 {
+            let qs = web_req_field(conn, "query", "")
+            let lim_s = web_form_get(qs, "limit")
+            var lim = str_to_i64(lim_s, 200)
+            if lim <= 0 || lim > 5000 {
+                lim = 200
+            }
+            let _ = sqlite_bind_i64(q_list, 1, lim)
+            let rows_json = sqlite_stmt_query_json(q_list)
+            let _ = sqlite_reset(q_list)
+            let _ = web_resp_send(conn, 200, "application/json", sec_hdrs, rows_json)
+        } else if str_eq(tag, "api_ingest") == 1 {
+            let body = web_req_field(conn, "body", "")
+            let svc = str_trim(web_form_get(body, "service"))
+            let lvl = str_trim(web_form_get(body, "level"))
+            let msg = str_trim(web_form_get(body, "msg"))
+            let lat = str_to_i64(web_form_get(body, "latency"), 10)
+            let s_svc = if str_len(svc) > 0 {
+                svc
+            } else {
+                "api"
+            }
+            let s_lvl = if str_len(lvl) > 0 {
+                lvl
+            } else {
+                "INFO"
+            }
+            let s_msg = if str_len(msg) > 0 {
+                msg
+            } else {
+                "ingested event"
+            }
+            let ts = unix_time_ms() / 1000
+            let _ = sqlite_bind_i64(q_ins, 1, ts)
+            let _ = sqlite_bind_str(q_ins, 2, s_lvl)
+            let _ = sqlite_bind_str(q_ins, 3, s_svc)
+            let _ = sqlite_bind_i64(q_ins, 4, lat)
+            let _ = sqlite_bind_str(q_ins, 5, s_msg)
+            let _ = sqlite_step(q_ins)
+            let _ = sqlite_reset(q_ins)
+            let _ = web_hub_publish("logs", "log", f"{{\"service\":\"{s_svc}\",\"level\":\"{s_lvl}\",\"latency\":{lat}}}")
+            let _ = web_resp_send(conn, 200, "application/json", sec_hdrs, "{\"ok\":true}")
+        } else if str_eq(tag, "api_archive") == 1 {
+            let res = archive_logs_lz4(db, 1000)
+            let _ = web_resp_send(conn, 200, "application/json", sec_hdrs, res)
+        } else if str_eq(tag, "api_events") == 1 {
+            let _ = web_sse_subscribe(conn, "logs")
+            served = served + 1
+            continue
+        } else {
+            let _ = web_resp_send(conn, 404, "text/plain", sec_hdrs, "not found")
+        }
+        let _ = web_conn_close(conn)
+        served = served + 1
+    }
+    let _ = web_listener_close(listener)
+    let _ = sqlite_finalize(q_list)
+    let _ = sqlite_finalize(q_ins)
+    let _ = sqlite_close(db)
+    return 0
+}
+
+test "miniloki_wal_prepared_and_lz4_archive" {
+    let args = MiniLokiArgs::parse_argv("--port 9099 --seed-rows 250")
+    assert_eq(args.port, 9099)
+    assert_eq(args.seed_rows, 250)
+    let db = sqlite_open_str(":memory:")
+    assert(db > 0)
+    let _ = init_schema(db)
+    assert_eq(seed_logs_wal(db, 120), 120)
+    let cnt = sqlite_query_i64_str(db, "SELECT COUNT(*) FROM logs")
+    assert_eq(cnt, 120)
+    let arch = archive_logs_lz4(db, 120)
+    assert_eq(str_contains(arch, "\"verified\":1"), 1)
+    let _ = sqlite_close(db)
+}

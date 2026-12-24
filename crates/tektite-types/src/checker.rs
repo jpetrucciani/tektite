@@ -299,105 +299,129 @@ pub fn check_module(
         }
     }
 
-    // Collect top-level compile-time `const` scalars and static `.rodata` lookup arrays
+    // Collect top-level compile-time `const` scalars, `Str` constants, and static `.rodata` arrays
+    // using a fixed-point pass so cross-module / forward-referenced `const` dependencies always resolve!
+    let mut pending_scalars: Vec<(&tektite_syntax::ast::ConstDecl, Ty)> = Vec::new();
+    let mut pending_strs: Vec<&tektite_syntax::ast::ConstDecl> = Vec::new();
+    let mut pending_arrays: Vec<(&tektite_syntax::ast::ConstDecl, Ty, usize)> = Vec::new();
     for item in &module.items {
         if let HirItemKind::Const(c) = &item.kind {
             let cty = env.resolve_type(&c.ty);
             match &cty {
                 Ty::ConstArray(elem_ty, expected_len) => {
-                    if let ExprKind::Array(elems) = &c.value.kind {
-                        if elems.len() != *expected_len {
-                            diags.push(Diagnostic::error(
-                                "E0218",
-                                Category::Type,
-                                format!(
-                                    "const array `{}` declared length {expected_len}, but initializer has {} element(s)",
-                                    c.name,
-                                    elems.len()
-                                ),
-                                c.value.span,
-                            ));
-                        }
-                        let mut vals = Vec::with_capacity(elems.len());
-                        for el in elems {
-                            match eval_const_i64(el, &env.const_scalars) {
-                                Some(v) => vals.push(v),
-                                None => {
-                                    diags.push(Diagnostic::error(
-                                        "E0218",
-                                        Category::Type,
-                                        format!(
-                                            "const array `{}` element must be a compile-time integer constant",
-                                            c.name
-                                        ),
-                                        el.span,
-                                    ));
-                                    vals.push(0);
-                                }
-                            }
-                        }
-                        env.const_arrays
-                            .insert(c.name.clone(), ((**elem_ty).clone(), vals));
+                    pending_arrays.push((c, (**elem_ty).clone(), *expected_len));
+                }
+                Ty::Str => pending_strs.push(c),
+                _ => pending_scalars.push((c, cty)),
+            }
+        }
+    }
+    loop {
+        let mut progress = false;
+        let mut still_pending = Vec::new();
+        for (c, cty) in pending_scalars {
+            if let Some(v) = eval_const_i64(&c.value, &env.const_scalars) {
+                env.const_scalars.insert(c.name.clone(), (cty, v));
+                progress = true;
+            } else {
+                still_pending.push((c, cty));
+            }
+        }
+        pending_scalars = still_pending;
+        if !progress || pending_scalars.is_empty() {
+            break;
+        }
+    }
+    for (c, _) in pending_scalars {
+        diags.push(Diagnostic::error(
+            "E0218",
+            Category::Type,
+            format!(
+                "const `{}` initializer must be a compile-time constant",
+                c.name
+            ),
+            c.value.span,
+        ));
+    }
+    loop {
+        let mut progress = false;
+        let mut still_pending = Vec::new();
+        for c in pending_strs {
+            match &c.value.kind {
+                ExprKind::Str(s) => {
+                    env.const_strs.insert(c.name.clone(), s.clone());
+                    progress = true;
+                }
+                ExprKind::Ident(other) => {
+                    if let Some(s) = env.const_strs.get(other).cloned() {
+                        env.const_strs.insert(c.name.clone(), s);
+                        progress = true;
                     } else {
-                        diags.push(Diagnostic::error(
-                            "E0218",
-                            Category::Type,
-                            format!(
-                                "const array `{}` requires an array literal initializer",
-                                c.name
-                            ),
-                            c.value.span,
-                        ));
+                        still_pending.push(c);
                     }
                 }
-                Ty::Str => match &c.value.kind {
-                    ExprKind::Str(s) => {
-                        env.const_strs.insert(c.name.clone(), s.clone());
-                    }
-                    ExprKind::Ident(other) => {
-                        if let Some(s) = env.const_strs.get(other).cloned() {
-                            env.const_strs.insert(c.name.clone(), s);
-                        } else {
-                            diags.push(Diagnostic::error(
-                                "E0218",
-                                Category::Type,
-                                format!(
-                                    "const `{}` initializer must be a compile-time constant",
-                                    c.name
-                                ),
-                                c.value.span,
-                            ));
-                        }
-                    }
-                    _ => {
-                        diags.push(Diagnostic::error(
-                            "E0218",
-                            Category::Type,
-                            format!(
-                                "const `{}` initializer must be a compile-time constant",
-                                c.name
-                            ),
-                            c.value.span,
-                        ));
-                    }
-                },
-                _ => match eval_const_i64(&c.value, &env.const_scalars) {
-                    Some(v) => {
-                        env.const_scalars.insert(c.name.clone(), (cty, v));
-                    }
+                _ => still_pending.push(c),
+            }
+        }
+        pending_strs = still_pending;
+        if !progress || pending_strs.is_empty() {
+            break;
+        }
+    }
+    for c in pending_strs {
+        diags.push(Diagnostic::error(
+            "E0218",
+            Category::Type,
+            format!(
+                "const `{}` initializer must be a compile-time constant",
+                c.name
+            ),
+            c.value.span,
+        ));
+    }
+    for (c, elem_ty, expected_len) in pending_arrays {
+        if let ExprKind::Array(elems) = &c.value.kind {
+            if elems.len() != expected_len {
+                diags.push(Diagnostic::error(
+                    "E0218",
+                    Category::Type,
+                    format!(
+                        "const array `{}` declared length {expected_len}, but initializer has {} element(s)",
+                        c.name,
+                        elems.len()
+                    ),
+                    c.value.span,
+                ));
+            }
+            let mut vals = Vec::with_capacity(elems.len());
+            for el in elems {
+                match eval_const_i64(el, &env.const_scalars) {
+                    Some(v) => vals.push(v),
                     None => {
                         diags.push(Diagnostic::error(
                             "E0218",
                             Category::Type,
                             format!(
-                                "const `{}` initializer must be a compile-time constant",
+                                "const array `{}` element must be a compile-time integer constant",
                                 c.name
                             ),
-                            c.value.span,
+                            el.span,
                         ));
+                        vals.push(0);
                     }
-                },
+                }
             }
+            env.const_arrays.insert(c.name.clone(), (elem_ty, vals));
+        } else {
+            diags.push(Diagnostic::error(
+                "E0218",
+                Category::Type,
+                format!(
+                    "const array `{}` requires an array literal initializer",
+                    c.name
+                ),
+                c.value.span,
+            ));
         }
     }
 
@@ -1702,7 +1726,9 @@ impl<'a> FnChecker<'a> {
                             has_catchall = true;
                         }
                         Pattern::Ident(name, sp) => {
-                            if !self.env.const_scalars.contains_key(name) {
+                            if !self.env.const_scalars.contains_key(name)
+                                && !self.env.const_strs.contains_key(name)
+                            {
                                 if arm.guard.is_none() {
                                     has_catchall = true;
                                 }
@@ -2239,7 +2265,9 @@ impl<'a> FnChecker<'a> {
                         self.inferred_effects.insert(eff.to_string());
                     }
                     match fname.as_str() {
-                        "f64" | "str_to_f64" | "f64_from_bits" => return Ty::F64,
+                        "f64" | "str_to_f64" | "f64_from_bits" | "sqlite_col_f64" => {
+                            return Ty::F64;
+                        }
                         "f32" => return Ty::F32,
                         "u64" => return Ty::U64,
                         "u32" => return Ty::U32,
@@ -2345,6 +2373,15 @@ impl<'a> FnChecker<'a> {
                         | "http_fetch_body"
                         | "http_client_request"
                         | "http_client_post"
+                        | "http_resp_headers_json"
+                        | "http_resp_header"
+                        | "http_resp_body"
+                        | "web_params_json"
+                        | "regex_find"
+                        | "regex_captures_json"
+                        | "regex_find_all_json"
+                        | "regex_replace"
+                        | "regex_replace_all"
                         | "time_utc_rfc3339"
                         | "net_peer_ip"
                         | "tls_kx_group"
@@ -2533,10 +2570,12 @@ impl<'a> FnChecker<'a> {
                         | "map_free"
                         | "str_len"
                         | "str_eq"
+                        | "str_cmp"
                         | "str_blake3_i64"
                         | "str_free"
                         | "str_print"
                         | "str_contains"
+                        | "str_count"
                         | "str_starts_with"
                         | "str_ends_with"
                         | "str_split_count"
@@ -2558,6 +2597,7 @@ impl<'a> FnChecker<'a> {
                         | "sqlite_close"
                         | "sqlite_prepare"
                         | "sqlite_bind_i64"
+                        | "sqlite_bind_f64"
                         | "sqlite_bind_f64_bits"
                         | "sqlite_bind_str"
                         | "sqlite_bind_null"
@@ -2967,6 +3007,15 @@ impl<'a> FnChecker<'a> {
                         | "web_hub_subscribers"
                         | "web_hub_bridge_redis"
                         | "web_hub_bridge_pg"
+                        | "web_route_id"
+                        | "web_match_id"
+                        | "http_client_fetch"
+                        | "http_resp_status"
+                        | "http_resp_free"
+                        | "regex_compile"
+                        | "regex_is_match"
+                        | "regex_find_bounds"
+                        | "regex_free"
                         | "web_ws_accept"
                         | "web_ws_send"
                         | "web_conn_close"
@@ -3858,7 +3907,9 @@ impl<'a> FnChecker<'a> {
                             has_catchall = true;
                         }
                         Pattern::Ident(name, sp) => {
-                            if !self.env.const_scalars.contains_key(name) {
+                            if !self.env.const_scalars.contains_key(name)
+                                && !self.env.const_strs.contains_key(name)
+                            {
                                 if arm.guard.is_none() {
                                     has_catchall = true;
                                 }

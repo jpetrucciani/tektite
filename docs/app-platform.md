@@ -2,6 +2,8 @@
 
 Tektite ships a zero-dependency application platform directly inside `libtektite_runtime_core.a` so real servers, TUIs, MCP tools, and workers compile to single static musl binaries with zero external runtime libraries.
 
+> **Building a reactive zero-JS WebAssembly frontend?** See the dedicated [Full-Stack WebAssembly WebApps Guide](/fullstack-wasm) (`std::dom`, `std::dom_ui`, `std::dom_charts`, `embed_wasm`, offline-first sync, O(ready) SSE Pub/Sub Hub + Redis/PG bridges, and `--target wasm-site`).
+
 ## 1. Production Web Servers & Auth (`std::web`, `std::auth`)
 
 - **Router & Params:** `web_router_new()`, `web_route(r, method, "/users/:id", "tag")`, `web_match(r, method, path)`, `web_param("id")`, `web_query(path, "page")`, `web_cors_headers("*")`.

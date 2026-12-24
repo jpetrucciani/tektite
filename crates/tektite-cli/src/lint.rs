@@ -117,6 +117,22 @@ pub fn lint_module_with_opts(
     let mut seen_imports: BTreeSet<String> = BTreeSet::new();
     let mut non_std_imports: Vec<tektite_syntax::ast::ImportDecl> = Vec::new();
     let mut private_fns: Vec<(String, Span)> = Vec::new();
+    let mut known_consts: BTreeSet<String> = BTreeSet::new();
+    let mut known_variants: BTreeSet<String> = BTreeSet::new();
+    for item in &ast.items {
+        match &item.kind {
+            ItemKind::Const(c) => {
+                known_consts.insert(c.name.clone());
+            }
+            ItemKind::Enum(e) => {
+                for v in &e.variants {
+                    known_variants.insert(v.name.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut referenced_idents: BTreeSet<String> = BTreeSet::new();
     let mut referenced_types: BTreeSet<String> = BTreeSet::new();
 
@@ -157,6 +173,8 @@ pub fn lint_module_with_opts(
                     f,
                     report,
                     strict_trusted,
+                    &known_consts,
+                    &known_variants,
                     &mut referenced_idents,
                     &mut referenced_types,
                     &mut out,
@@ -174,6 +192,8 @@ pub fn lint_module_with_opts(
                         m,
                         report,
                         strict_trusted,
+                        &known_consts,
+                        &known_variants,
                         &mut referenced_idents,
                         &mut referenced_types,
                         &mut out,
@@ -219,6 +239,8 @@ pub fn lint_module_with_opts(
                         &t.name,
                         &t.body,
                         &[],
+                        &known_consts,
+                        &known_variants,
                         &mut referenced_idents,
                         &mut referenced_types,
                         &mut out,
@@ -231,6 +253,8 @@ pub fn lint_module_with_opts(
                     &b.name,
                     &b.body,
                     &[],
+                    &known_consts,
+                    &known_variants,
                     &mut referenced_idents,
                     &mut referenced_types,
                     &mut out,
@@ -319,11 +343,14 @@ pub fn lint_module_with_opts(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lint_function(
     sources: &SourceMap,
     f: &FnDecl,
     report: &TypeCheckReport,
     strict_trusted: bool,
+    known_consts: &BTreeSet<String>,
+    known_variants: &BTreeSet<String>,
     referenced_idents: &mut BTreeSet<String>,
     referenced_types: &mut BTreeSet<String>,
     out: &mut Vec<LintWarning>,
@@ -438,6 +465,8 @@ fn lint_function(
         &f.sig.name,
         &f.body,
         &param_bindings,
+        known_consts,
+        known_variants,
         referenced_idents,
         referenced_types,
         out,
@@ -459,6 +488,8 @@ struct LocalLintVar {
 struct BodyLinter<'a> {
     sources: &'a SourceMap,
     scopes: Vec<Vec<LocalLintVar>>,
+    known_consts: &'a BTreeSet<String>,
+    known_variants: &'a BTreeSet<String>,
     referenced_idents: &'a mut BTreeSet<String>,
     referenced_types: &'a mut BTreeSet<String>,
     out: &'a mut Vec<LintWarning>,
@@ -470,11 +501,14 @@ struct BodyLinter<'a> {
     tainted_dom_vars: BTreeSet<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lint_block_body(
     sources: &SourceMap,
     fn_name: &str,
     block: &Block,
     initial_params: &[LocalLintVar],
+    known_consts: &BTreeSet<String>,
+    known_variants: &BTreeSet<String>,
     referenced_idents: &mut BTreeSet<String>,
     referenced_types: &mut BTreeSet<String>,
     out: &mut Vec<LintWarning>,
@@ -482,6 +516,8 @@ fn lint_block_body(
     let mut linter = BodyLinter {
         sources,
         scopes: vec![initial_params.to_vec()],
+        known_consts,
+        known_variants,
         referenced_idents,
         referenced_types,
         out,
@@ -990,7 +1026,39 @@ impl BodyLinter<'_> {
                     hint: Some("remove the unreachable arm or move it before `_`".to_string()),
                 });
             } else if arm.guard.is_none() {
-                if let Some(key) = pattern_dup_key(&arm.pattern) {
+                if let Pattern::Ident(name, sp) = &arm.pattern {
+                    if self.known_consts.contains(name) {
+                        self.referenced_idents.insert(name.clone());
+                        if !seen_patterns.insert(name.clone()) {
+                            let r = self.sources.resolve(arm.span);
+                            self.out.push(LintWarning {
+                                file: None,
+                                code: "W015",
+                                severity: "warning",
+                                message: format!("duplicate `match` arm pattern `{name}`"),
+                                line: r.line_start,
+                                col: r.col_start,
+                                hint: Some("remove or merge the duplicate `match` arm".to_string()),
+                            });
+                        }
+                    } else if !self.known_variants.contains(name) && is_upper_snake_const(name) {
+                        let r = self.sources.resolve(*sp);
+                        self.out.push(LintWarning {
+                            file: None,
+                            code: "W023",
+                            severity: "warning",
+                            message: format!(
+                                "`match` pattern `{name}` is not an in-scope `const` or enum variant; it acts as a catch-all variable binding"
+                            ),
+                            line: r.line_start,
+                            col: r.col_start,
+                            hint: Some(format!(
+                                "import or declare `const {name}` to match its value, or use a lowercase name / `_` for a catch-all"
+                            )),
+                        });
+                        saw_unguarded_wildcard = true;
+                    }
+                } else if let Some(key) = pattern_dup_key(&arm.pattern) {
                     if key == "_" {
                         saw_unguarded_wildcard = true;
                     } else if !seen_patterns.insert(key.clone()) {
@@ -1777,6 +1845,18 @@ fn collect_expr_idents(expr: &Expr, out: &mut BTreeSet<String>) {
         }
         _ => {}
     }
+}
+
+fn is_upper_snake_const(name: &str) -> bool {
+    let mut upper_count = 0usize;
+    for ch in name.chars() {
+        if ch.is_ascii_uppercase() {
+            upper_count += 1;
+        } else if !ch.is_ascii_digit() && ch != '_' {
+            return false;
+        }
+    }
+    upper_count >= 2 && (name.contains('_') || name.len() >= 3)
 }
 
 fn pattern_dup_key(pat: &Pattern) -> Option<String> {

@@ -564,37 +564,72 @@ pub fn bg_interval_stop(id: i64) -> i64 {
     0
 }
 
-// ---------- Thread-Safe String-Keyed Map (`StrMap`, Lock-Free RCU Reads) & `SharedStr` ----------
+// ---------- Thread-Safe String-Keyed Map (`StrMap`, Per-Map FNV-1a HashMap) & `SharedStr` ----------
 
-type SmapInner = Arc<BTreeMap<String, String>>;
-type SmapReadCache = (u64, HashMap<i64, SmapInner>);
+#[derive(Default, Clone)]
+struct FnvHasher(u64);
 
-static SMAP_TBL: OnceLock<RwLock<BTreeMap<i64, SmapInner>>> = OnceLock::new();
-static SMAP_GEN: AtomicU64 = AtomicU64::new(1);
+impl std::hash::Hasher for FnvHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325u64
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Default, Clone)]
+struct FnvBuildHasher;
+
+impl std::hash::BuildHasher for FnvBuildHasher {
+    type Hasher = FnvHasher;
+    #[inline]
+    fn build_hasher(&self) -> FnvHasher {
+        FnvHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+type SmapHashMap = HashMap<String, String, FnvBuildHasher>;
+type SmapInner = Arc<RwLock<SmapHashMap>>;
+type SmapHandleCache = (u64, HashMap<i64, SmapInner, FnvBuildHasher>);
+
+static SMAP_TBL: OnceLock<RwLock<HashMap<i64, SmapInner, FnvBuildHasher>>> = OnceLock::new();
+static SMAP_FREE_GEN: AtomicU64 = AtomicU64::new(1);
 static SMAP_NAMES: OnceLock<Mutex<BTreeMap<String, i64>>> = OnceLock::new();
 static SHARED_STR_TBL: OnceLock<Mutex<BTreeMap<i64, Arc<RwLock<String>>>>> = OnceLock::new();
 
 thread_local! {
-    static TL_SMAP_CACHE: std::cell::RefCell<SmapReadCache> =
-        std::cell::RefCell::new((0, HashMap::new()));
+    static TL_SMAP_CACHE: std::cell::RefCell<SmapHandleCache> =
+        const { std::cell::RefCell::new((0, HashMap::with_hasher(FnvBuildHasher))) };
 }
 
-fn smap_tbl() -> &'static RwLock<BTreeMap<i64, SmapInner>> {
-    SMAP_TBL.get_or_init(|| RwLock::new(BTreeMap::new()))
-}
-
-#[inline]
-fn smap_bump_gen() {
-    SMAP_GEN.fetch_add(1, Ordering::Release);
+fn smap_tbl() -> &'static RwLock<HashMap<i64, SmapInner, FnvBuildHasher>> {
+    SMAP_TBL.get_or_init(|| RwLock::new(HashMap::with_hasher(FnvBuildHasher)))
 }
 
 #[inline]
-fn smap_with_fast<R>(id: i64, mut f: impl FnMut(&BTreeMap<String, String>) -> R) -> Option<R> {
-    let gen_now = SMAP_GEN.load(Ordering::Acquire);
+fn smap_with_entry<R>(id: i64, f: impl FnOnce(&RwLock<SmapHashMap>) -> R) -> Option<R> {
+    let gen_now = SMAP_FREE_GEN.load(Ordering::Acquire);
+    let mut f_opt = Some(f);
     let hit = TL_SMAP_CACHE.with(|cell| {
         let cache = cell.borrow();
         if cache.0 == gen_now {
-            cache.1.get(&id).map(|m| f(m.as_ref()))
+            cache
+                .1
+                .get(&id)
+                .and_then(|arc| f_opt.take().map(|cb| cb(arc.as_ref())))
         } else {
             None
         }
@@ -603,24 +638,26 @@ fn smap_with_fast<R>(id: i64, mut f: impl FnMut(&BTreeMap<String, String>) -> R)
         return hit;
     }
     let loaded = smap_tbl().read().ok().and_then(|t| {
-        let g = SMAP_GEN.load(Ordering::Acquire);
+        let g = SMAP_FREE_GEN.load(Ordering::Acquire);
         t.get(&id).map(|arc| (g, Arc::clone(arc)))
+    })?;
+    let res = f_opt.take()?(loaded.1.as_ref());
+    TL_SMAP_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.0 != loaded.0 {
+            cache.1.clear();
+            cache.0 = loaded.0;
+        }
+        if cache.1.len() < 64 {
+            cache.1.insert(id, loaded.1);
+        }
     });
-    if let Some((g, arc)) = loaded {
-        let res = f(arc.as_ref());
-        TL_SMAP_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if cache.0 != g {
-                cache.1.clear();
-                cache.0 = g;
-            }
-            if cache.1.len() < 64 {
-                cache.1.insert(id, arc);
-            }
-        });
-        return Some(res);
-    }
-    None
+    Some(res)
+}
+
+#[inline]
+fn smap_with_fast<R>(id: i64, mut f: impl FnMut(&SmapHashMap) -> R) -> Option<R> {
+    smap_with_entry(id, |rw| rw.read().ok().map(|m| f(&m))).flatten()
 }
 
 fn smap_names() -> &'static Mutex<BTreeMap<String, i64>> {
@@ -634,8 +671,10 @@ fn shared_str_tbl() -> &'static Mutex<BTreeMap<i64, Arc<RwLock<String>>>> {
 pub fn smap_new() -> i64 {
     let id = next_http_id();
     if let Ok(mut t) = smap_tbl().write() {
-        t.insert(id, Arc::new(BTreeMap::new()));
-        smap_bump_gen();
+        t.insert(
+            id,
+            Arc::new(RwLock::new(HashMap::with_hasher(FnvBuildHasher))),
+        );
     }
     id
 }
@@ -653,41 +692,55 @@ pub fn smap_named(name: String) -> i64 {
     id
 }
 
-#[inline]
-fn smap_evict_local(id: i64) {
-    TL_SMAP_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        cache.1.remove(&id);
-    });
+pub fn smap_set(id: i64, key: String, val: String) -> i64 {
+    smap_with_entry(id, |rw| {
+        if let Ok(mut m) = rw.write() {
+            if let Some(existing) = m.get_mut(&key) {
+                existing.clear();
+                existing.push_str(&val);
+            } else {
+                m.insert(key, val);
+            }
+            return m.len() as i64;
+        }
+        -1
+    })
+    .unwrap_or(-1)
 }
 
-pub fn smap_set(id: i64, key: String, val: String) -> i64 {
-    smap_evict_local(id);
-    if let Ok(mut t) = smap_tbl().write()
-        && let Some(arc) = t.get_mut(&id)
-    {
-        let m = Arc::make_mut(arc);
-        m.insert(key, val);
-        let len = m.len() as i64;
-        smap_bump_gen();
-        return len;
-    }
-    -1
+pub fn smap_set_ref(id: i64, key: &str, val: &str) -> i64 {
+    smap_with_entry(id, |rw| {
+        if let Ok(mut m) = rw.write() {
+            if let Some(existing) = m.get_mut(key) {
+                existing.clear();
+                existing.push_str(val);
+            } else {
+                m.insert(key.to_string(), val.to_string());
+            }
+            return m.len() as i64;
+        }
+        -1
+    })
+    .unwrap_or(-1)
 }
 
 pub fn smap_inc(id: i64, key: String, delta: i64) -> i64 {
-    smap_evict_local(id);
-    if let Ok(mut t) = smap_tbl().write()
-        && let Some(arc) = t.get_mut(&id)
-    {
-        let m = Arc::make_mut(arc);
-        let cur = m.get(&key).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-        let next = cur.saturating_add(delta);
-        m.insert(key, next.to_string());
-        smap_bump_gen();
-        return next;
-    }
-    -1
+    smap_with_entry(id, |rw| {
+        if let Ok(mut m) = rw.write() {
+            let cur = m.get(&key).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+            let next = cur.saturating_add(delta);
+            if let Some(existing) = m.get_mut(&key) {
+                existing.clear();
+                use std::fmt::Write as _;
+                let _ = write!(existing, "{next}");
+            } else {
+                m.insert(key, next.to_string());
+            }
+            return next;
+        }
+        -1
+    })
+    .unwrap_or(-1)
 }
 
 pub fn smap_get_into(id: i64, key: &str, out: &mut String) {
@@ -720,16 +773,13 @@ pub fn smap_has(id: i64, key: &str) -> i64 {
 }
 
 pub fn smap_del(id: i64, key: &str) -> i64 {
-    smap_evict_local(id);
-    if let Ok(mut t) = smap_tbl().write()
-        && let Some(arc) = t.get_mut(&id)
-        && arc.contains_key(key)
-    {
-        Arc::make_mut(arc).remove(key);
-        smap_bump_gen();
-        return 1;
-    }
-    0
+    smap_with_entry(id, |rw| {
+        if let Ok(mut m) = rw.write() {
+            return i64::from(m.remove(key).is_some());
+        }
+        0
+    })
+    .unwrap_or(0)
 }
 
 #[must_use]
@@ -742,9 +792,13 @@ pub fn smap_key_at(id: i64, idx: i64) -> String {
     if idx < 0 {
         return String::new();
     }
-    smap_with_fast(id, |m| m.keys().nth(idx as usize).cloned())
-        .flatten()
-        .unwrap_or_default()
+    smap_with_fast(id, |m| {
+        let mut keys: Vec<&str> = m.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys.get(idx as usize).map(|s| (*s).to_string())
+    })
+    .flatten()
+    .unwrap_or_default()
 }
 
 #[must_use]
@@ -752,9 +806,14 @@ pub fn smap_val_at(id: i64, idx: i64) -> String {
     if idx < 0 {
         return String::new();
     }
-    smap_with_fast(id, |m| m.values().nth(idx as usize).cloned())
-        .flatten()
-        .unwrap_or_default()
+    smap_with_fast(id, |m| {
+        let mut pairs: Vec<(&str, &str)> =
+            m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        pairs.get(idx as usize).map(|(_, v)| (*v).to_string())
+    })
+    .flatten()
+    .unwrap_or_default()
 }
 
 #[must_use]
@@ -766,7 +825,7 @@ pub fn smap_free(id: i64) -> i64 {
     if let Ok(mut t) = smap_tbl().write()
         && t.remove(&id).is_some()
     {
-        smap_bump_gen();
+        SMAP_FREE_GEN.fetch_add(1, Ordering::Release);
         return 1;
     }
     0
@@ -811,12 +870,15 @@ pub fn shared_str_get(id: i64) -> String {
 ///
 /// Returns `(status_code, content_type_hint, body)`.
 #[cfg(feature = "web")]
-pub fn http_request(
+pub type HttpDetailedResp = (u16, String, Vec<(String, String)>, String);
+
+#[cfg(feature = "web")]
+pub fn http_request_detailed(
     method: &str,
     url: &str,
     extra_headers: &str,
     body: &str,
-) -> io::Result<(u16, String, String)> {
+) -> io::Result<HttpDetailedResp> {
     let has_ctrl = |s: &str| s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0));
     if method.is_empty()
         || method.len() > 16
@@ -971,7 +1033,15 @@ pub fn http_request(
         .unwrap_or(0);
     let mut fmt = String::new();
     let mut is_chunked = false;
+    let mut resp_headers: Vec<(String, String)> = Vec::new();
     for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let kt = k.trim();
+            let vt = v.trim();
+            if !kt.is_empty() {
+                resp_headers.push((kt.to_ascii_lowercase(), vt.to_string()));
+            }
+        }
         let low = line.to_ascii_lowercase();
         if low.starts_with("content-type:") {
             if low.contains("json") {
@@ -990,7 +1060,127 @@ pub fn http_request(
     } else {
         body_raw.to_string()
     };
-    Ok((status, fmt, body_out))
+    Ok((status, fmt, resp_headers, body_out))
+}
+
+#[cfg(feature = "web")]
+pub struct HttpClientResponse {
+    pub status: i64,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+#[cfg(feature = "web")]
+static HTTP_CLIENT_RESPS: OnceLock<Mutex<BTreeMap<i64, HttpClientResponse>>> = OnceLock::new();
+
+#[cfg(feature = "web")]
+fn http_client_resps() -> &'static Mutex<BTreeMap<i64, HttpClientResponse>> {
+    HTTP_CLIENT_RESPS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(feature = "web")]
+pub fn http_client_fetch(method: &str, url: &str, extra_headers: &str, body: &str) -> i64 {
+    let resp = match http_request_detailed(method, url, extra_headers, body) {
+        Ok((st, _fmt, headers, b)) => HttpClientResponse {
+            status: i64::from(st),
+            headers,
+            body: b,
+        },
+        Err(e) => HttpClientResponse {
+            status: 0,
+            headers: Vec::new(),
+            body: e.to_string(),
+        },
+    };
+    let id = next_http_id();
+    if let Ok(mut tbl) = http_client_resps().lock() {
+        tbl.insert(id, resp);
+    }
+    id
+}
+
+#[cfg(feature = "web")]
+#[must_use]
+pub fn http_resp_status(id: i64) -> i64 {
+    http_client_resps()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&id).map(|r| r.status))
+        .unwrap_or(0)
+}
+
+#[cfg(feature = "web")]
+#[must_use]
+pub fn http_resp_headers_json(id: i64) -> String {
+    let Ok(tbl) = http_client_resps().lock() else {
+        return "{}".to_string();
+    };
+    let Some(r) = tbl.get(&id) else {
+        return "{}".to_string();
+    };
+    let mut out = String::from("{");
+    for (i, (k, v)) in r.headers.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        json_escape_append(k, &mut out);
+        out.push_str("\":\"");
+        json_escape_append(v, &mut out);
+        out.push('"');
+    }
+    out.push('}');
+    out
+}
+
+#[cfg(feature = "web")]
+#[must_use]
+pub fn http_resp_header(id: i64, name: &str) -> String {
+    let Ok(tbl) = http_client_resps().lock() else {
+        return String::new();
+    };
+    let Some(r) = tbl.get(&id) else {
+        return String::new();
+    };
+    let needle = name.trim().to_ascii_lowercase();
+    for (k, v) in &r.headers {
+        if *k == needle {
+            return v.clone();
+        }
+    }
+    String::new()
+}
+
+#[cfg(feature = "web")]
+#[must_use]
+pub fn http_resp_body(id: i64) -> String {
+    http_client_resps()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&id).map(|r| r.body.clone()))
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "web")]
+#[must_use]
+pub fn http_resp_free(id: i64) -> i64 {
+    i64::from(
+        http_client_resps()
+            .lock()
+            .ok()
+            .is_some_and(|mut t| t.remove(&id).is_some()),
+    )
+}
+
+#[cfg(feature = "web")]
+pub fn http_request(
+    method: &str,
+    url: &str,
+    extra_headers: &str,
+    body: &str,
+) -> io::Result<(u16, String, String)> {
+    let (st, fmt, _hdrs, b) = http_request_detailed(method, url, extra_headers, body)?;
+    Ok((st, fmt, b))
 }
 
 /// Slim static HTTP/1.1 GET client supporting BOTH `http://` and (when compiled with

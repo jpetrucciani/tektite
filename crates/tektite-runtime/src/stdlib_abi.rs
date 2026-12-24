@@ -274,7 +274,7 @@ impl<T> SlabTable<T> {
 static VEC_TABLE: OnceLock<Mutex<SlabTable<Vec<i64>>>> = OnceLock::new();
 static MAP_TABLE: OnceLock<Mutex<SlabTable<HashMap<i64, i64>>>> = OnceLock::new();
 static SVEC_HANDLE_TABLE: OnceLock<Mutex<SlabTable<Vec<i64>>>> = OnceLock::new();
-static STR_SLAB: OnceLock<RwLock<Vec<Option<Arc<String>>>>> = OnceLock::new();
+static STR_SLAB: OnceLock<RwLock<Vec<Option<Arc<str>>>>> = OnceLock::new();
 static STR_SLAB_LEN: AtomicUsize = AtomicUsize::new(0);
 static STR_SLAB_FREE_GEN: AtomicU64 = AtomicU64::new(1);
 static EMPTY_STR_HANDLE: OnceLock<i64> = OnceLock::new();
@@ -317,6 +317,15 @@ pub static TK_RT_STR_CHUNKS: [std::sync::atomic::AtomicPtr<TkRtStrView>; TK_RT_S
 pub static TK_RT_STR_LEN: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 pub static TK_RT_STR_FAST_OK: AtomicU64 = AtomicU64::new(1);
+
+/// C11-allocated lock-free string chunks (`0x7E`-tagged handles published by `full_str_fast.h`),
+/// readable directly from Rust `with_str` / `with_str2` / `with_str3` with zero FFI / RwLock!
+const CSTR_HANDLE_TAG: u64 = 0x7E;
+#[unsafe(no_mangle)]
+pub static TK_RT_CSTR_CHUNKS: [std::sync::atomic::AtomicPtr<TkRtStrView>; TK_RT_STR_MAX_CHUNKS] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; TK_RT_STR_MAX_CHUNKS];
+#[unsafe(no_mangle)]
+pub static TK_RT_CSTR_LEN: AtomicUsize = AtomicUsize::new(0);
 
 #[unsafe(no_mangle)]
 pub static TK_RT_SVEC_CHUNKS: [std::sync::atomic::AtomicPtr<TkRtSvecView>; TK_RT_SVEC_MAX_CHUNKS] =
@@ -464,13 +473,13 @@ pub(crate) fn svec_to_vec(id: i64) -> Vec<String> {
 static PIPE_TABLE: OnceLock<Mutex<HashMap<i64, RingPipe>>> = OnceLock::new();
 static NEXT_HANDLE_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
 
-type GlobalStrCache = (u64, Vec<Option<Arc<String>>>);
+type GlobalStrCache = (u64, Vec<Option<Arc<str>>>);
 
 thread_local! {
     static TL_GLOBAL_STRS: RefCell<GlobalStrCache> = const { RefCell::new((0, Vec::new())) };
 }
 
-fn str_slab() -> &'static RwLock<Vec<Option<Arc<String>>>> {
+fn str_slab() -> &'static RwLock<Vec<Option<Arc<str>>>> {
     STR_SLAB.get_or_init(|| RwLock::new(Vec::with_capacity(256)))
 }
 
@@ -502,15 +511,50 @@ fn ensure_global_str_cache() {
 }
 
 #[inline]
+fn lookup_cstr_slice<'a>(id: i64) -> Option<&'a str> {
+    let raw = id as u64;
+    if (raw >> 56) != CSTR_HANDLE_TAG {
+        return None;
+    }
+    let slot = (raw & 0x00FF_FFFF_FFFF_FFFF) as usize;
+    if slot == 0 {
+        return None;
+    }
+    let idx = slot - 1;
+    let count = TK_RT_CSTR_LEN.load(Ordering::Acquire);
+    if idx >= count {
+        return None;
+    }
+    let cidx = idx >> TK_RT_STR_CHUNK_SHIFT;
+    if cidx >= TK_RT_STR_MAX_CHUNKS {
+        return None;
+    }
+    let chunk = TK_RT_CSTR_CHUNKS[cidx].load(Ordering::Acquire);
+    if chunk.is_null() {
+        return None;
+    }
+    // SAFETY: `full_str_fast.h` publishes valid UTF-8 immutable bump bytes before updating `TK_RT_CSTR_LEN` with `Release`.
+    let view = unsafe { *chunk.add(idx & (TK_RT_STR_CHUNK_SIZE - 1)) };
+    if view.ptr.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(view.ptr, view.len) };
+    std::str::from_utf8(bytes).ok()
+}
+
+#[inline]
 fn with_str<R>(id: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
     if id <= 0 {
         return None;
     }
+    if ((id as u64) >> 56) == CSTR_HANDLE_TAG {
+        return lookup_cstr_slice(id).map(f);
+    }
     ensure_global_str_cache();
     TL_GLOBAL_STRS.with(|cell| {
         let cache = cell.borrow();
-        let s = cache.1.get((id - 1) as usize)?.as_deref()?;
-        Some(f(s.as_str()))
+        let s: &str = cache.1.get((id - 1) as usize)?.as_deref()?;
+        Some(f(s))
     })
 }
 
@@ -519,12 +563,25 @@ fn with_str2<R>(a: i64, b: i64, f: impl FnOnce(&str, &str) -> R) -> Option<R> {
     if a <= 0 || b <= 0 {
         return None;
     }
+    let a_c = ((a as u64) >> 56) == CSTR_HANDLE_TAG;
+    let b_c = ((b as u64) >> 56) == CSTR_HANDLE_TAG;
+    if a_c && b_c {
+        return Some(f(lookup_cstr_slice(a)?, lookup_cstr_slice(b)?));
+    }
     ensure_global_str_cache();
     TL_GLOBAL_STRS.with(|cell| {
         let cache = cell.borrow();
-        let sa = cache.1.get((a - 1) as usize)?.as_deref()?;
-        let sb = cache.1.get((b - 1) as usize)?.as_deref()?;
-        Some(f(sa.as_str(), sb.as_str()))
+        let sa: &str = if a_c {
+            lookup_cstr_slice(a)?
+        } else {
+            cache.1.get((a - 1) as usize)?.as_deref()?
+        };
+        let sb: &str = if b_c {
+            lookup_cstr_slice(b)?
+        } else {
+            cache.1.get((b - 1) as usize)?.as_deref()?
+        };
+        Some(f(sa, sb))
     })
 }
 
@@ -533,13 +590,35 @@ fn with_str3<R>(a: i64, b: i64, c: i64, f: impl FnOnce(&str, &str, &str) -> R) -
     if a <= 0 || b <= 0 || c <= 0 {
         return None;
     }
+    let a_c = ((a as u64) >> 56) == CSTR_HANDLE_TAG;
+    let b_c = ((b as u64) >> 56) == CSTR_HANDLE_TAG;
+    let c_c = ((c as u64) >> 56) == CSTR_HANDLE_TAG;
+    if a_c && b_c && c_c {
+        return Some(f(
+            lookup_cstr_slice(a)?,
+            lookup_cstr_slice(b)?,
+            lookup_cstr_slice(c)?,
+        ));
+    }
     ensure_global_str_cache();
     TL_GLOBAL_STRS.with(|cell| {
         let cache = cell.borrow();
-        let sa = cache.1.get((a - 1) as usize)?.as_deref()?;
-        let sb = cache.1.get((b - 1) as usize)?.as_deref()?;
-        let sc = cache.1.get((c - 1) as usize)?.as_deref()?;
-        Some(f(sa.as_str(), sb.as_str(), sc.as_str()))
+        let sa: &str = if a_c {
+            lookup_cstr_slice(a)?
+        } else {
+            cache.1.get((a - 1) as usize)?.as_deref()?
+        };
+        let sb: &str = if b_c {
+            lookup_cstr_slice(b)?
+        } else {
+            cache.1.get((b - 1) as usize)?.as_deref()?
+        };
+        let sc: &str = if c_c {
+            lookup_cstr_slice(c)?
+        } else {
+            cache.1.get((c - 1) as usize)?.as_deref()?
+        };
+        Some(f(sa, sb, sc))
     })
 }
 
@@ -778,11 +857,14 @@ pub extern "C" fn tk_rt_map_free(id: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tk_rt_str_new_raw(ptr: *const u8, len: i64) -> i64 {
     if ptr.is_null() || len <= 0 {
-        return insert_str(String::new());
+        return empty_str_handle();
     }
     // SAFETY: Caller guarantees `ptr` is valid for `len` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-    insert_str(String::from_utf8_lossy(bytes).into_owned())
+    match std::str::from_utf8(bytes) {
+        Ok(s) => insert_str_slice(s),
+        Err(_) => insert_str(String::from_utf8_lossy(bytes).into_owned()),
+    }
 }
 
 /// Fast-path `Str` allocation for compiler-emitted f-strings whose segments are proven valid UTF-8.
@@ -791,8 +873,15 @@ pub unsafe extern "C" fn tk_rt_str_new_raw(ptr: *const u8, len: i64) -> i64 {
 /// `ptr` must point to `len` bytes of valid UTF-8 when `len > 0`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tk_rt_str_new_utf8(ptr: *const u8, len: i64) -> i64 {
-    // SAFETY: Caller guarantees `ptr` is valid for `len` bytes.
-    unsafe { tk_rt_str_new_raw(ptr, len) }
+    if ptr.is_null() || len <= 0 {
+        return empty_str_handle();
+    }
+    // SAFETY: Caller guarantees `ptr` is valid UTF-8 for `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    match std::str::from_utf8(bytes) {
+        Ok(s) => insert_str_slice(s),
+        Err(_) => insert_str(String::from_utf8_lossy(bytes).into_owned()),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -887,6 +976,9 @@ pub extern "C" fn tk_rt_str_free(id: i64) -> i64 {
     if id <= 0 {
         return 0;
     }
+    if ((id as u64) >> 56) == CSTR_HANDLE_TAG {
+        return 1;
+    }
     if let Ok(mut t) = str_slab().write()
         && let Some(slot) = t.get_mut((id - 1) as usize)
         && slot.take().is_some()
@@ -950,51 +1042,116 @@ use crate::simd_json::JsonTape;
 
 struct PreparedSqlStmt {
     db_id: i64,
-    sql: String,
-    params: Vec<rusqlite::types::Value>,
-    col_names: Vec<String>,
-    rows: Vec<Vec<rusqlite::types::Value>>,
-    cursor: usize,
-    executed: bool,
+    raw: *mut rusqlite::ffi::sqlite3_stmt,
+    col_count: i32,
+    json_col_prefixes: Vec<String>,
+    has_row: bool,
 }
 
-static DB_TABLE: OnceLock<Mutex<HashMap<i64, rusqlite::Connection>>> = OnceLock::new();
-static STMT_TABLE: OnceLock<Mutex<SlabTable<PreparedSqlStmt>>> = OnceLock::new();
+// SAFETY: Every access to `PreparedSqlStmt::raw` is strictly serialized by `SQLITE_POOL: Mutex<SqlitePool>`.
+unsafe impl Send for PreparedSqlStmt {}
 
-fn db_table() -> &'static Mutex<HashMap<i64, rusqlite::Connection>> {
-    DB_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+impl Drop for PreparedSqlStmt {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` was created by `sqlite3_prepare_v2` and is finalized exactly once.
+            unsafe {
+                rusqlite::ffi::sqlite3_finalize(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
 }
 
-fn stmt_table() -> &'static Mutex<SlabTable<PreparedSqlStmt>> {
-    STMT_TABLE.get_or_init(|| Mutex::new(SlabTable::with_tag(6)))
+struct SqlitePool {
+    dbs: HashMap<i64, rusqlite::Connection>,
+    stmts: SlabTable<PreparedSqlStmt>,
 }
 
+static SQLITE_POOL: OnceLock<Mutex<SqlitePool>> = OnceLock::new();
+
+#[inline]
+fn sqlite_pool() -> &'static Mutex<SqlitePool> {
+    SQLITE_POOL.get_or_init(|| {
+        Mutex::new(SqlitePool {
+            dbs: HashMap::new(),
+            stmts: SlabTable::with_tag(6),
+        })
+    })
+}
+
+#[inline]
+fn push_i64_fast(out: &mut String, n: i64) {
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    let neg = n < 0;
+    let mut v = if neg {
+        0u64.wrapping_sub(n as u64)
+    } else {
+        n as u64
+    };
+    const D2: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+    while v >= 100 {
+        let d = ((v % 100) * 2) as usize;
+        v /= 100;
+        pos -= 2;
+        buf[pos] = D2[d];
+        buf[pos + 1] = D2[d + 1];
+    }
+    if v < 10 {
+        pos -= 1;
+        buf[pos] = b'0' + (v as u8);
+    } else {
+        let d = (v * 2) as usize;
+        pos -= 2;
+        buf[pos] = D2[d];
+        buf[pos + 1] = D2[d + 1];
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
 fn push_json_escaped(out: &mut String, s: &str) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            if i > start {
+                out.push_str(&s[start..i]);
             }
-            c => out.push(c),
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                c => {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "\\u{:04x}", u32::from(c));
+                }
+            }
+            start = i + 1;
         }
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }
 
+#[inline]
 fn push_sqlite_val_json(out: &mut String, v: rusqlite::types::ValueRef<'_>) {
     use std::fmt::Write as _;
     match v {
         rusqlite::types::ValueRef::Null => out.push_str("null"),
-        rusqlite::types::ValueRef::Integer(i) => {
-            let _ = write!(out, "{i}");
-        }
+        rusqlite::types::ValueRef::Integer(i) => push_i64_fast(out, i),
         rusqlite::types::ValueRef::Real(f) => {
             if f.is_finite() {
                 let _ = write!(out, "{f}");
@@ -1002,9 +1159,10 @@ fn push_sqlite_val_json(out: &mut String, v: rusqlite::types::ValueRef<'_>) {
                 out.push_str("null");
             }
         }
-        rusqlite::types::ValueRef::Text(t) => {
-            push_json_escaped(out, &String::from_utf8_lossy(t));
-        }
+        rusqlite::types::ValueRef::Text(t) => match std::str::from_utf8(t) {
+            Ok(s) => push_json_escaped(out, s),
+            Err(_) => push_json_escaped(out, &String::from_utf8_lossy(t)),
+        },
         rusqlite::types::ValueRef::Blob(b) => {
             out.push('"');
             for byte in b {
@@ -1024,13 +1182,19 @@ fn query_stmt_to_json(
         return "[]".to_string();
     };
     let col_count = stmt.column_count();
-    let col_names: Vec<String> = (0..col_count)
-        .map(|i| stmt.column_name(i).unwrap_or("").to_string())
+    let col_prefixes: Vec<String> = (0..col_count)
+        .map(|i| {
+            let mut p = String::with_capacity(24);
+            p.push(if i == 0 { '{' } else { ',' });
+            push_json_escaped(&mut p, stmt.column_name(i).unwrap_or(""));
+            p.push(':');
+            p
+        })
         .collect();
     let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params.iter())) else {
         return "[]".to_string();
     };
-    let mut out = String::with_capacity(256);
+    let mut out = String::with_capacity(4096);
     out.push('[');
     let mut first_row = true;
     while let Ok(Some(row)) = rows.next() {
@@ -1038,19 +1202,18 @@ fn query_stmt_to_json(
             out.push(',');
         }
         first_row = false;
-        out.push('{');
-        for (c, cname) in col_names.iter().enumerate() {
-            if c > 0 {
-                out.push(',');
-            }
-            push_json_escaped(&mut out, cname);
-            out.push(':');
+        for (c, pref) in col_prefixes.iter().enumerate() {
+            out.push_str(pref);
             match row.get_ref(c) {
                 Ok(v) => push_sqlite_val_json(&mut out, v),
                 Err(_) => out.push_str("null"),
             }
         }
-        out.push('}');
+        if col_prefixes.is_empty() {
+            out.push_str("{}");
+        } else {
+            out.push('}');
+        }
     }
     out.push(']');
     out
@@ -1069,8 +1232,16 @@ thread_local! {
 }
 
 pub(crate) fn insert_str(s: String) -> i64 {
+    insert_str_arc(Arc::<str>::from(s))
+}
+
+fn insert_str_slice(s: &str) -> i64 {
+    insert_str_arc(Arc::<str>::from(s))
+}
+
+fn insert_str_arc(arc: Arc<str>) -> i64 {
     tektite_runtime_core::tasks_core::record_heap_alloc();
-    let id = insert_str_static(s);
+    let id = insert_str_static_arc(arc);
     TL_STR_ARENA.with(|cell| {
         let mut st = cell.borrow_mut();
         if st.0 {
@@ -1081,8 +1252,11 @@ pub(crate) fn insert_str(s: String) -> i64 {
 }
 
 fn insert_str_static(s: String) -> i64 {
+    insert_str_static_arc(Arc::<str>::from(s))
+}
+
+fn insert_str_static_arc(arc: Arc<str>) -> i64 {
     if let Ok(mut t) = str_slab().write() {
-        let arc = Arc::new(s);
         let ptr = arc.as_ptr();
         let slen = arc.len();
         let idx = t.len();
@@ -1144,6 +1318,30 @@ pub extern "C" fn tk_rt_str_print(id: i64) -> i64 {
 pub extern "C" fn tk_rt_str_contains(hay: i64, needle: i64) -> i64 {
     with_str2(hay, needle, |h, n| {
         i64::from(memchr::memmem::find(h.as_bytes(), n.as_bytes()).is_some())
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_cmp(a: i64, b: i64) -> i64 {
+    if a == b && a > 0 {
+        return 0;
+    }
+    with_str2(a, b, |sa, sb| match sa.as_bytes().cmp(sb.as_bytes()) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_count(hay: i64, needle: i64) -> i64 {
+    with_str2(hay, needle, |h, n| {
+        if n.is_empty() {
+            return 0;
+        }
+        memchr::memmem::find_iter(h.as_bytes(), n.as_bytes()).count() as i64
     })
     .unwrap_or(0)
 }
@@ -1258,53 +1456,59 @@ pub extern "C" fn tk_rt_sqlite_open_str(path_id: i64) -> i64 {
     };
     let _ = c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
     let id = alloc_handle();
-    if let Ok(mut t) = db_table().lock() {
-        t.insert(id, c);
+    if let Ok(mut pool) = sqlite_pool().lock() {
+        pool.dbs.insert(id, c);
     }
     id
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_exec_str(db_id: i64, sql_id: i64) -> i64 {
-    let Some(sql) = get_str_cloned(sql_id) else {
-        return -1;
-    };
-    let Ok(t) = db_table().lock() else {
-        return -1;
-    };
-    let Some(conn) = t.get(&db_id) else {
-        return -2;
-    };
-    if conn.execute_batch(&sql).is_ok() {
-        0
-    } else {
-        -3
-    }
+    with_str(sql_id, |sql| {
+        let Ok(pool) = sqlite_pool().lock() else {
+            return -1;
+        };
+        let Some(conn) = pool.dbs.get(&db_id) else {
+            return -2;
+        };
+        if conn.execute_batch(sql).is_ok() {
+            0
+        } else {
+            -3
+        }
+    })
+    .unwrap_or(-1)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_query_i64_str(db_id: i64, sql_id: i64) -> i64 {
-    let Some(sql) = get_str_cloned(sql_id) else {
-        return -1;
-    };
-    let Ok(t) = db_table().lock() else {
-        return -1;
-    };
-    let Some(conn) = t.get(&db_id) else {
-        return -2;
-    };
-    conn.query_row(&sql, [], |row| row.get::<_, i64>(0))
-        .unwrap_or(-3)
+    with_str(sql_id, |sql| {
+        let Ok(pool) = sqlite_pool().lock() else {
+            return -1;
+        };
+        let Some(conn) = pool.dbs.get(&db_id) else {
+            return -2;
+        };
+        conn.query_row(sql, [], |row| row.get::<_, i64>(0))
+            .unwrap_or(-3)
+    })
+    .unwrap_or(-1)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_close(db_id: i64) -> i64 {
-    i64::from(
-        db_table()
-            .lock()
-            .ok()
-            .is_some_and(|mut t| t.remove(&db_id).is_some()),
-    )
+    i64::from(sqlite_pool().lock().ok().is_some_and(|mut pool| {
+        // Finalize any still-open prepared statements for this DB before closing the connection.
+        let mut freed = 0usize;
+        for slot in &mut pool.stmts.slots {
+            if slot.val.as_ref().is_some_and(|ps| ps.db_id == db_id) {
+                slot.val = None;
+                freed += 1;
+            }
+        }
+        pool.stmts.live = pool.stmts.live.saturating_sub(freed);
+        pool.dbs.remove(&db_id).is_some()
+    }))
 }
 
 #[unsafe(no_mangle)]
@@ -1616,172 +1820,218 @@ pub extern "C" fn tk_rt_fs_mkdir_all(path_id: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_query_json(db_id: i64, sql_id: i64) -> i64 {
-    let Some(sql) = get_str_cloned(sql_id) else {
-        return insert_str("[]".to_string());
-    };
-    let Ok(tbl) = db_table().lock() else {
-        return insert_str("[]".to_string());
-    };
-    let Some(conn) = tbl.get(&db_id) else {
-        return insert_str("[]".to_string());
-    };
-    insert_str(query_stmt_to_json(conn, &sql, &[]))
+    let json = with_str(sql_id, |sql| {
+        let Ok(pool) = sqlite_pool().lock() else {
+            return "[]".to_string();
+        };
+        let Some(conn) = pool.dbs.get(&db_id) else {
+            return "[]".to_string();
+        };
+        query_stmt_to_json(conn, sql, &[])
+    })
+    .unwrap_or_else(|| "[]".to_string());
+    insert_str(json)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_prepare(db_id: i64, sql_id: i64) -> i64 {
-    let Some(sql) = get_str_cloned(sql_id) else {
-        return -1;
-    };
-    let col_names: Vec<String> = {
-        let Ok(tbl) = db_table().lock() else {
+    with_str(sql_id, |sql| {
+        let Ok(mut pool) = sqlite_pool().lock() else {
             return -1;
         };
-        let Some(conn) = tbl.get(&db_id) else {
+        let Some(conn) = pool.dbs.get(&db_id) else {
             return -2;
         };
-        let Ok(stmt) = conn.prepare_cached(&sql) else {
-            return -3;
+        let mut raw: *mut rusqlite::ffi::sqlite3_stmt = std::ptr::null_mut();
+        // SAFETY: `conn.handle()` is a live SQLite connection serialized by `SQLITE_POOL`,
+        // and `sql` is a valid byte slice of length `sql.len()`.
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_prepare_v2(
+                conn.handle(),
+                sql.as_ptr().cast(),
+                sql.len().min(i32::MAX as usize) as i32,
+                &mut raw,
+                std::ptr::null_mut(),
+            )
         };
-        (0..stmt.column_count())
-            .map(|i| stmt.column_name(i).unwrap_or("").to_string())
-            .collect()
-    };
-    if let Ok(mut st) = stmt_table().lock() {
-        return st.alloc(PreparedSqlStmt {
-            db_id,
-            sql,
-            params: Vec::new(),
-            col_names,
-            rows: Vec::new(),
-            cursor: 0,
-            executed: false,
-        });
-    }
-    -1
-}
-
-fn sqlite_bind_value(stmt_id: i64, idx: i64, val: rusqlite::types::Value) -> i64 {
-    if idx <= 0 {
-        return -1;
-    }
-    let slot = (idx - 1) as usize;
-    if let Ok(mut st) = stmt_table().lock()
-        && let Some(ps) = st.get_mut(&stmt_id)
-    {
-        if ps.params.len() <= slot {
-            ps.params.resize(slot + 1, rusqlite::types::Value::Null);
+        if rc != rusqlite::ffi::SQLITE_OK || raw.is_null() {
+            if !raw.is_null() {
+                unsafe {
+                    rusqlite::ffi::sqlite3_finalize(raw);
+                }
+            }
+            return -3;
         }
-        ps.params[slot] = val;
-        return 0;
-    }
-    -2
+        // SAFETY: `raw` is a live prepared statement.
+        let col_count = unsafe { rusqlite::ffi::sqlite3_column_count(raw) };
+        let mut prefs = Vec::with_capacity(col_count.max(0) as usize);
+        for i in 0..col_count {
+            let name_ptr = unsafe { rusqlite::ffi::sqlite3_column_name(raw, i) };
+            let cn = if name_ptr.is_null() {
+                ""
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(name_ptr) }
+                    .to_str()
+                    .unwrap_or("")
+            };
+            let mut p = String::with_capacity(cn.len() + 4);
+            p.push(if i == 0 { '{' } else { ',' });
+            push_json_escaped(&mut p, cn);
+            p.push(':');
+            prefs.push(p);
+        }
+        pool.stmts.alloc(PreparedSqlStmt {
+            db_id,
+            raw,
+            col_count,
+            json_col_prefixes: prefs,
+            has_row: false,
+        })
+    })
+    .unwrap_or(-1)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_bind_i64(stmt_id: i64, idx: i64, val: i64) -> i64 {
-    sqlite_bind_value(stmt_id, idx, rusqlite::types::Value::Integer(val))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn tk_rt_sqlite_bind_f64_bits(stmt_id: i64, idx: i64, bits: i64) -> i64 {
-    sqlite_bind_value(
-        stmt_id,
-        idx,
-        rusqlite::types::Value::Real(f64::from_bits(bits as u64)),
-    )
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn tk_rt_sqlite_bind_str(stmt_id: i64, idx: i64, val_id: i64) -> i64 {
-    let s = get_str_cloned(val_id).unwrap_or_default();
-    sqlite_bind_value(stmt_id, idx, rusqlite::types::Value::Text(s))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn tk_rt_sqlite_bind_null(stmt_id: i64, idx: i64) -> i64 {
-    sqlite_bind_value(stmt_id, idx, rusqlite::types::Value::Null)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn tk_rt_sqlite_step(stmt_id: i64) -> i64 {
-    let (db_id, sql, params, already_executed) = {
-        let Ok(mut st) = stmt_table().lock() else {
-            return -1;
-        };
-        let Some(ps) = st.get_mut(&stmt_id) else {
-            return -2;
-        };
-        if ps.executed {
-            if ps.cursor + 1 < ps.rows.len() {
-                ps.cursor += 1;
-                return 1;
-            }
-            ps.cursor = ps.rows.len();
-            return 0;
-        }
-        (ps.db_id, ps.sql.clone(), ps.params.clone(), false)
-    };
-    let _ = already_executed;
-    let exec_res: Result<Vec<Vec<rusqlite::types::Value>>, ()> = {
-        let Ok(tbl) = db_table().lock() else {
-            return -1;
-        };
-        let Some(conn) = tbl.get(&db_id) else {
-            return -2;
-        };
-        let Ok(mut stmt) = conn.prepare_cached(&sql) else {
-            return -3;
-        };
-        let col_count = stmt.column_count();
-        if col_count == 0 {
-            if stmt
-                .execute(rusqlite::params_from_iter(params.iter()))
-                .is_ok()
-            {
-                Ok(Vec::new())
-            } else {
-                Err(())
-            }
-        } else {
-            let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params.iter())) else {
-                return -3;
-            };
-            let mut out_rows = Vec::new();
-            while let Ok(Some(row)) = rows.next() {
-                let mut vals = Vec::with_capacity(col_count);
-                for c in 0..col_count {
-                    let v = row
-                        .get::<_, rusqlite::types::Value>(c)
-                        .unwrap_or(rusqlite::types::Value::Null);
-                    vals.push(v);
-                }
-                out_rows.push(vals);
-            }
-            Ok(out_rows)
-        }
-    };
-    let Ok(fetched) = exec_res else {
-        return -3;
-    };
-    let has_row = !fetched.is_empty();
-    if let Ok(mut st) = stmt_table().lock()
-        && let Some(ps) = st.get_mut(&stmt_id)
+    if idx <= 0 || idx > i64::from(i32::MAX) {
+        return -1;
+    }
+    if let Ok(pool) = sqlite_pool().lock()
+        && let Some(ps) = pool.stmts.get(&stmt_id)
     {
-        ps.rows = fetched;
-        ps.cursor = 0;
-        ps.executed = true;
-        return i64::from(has_row);
+        // SAFETY: `ps.raw` is a live prepared statement serialized by `SQLITE_POOL`.
+        let rc = unsafe { rusqlite::ffi::sqlite3_bind_int64(ps.raw, idx as i32, val) };
+        return if rc == rusqlite::ffi::SQLITE_OK {
+            0
+        } else {
+            -3
+        };
     }
     -2
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_bind_f64_bits(stmt_id: i64, idx: i64, bits: i64) -> i64 {
+    if idx <= 0 || idx > i64::from(i32::MAX) {
+        return -1;
+    }
+    if let Ok(pool) = sqlite_pool().lock()
+        && let Some(ps) = pool.stmts.get(&stmt_id)
+    {
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_bind_double(ps.raw, idx as i32, f64::from_bits(bits as u64))
+        };
+        return if rc == rusqlite::ffi::SQLITE_OK {
+            0
+        } else {
+            -3
+        };
+    }
+    -2
+}
+
+#[inline]
+fn sqlite_bind_raw_bytes(stmt_id: i64, idx: i64, bytes: &[u8]) -> i64 {
+    if idx <= 0 || idx > i64::from(i32::MAX) {
+        return -1;
+    }
+    if let Ok(pool) = sqlite_pool().lock()
+        && let Some(ps) = pool.stmts.get(&stmt_id)
+    {
+        let ptr = if bytes.is_empty() {
+            c"".as_ptr()
+        } else {
+            bytes.as_ptr().cast()
+        };
+        // SAFETY: `ps.raw` is a live statement; `SQLITE_TRANSIENT` tells SQLite to copy immediately.
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_bind_text(
+                ps.raw,
+                idx as i32,
+                ptr,
+                bytes.len().min(i32::MAX as usize) as i32,
+                rusqlite::ffi::SQLITE_TRANSIENT(),
+            )
+        };
+        return if rc == rusqlite::ffi::SQLITE_OK {
+            0
+        } else {
+            -3
+        };
+    }
+    -2
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_bind_str(stmt_id: i64, idx: i64, val_id: i64) -> i64 {
+    with_str(val_id, |s| {
+        sqlite_bind_raw_bytes(stmt_id, idx, s.as_bytes())
+    })
+    .unwrap_or_else(|| sqlite_bind_raw_bytes(stmt_id, idx, b""))
+}
+
+/// # Safety
+/// If `len > 0`, `ptr` must point to `len` readable UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_sqlite_bind_str_raw(
+    stmt_id: i64,
+    idx: i64,
+    ptr: *const u8,
+    len: i64,
+) -> i64 {
+    if ptr.is_null() || len <= 0 {
+        return sqlite_bind_raw_bytes(stmt_id, idx, b"");
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    sqlite_bind_raw_bytes(stmt_id, idx, bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_bind_null(stmt_id: i64, idx: i64) -> i64 {
+    if idx <= 0 || idx > i64::from(i32::MAX) {
+        return -1;
+    }
+    if let Ok(pool) = sqlite_pool().lock()
+        && let Some(ps) = pool.stmts.get(&stmt_id)
+    {
+        let rc = unsafe { rusqlite::ffi::sqlite3_bind_null(ps.raw, idx as i32) };
+        return if rc == rusqlite::ffi::SQLITE_OK {
+            0
+        } else {
+            -3
+        };
+    }
+    -2
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_step(stmt_id: i64) -> i64 {
+    let Ok(mut pool) = sqlite_pool().lock() else {
+        return -1;
+    };
+    let Some(ps) = pool.stmts.get_mut(&stmt_id) else {
+        return -2;
+    };
+    // SAFETY: `ps.raw` is a live prepared statement serialized by `SQLITE_POOL`.
+    let rc = unsafe { rusqlite::ffi::sqlite3_step(ps.raw) };
+    if rc == rusqlite::ffi::SQLITE_ROW {
+        ps.has_row = true;
+        1
+    } else if rc == rusqlite::ffi::SQLITE_DONE {
+        ps.has_row = false;
+        0
+    } else {
+        ps.has_row = false;
+        -3
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_col_count(stmt_id: i64) -> i64 {
-    stmt_table()
+    sqlite_pool()
         .lock()
         .ok()
-        .and_then(|st| st.get(&stmt_id).map(|ps| ps.col_names.len() as i64))
+        .and_then(|pool| pool.stmts.get(&stmt_id).map(|ps| i64::from(ps.col_count)))
         .unwrap_or(0)
 }
 
@@ -1790,18 +2040,21 @@ pub extern "C" fn tk_rt_sqlite_col_type(stmt_id: i64, col: i64) -> i64 {
     if col < 0 {
         return 0;
     }
-    stmt_table()
+    sqlite_pool()
         .lock()
         .ok()
-        .and_then(|st| {
-            let ps = st.get(&stmt_id)?;
-            let val = ps.rows.get(ps.cursor)?.get(col as usize)?;
-            Some(match val {
-                rusqlite::types::Value::Null => 0,
-                rusqlite::types::Value::Integer(_) => 1,
-                rusqlite::types::Value::Real(_) => 2,
-                rusqlite::types::Value::Text(_) => 3,
-                rusqlite::types::Value::Blob(_) => 4,
+        .and_then(|pool| {
+            let ps = pool.stmts.get(&stmt_id)?;
+            if !ps.has_row || col >= i64::from(ps.col_count) {
+                return Some(0);
+            }
+            let ty = unsafe { rusqlite::ffi::sqlite3_column_type(ps.raw, col as i32) };
+            Some(match ty {
+                rusqlite::ffi::SQLITE_INTEGER => 1,
+                rusqlite::ffi::SQLITE_FLOAT => 2,
+                rusqlite::ffi::SQLITE_TEXT => 3,
+                rusqlite::ffi::SQLITE_BLOB => 4,
+                _ => 0,
             })
         })
         .unwrap_or(0)
@@ -1812,18 +2065,15 @@ pub extern "C" fn tk_rt_sqlite_col_i64(stmt_id: i64, col: i64) -> i64 {
     if col < 0 {
         return 0;
     }
-    stmt_table()
+    sqlite_pool()
         .lock()
         .ok()
-        .and_then(|st| {
-            let ps = st.get(&stmt_id)?;
-            let val = ps.rows.get(ps.cursor)?.get(col as usize)?;
-            Some(match val {
-                rusqlite::types::Value::Integer(i) => *i,
-                rusqlite::types::Value::Real(f) => *f as i64,
-                rusqlite::types::Value::Text(s) => s.trim().parse::<i64>().unwrap_or(0),
-                _ => 0,
-            })
+        .and_then(|pool| {
+            let ps = pool.stmts.get(&stmt_id)?;
+            if !ps.has_row || col >= i64::from(ps.col_count) {
+                return Some(0);
+            }
+            Some(unsafe { rusqlite::ffi::sqlite3_column_int64(ps.raw, col as i32) })
         })
         .unwrap_or(0)
 }
@@ -1833,18 +2083,15 @@ pub extern "C" fn tk_rt_sqlite_col_f64_bits(stmt_id: i64, col: i64) -> i64 {
     if col < 0 {
         return 0.0f64.to_bits() as i64;
     }
-    stmt_table()
+    sqlite_pool()
         .lock()
         .ok()
-        .and_then(|st| {
-            let ps = st.get(&stmt_id)?;
-            let val = ps.rows.get(ps.cursor)?.get(col as usize)?;
-            let f = match val {
-                rusqlite::types::Value::Real(r) => *r,
-                rusqlite::types::Value::Integer(i) => *i as f64,
-                rusqlite::types::Value::Text(s) => s.trim().parse::<f64>().unwrap_or(0.0),
-                _ => 0.0,
-            };
+        .and_then(|pool| {
+            let ps = pool.stmts.get(&stmt_id)?;
+            if !ps.has_row || col >= i64::from(ps.col_count) {
+                return Some(0.0f64.to_bits() as i64);
+            }
+            let f = unsafe { rusqlite::ffi::sqlite3_column_double(ps.raw, col as i32) };
             Some(f.to_bits() as i64)
         })
         .unwrap_or(0.0f64.to_bits() as i64)
@@ -1855,26 +2102,39 @@ pub extern "C" fn tk_rt_sqlite_col_str(stmt_id: i64, col: i64) -> i64 {
     if col < 0 {
         return empty_str_handle();
     }
-    let text = stmt_table()
+    let text = sqlite_pool()
         .lock()
         .ok()
-        .and_then(|st| {
-            let ps = st.get(&stmt_id)?;
-            let val = ps.rows.get(ps.cursor)?.get(col as usize)?;
-            Some(match val {
-                rusqlite::types::Value::Null => String::new(),
-                rusqlite::types::Value::Integer(i) => i.to_string(),
-                rusqlite::types::Value::Real(f) => format!("{f}"),
-                rusqlite::types::Value::Text(s) => s.clone(),
-                rusqlite::types::Value::Blob(b) => {
-                    let mut h = String::with_capacity(b.len() * 2);
-                    for byte in b {
+        .and_then(|pool| {
+            let ps = pool.stmts.get(&stmt_id)?;
+            if !ps.has_row || col >= i64::from(ps.col_count) {
+                return Some(String::new());
+            }
+            let c = col as i32;
+            let ty = unsafe { rusqlite::ffi::sqlite3_column_type(ps.raw, c) };
+            if ty == rusqlite::ffi::SQLITE_NULL {
+                return Some(String::new());
+            }
+            if ty == rusqlite::ffi::SQLITE_BLOB {
+                let ptr = unsafe { rusqlite::ffi::sqlite3_column_blob(ps.raw, c) }.cast::<u8>();
+                let len = unsafe { rusqlite::ffi::sqlite3_column_bytes(ps.raw, c) }.max(0) as usize;
+                let mut h = String::with_capacity(len * 2);
+                if !ptr.is_null() && len > 0 {
+                    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    for byte in bytes {
                         use std::fmt::Write as _;
                         let _ = write!(h, "{byte:02x}");
                     }
-                    h
                 }
-            })
+                return Some(h);
+            }
+            let ptr = unsafe { rusqlite::ffi::sqlite3_column_text(ps.raw, c) };
+            let len = unsafe { rusqlite::ffi::sqlite3_column_bytes(ps.raw, c) }.max(0) as usize;
+            if ptr.is_null() || len == 0 {
+                return Some(String::new());
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+            Some(String::from_utf8_lossy(bytes).into_owned())
         })
         .unwrap_or_default();
     insert_str(text)
@@ -1882,13 +2142,14 @@ pub extern "C" fn tk_rt_sqlite_col_str(stmt_id: i64, col: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_reset(stmt_id: i64) -> i64 {
-    if let Ok(mut st) = stmt_table().lock()
-        && let Some(ps) = st.get_mut(&stmt_id)
+    if let Ok(mut pool) = sqlite_pool().lock()
+        && let Some(ps) = pool.stmts.get_mut(&stmt_id)
     {
-        ps.params.clear();
-        ps.rows.clear();
-        ps.cursor = 0;
-        ps.executed = false;
+        unsafe {
+            rusqlite::ffi::sqlite3_reset(ps.raw);
+            rusqlite::ffi::sqlite3_clear_bindings(ps.raw);
+        }
+        ps.has_row = false;
         return 0;
     }
     -2
@@ -1897,44 +2158,109 @@ pub extern "C" fn tk_rt_sqlite_reset(stmt_id: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_finalize(stmt_id: i64) -> i64 {
     i64::from(
-        stmt_table()
+        sqlite_pool()
             .lock()
             .ok()
-            .is_some_and(|mut st| st.remove(&stmt_id).is_some()),
+            .is_some_and(|mut pool| pool.stmts.remove(&stmt_id).is_some()),
     )
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_stmt_query_json(stmt_id: i64) -> i64 {
-    let Some((db_id, sql, params)) = stmt_table().lock().ok().and_then(|st| {
-        st.get(&stmt_id)
-            .map(|ps| (ps.db_id, ps.sql.clone(), ps.params.clone()))
-    }) else {
-        return insert_str("[]".to_string());
+    let json = {
+        let Ok(mut pool) = sqlite_pool().lock() else {
+            return insert_str("[]".to_string());
+        };
+        let Some(ps) = pool.stmts.get_mut(&stmt_id) else {
+            return insert_str("[]".to_string());
+        };
+        let mut out = String::with_capacity(4096);
+        out.push('[');
+        let mut first_row = true;
+        // SAFETY: `ps.raw` is a live prepared statement serialized by `SQLITE_POOL`.
+        unsafe {
+            while rusqlite::ffi::sqlite3_step(ps.raw) == rusqlite::ffi::SQLITE_ROW {
+                if !first_row {
+                    out.push(',');
+                }
+                first_row = false;
+                for (c_idx, pref) in ps.json_col_prefixes.iter().enumerate() {
+                    out.push_str(pref);
+                    let c = c_idx as i32;
+                    let ty = rusqlite::ffi::sqlite3_column_type(ps.raw, c);
+                    match ty {
+                        rusqlite::ffi::SQLITE_INTEGER => {
+                            push_i64_fast(&mut out, rusqlite::ffi::sqlite3_column_int64(ps.raw, c));
+                        }
+                        rusqlite::ffi::SQLITE_FLOAT => {
+                            let f = rusqlite::ffi::sqlite3_column_double(ps.raw, c);
+                            if f.is_finite() {
+                                use std::fmt::Write as _;
+                                let _ = write!(out, "{f}");
+                            } else {
+                                out.push_str("null");
+                            }
+                        }
+                        rusqlite::ffi::SQLITE_TEXT => {
+                            let ptr = rusqlite::ffi::sqlite3_column_text(ps.raw, c);
+                            let len =
+                                rusqlite::ffi::sqlite3_column_bytes(ps.raw, c).max(0) as usize;
+                            if ptr.is_null() || len == 0 {
+                                out.push_str("\"\"");
+                            } else {
+                                let bytes = std::slice::from_raw_parts(ptr, len);
+                                match std::str::from_utf8(bytes) {
+                                    Ok(s) => push_json_escaped(&mut out, s),
+                                    Err(_) => {
+                                        push_json_escaped(&mut out, &String::from_utf8_lossy(bytes))
+                                    }
+                                }
+                            }
+                        }
+                        rusqlite::ffi::SQLITE_BLOB => {
+                            let ptr = rusqlite::ffi::sqlite3_column_blob(ps.raw, c).cast::<u8>();
+                            let len =
+                                rusqlite::ffi::sqlite3_column_bytes(ps.raw, c).max(0) as usize;
+                            out.push('"');
+                            if !ptr.is_null() && len > 0 {
+                                for byte in std::slice::from_raw_parts(ptr, len) {
+                                    use std::fmt::Write as _;
+                                    let _ = write!(out, "{byte:02x}");
+                                }
+                            }
+                            out.push('"');
+                        }
+                        _ => out.push_str("null"),
+                    }
+                }
+                if ps.json_col_prefixes.is_empty() {
+                    out.push_str("{}");
+                } else {
+                    out.push('}');
+                }
+            }
+            rusqlite::ffi::sqlite3_reset(ps.raw);
+        }
+        ps.has_row = false;
+        out.push(']');
+        out
     };
-    let Ok(tbl) = db_table().lock() else {
-        return insert_str("[]".to_string());
-    };
-    let Some(conn) = tbl.get(&db_id) else {
-        return insert_str("[]".to_string());
-    };
-    insert_str(query_stmt_to_json(conn, &sql, &params))
+    insert_str(json)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_query_str(db_id: i64, sql_id: i64) -> i64 {
-    let Some(sql) = get_str_cloned(sql_id) else {
-        return insert_str(String::new());
-    };
-    let Ok(tbl) = db_table().lock() else {
-        return insert_str(String::new());
-    };
-    let Some(conn) = tbl.get(&db_id) else {
-        return insert_str(String::new());
-    };
-    let val: String = conn
-        .query_row(&sql, [], |row| row.get::<_, String>(0))
-        .unwrap_or_default();
+    let val = with_str(sql_id, |sql| {
+        let Ok(pool) = sqlite_pool().lock() else {
+            return String::new();
+        };
+        let Some(conn) = pool.dbs.get(&db_id) else {
+            return String::new();
+        };
+        conn.query_row(sql, [], |row| row.get::<_, String>(0))
+            .unwrap_or_default()
+    })
+    .unwrap_or_default();
     insert_str(val)
 }
 
@@ -1943,10 +2269,10 @@ pub extern "C" fn tk_rt_sqlite_query_rows_str(db_id: i64, sql_id: i64) -> i64 {
     let Some(sql) = get_str_cloned(sql_id) else {
         return insert_str(String::new());
     };
-    let Ok(tbl) = db_table().lock() else {
+    let Ok(pool) = sqlite_pool().lock() else {
         return insert_str(String::new());
     };
-    let Some(conn) = tbl.get(&db_id) else {
+    let Some(conn) = pool.dbs.get(&db_id) else {
         return insert_str(String::new());
     };
     let Ok(mut stmt) = conn.prepare(&sql) else {
@@ -2440,6 +2766,37 @@ pub extern "C" fn tk_rt_http_client_post(url: i64, content_type: i64, body: i64)
     insert_str(out)
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_client_fetch(method: i64, url: i64, headers: i64, body: i64) -> i64 {
+    let m = get_str_cloned(method).unwrap_or_else(|| "GET".to_string());
+    let u = get_str_cloned(url).unwrap_or_default();
+    let h = get_str_cloned(headers).unwrap_or_default();
+    let b = get_str_cloned(body).unwrap_or_default();
+    tektite_runtime_core::http_data_core::http_client_fetch(&m, &u, &h, &b)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_resp_status(resp: i64) -> i64 {
+    tektite_runtime_core::http_data_core::http_resp_status(resp)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_resp_headers_json(resp: i64) -> i64 {
+    insert_str(tektite_runtime_core::http_data_core::http_resp_headers_json(resp))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_resp_header(resp: i64, name: i64) -> i64 {
+    let n = get_str_cloned(name).unwrap_or_default();
+    insert_str(tektite_runtime_core::http_data_core::http_resp_header(
+        resp, &n,
+    ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_resp_body(resp: i64) -> i64 {
+    insert_str(tektite_runtime_core::http_data_core::http_resp_body(resp))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_resp_free(resp: i64) -> i64 {
+    tektite_runtime_core::http_data_core::http_resp_free(resp)
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_time_utc_rfc3339() -> i64 {
     insert_str(tektite_runtime_core::http_data_core::utc_rfc3339_now())
 }
@@ -2526,11 +2883,16 @@ pub extern "C" fn tk_rt_smap_named(name: i64) -> i64 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_smap_set(id: i64, k: i64, v: i64) -> i64 {
-    tektite_runtime_core::http_data_core::smap_set(
-        id,
-        get_str_cloned(k).unwrap_or_default(),
-        get_str_cloned(v).unwrap_or_default(),
-    )
+    with_str2(k, v, |ks, vs| {
+        tektite_runtime_core::http_data_core::smap_set_ref(id, ks, vs)
+    })
+    .unwrap_or_else(|| {
+        tektite_runtime_core::http_data_core::smap_set(
+            id,
+            get_str_cloned(k).unwrap_or_default(),
+            get_str_cloned(v).unwrap_or_default(),
+        )
+    })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_smap_set_i64(id: i64, k: i64, v: i64) -> i64 {
@@ -3414,6 +3776,262 @@ pub extern "C" fn tk_rt_web_param(key: i64) -> i64 {
     insert_str(tektite_runtime_core::app_platform_core::web_param(
         &get_str_cloned(key).unwrap_or_default(),
     ))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_route_id(r: i64, method: i64, pattern: i64, id: i64) -> i64 {
+    with_str2(method, pattern, |m, p| {
+        tektite_runtime_core::app_platform_core::web_route_id(r, m, p, id)
+    })
+    .unwrap_or(0)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_match_id(r: i64, method: i64, path: i64) -> i64 {
+    with_str2(method, path, |m, p| {
+        tektite_runtime_core::app_platform_core::web_match_id(r, m, p)
+    })
+    .unwrap_or(-1)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_params_json() -> i64 {
+    insert_str(tektite_runtime_core::app_platform_core::web_params_json())
+}
+
+// ============================================================================
+// Linear-Time Native Regular Expressions (`regex_*`, Thompson NFA/DFA — zero ReDoS)
+// ============================================================================
+static REGEX_TABLE: OnceLock<RwLock<SlabTable<Arc<regex::Regex>>>> = OnceLock::new();
+static REGEX_GEN: AtomicU64 = AtomicU64::new(1);
+
+type TlRegexCache = (u64, i64, Option<Arc<regex::Regex>>);
+thread_local! {
+    static TL_REGEX_LAST: RefCell<TlRegexCache> = const { RefCell::new((0, 0, None)) };
+}
+
+fn regex_table() -> &'static RwLock<SlabTable<Arc<regex::Regex>>> {
+    REGEX_TABLE.get_or_init(|| RwLock::new(SlabTable::with_tag(0x52)))
+}
+
+#[inline]
+fn with_regex<R>(re_id: i64, f: impl FnOnce(&regex::Regex) -> R) -> Option<R> {
+    let cur_gen = REGEX_GEN.load(Ordering::Acquire);
+    let mut f_opt = Some(f);
+    let fast = TL_REGEX_LAST.with(|cell| {
+        let c = cell.borrow();
+        if c.0 == cur_gen && c.1 == re_id {
+            c.2.as_deref().and_then(|re| f_opt.take().map(|cb| cb(re)))
+        } else {
+            None
+        }
+    });
+    if fast.is_some() {
+        return fast;
+    }
+    let arc = regex_table()
+        .read()
+        .ok()
+        .and_then(|tbl| tbl.get(&re_id).cloned())?;
+    let res = f_opt.take()?(&arc);
+    TL_REGEX_LAST.with(|cell| {
+        *cell.borrow_mut() = (cur_gen, re_id, Some(arc));
+    });
+    Some(res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_compile(pat: i64) -> i64 {
+    let compiled = with_str(pat, |p| {
+        regex::RegexBuilder::new(p)
+            .size_limit(4 * 1024 * 1024)
+            .build()
+            .ok()
+    })
+    .flatten();
+    let Some(re) = compiled else {
+        return 0;
+    };
+    let id = regex_table()
+        .write()
+        .map(|mut t| t.alloc(Arc::new(re)))
+        .unwrap_or(0);
+    if id != 0 {
+        REGEX_GEN.fetch_add(1, Ordering::Release);
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_is_match(re_id: i64, text: i64) -> i64 {
+    with_regex(re_id, |re| {
+        with_str(text, |s| i64::from(re.is_match(s))).unwrap_or(0)
+    })
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// If `len > 0`, `ptr` must point to `len` readable UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_regex_is_match_raw(re_id: i64, ptr: *const u8, len: i64) -> i64 {
+    if ptr.is_null() || len < 0 {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return 0;
+    };
+    with_regex(re_id, |re| i64::from(re.is_match(s))).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_find(re_id: i64, text: i64) -> i64 {
+    let found = with_regex(re_id, |re| {
+        with_str(text, |s| re.find(s).map(|m| m.as_str().to_string())).flatten()
+    })
+    .flatten();
+    match found {
+        Some(m) => insert_str(m),
+        None => insert_str_slice(""),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_find_bounds(re_id: i64, text: i64, start: i64) -> i64 {
+    with_regex(re_id, |re| {
+        with_str(text, |s| {
+            let mut off = (start.max(0) as usize).min(s.len());
+            while off < s.len() && !s.is_char_boundary(off) {
+                off += 1;
+            }
+            re.find_at(s, off).map_or(-1, |m| {
+                ((m.start() as i64) << 32) | ((m.end() as i64) & 0xFFFF_FFFF)
+            })
+        })
+        .unwrap_or(-1)
+    })
+    .unwrap_or(-1)
+}
+
+/// # Safety
+/// If `len > 0`, `ptr` must point to `len` readable UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_regex_find_bounds_raw(
+    re_id: i64,
+    ptr: *const u8,
+    len: i64,
+    start: i64,
+) -> i64 {
+    if ptr.is_null() || len < 0 {
+        return -1;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return -1;
+    };
+    with_regex(re_id, |re| {
+        let mut off = (start.max(0) as usize).min(s.len());
+        while off < s.len() && !s.is_char_boundary(off) {
+            off += 1;
+        }
+        re.find_at(s, off).map_or(-1, |m| {
+            ((m.start() as i64) << 32) | ((m.end() as i64) & 0xFFFF_FFFF)
+        })
+    })
+    .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_captures_json(re_id: i64, text: i64) -> i64 {
+    let json = with_regex(re_id, |re| {
+        with_str(text, |s| {
+            let caps = re.captures(s)?;
+            let mut out = String::from("[");
+            for i in 0..caps.len() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if let Some(m) = caps.get(i) {
+                    out.push('"');
+                    tektite_runtime_core::http_data_core::json_escape_append(m.as_str(), &mut out);
+                    out.push('"');
+                } else {
+                    out.push_str("null");
+                }
+            }
+            out.push(']');
+            Some(out)
+        })
+        .flatten()
+    })
+    .flatten();
+    match json {
+        Some(j) => insert_str(j),
+        None => insert_str_slice(""),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_find_all_json(re_id: i64, text: i64) -> i64 {
+    let json = with_regex(re_id, |re| {
+        with_str(text, |s| {
+            let mut out = String::from("[");
+            for (i, m) in re.find_iter(s).enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                tektite_runtime_core::http_data_core::json_escape_append(m.as_str(), &mut out);
+                out.push('"');
+            }
+            out.push(']');
+            out
+        })
+        .unwrap_or_else(|| "[]".to_string())
+    })
+    .unwrap_or_else(|| "[]".to_string());
+    insert_str(json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_replace(re_id: i64, text: i64, rep: i64) -> i64 {
+    let res = with_regex(re_id, |re| {
+        with_str2(text, rep, |s, r| match re.replace(s, r) {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(o) => Some(o),
+        })
+        .flatten()
+    })
+    .flatten();
+    match res {
+        Some(o) => insert_str(o),
+        None => text,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_replace_all(re_id: i64, text: i64, rep: i64) -> i64 {
+    let res = with_regex(re_id, |re| {
+        with_str2(text, rep, |s, r| match re.replace_all(s, r) {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(o) => Some(o),
+        })
+        .flatten()
+    })
+    .flatten();
+    match res {
+        Some(o) => insert_str(o),
+        None => text,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_free(re_id: i64) -> i64 {
+    let removed = regex_table()
+        .write()
+        .map(|mut t| i64::from(t.remove(&re_id).is_some()))
+        .unwrap_or(0);
+    if removed != 0 {
+        REGEX_GEN.fetch_add(1, Ordering::Release);
+    }
+    removed
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_web_query(url: i64, key: i64) -> i64 {
@@ -5245,11 +5863,11 @@ pub extern "C" fn tk_rt_fs_mkdir_mode(path_id: i64, mode: i64) -> i64 {
 }
 
 enum NetSock {
-    Tcp(std::net::TcpStream),
+    Tcp(Arc<std::net::TcpStream>),
     Listener(std::net::TcpListener),
     Udp(std::net::UdpSocket),
     #[cfg(unix)]
-    Unix(std::os::unix::net::UnixStream),
+    Unix(Arc<std::os::unix::net::UnixStream>),
 }
 
 static NET_SOCK_TABLE: OnceLock<Mutex<HashMap<i64, NetSock>>> = OnceLock::new();
@@ -5321,7 +5939,7 @@ pub extern "C" fn tk_rt_net_unix_connect(path_id: i64, timeout_ms: i64) -> i64 {
             let _ = s.set_read_timeout(dur);
             let _ = s.set_write_timeout(dur);
         }
-        insert_net_sock(NetSock::Unix(s))
+        insert_net_sock(NetSock::Unix(Arc::new(s)))
     }
     #[cfg(not(unix))]
     {
@@ -5350,11 +5968,12 @@ pub extern "C" fn tk_rt_net_tcp_connect(host_id: i64, port: i64, timeout_ms: i64
     });
     for addr in addrs {
         if let Ok(s) = TcpStream::connect_timeout(&addr, dur) {
+            let _ = s.set_nodelay(true);
             if timeout_ms > 0 {
                 let _ = s.set_read_timeout(Some(dur));
                 let _ = s.set_write_timeout(Some(dur));
             }
-            return insert_net_sock(NetSock::Tcp(s));
+            return insert_net_sock(NetSock::Tcp(Arc::new(s)));
         }
     }
     -1
@@ -5403,7 +6022,10 @@ pub extern "C" fn tk_rt_net_tcp_accept(listen_fd: i64, timeout_ms: i64) -> i64 {
             }
         }
         l.accept()
-            .map(|(s, _)| insert_net_sock(NetSock::Tcp(s)))
+            .map(|(s, _)| {
+                let _ = s.set_nodelay(true);
+                insert_net_sock(NetSock::Tcp(Arc::new(s)))
+            })
             .unwrap_or(-1)
     }
     #[cfg(not(unix))]
@@ -5417,7 +6039,8 @@ pub extern "C" fn tk_rt_net_tcp_accept(listen_fd: i64, timeout_ms: i64) -> i64 {
                     Ok((s, _)) => {
                         let _ = l.set_nonblocking(false);
                         let _ = s.set_nonblocking(false);
-                        return insert_net_sock(NetSock::Tcp(s));
+                        let _ = s.set_nodelay(true);
+                        return insert_net_sock(NetSock::Tcp(Arc::new(s)));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         if std::time::Instant::now() >= deadline {
@@ -5434,9 +6057,16 @@ pub extern "C" fn tk_rt_net_tcp_accept(listen_fd: i64, timeout_ms: i64) -> i64 {
             }
         }
         l.accept()
-            .map(|(s, _)| insert_net_sock(NetSock::Tcp(s)))
+            .map(|(s, _)| {
+                let _ = s.set_nodelay(true);
+                insert_net_sock(NetSock::Tcp(Arc::new(s)))
+            })
             .unwrap_or(-1)
     }
+}
+
+thread_local! {
+    static TL_NET_READ_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 #[unsafe(no_mangle)]
@@ -5445,52 +6075,53 @@ pub extern "C" fn tk_rt_net_read_buf(fd: i64, buf_h: i64, max_bytes: i64) -> i64
     if buf_h == 0 || max_bytes <= 0 || max_bytes > (64 << 20) {
         return -1;
     }
-    let mut tmp = vec![0u8; max_bytes as usize];
-    let n = if fd == 0 {
-        match std::io::stdin().read(&mut tmp) {
-            Ok(n) => n as isize,
-            Err(_) => -1,
-        }
+    let want = max_bytes as usize;
+    enum SharedStream {
+        Stdin,
+        Tcp(Arc<std::net::TcpStream>),
+        #[cfg(unix)]
+        Unix(Arc<std::os::unix::net::UnixStream>),
+    }
+    let stream = if fd == 0 {
+        SharedStream::Stdin
     } else {
-        enum ClonedStream {
-            Tcp(std::net::TcpStream),
-            #[cfg(unix)]
-            Unix(std::os::unix::net::UnixStream),
-        }
-        let cloned = net_sock_table()
+        let Some(s) = net_sock_table()
             .lock()
             .ok()
             .and_then(|tbl| match tbl.get(&fd) {
-                Some(NetSock::Tcp(s)) => s.try_clone().ok().map(ClonedStream::Tcp),
+                Some(NetSock::Tcp(s)) => Some(SharedStream::Tcp(Arc::clone(s))),
                 #[cfg(unix)]
-                Some(NetSock::Unix(s)) => s.try_clone().ok().map(ClonedStream::Unix),
+                Some(NetSock::Unix(s)) => Some(SharedStream::Unix(Arc::clone(s))),
                 _ => None,
-            });
-        let Some(s) = cloned else {
+            })
+        else {
             return -1;
         };
-        match s {
-            ClonedStream::Tcp(mut s) => match s.read(&mut tmp) {
-                Ok(n) => n as isize,
-                Err(_) => -1,
-            },
-            #[cfg(unix)]
-            ClonedStream::Unix(mut s) => match s.read(&mut tmp) {
-                Ok(n) => n as isize,
-                Err(_) => -1,
-            },
-        }
+        s
     };
-    if n < 0 {
-        return -1;
-    }
-    if let Ok(mut t) = buf_table().lock()
-        && let Some(v) = t.get_mut(&buf_h)
-    {
-        v.extend_from_slice(&tmp[..n as usize]);
-        return n as i64;
-    }
-    -1
+    TL_NET_READ_SCRATCH.with(|cell| {
+        let mut tmp = cell.borrow_mut();
+        if tmp.len() < want {
+            tmp.resize(want, 0);
+        }
+        let slice = &mut tmp[..want];
+        let n = match stream {
+            SharedStream::Stdin => std::io::stdin().read(slice).map_or(-1, |n| n as isize),
+            SharedStream::Tcp(s) => (&*s).read(slice).map_or(-1, |n| n as isize),
+            #[cfg(unix)]
+            SharedStream::Unix(s) => (&*s).read(slice).map_or(-1, |n| n as isize),
+        };
+        if n < 0 {
+            return -1;
+        }
+        if let Ok(mut t) = buf_table().lock()
+            && let Some(v) = t.get_mut(&buf_h)
+        {
+            v.extend_from_slice(&slice[..n as usize]);
+            return n as i64;
+        }
+        -1
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -5512,27 +6143,27 @@ pub extern "C" fn tk_rt_net_write_buf(fd: i64, buf_h: i64, off: i64, len: i64) -
     if chunk.is_empty() {
         return 0;
     }
-    enum ClonedW {
-        Tcp(std::net::TcpStream),
+    enum SharedW {
+        Tcp(Arc<std::net::TcpStream>),
         #[cfg(unix)]
-        Unix(std::os::unix::net::UnixStream),
+        Unix(Arc<std::os::unix::net::UnixStream>),
     }
-    let cloned = net_sock_table()
+    let shared = net_sock_table()
         .lock()
         .ok()
         .and_then(|tbl| match tbl.get(&fd) {
-            Some(NetSock::Tcp(s)) => s.try_clone().ok().map(ClonedW::Tcp),
+            Some(NetSock::Tcp(s)) => Some(SharedW::Tcp(Arc::clone(s))),
             #[cfg(unix)]
-            Some(NetSock::Unix(s)) => s.try_clone().ok().map(ClonedW::Unix),
+            Some(NetSock::Unix(s)) => Some(SharedW::Unix(Arc::clone(s))),
             _ => None,
         });
-    let Some(s) = cloned else {
+    let Some(s) = shared else {
         return -1;
     };
     let res = match s {
-        ClonedW::Tcp(mut s) => s.write_all(&chunk),
+        SharedW::Tcp(s) => (&*s).write_all(&chunk),
         #[cfg(unix)]
-        ClonedW::Unix(mut s) => s.write_all(&chunk),
+        SharedW::Unix(s) => (&*s).write_all(&chunk),
     };
     match res {
         Ok(()) => chunk.len() as i64,
@@ -5703,10 +6334,10 @@ pub extern "C" fn tk_rt_net_poll2(fd1: i64, fd2: i64, timeout_ms: i64) -> i64 {
                 .lock()
                 .ok()
                 .and_then(|tbl| match tbl.get(&h) {
-                    Some(NetSock::Tcp(s)) => s.try_clone().ok().map(NetSock::Tcp),
+                    Some(NetSock::Tcp(s)) => Some(NetSock::Tcp(Arc::clone(s))),
                     Some(NetSock::Listener(l)) => l.try_clone().ok().map(NetSock::Listener),
                     Some(NetSock::Udp(u)) => u.try_clone().ok().map(NetSock::Udp),
-                    Some(NetSock::Unix(u)) => u.try_clone().ok().map(NetSock::Unix),
+                    Some(NetSock::Unix(u)) => Some(NetSock::Unix(Arc::clone(u))),
                     None => None,
                 });
             match cloned {
@@ -5811,6 +6442,602 @@ pub extern "C" fn tk_rt_crypto_ct_eq_buf(a_h: i64, b_h: i64) -> i64 {
         return 0;
     };
     i64::from(tektite_runtime_core::crypto_pq_ssh::ct_eq(&a, &b))
+}
+
+#[inline]
+unsafe fn full_raw_slice<'a>(ptr: *const u8, len: i64) -> Option<&'a [u8]> {
+    if !(0..=(1 << 28)).contains(&len) {
+        return None;
+    }
+    if len == 0 {
+        return Some(&[]);
+    }
+    if ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(ptr, len as usize) })
+}
+
+#[inline]
+unsafe fn full_raw_slice_mut<'a>(ptr: *mut u8, len: i64) -> Option<&'a mut [u8]> {
+    if !(0..=(1 << 28)).contains(&len) {
+        return None;
+    }
+    if len == 0 {
+        return Some(&mut []);
+    }
+    if ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) })
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_random_raw(dst: *mut u8, nbytes: i64) -> i64 {
+    let Some(out) = (unsafe { full_raw_slice_mut(dst, nbytes) }) else {
+        return 0;
+    };
+    i64::from(tektite_runtime_core::crypto_pq_ssh::fill_os_random(out))
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_ct_eq_raw(
+    a_ptr: *const u8,
+    a_len: i64,
+    b_ptr: *const u8,
+    b_len: i64,
+) -> i64 {
+    let (Some(a), Some(b)) = (unsafe { full_raw_slice(a_ptr, a_len) }, unsafe {
+        full_raw_slice(b_ptr, b_len)
+    }) else {
+        return 0;
+    };
+    i64::from(tektite_runtime_core::crypto_pq_ssh::ct_eq(a, b))
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_sha256_raw(
+    src: *const u8,
+    src_len: i64,
+    dst: *mut u8,
+) -> i64 {
+    let (Some(inp), Some(out)) = (unsafe { full_raw_slice(src, src_len) }, unsafe {
+        full_raw_slice_mut(dst, 32)
+    }) else {
+        return 0;
+    };
+    out.copy_from_slice(&tektite_runtime_core::coreutils_core::sha256_bytes_raw(inp));
+    32
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_sha512_raw(
+    src: *const u8,
+    src_len: i64,
+    dst: *mut u8,
+) -> i64 {
+    let (Some(inp), Some(out)) = (unsafe { full_raw_slice(src, src_len) }, unsafe {
+        full_raw_slice_mut(dst, 64)
+    }) else {
+        return 0;
+    };
+    out.copy_from_slice(&tektite_runtime_core::crypto_kdf_ed25519::sha512_bytes(inp));
+    64
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_sha3_256_raw(
+    src: *const u8,
+    src_len: i64,
+    dst: *mut u8,
+) -> i64 {
+    let (Some(inp), Some(out)) = (unsafe { full_raw_slice(src, src_len) }, unsafe {
+        full_raw_slice_mut(dst, 32)
+    }) else {
+        return 0;
+    };
+    out.copy_from_slice(&tektite_runtime_core::crypto_pq_ssh::sha3_256(inp));
+    32
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_hmac_sha256_raw(
+    key: *const u8,
+    key_len: i64,
+    msg: *const u8,
+    msg_len: i64,
+    dst: *mut u8,
+) -> i64 {
+    let (Some(k), Some(m), Some(out)) = (
+        unsafe { full_raw_slice(key, key_len) },
+        unsafe { full_raw_slice(msg, msg_len) },
+        unsafe { full_raw_slice_mut(dst, 32) },
+    ) else {
+        return 0;
+    };
+    out.copy_from_slice(&tektite_runtime_core::crypto_pq_ssh::hmac_sha256_raw(k, m));
+    32
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_x25519_keygen_raw(sk_dst: *mut u8, pk_dst: *mut u8) -> i64 {
+    let (Some(sk_out), Some(pk_out)) = (unsafe { full_raw_slice_mut(sk_dst, 32) }, unsafe {
+        full_raw_slice_mut(pk_dst, 32)
+    }) else {
+        return 0;
+    };
+    let Some((mut sk, pk)) = tektite_runtime_core::crypto_pq_ssh::x25519_keygen() else {
+        return 0;
+    };
+    sk_out.copy_from_slice(&sk);
+    pk_out.copy_from_slice(&pk);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut sk);
+    1
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_x25519_public_raw(
+    sk_ptr: *const u8,
+    sk_len: i64,
+    pk_dst: *mut u8,
+) -> i64 {
+    if sk_len != 32 {
+        return 0;
+    }
+    let (Some(sk_s), Some(pk_out)) = (unsafe { full_raw_slice(sk_ptr, 32) }, unsafe {
+        full_raw_slice_mut(pk_dst, 32)
+    }) else {
+        return 0;
+    };
+    let Ok(sk): Result<[u8; 32], _> = sk_s.try_into() else {
+        return 0;
+    };
+    pk_out.copy_from_slice(&tektite_runtime_core::crypto_pq_ssh::x25519_public_key(&sk));
+    1
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_x25519_dh_raw(
+    sk_ptr: *const u8,
+    sk_len: i64,
+    pk_ptr: *const u8,
+    pk_len: i64,
+    ss_dst: *mut u8,
+) -> i64 {
+    if sk_len != 32 || pk_len != 32 {
+        return 0;
+    }
+    let (Some(sk_s), Some(pk_s), Some(ss_out)) = (
+        unsafe { full_raw_slice(sk_ptr, 32) },
+        unsafe { full_raw_slice(pk_ptr, 32) },
+        unsafe { full_raw_slice_mut(ss_dst, 32) },
+    ) else {
+        return 0;
+    };
+    let (Ok(sk), Ok(pk)): (Result<[u8; 32], _>, Result<[u8; 32], _>) =
+        (sk_s.try_into(), pk_s.try_into())
+    else {
+        return 0;
+    };
+    let Some(mut ss) = tektite_runtime_core::crypto_pq_ssh::x25519_dh(&sk, &pk) else {
+        return 0;
+    };
+    ss_out.copy_from_slice(&ss);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut ss);
+    1
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_mlkem768_keygen_raw(dk_dst: *mut u8, ek_dst: *mut u8) -> i64 {
+    let (Some(dk_out), Some(ek_out)) = (
+        unsafe {
+            full_raw_slice_mut(
+                dk_dst,
+                tektite_runtime_core::crypto_pq_ssh::MLKEM768_DK_LEN as i64,
+            )
+        },
+        unsafe {
+            full_raw_slice_mut(
+                ek_dst,
+                tektite_runtime_core::crypto_pq_ssh::MLKEM768_EK_LEN as i64,
+            )
+        },
+    ) else {
+        return 0;
+    };
+    let Some((mut dk, ek)) = tektite_runtime_core::crypto_pq_ssh::mlkem768_keygen() else {
+        return 0;
+    };
+    dk_out.copy_from_slice(&dk);
+    ek_out.copy_from_slice(&ek);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut dk);
+    1
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_mlkem768_encaps_raw(
+    ek_ptr: *const u8,
+    ek_len: i64,
+    ct_dst: *mut u8,
+    ss_dst: *mut u8,
+) -> i64 {
+    if ek_len != tektite_runtime_core::crypto_pq_ssh::MLKEM768_EK_LEN as i64 {
+        return 0;
+    }
+    let (Some(ek_s), Some(ct_out), Some(ss_out)) = (
+        unsafe { full_raw_slice(ek_ptr, ek_len) },
+        unsafe {
+            full_raw_slice_mut(
+                ct_dst,
+                tektite_runtime_core::crypto_pq_ssh::MLKEM768_CT_LEN as i64,
+            )
+        },
+        unsafe {
+            full_raw_slice_mut(
+                ss_dst,
+                tektite_runtime_core::crypto_pq_ssh::MLKEM768_SS_LEN as i64,
+            )
+        },
+    ) else {
+        return 0;
+    };
+    let Ok(ek): Result<[u8; tektite_runtime_core::crypto_pq_ssh::MLKEM768_EK_LEN], _> =
+        ek_s.try_into()
+    else {
+        return 0;
+    };
+    let Some((ct, mut ss)) = tektite_runtime_core::crypto_pq_ssh::mlkem768_encaps(&ek) else {
+        return 0;
+    };
+    ct_out.copy_from_slice(&ct);
+    ss_out.copy_from_slice(&ss);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut ss);
+    1
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_mlkem768_decaps_raw(
+    dk_ptr: *const u8,
+    dk_len: i64,
+    ct_ptr: *const u8,
+    ct_len: i64,
+    ss_dst: *mut u8,
+) -> i64 {
+    if dk_len != tektite_runtime_core::crypto_pq_ssh::MLKEM768_DK_LEN as i64
+        || ct_len != tektite_runtime_core::crypto_pq_ssh::MLKEM768_CT_LEN as i64
+    {
+        return 0;
+    }
+    let (Some(dk_s), Some(ct_s), Some(ss_out)) = (
+        unsafe { full_raw_slice(dk_ptr, dk_len) },
+        unsafe { full_raw_slice(ct_ptr, ct_len) },
+        unsafe {
+            full_raw_slice_mut(
+                ss_dst,
+                tektite_runtime_core::crypto_pq_ssh::MLKEM768_SS_LEN as i64,
+            )
+        },
+    ) else {
+        return 0;
+    };
+    let (Ok(dk), Ok(ct)): (
+        Result<[u8; tektite_runtime_core::crypto_pq_ssh::MLKEM768_DK_LEN], _>,
+        Result<[u8; tektite_runtime_core::crypto_pq_ssh::MLKEM768_CT_LEN], _>,
+    ) = (dk_s.try_into(), ct_s.try_into()) else {
+        return 0;
+    };
+    let Some(mut ss) = tektite_runtime_core::crypto_pq_ssh::mlkem768_decaps_internal(&dk, &ct)
+    else {
+        return 0;
+    };
+    ss_out.copy_from_slice(&ss);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut ss);
+    1
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_ed25519_keygen_raw(
+    seed_dst: *mut u8,
+    pk_dst: *mut u8,
+) -> i64 {
+    let (Some(seed_out), Some(pk_out)) = (unsafe { full_raw_slice_mut(seed_dst, 32) }, unsafe {
+        full_raw_slice_mut(pk_dst, 32)
+    }) else {
+        return 0;
+    };
+    let mut seed = [0u8; 32];
+    if !tektite_runtime_core::crypto_pq_ssh::fill_os_random(&mut seed) {
+        return 0;
+    }
+    let pk = tektite_runtime_core::crypto_kdf_ed25519::ed25519_public_key(&seed);
+    seed_out.copy_from_slice(&seed);
+    pk_out.copy_from_slice(&pk);
+    tektite_runtime_core::crypto_pq_ssh::zeroize_bytes(&mut seed);
+    1
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_ed25519_public_raw(
+    seed_ptr: *const u8,
+    seed_len: i64,
+    pk_dst: *mut u8,
+) -> i64 {
+    if seed_len != 32 {
+        return 0;
+    }
+    let (Some(s), Some(pk_out)) = (unsafe { full_raw_slice(seed_ptr, 32) }, unsafe {
+        full_raw_slice_mut(pk_dst, 32)
+    }) else {
+        return 0;
+    };
+    let Ok(seed): Result<[u8; 32], _> = s.try_into() else {
+        return 0;
+    };
+    pk_out.copy_from_slice(&tektite_runtime_core::crypto_kdf_ed25519::ed25519_public_key(&seed));
+    1
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_ed25519_sign_raw(
+    seed_ptr: *const u8,
+    seed_len: i64,
+    msg_ptr: *const u8,
+    msg_len: i64,
+    sig_dst: *mut u8,
+) -> i64 {
+    if seed_len != 32 {
+        return 0;
+    }
+    let (Some(s), Some(m), Some(sig_out)) = (
+        unsafe { full_raw_slice(seed_ptr, 32) },
+        unsafe { full_raw_slice(msg_ptr, msg_len) },
+        unsafe { full_raw_slice_mut(sig_dst, 64) },
+    ) else {
+        return 0;
+    };
+    let Ok(seed): Result<[u8; 32], _> = s.try_into() else {
+        return 0;
+    };
+    sig_out.copy_from_slice(&tektite_runtime_core::crypto_kdf_ed25519::ed25519_sign(
+        &seed, m,
+    ));
+    1
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_ed25519_verify_raw(
+    pk_ptr: *const u8,
+    pk_len: i64,
+    msg_ptr: *const u8,
+    msg_len: i64,
+    sig_ptr: *const u8,
+    sig_len: i64,
+) -> i64 {
+    if pk_len != 32 || sig_len != 64 {
+        return 0;
+    }
+    let (Some(p), Some(m), Some(sg)) = (
+        unsafe { full_raw_slice(pk_ptr, 32) },
+        unsafe { full_raw_slice(msg_ptr, msg_len) },
+        unsafe { full_raw_slice(sig_ptr, 64) },
+    ) else {
+        return 0;
+    };
+    let (Ok(pk), Ok(sig)): (Result<[u8; 32], _>, Result<[u8; 64], _>) =
+        (p.try_into(), sg.try_into())
+    else {
+        return 0;
+    };
+    i64::from(tektite_runtime_core::crypto_kdf_ed25519::ed25519_verify(
+        &pk, m, &sig,
+    ))
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tk_rt_crypto_aead_seal_raw(
+    alg: i64,
+    key_ptr: *const u8,
+    key_len: i64,
+    nonce_ptr: *const u8,
+    nonce_len: i64,
+    aad_ptr: *const u8,
+    aad_len: i64,
+    pt_ptr: *const u8,
+    pt_len: i64,
+    ct_dst: *mut u8,
+) -> i64 {
+    if key_len != 32 || nonce_len != 12 || pt_len < 0 {
+        return 0;
+    }
+    let (Some(k_s), Some(n_s), Some(aad), Some(pt), Some(ct_out)) = (
+        unsafe { full_raw_slice(key_ptr, 32) },
+        unsafe { full_raw_slice(nonce_ptr, 12) },
+        unsafe { full_raw_slice(aad_ptr, aad_len) },
+        unsafe { full_raw_slice(pt_ptr, pt_len) },
+        unsafe { full_raw_slice_mut(ct_dst, pt_len + 16) },
+    ) else {
+        return 0;
+    };
+    let (Ok(key), Ok(nonce)): (Result<[u8; 32], _>, Result<[u8; 12], _>) =
+        (k_s.try_into(), n_s.try_into())
+    else {
+        return 0;
+    };
+    let sealed = match alg {
+        0 => tektite_runtime_core::crypto_pq_ssh::chacha20_poly1305_seal(&key, &nonce, aad, pt),
+        1 => tektite_runtime_core::crypto_pq_ssh::aes256_gcm_seal(&key, &nonce, aad, pt),
+        _ => return 0,
+    };
+    if sealed.len() != ct_out.len() {
+        return 0;
+    }
+    ct_out.copy_from_slice(&sealed);
+    1
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tk_rt_crypto_aead_open_raw(
+    alg: i64,
+    key_ptr: *const u8,
+    key_len: i64,
+    nonce_ptr: *const u8,
+    nonce_len: i64,
+    aad_ptr: *const u8,
+    aad_len: i64,
+    ct_ptr: *const u8,
+    ct_len: i64,
+    pt_dst: *mut u8,
+) -> i64 {
+    if key_len != 32 || nonce_len != 12 || ct_len < 16 {
+        return 0;
+    }
+    let (Some(k_s), Some(n_s), Some(aad), Some(ct), Some(pt_out)) = (
+        unsafe { full_raw_slice(key_ptr, 32) },
+        unsafe { full_raw_slice(nonce_ptr, 12) },
+        unsafe { full_raw_slice(aad_ptr, aad_len) },
+        unsafe { full_raw_slice(ct_ptr, ct_len) },
+        unsafe { full_raw_slice_mut(pt_dst, ct_len - 16) },
+    ) else {
+        return 0;
+    };
+    let (Ok(key), Ok(nonce)): (Result<[u8; 32], _>, Result<[u8; 12], _>) =
+        (k_s.try_into(), n_s.try_into())
+    else {
+        return 0;
+    };
+    let opened = match alg {
+        0 => tektite_runtime_core::crypto_pq_ssh::chacha20_poly1305_open(&key, &nonce, aad, ct),
+        1 => tektite_runtime_core::crypto_pq_ssh::aes256_gcm_open(&key, &nonce, aad, ct),
+        _ => return 0,
+    };
+    let Some(pt) = opened else {
+        return 0;
+    };
+    if pt.len() != pt_out.len() {
+        return 0;
+    }
+    pt_out.copy_from_slice(&pt);
+    1
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tk_rt_crypto_chacha20_xor_raw(
+    key_ptr: *const u8,
+    key_len: i64,
+    nonce_ptr: *const u8,
+    nonce_len: i64,
+    counter: i64,
+    in_ptr: *const u8,
+    in_len: i64,
+    out_dst: *mut u8,
+) -> i64 {
+    if key_len != 32 || nonce_len != 12 || in_len < 0 {
+        return 0;
+    }
+    let (Some(k_s), Some(n_s), Some(inp), Some(out)) = (
+        unsafe { full_raw_slice(key_ptr, 32) },
+        unsafe { full_raw_slice(nonce_ptr, 12) },
+        unsafe { full_raw_slice(in_ptr, in_len) },
+        unsafe { full_raw_slice_mut(out_dst, in_len) },
+    ) else {
+        return 0;
+    };
+    let (Ok(key), Ok(nonce)): (Result<[u8; 32], _>, Result<[u8; 12], _>) =
+        (k_s.try_into(), n_s.try_into())
+    else {
+        return 0;
+    };
+    let res = tektite_runtime_core::crypto_pq_ssh::chacha20_xor(&key, &nonce, counter as u32, inp);
+    out.copy_from_slice(&res);
+    1
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_poly1305_mac_raw(
+    key_ptr: *const u8,
+    key_len: i64,
+    msg_ptr: *const u8,
+    msg_len: i64,
+    tag_dst: *mut u8,
+) -> i64 {
+    if key_len != 32 {
+        return 0;
+    }
+    let (Some(k_s), Some(m), Some(tag_out)) = (
+        unsafe { full_raw_slice(key_ptr, 32) },
+        unsafe { full_raw_slice(msg_ptr, msg_len) },
+        unsafe { full_raw_slice_mut(tag_dst, 16) },
+    ) else {
+        return 0;
+    };
+    let Ok(key): Result<[u8; 32], _> = k_s.try_into() else {
+        return 0;
+    };
+    tag_out.copy_from_slice(&tektite_runtime_core::crypto_pq_ssh::poly1305_mac(&key, m));
+    1
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_tls_write_raw(handle: i64, src: *const u8, len: i64) -> i64 {
+    let Some(data) = (unsafe { full_raw_slice(src, len) }) else {
+        return -1;
+    };
+    tektite_runtime_core::tls_client::tls_write_raw(handle, data)
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_tls_read_raw(handle: i64, dst: *mut u8, cap: i64) -> i64 {
+    let Some(out) = (unsafe { full_raw_slice_mut(dst, cap) }) else {
+        return -1;
+    };
+    tektite_runtime_core::tls_client::tls_read_raw(handle, out)
 }
 
 #[unsafe(no_mangle)]

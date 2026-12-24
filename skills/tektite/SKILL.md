@@ -52,7 +52,7 @@ pub fn bump(inout x: i64)
 - **`decreases` + `total`**: termination proofs (`E0705`) for `while` loops and recursive functions (including Euclidean `a % b` remainder bounds `0 <= a % b < b`).
 - **`trusted requires(...)` & `extern "C"` contracts**: discharge safety preconditions _at the entry_ of `trusted` blocks (`E0706`) and C FFI calls (`E0701`).
 
-See [references/contracts-and-effects.md](references/contracts-and-effects.md) for all diagnostic codes (`E02xx`–`E07xx`, `W001`–`W007`) and `BitStruct` patterns, and [references/syntax-and-stdlib.md](references/syntax-and-stdlib.md) for surface syntax, builtin container/string APIs, the 56 `std::*` modules, `tektite.toml` manifests, and representative examples.
+See [references/contracts-and-effects.md](references/contracts-and-effects.md) for all diagnostic codes (`E02xx`–`E07xx`, `W001`–`W023`) and `BitStruct` patterns, and [references/syntax-and-stdlib.md](references/syntax-and-stdlib.md) for surface syntax, builtin container/string APIs, the 61 `std::*` modules, `tektite.toml` manifests, and representative examples.
 
 ## 3. Capability-Gated Effects (`needs` & `SysRaw`)
 
@@ -77,9 +77,11 @@ Run these commands after every edit — never guess when the compiler gives exac
    tektite inspect my_fn path/to/file.tek --json
    ```
    Verify `bounds_checks_elided == bounds_checks_total`, `ensures_proved`, `invariants_proved`, `termination_proved`, `trusted_contracts_proved`, and `bare_trusted_blocks == 0`.
-3. **Strict static lint (`W001`–`W007`):**
+3. **Strict static lint (`W001`–`W023`, plus `--fix`) & profiling:**
    ```bash
    tektite lint --strict-trusted --deny-warnings path/to/file.tek
+   tektite lint --fix path/to/file.tek
+   tektite profile path/to/file.tek --top 15
    ```
 4. **Format, test (call-graph `--changed`, allocation budgets, scoped `with` mocks), query live APIs, and build:**
    ```bash

@@ -63,6 +63,7 @@ struct RouteEntry {
     method: String,
     pattern: String,
     tag: String,
+    route_id: i64,
     has_params: bool,
     fast: FastRouteAction,
 }
@@ -184,6 +185,26 @@ pub fn web_route(router_id: i64, method: &str, pattern: &str, tag: &str) -> i64 
             method: method.to_ascii_uppercase(),
             pattern: pattern.to_string(),
             tag: tag.to_string(),
+            route_id: -1,
+            has_params,
+            fast: FastRouteAction::Dynamic,
+        });
+        return 1;
+    }
+    0
+}
+
+/// Register a route tagged with a direct integer route ID (`id >= 0`) for zero-string-alloc dispatch.
+pub fn web_route_id(router_id: i64, method: &str, pattern: &str, id: i64) -> i64 {
+    if let Ok(mut m) = routers().write()
+        && let Some(rt) = m.get_mut(&router_id)
+    {
+        let has_params = pattern.contains(':') || pattern.contains('*');
+        rt.insert(RouteEntry {
+            method: method.to_ascii_uppercase(),
+            pattern: pattern.to_string(),
+            tag: String::new(),
+            route_id: id,
             has_params,
             fast: FastRouteAction::Dynamic,
         });
@@ -347,6 +368,7 @@ pub fn web_route_static(
             method: method.to_ascii_uppercase(),
             pattern: pattern.to_string(),
             tag: String::new(),
+            route_id: -1,
             has_params: false,
             fast: FastRouteAction::StaticWire {
                 ka,
@@ -377,6 +399,7 @@ pub fn web_route_asset_unauth(
             method: method.to_ascii_uppercase(),
             pattern: pattern.to_string(),
             tag: tag.to_string(),
+            route_id: -1,
             has_params: false,
             fast: FastRouteAction::AssetIfNoCookie {
                 cookie_name: cookie_name.to_string(),
@@ -461,6 +484,61 @@ pub fn web_match(router_id: i64, method: &str, path: &str) -> String {
     let mut out = String::new();
     web_match_into(router_id, method, path, &mut out);
     out
+}
+
+/// Match a route and return its integer `route_id` directly (`-1` on miss), populating thread-local params.
+#[must_use]
+pub fn web_match_id(router_id: i64, method: &str, path: &str) -> i64 {
+    let clean_path = path.split('?').next().unwrap_or(path);
+    let mut matched_id: i64 = -1;
+    let mut matched_params: Option<HashMap<String, String>> = None;
+    if let Ok(m) = routers().read()
+        && let Some(rt) = m.get(&router_id)
+    {
+        if let Some(r) = rt.match_exact(method, clean_path) {
+            matched_id = r.route_id;
+        } else if let Some((r, params)) = rt.match_params(method, clean_path, path) {
+            matched_id = r.route_id;
+            matched_params = Some(params);
+        }
+    }
+    LAST_PARAMS.with(|lp| {
+        let mut b = lp.borrow_mut();
+        if matched_id >= 0 {
+            if let Some(p) = matched_params {
+                *b = p;
+            } else if !b.is_empty() {
+                b.clear();
+            }
+        } else if !b.is_empty() {
+            b.clear();
+        }
+    });
+    matched_id
+}
+
+/// Return all captured route parameters from the last match as a single JSON object string.
+#[must_use]
+pub fn web_params_json() -> String {
+    LAST_PARAMS.with(|lp| {
+        let b = lp.borrow();
+        if b.is_empty() {
+            return "{}".to_string();
+        }
+        let mut out = String::from("{");
+        for (i, (k, v)) in b.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            crate::http_data_core::json_escape_append(k, &mut out);
+            out.push_str("\":\"");
+            crate::http_data_core::json_escape_append(v, &mut out);
+            out.push('"');
+        }
+        out.push('}');
+        out
+    })
 }
 
 pub fn web_param_into(key: &str, out: &mut String) {

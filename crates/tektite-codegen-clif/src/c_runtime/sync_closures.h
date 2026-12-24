@@ -706,20 +706,77 @@ static TK_NOINLINE int64_t tk_sync_chan_free(int64_t h) {
 
 typedef struct {
     pthread_t th;
+    int pooled;
     int is_closure;
     int own_closure;
     int64_t fn_or_cl;
     int64_t arg;
     int64_t result;
+    _Atomic int done;
+    pthread_mutex_t done_mu;
+    pthread_cond_t done_cv;
 } TkThread;
 
-static void* tk_posix_thread_trampoline(void* p) {
-    TkThread* t = (TkThread*)p;
+typedef struct TkPoolWorker {
+    pthread_t th;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    TkThread* job;
+    int shutdown;
+    struct TkPoolWorker* next_idle;
+} TkPoolWorker;
+
+#define TK_POOL_MAX 64
+static pthread_mutex_t tk_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static TkPoolWorker* tk_pool_idle = NULL;
+static TkPoolWorker* tk_pool_all[TK_POOL_MAX];
+static int tk_pool_count = 0;
+static int tk_pool_atexit_reg = 0;
+
+static void tk_run_thread_job(TkThread* t) {
     if (t->is_closure) {
         t->result = tk_closure_call0(t->fn_or_cl);
     } else {
         typedef int64_t (*TkFn1)(int64_t);
         t->result = ((TkFn1)(uintptr_t)t->fn_or_cl)(t->arg);
+    }
+}
+
+static void* tk_posix_thread_trampoline(void* p) {
+    TkThread* t = (TkThread*)p;
+    tk_run_thread_job(t);
+#ifdef TK_HAS_COMPOSITE
+    tk_composite_tls_cleanup();
+#endif
+#ifdef TK_HAS_BUF_ARR
+    tk_buf_arr_tls_cleanup();
+#endif
+    return NULL;
+}
+
+static void* tk_pool_worker_loop(void* p) {
+    TkPoolWorker* w = (TkPoolWorker*)p;
+    for (;;) {
+        pthread_mutex_lock(&w->mu);
+        while (!w->job && !w->shutdown) {
+            pthread_cond_wait(&w->cv, &w->mu);
+        }
+        TkThread* t = w->job;
+        w->job = NULL;
+        int stop = w->shutdown;
+        pthread_mutex_unlock(&w->mu);
+        if (t) {
+            tk_run_thread_job(t);
+            pthread_mutex_lock(&t->done_mu);
+            atomic_store_explicit(&t->done, 1, memory_order_release);
+            pthread_cond_signal(&t->done_cv);
+            pthread_mutex_unlock(&t->done_mu);
+        }
+        if (stop) break;
+        pthread_mutex_lock(&tk_pool_mu);
+        w->next_idle = tk_pool_idle;
+        tk_pool_idle = w;
+        pthread_mutex_unlock(&tk_pool_mu);
     }
 #ifdef TK_HAS_COMPOSITE
     tk_composite_tls_cleanup();
@@ -730,18 +787,90 @@ static void* tk_posix_thread_trampoline(void* p) {
     return NULL;
 }
 
+static void tk_pool_shutdown(void) {
+    pthread_mutex_lock(&tk_pool_mu);
+    int n = tk_pool_count;
+    tk_pool_idle = NULL;
+    pthread_mutex_unlock(&tk_pool_mu);
+    for (int i = 0; i < n; i++) {
+        TkPoolWorker* w = tk_pool_all[i];
+        if (!w) continue;
+        pthread_mutex_lock(&w->mu);
+        w->shutdown = 1;
+        pthread_cond_signal(&w->cv);
+        pthread_mutex_unlock(&w->mu);
+        pthread_join(w->th, NULL);
+        pthread_cond_destroy(&w->cv);
+        pthread_mutex_destroy(&w->mu);
+        free(w);
+        tk_pool_all[i] = NULL;
+    }
+    tk_pool_count = 0;
+}
+
+static int tk_pool_dispatch(TkThread* t) {
+    pthread_mutex_lock(&tk_pool_mu);
+    TkPoolWorker* w = tk_pool_idle;
+    if (w) {
+        tk_pool_idle = w->next_idle;
+        w->next_idle = NULL;
+        pthread_mutex_unlock(&tk_pool_mu);
+        pthread_mutex_lock(&w->mu);
+        w->job = t;
+        pthread_cond_signal(&w->cv);
+        pthread_mutex_unlock(&w->mu);
+        return 1;
+    }
+    if (tk_pool_count < TK_POOL_MAX) {
+        w = (TkPoolWorker*)calloc(1, sizeof(TkPoolWorker));
+        if (w) {
+            pthread_mutex_init(&w->mu, NULL);
+            pthread_cond_init(&w->cv, NULL);
+            w->job = t;
+            if (pthread_create(&w->th, NULL, tk_pool_worker_loop, w) == 0) {
+                tk_pool_all[tk_pool_count++] = w;
+                if (!tk_pool_atexit_reg) {
+                    tk_pool_atexit_reg = 1;
+                    atexit(tk_pool_shutdown);
+                }
+                pthread_mutex_unlock(&tk_pool_mu);
+                return 1;
+            }
+            pthread_cond_destroy(&w->cv);
+            pthread_mutex_destroy(&w->mu);
+            free(w);
+        }
+    }
+    pthread_mutex_unlock(&tk_pool_mu);
+    return 0;
+}
+
+static TK_NOINLINE int64_t tk_thread_spawn_common(TkThread* t) {
+    t->pooled = 1;
+    atomic_store_explicit(&t->done, 0, memory_order_relaxed);
+    pthread_mutex_init(&t->done_mu, NULL);
+    pthread_cond_init(&t->done_cv, NULL);
+    if (tk_pool_dispatch(t)) {
+        return tk_sync_reg_alloc(TK_SKIND_THREAD, t);
+    }
+    t->pooled = 0;
+    pthread_cond_destroy(&t->done_cv);
+    pthread_mutex_destroy(&t->done_mu);
+    if (pthread_create(&t->th, NULL, tk_posix_thread_trampoline, t) != 0) {
+        if (t->is_closure && t->own_closure) tk_closure_free(t->fn_or_cl);
+        free(t);
+        return 0;
+    }
+    return tk_sync_reg_alloc(TK_SKIND_THREAD, t);
+}
+
 static TK_NOINLINE int64_t tk_thread_spawn_closure(int64_t cl_h, int64_t own_cl) {
     TkThread* t = (TkThread*)calloc(1, sizeof(TkThread));
     if (!t) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
     t->is_closure = 1;
     t->own_closure = own_cl ? 1 : 0;
     t->fn_or_cl = cl_h;
-    if (pthread_create(&t->th, NULL, tk_posix_thread_trampoline, t) != 0) {
-        if (t->own_closure) tk_closure_free(cl_h);
-        free(t);
-        return 0;
-    }
-    return tk_sync_reg_alloc(TK_SKIND_THREAD, t);
+    return tk_thread_spawn_common(t);
 }
 
 static TK_NOINLINE int64_t tk_thread_spawn_fn(int64_t fn_ptr, int64_t arg) {
@@ -752,17 +881,23 @@ static TK_NOINLINE int64_t tk_thread_spawn_fn(int64_t fn_ptr, int64_t arg) {
     t->own_closure = 0;
     t->fn_or_cl = fn_ptr;
     t->arg = arg;
-    if (pthread_create(&t->th, NULL, tk_posix_thread_trampoline, t) != 0) {
-        free(t);
-        return 0;
-    }
-    return tk_sync_reg_alloc(TK_SKIND_THREAD, t);
+    return tk_thread_spawn_common(t);
 }
 
 static TK_NOINLINE int64_t tk_thread_join(int64_t h) {
     TkThread* t = (TkThread*)tk_sync_reg_take(h, TK_SKIND_THREAD);
     if (!t) return 0;
-    pthread_join(t->th, NULL);
+    if (t->pooled) {
+        pthread_mutex_lock(&t->done_mu);
+        while (atomic_load_explicit(&t->done, memory_order_acquire) == 0) {
+            pthread_cond_wait(&t->done_cv, &t->done_mu);
+        }
+        pthread_mutex_unlock(&t->done_mu);
+        pthread_cond_destroy(&t->done_cv);
+        pthread_mutex_destroy(&t->done_mu);
+    } else {
+        pthread_join(t->th, NULL);
+    }
     if (t->is_closure && t->own_closure) tk_closure_free(t->fn_or_cl);
     int64_t res = t->result;
     free(t);

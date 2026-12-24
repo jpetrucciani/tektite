@@ -1,0 +1,237 @@
+//! Example 62: MiniLoki Full-Stack Log Explorer — Pure-WASM Frontend (`frontend.tek`)
+//!
+//! Compiles to WebAssembly via `embed_wasm("frontend.tek")` inside `server.tek`:
+//! - Loads structured SQLite WAL logs from `/api/logs` into an ephemeral `_logs` store.
+//! - Filters logs client-side via Query DSL (`level == "ERROR"`, `service ~= "api|auth"`, `latency > 200`).
+//! - Sorts by `id`, `service`, `level`, or `latency` and renders a 40-row virtualized window via
+//!   O(1) `dom::html_begin` / `dom::html_push_esc` / `dom::html_commit`.
+//! - Receives real-time ingested log events over Server-Sent Events (`/api/events`) and updates
+//!   the live SVG latency sparkline (`std::dom_charts`) with 0-byte WASM arena leak.
+//!
+//! State slots:
+//!   0: total_rows   1: matched_rows   2: scroll_off   3: sort_asc   4: err_count
+//! Str slots:
+//!   0: sort_field   1: active_query
+import std::dom
+import std::dom_charts
+
+const PAGE_SIZE: i64 = 40
+
+fn parse_pos_i64(s: Str) -> i64 {
+    let n = str_len(s)
+    var i: i64 = 0
+    var acc: i64 = 0
+    while i < n {
+        let ch = str_byte_at(s, i)
+        if ch >= 48 && ch <= 57 {
+            acc = acc * 10 + (ch - 48)
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+pub fn render_logs() -> i64 {
+    let t0 = dom.now_us()
+    let total = dom.state_get(0)
+    let matched = dom.state_get(1)
+    let off = dom.state_get(2)
+    let end = if off + PAGE_SIZE < matched {
+        off + PAGE_SIZE
+    } else {
+        matched
+    }
+    let _ = dom.html_begin()
+    var i = off
+    var lat_sum: i64 = 0
+    var errs: i64 = 0
+    var shown: i64 = 0
+    var s0: i64 = 0
+    var s1: i64 = 0
+    var s2: i64 = 0
+    var s3: i64 = 0
+    var s4: i64 = 0
+    var s5: i64 = 0
+    while i < end {
+        let id = dom.store_view_id_at("_logs", i)
+        let ts = dom.store_field("_logs", id, "ts")
+        let level = dom.store_field("_logs", id, "level")
+        let svc = dom.store_field("_logs", id, "service")
+        let lat = dom.store_field("_logs", id, "latency")
+        let msg = dom.store_field("_logs", id, "msg")
+        let lat_n = parse_pos_i64(lat)
+        lat_sum = lat_sum + lat_n
+        if str_eq(level, "ERROR") == 1 {
+            errs = errs + 1
+        }
+        if shown == 0 {
+            s0 = lat_n
+        } else if shown == 1 {
+            s1 = lat_n
+        } else if shown == 2 {
+            s2 = lat_n
+        } else if shown == 3 {
+            s3 = lat_n
+        } else if shown == 4 {
+            s4 = lat_n
+        } else if shown == 5 {
+            s5 = lat_n
+        }
+        shown = shown + 1
+        let lvl_cls = if str_eq(level, "ERROR") == 1 {
+            "tk-badge tk-badge-err"
+        } else if str_eq(level, "WARN") == 1 {
+            "tk-badge tk-badge-warn"
+        } else {
+            "tk-badge tk-badge-ok"
+        }
+        let _ = dom.html_push("<tr data-id=\"")
+        let _ = dom.html_push_esc(id)
+        let _ = dom.html_push("\"><td class=\"tk-mono\">")
+        let _ = dom.html_push_esc(id)
+        let _ = dom.html_push("</td><td class=\"tk-mono\">")
+        let _ = dom.html_push_esc(ts)
+        let _ = dom.html_push("</td><td><span class=\"")
+        let _ = dom.html_push(lvl_cls)
+        let _ = dom.html_push("\">")
+        let _ = dom.html_push_esc(level)
+        let _ = dom.html_push("</span></td><td><strong>")
+        let _ = dom.html_push_esc(svc)
+        let _ = dom.html_push("</strong></td><td class=\"tk-mono\">")
+        let _ = dom.html_push_esc(lat)
+        let _ = dom.html_push(" ms</td><td>")
+        let _ = dom.html_push_esc(msg)
+        let _ = dom.html_push("</td></tr>")
+        i = i + 1
+    }
+    let _ = dom.html_commit("#logs-body")
+    let avg_lat = if shown > 0 {
+        lat_sum / shown
+    } else {
+        0
+    }
+    let _ = dom.state_set(4, errs)
+    let svg = dom_charts.sparkline_6(s0, s1, s2, s3, s4, s5)
+    let _ = dom.set_html("#logs-spark", svg)
+    let dt = dom.now_us() - t0
+    let _ = dom.set_text("#logs-meta", f"Showing {shown} of {matched} matched ({total} loaded) · avg={avg_lat}ms · errs={errs} · render={dt}us")
+    return shown
+}
+
+pub fn on_logs_loaded() -> i64 {
+    let body = dom.http_body()
+    let n = dom.store_load_json("_logs", body)
+    let _ = dom.state_set(0, n)
+    let _ = dom.state_set(2, 0)
+    let q = dom.str_get(1)
+    let matched = dom.store_filter("_logs", q, "")
+    let _ = dom.state_set(1, matched)
+    let _ = render_logs()
+    let _ = dom.set_text("#logs-status", f"Loaded {n} SQLite WAL rows")
+    return n
+}
+
+pub fn on_filter() -> i64 {
+    let q = dom.value("#log-query")
+    let _ = dom.str_set(1, q)
+    let _ = dom.state_set(2, 0)
+    let matched = dom.store_filter("_logs", q, "")
+    let _ = dom.state_set(1, matched)
+    let _ = render_logs()
+    return matched
+}
+
+pub fn on_sort() -> i64 {
+    let field = dom.event_id()
+    let prev = dom.str_get(0)
+    let cur_asc = dom.state_get(3)
+    let next_asc = if str_eq(prev, field) == 1 {
+        if cur_asc == 1 {
+            0
+        } else {
+            1
+        }
+    } else {
+        1
+    }
+    let _ = dom.str_set(0, field)
+    let _ = dom.state_set(3, next_asc)
+    let _ = dom.state_set(2, 0)
+    let is_num = if str_eq(field, "latency") == 1 || str_eq(field, "id") == 1 {
+        1
+    } else {
+        0
+    }
+    let _ = dom.store_sort("_logs", field, next_asc, is_num)
+    let _ = render_logs()
+    return next_asc
+}
+
+pub fn on_page_next() -> i64 {
+    let matched = dom.state_get(1)
+    let cur = dom.state_get(2)
+    if cur + PAGE_SIZE < matched {
+        let _ = dom.state_set(2, cur + PAGE_SIZE)
+        let _ = render_logs()
+    }
+    return dom.state_get(2)
+}
+
+pub fn on_page_prev() -> i64 {
+    let cur = dom.state_get(2)
+    let next = if cur >= PAGE_SIZE {
+        cur - PAGE_SIZE
+    } else {
+        0
+    }
+    let _ = dom.state_set(2, next)
+    let _ = render_logs()
+    return next
+}
+
+pub fn on_ingest_submit() -> i64 {
+    let svc = dom.value("#ingest-svc")
+    let lvl = dom.value("#ingest-lvl")
+    let msg = dom.value("#ingest-msg")
+    let lat = dom.value("#ingest-lat")
+    let body = f"service={svc}&level={lvl}&latency={lat}&msg={msg}"
+    let _ = dom.http_post("/api/ingest", body, "on_ingest_done")
+    return 1
+}
+
+pub fn on_ingest_done() -> i64 {
+    let _ = dom.set_value("#ingest-msg", "")
+    let _ = dom.http_get("/api/logs?limit=200", "on_logs_loaded")
+    return 1
+}
+
+pub fn on_sse_log() -> i64 {
+    let _ = dom.http_get("/api/logs?limit=200", "on_logs_loaded")
+    return 1
+}
+
+pub fn on_archive() -> i64 {
+    let _ = dom.http_post("/api/archive", "", "on_archive_done")
+    return 1
+}
+
+pub fn on_archive_done() -> i64 {
+    let body = dom.http_body()
+    let _ = dom.set_text("#logs-status", f"LZ4 Archive: {body}")
+    return 1
+}
+
+pub fn init() -> i64 {
+    let _ = dom.str_set(0, "id")
+    let _ = dom.str_set(1, "")
+    let _ = dom.state_set(3, 0)
+    let _ = dom.on("#log-query", "input", "on_filter")
+    let _ = dom.on("#logs-thead", "click", "on_sort")
+    let _ = dom.on("#page-prev", "click", "on_page_prev")
+    let _ = dom.on("#page-next", "click", "on_page_next")
+    let _ = dom.on("#ingest-form", "submit", "on_ingest_submit")
+    let _ = dom.on("#archive-btn", "click", "on_archive")
+    let _ = dom.sse_connect("/api/events", "log", "on_sse_log")
+    let _ = dom.http_get("/api/logs?limit=200", "on_logs_loaded")
+    return 0
+}

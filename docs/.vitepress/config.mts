@@ -36,6 +36,7 @@ export default defineConfig({
     logo: '/tektite.svg',
     nav: [
       { text: 'Home', link: '/' },
+      { text: 'Full-Stack WASM', link: '/fullstack-wasm' },
       { text: 'Live WASM Studio', link: '/studio/index.html', target: '_self' },
       { text: 'Getting Started', link: '/getting-started' },
       { text: 'App Platform', link: '/app-platform' },
@@ -48,10 +49,11 @@ export default defineConfig({
         text: 'Introduction',
         items: [
           { text: 'Getting Started', link: '/getting-started' },
+          { text: 'Full-Stack WASM Guide', link: '/fullstack-wasm' },
           { text: 'Live WASM Component Studio', link: '/studio/index.html', target: '_self' },
           { text: 'Python Libraries (abi3)', link: '/python-libraries' },
           { text: 'App Platform (Web, TUI, DB, MCP)', link: '/app-platform' },
-          { text: 'Examples Gallery (01–59)', link: '/examples' },
+          { text: 'Examples Gallery (01–65)', link: '/examples' },
           { text: 'Benchmarks', link: '/BENCHMARKS' },
         ],
       },

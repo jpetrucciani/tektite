@@ -6,6 +6,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-24
+
+### Added
+
+- **Native Linear-Time `regex_*` Primitives & Expanded `std::regex` (`crates/tektite-runtime/src/stdlib_abi.rs`, `std/regex.tek`, `crates/tektite-types`, `tektite-mir`, `tektite-codegen-clif`)**:
+  - Added compiled linear-time regex builtins (`regex_compile`, `regex_is_match`, `regex_find_str`, `regex_replace_all`, `regex_count`, `regex_free`) and pure-`.tek` `std::regex` wrappers (`compile`, `is_match`, `find`, `replace`, `count`, `free`, plus one-shot `matches`, `find_first`, `replace_all`, `count_matches`) embedded in `tektite-cli` with zero lint warnings across all 61 `std/` modules.
+- **Structured HTTP Client Responses & Integer-Tag Fast Web Routing (`crates/tektite-runtime-core/src/{http_data_core,app_platform_core,core_abi}.rs`, `crates/tektite-runtime/src/stdlib_abi.rs`, `tektite-types`, `tektite-mir`, `tektite-codegen-clif`)**:
+  - Added handle-based `http_client_fetch(method, url, headers, body)` with `http_resp_status`, `http_resp_headers_json`, `http_resp_body`, and `http_resp_free` so callers receive parsed response status, JSON header maps, and bodies cleanly.
+  - Added zero-FFI-per-param integer-tag web routing (`web_route_id`, `web_match_id`, `web_params_json`) returning numeric route IDs and single-call JSON parameter maps.
+- **Ergonomic SQLite `f64` Statement Binding & Column Accessors (`crates/tektite-types`, `tektite-mir`)**:
+  - Added direct `sqlite_bind_f64(stmt, idx, val)` and `sqlite_col_f64(stmt, idx) -> f64` lowered automatically via IEEE-754 bitcasts to `sqlite_bind_f64_bits` / `sqlite_col_f64_bits`.
+- **String Comparison & Occurrence Counting (`str_cmp`, `str_count`) & `W023` Match-Pattern Lint (`crates/tektite-cli/src/lint.rs`, `tektite-types`, `tektite-mir`, `tektite-runtime`, `tektite-runtime-core`, `tektite-codegen-clif`)**:
+  - Added `str_cmp(a, b) -> i64` and `str_count(s, sub) -> i64` across Cranelift JIT, `tektite-runtime-core`, `tektite-runtime`, and lock-free C11 `str_intern.h`/`full_str_fast.h`.
+  - Added lint rule `W023` warning when an undefined `ALL_CAPS` identifier appears in a `match` arm pattern (catching accidental catch-all bindings instead of `const` matches), plus multi-pass fixed-point `const` evaluation and `const Str` pattern matching.
+- **4 Flagship Real-World Stress-Test Examples (`examples/62`–`65`), Full-Stack WASM Guide (`docs/fullstack-wasm.md`), & Cross-Language Full-Runtime Benchmark Suite (`benches/compare/bench_realworld_full.py`)**:
+  - Added `examples/62_miniloki_log_explorer/` (`10.9 KB` Brotli-11 WASM + SQLite WAL 10k ingest in `10.5 ms` + `7.2 µs/q` + LZ4 archive + live `epoll` SSE), `examples/63_hybrid_search_mcp.tek` (BM25 + 128-dim SIMD cosine + SQLite WAL + `derive(Cli, Mcp)` at `158 µs/q`), `examples/64_mini_redis_resp_server.tek` (`662 KB` standalone pipelined RESP2 server at **7.49M cmds/s** in-process / **603k cmds/s** loopback TCP), and `examples/65_parallel_analytics_1m.tek` (`666 KB` 4-thread 1M-row parallel analytics: **0.97 ms** transform+group-by = **1.55×** faster than Rust Rayon / **1.61×** vs Go / **11.9×** vs Polars, **3.42 ms** exact radix sort = **2.34×** vs Rust / **12.0×** vs Go / **1.54×** vs Polars).
+  - Added dedicated [docs/fullstack-wasm.md](docs/fullstack-wasm.md) architecture & authoring guide and `benches/compare/bench_realworld_full.py` + `benches/compare/rust/src/bin/rust_realworld_full.rs` benchmarking Tektite vs fat-LTO Rust, Go 1.27, and Python 3.14/Polars across Bytecode VM dispatch (**3.78 ms**, **1.00×** Go / **129×** Python), full-runtime String+Regex (**8.91 ms**, **1.03×** Rust `regex` / **2.79×** Go / **3.89×** Python), SQLite WAL+JSON (**7.32 ms**, **1.08×** Rust `rusqlite` / **2.26×** Python), loopback TCP RESP2, and 1M-row multi-threaded analytics (beating Rust on **4 / 6** real-world workloads and **16 / 16** pure-compute benchmarks).
+
+### Performance
+
+- **Zero-Header SIMD Vector Extensions & Gated C11 Runtime Helpers (`crates/tektite-codegen-clif/src/{c_release.rs,c_runtime/buf_arr.h}`)**:
+  - Replaced `<immintrin.h>` with zero-header GCC/Clang `__attribute__((vector_size(...)))` extensions and gated optional `TK_NEED_CRC32` / `TK_NEED_BUF_FS` sections, cutting SIMD/Buf `--release` compile latency **1.7×–1.8×** (`~300 ms → 147–172 ms`) while winning **16 / 16** pure-compute workloads vs Rust and Go.
+- **Lock-Free C11 `0x7E`-Tagged Bump-Arena Strings, Automatic Loop-Scoped Reset, & Raw-Pointer Regex/SQLite FFI (`crates/tektite-codegen-clif/src/{c_release.rs,c_runtime/full_str_fast.h}`, `crates/tektite-runtime/src/stdlib_abi.rs`)**:
+  - Added a lock-free C11 bump-arena string slab (`0x7E` tag, 64 KiB blocks, readable directly from Rust `with_str*`), automatic natural-loop-scoped `tk_fstr_arena_mark()`/`reset()` keeping temporary strings 100% L1-resident, zero-copy views for `trim`/`slice`/`split_get`, single-pass ASCII `to_lower`/`to_upper`, thread-local cached `regex` + `tk_rt_regex_{find_bounds,is_match}_raw`, and single-allocation `Arc<str>` in `STR_SLAB` — cutting full-runtime String+Regex pipelines **2.04×** (`18.13 → 8.91 ms`, **1.03×** faster than fat-LTO Rust `regex`, **2.79×** vs Go, **3.89×** vs Python).
+- **Live `sqlite3_stmt*` Prepared Statements & Pre-Escaped JSON Streaming (`crates/tektite-runtime/src/stdlib_abi.rs`)**:
+  - Unified SQLite connections and live compiled `rusqlite::ffi::sqlite3_stmt*` handles into `SqlitePool` (direct `sqlite3_prepare_v2` / `sqlite3_bind_*` / `sqlite3_step` / `sqlite3_reset` / `sqlite3_finalize`, zero `prepare_cached` SipHash lookup, zero `Vec<Value>` marshaling, pre-escaped JSON column prefixes, fast stack `itoa`) — cutting SQLite WAL 10k + 100 JSON queries from `11.32 → 7.32 ms` (**1.08×** faster than fat-LTO Rust `rusqlite`, **2.26×** vs Python `sqlite3`).
+- **Lazy POSIX Worker Thread Pool, Zero-`dup` `Arc<TcpStream>`, & Per-Map FNV-1a `StrMap` (`crates/tektite-codegen-clif/src/c_runtime/sync_closures.h`, `crates/tektite-runtime/src/stdlib_abi.rs`, `crates/tektite-runtime-core/src/{http_data_core,core_abi}.rs`)**:
+  - Backed `thread_spawn` / `thread_join` with a lazy `atexit`-joined POSIX worker pool (`TK_POOL_MAX = 64`), cutting 1M-row 4-thread parallel transform+group-by from `1.82 → 0.97 ms` (**1.55×** faster than Rust Rayon, **1.61×** vs Go, **11.9×** vs Polars).
+  - Replaced per-read/write `TcpStream::try_clone()` (`dup`+`close` syscalls) with `Arc<TcpStream>` + TLS read scratch buffer, enabled `TCP_NODELAY`, and upgraded `StrMap` to per-map `RwLock<HashMap<String, String, FnvBuildHasher>>` + non-write-invalidating TLS cache + `str_arena_mark()`/`reset()` in Example 64 (**7.49M cmds/s** in-process, **2.17×** speedup).
+- **VM Dispatch & Array Shadow Codegen (`crates/tektite-codegen-clif/src/{c_release.rs,c_runtime/composite.h}`)**:
+  - Maintained `TkArr*` shadow pointers across reassigned `var` arrays, hoisted `int64_t*` struct field pointers (`obj_shadows`) plus `TkArr*` / `TkBuf*` field shadows, always promoted fresh unique arrays (`fresh_unique_arr_ptrs`) to flat `int64_t* __restrict dptr` + `dlen` (zero register spilling), and colored single-basic-block scalar temporaries (`_bl_i64_*`, `_bl_f64_*`) for **1.32B steps/s** (`3.78 ms`) VM dispatch.
+
+### Fixed
+
+- **`GAP-014` Full-Runtime Crypto & Streaming TLS Linking (`crates/tektite-runtime/src/stdlib_abi.rs`)**:
+  - Exported all 22 `tk_rt_crypto_*_raw` and `tk_rt_tls_{read,write}_raw` FFI symbols in `libtektite_runtime.a` so `crypto_sha512_buf`, `crypto_hmac_sha256_buf`, Ed25519, ML-KEM-768, X25519, AEAD, and streaming TLS link cleanly in `RuntimeTier::Full` binaries.
+- **Cross-Thread `TK_MT` `TkArr`/`TkBuf` Visibility (`crates/tektite-codegen-clif/src/c_runtime/buf_arr.h`)**:
+  - Replaced thread-local-only `tk_buf_slots`/`tk_arr_slots` with lock-free chunked per-TID handle tables under `#ifdef TK_MT` so arrays and buffers created on the main thread are safely readable/mutable from `thread_spawn` workers (TSan & LSan 0-leak verified).
+- **Module-Call vs `Str` Method Disambiguation & GCC Unaligned Null-Guard (`crates/tektite-mir/src/lib.rs`, `crates/tektite-codegen-clif/src/c_release.rs`)**:
+  - Guarded `lower_stdlib_method` so module-qualified calls like `regex.replace(...)` are never hijacked by `Str.replace`, and added a null-pointer guard in `tk_store_i64_unaligned` eliminating GCC `-Wstringop-overflow` warnings.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

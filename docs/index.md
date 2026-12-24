@@ -17,7 +17,7 @@ hero:
       text: Get Started
       link: /getting-started
     - theme: alt
-      text: Examples (01–59)
+      text: Examples (01–65)
       link: /examples
     - theme: alt
       text: Benchmarks
@@ -54,9 +54,9 @@ features:
     linkText: Verification ledger
   - icon: 🧩
     title: Pure-.tek Full-Stack WASM & Native Desktop UI
-    details: Build zero-JS WebAssembly webapps (55+ Obsidian components, Power-User DataGrid, 50k-row 60 FPS VirtualScroller, pure-WASM SVG charts, localStorage persistence, static GitHub Pages export via --target wasm-site) AND zero-dep 3-OS Native Desktop GUIs (std::ui, 548 FPS @ 1080p).
-    link: /studio/index.html
-    linkText: Try Live WASM Studio →
+    details: Build zero-JS WebAssembly webapps (55+ Obsidian components, Power-User DataGrid, 50k-row 60 FPS VirtualScroller, pure-WASM SVG charts, offline-first sync, O(ready) SSE hub, static GitHub Pages export via --target wasm-site) AND zero-dep 3-OS Native Desktop GUIs (std::ui, 548 FPS @ 1080p).
+    link: /fullstack-wasm
+    linkText: Read Full-Stack WASM guide →
   - icon: 🛠️
     title: Complete Single-Binary Toolchain & LSP
     details: tektite new (--template wasm-app|native-gui), check (~1.6 ms), build (--standalone, --target wasm-site & 5-target cross), run, test, bench, fmt, lint, doc, map, show, lsp, top, sim, verify, inspect, and VS Code / Zed / Tree-sitter / Forge highlighters.

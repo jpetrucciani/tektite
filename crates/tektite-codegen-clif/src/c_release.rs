@@ -420,6 +420,8 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "rfork_attenuate" => Some(("tk_rt_rfork_attenuate", 2)),
         "str_print" => Some(("tk_rt_str_print", 1)),
         "str_contains" => Some(("tk_rt_str_contains", 2)),
+        "str_cmp" => Some(("tk_rt_str_cmp", 2)),
+        "str_count" => Some(("tk_rt_str_count", 2)),
         "str_slice" => Some(("tk_rt_str_slice", 3)),
         "fs_write_str" => Some(("tk_rt_fs_write_str", 2)),
         "fs_append_str" => Some(("tk_rt_fs_append_str", 2)),
@@ -893,6 +895,24 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "http_fetch_body" => Some(("tk_rt_http_fetch_body", 1)),
         "http_client_request" => Some(("tk_rt_http_client_request", 4)),
         "http_client_post" => Some(("tk_rt_http_client_post", 3)),
+        "http_client_fetch" => Some(("tk_rt_http_client_fetch", 4)),
+        "http_resp_status" => Some(("tk_rt_http_resp_status", 1)),
+        "http_resp_headers_json" => Some(("tk_rt_http_resp_headers_json", 1)),
+        "http_resp_header" => Some(("tk_rt_http_resp_header", 2)),
+        "http_resp_body" => Some(("tk_rt_http_resp_body", 1)),
+        "http_resp_free" => Some(("tk_rt_http_resp_free", 1)),
+        "web_route_id" => Some(("tk_rt_web_route_id", 4)),
+        "web_match_id" => Some(("tk_rt_web_match_id", 3)),
+        "web_params_json" => Some(("tk_rt_web_params_json", 0)),
+        "regex_compile" => Some(("tk_rt_regex_compile", 1)),
+        "regex_is_match" => Some(("tk_rt_regex_is_match", 2)),
+        "regex_find" => Some(("tk_rt_regex_find", 2)),
+        "regex_find_bounds" => Some(("tk_rt_regex_find_bounds", 3)),
+        "regex_captures_json" => Some(("tk_rt_regex_captures_json", 2)),
+        "regex_find_all_json" => Some(("tk_rt_regex_find_all_json", 2)),
+        "regex_replace" => Some(("tk_rt_regex_replace", 3)),
+        "regex_replace_all" => Some(("tk_rt_regex_replace_all", 3)),
+        "regex_free" => Some(("tk_rt_regex_free", 1)),
         "time_utc_rfc3339" => Some(("tk_rt_time_utc_rfc3339", 0)),
         "time_sleep_ms" => Some(("tk_rt_time_sleep_ms", 1)),
         "json_escape" => Some(("tk_rt_json_escape", 1)),
@@ -1199,6 +1219,7 @@ fn is_native_c11_str_sym(c_sym: &str) -> bool {
             | "tk_rt_str_slice"
             | "tk_rt_str_byte_at"
             | "tk_rt_str_contains"
+            | "tk_rt_str_count"
             | "tk_rt_str_starts_with"
             | "tk_rt_str_ends_with"
             | "tk_rt_str_find"
@@ -1270,6 +1291,7 @@ fn is_heavy_runtime_sym(c_sym: &str) -> bool {
             | "tk_rt_http_get_body"
     ) || c_sym.starts_with("tk_rt_test_")
         || c_sym.starts_with("tk_rt_assert_")
+        || c_sym.starts_with("tk_rt_regex_")
 }
 
 /// Output of emitting a C11 library (used for single-TU Python `abi3` extensions and `-O3` C libs).
@@ -1358,6 +1380,7 @@ fn emit_c11_unit(
     let mut uses_comp_skeymap = force_native_composite;
     let mut uses_native_sync = false;
     let mut uses_simd = false;
+    let mut uses_buf_fs = false;
     let mut uses_net = false;
     let mut uses_fd_poll = false;
     let mut uses_crc32 = false;
@@ -1556,13 +1579,22 @@ fn emit_c11_unit(
                                 | "buf_find_byte"
                                 | "buf_find_any3"
                                 | "buf_find_sub"
-                                | "buf_crc32"
-                                | "buf_crc32_range"
                                 | "slice_find_byte"
                                 | "slice_find_any3"
-                                | "slice_crc32"
                         ) {
                             uses_simd = true;
+                        }
+                        if matches!(
+                            callee.as_str(),
+                            "buf_readdir_typed"
+                                | "buf_read_file"
+                                | "buf_write_file"
+                                | "buf_write_stdout"
+                                | "fs_create_excl"
+                                | "fs_mkdir_mode"
+                                | "fs_rmdir"
+                        ) {
+                            uses_buf_fs = true;
                         }
                         if matches!(
                             callee.as_str(),
@@ -1727,16 +1759,19 @@ static inline __attribute__((always_inline)) int64_t tk_load_u32_unaligned(const
 }
 
 static inline __attribute__((always_inline)) int64_t tk_load_i64_unaligned(const uint8_t* p, int64_t idx) {
+    if (__builtin_expect(!p, 0)) return 0;
     int64_t v;
     memcpy(&v, p + (size_t)idx * sizeof(int64_t), sizeof(int64_t));
     return v;
 }
 
 static inline __attribute__((always_inline)) void tk_store_i64_unaligned(uint8_t* p, int64_t idx, int64_t v) {
+    if (__builtin_expect(!p, 0)) return;
     memcpy(p + (size_t)idx * sizeof(int64_t), &v, sizeof(int64_t));
 }
 
 static inline __attribute__((always_inline)) void tk_store_f64_unaligned(uint8_t* p, int64_t idx, double v) {
+    if (__builtin_expect(!p, 0)) return;
     memcpy(p + (size_t)idx * sizeof(double), &v, sizeof(double));
 }
 
@@ -2078,6 +2113,9 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
         if uses_simd {
             out.push_str("#define TK_NEED_SIMD 1\n");
         }
+        if uses_buf_fs {
+            out.push_str("#define TK_NEED_BUF_FS 1\n");
+        }
         if uses_crc32 {
             out.push_str("#define TK_NEED_CRC32 1\n");
         }
@@ -2132,18 +2170,43 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
     if !use_native_str_arena && tier == RuntimeTier::Full {
         out.push_str(
             "#define tk_rt_str_len tk_fstr_len\n\
+#define tk_rt_str_new_utf8 tk_fstr_new_utf8\n\
+#define tk_rt_str_free tk_fstr_free\n\
+#define tk_rt_regex_find_bounds tk_fstr_regex_find_bounds\n\
+#define tk_rt_regex_is_match tk_fstr_regex_is_match\n\
+#define tk_rt_sqlite_bind_str tk_fstr_sqlite_bind_str\n\
 #define tk_rt_str_byte_at tk_fstr_byte_at\n\
 #define tk_rt_str_eq tk_fstr_eq\n\
+#define tk_rt_str_cmp tk_fstr_cmp\n\
+#define tk_rt_str_from_f64_bits tk_fstr_from_f64_bits\n\
+#define tk_rt_str_to_f64_bits tk_fstr_to_f64_bits\n\
+#define tk_rt_str_replace tk_fstr_replace\n\
 #define tk_rt_str_hash_i64 tk_fstr_hash_i64\n\
 #define tk_rt_str_index_of tk_fstr_index_of\n\
 #define tk_rt_str_contains tk_fstr_contains\n\
+#define tk_rt_str_count tk_fstr_count\n\
 #define tk_rt_str_starts_with tk_fstr_starts_with\n\
 #define tk_rt_str_ends_with tk_fstr_ends_with\n\
 #define tk_rt_str_slice tk_fstr_slice\n\
 #define tk_rt_str_concat tk_fstr_concat\n\
 #define tk_rt_str_to_i64 tk_fstr_to_i64\n\
+#define tk_rt_str_from_i64 tk_fstr_from_i64\n\
+#define tk_rt_str_trim tk_fstr_trim\n\
+#define tk_rt_str_to_lower tk_fstr_to_lower\n\
+#define tk_rt_str_to_upper tk_fstr_to_upper\n\
+#define tk_rt_str_split_count tk_fstr_split_count\n\
+#define tk_rt_str_split_get tk_fstr_split_get\n\
 #define tk_rt_svec_get tk_fstr_svec_get\n\
-#define tk_rt_svec_len tk_fstr_svec_len\n\n",
+#define tk_rt_svec_len tk_fstr_svec_len\n\
+#define tk_rt_sbuf_begin tk_fsbuf_begin\n\
+#define tk_rt_sbuf_push_str tk_fsbuf_push_str\n\
+#define tk_rt_sbuf_push_i64 tk_fsbuf_push_i64\n\
+#define tk_rt_sbuf_push_bool tk_fsbuf_push_bool\n\
+#define tk_rt_sbuf_push_html_escape tk_fsbuf_push_html_escape\n\
+#define tk_rt_sbuf_push_svec tk_fsbuf_push_svec\n\
+#define tk_rt_sbuf_push_svec_html tk_fsbuf_push_svec_html\n\
+#define tk_rt_sbuf_finish tk_fsbuf_finish\n\
+#define tk_rt_sbuf_write_stdout tk_fsbuf_write_stdout\n\n",
         );
     }
 
@@ -2486,6 +2549,88 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
             break;
         }
     }
+    // Interprocedural fixed-point: user functions that transitively NEVER allocate/free `TkObj`
+    // table slots (`__obj_new`/`__obj_free`/`__drop_handle`/`closure_call*`), so `TkObj*` field
+    // pointer shadows (`l_h_flds`) remain valid across calls!
+    let mut obj_slot_stable_fns: BTreeSet<&str> = BTreeSet::new();
+    let is_obj_slot_mutating_intrinsic = |name: &str| {
+        matches!(name, "__obj_new" | "__obj_free" | "__drop_handle")
+            || name.starts_with("closure_call")
+    };
+    loop {
+        let mut changed = false;
+        for f in &reachable {
+            if obj_slot_stable_fns.contains(f.name.as_str()) {
+                continue;
+            }
+            let stable = f.blocks.iter().all(|bb| {
+                bb.insts.iter().all(|inst| match inst {
+                    MirInst::Call { callee, .. } => {
+                        if fn_map.contains_key(callee.as_str()) {
+                            obj_slot_stable_fns.contains(callee.as_str())
+                        } else {
+                            !is_obj_slot_mutating_intrinsic(callee.as_str())
+                        }
+                    }
+                    _ => true,
+                })
+            });
+            if stable {
+                obj_slot_stable_fns.insert(f.name.as_str());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Interprocedural fixed-point: user functions that transitively NEVER mutate struct fields
+    // (`__obj_set`), free/alloc obj slots, or free/alloc array slots, so hoisted struct-field
+    // `TkArr*` shadows (`l_h_f0_arr` for `h.kinds`, `h.a`, `h.b`, etc.) stay valid across calls!
+    let mut obj_field_arr_stable_fns: BTreeSet<&str> = BTreeSet::new();
+    let is_obj_field_arr_mutating_intrinsic = |name: &str| {
+        matches!(
+            name,
+            "__obj_new"
+                | "__obj_free"
+                | "__obj_set"
+                | "arr_new"
+                | "arr_from_slice"
+                | "arr_free"
+                | "vec_new"
+                | "vec_free"
+                | "__drop_handle"
+        ) || name.starts_with("closure_call")
+    };
+    loop {
+        let mut changed = false;
+        for f in &reachable {
+            if obj_field_arr_stable_fns.contains(f.name.as_str()) {
+                continue;
+            }
+            let stable = f.blocks.iter().all(|bb| {
+                bb.insts.iter().all(|inst| match inst {
+                    MirInst::Call { callee, .. } => {
+                        if fn_map.contains_key(callee.as_str()) {
+                            obj_field_arr_stable_fns.contains(callee.as_str())
+                        } else {
+                            !is_obj_field_arr_mutating_intrinsic(callee.as_str())
+                        }
+                    }
+                    _ => true,
+                })
+            });
+            if stable {
+                obj_field_arr_stable_fns.insert(f.name.as_str());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let enable_fstr_loop_arena =
+        !use_native_str_arena && tier == RuntimeTier::Full && !uses_native_sync;
     // Function definitions
     for f in &reachable {
         emit_fn(
@@ -2493,6 +2638,9 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
             &fn_map,
             &container_pure_fns,
             &arr_slot_stable_fns,
+            &obj_slot_stable_fns,
+            &obj_field_arr_stable_fns,
+            enable_fstr_loop_arena,
             &lit_ids,
             &asset_ids,
             &mir.const_arrays,
@@ -2797,6 +2945,9 @@ fn emit_fn(
     fn_map: &BTreeMap<&str, &MirFunction>,
     container_pure_fns: &BTreeSet<&str>,
     arr_slot_stable_fns: &BTreeSet<&str>,
+    obj_slot_stable_fns: &BTreeSet<&str>,
+    obj_field_arr_stable_fns: &BTreeSet<&str>,
+    enable_fstr_loop_arena: bool,
     lit_ids: &BTreeMap<String, usize>,
     asset_ids: &BTreeMap<(String, String), usize>,
     const_arrays: &BTreeMap<String, Vec<i64>>,
@@ -2843,51 +2994,33 @@ fn emit_fn(
     out.push_str(") {\n");
 
     let param_set: BTreeSet<u32> = f.params.iter().map(|p| p.local.0).collect();
-    // Prune dead local slots (left behind by MIR inlining/DCE) so large VM dispatchers emit
-    // far fewer stack slots and suffer less register pressure.
+    // Prune dead local slots AND track single-BB non-escaping scalar locals for coloring
+    // into a tiny shared pool (`_bl_i64_0..M`, `_bl_f64_0..K`) after container shadow sets
+    // are finalized (so shadowed container handles always keep their own `l_N` slot).
     let mut used_locals: BTreeSet<u32> = param_set.clone();
-    for bb in &f.blocks {
+    let mut local_bb_set: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+    let mut local_first_is_store: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut early_addr_taken: BTreeSet<u32> = BTreeSet::new();
+    for (bi, bb) in f.blocks.iter().enumerate() {
         for inst in &bb.insts {
             match inst {
-                MirInst::LoadLocal(_, l)
-                | MirInst::StoreLocal(l, _)
-                | MirInst::AddrOfLocal(_, l) => {
+                MirInst::LoadLocal(_, l) => {
                     used_locals.insert(l.0);
+                    local_bb_set.entry(l.0).or_default().insert(bi);
+                    local_first_is_store.entry(l.0).or_insert(false);
+                }
+                MirInst::StoreLocal(l, _) => {
+                    used_locals.insert(l.0);
+                    local_bb_set.entry(l.0).or_default().insert(bi);
+                    local_first_is_store.entry(l.0).or_insert(true);
+                }
+                MirInst::AddrOfLocal(_, l) => {
+                    used_locals.insert(l.0);
+                    early_addr_taken.insert(l.0);
                 }
                 _ => {}
             }
         }
-    }
-    for l in &f.locals {
-        if l.ty == MirType::Void || !used_locals.contains(&l.id.0) {
-            continue;
-        }
-        let is_val_struct = !l.is_inout_ptr
-            && is_exp
-            && matches!(&l.ty, MirType::Struct(sn) if is_repr_c_value_struct(sn, structs));
-        let init = if param_set.contains(&l.id.0) {
-            format!("p_{}", l.id.0)
-        } else if is_val_struct {
-            "{0}".to_string()
-        } else if l.is_inout_ptr || matches!(l.ty, MirType::BitStruct(_) | MirType::Ptr) {
-            "NULL".to_string()
-        } else if matches!(l.ty, MirType::Slice(_)) {
-            "{NULL, 0}".to_string()
-        } else if l.ty == MirType::F64 || l.ty == MirType::F32 {
-            "0.0".to_string()
-        } else if l.ty == MirType::F64x2 {
-            "{0.0, 0.0}".to_string()
-        } else if l.ty == MirType::I64x2 {
-            "{0, 0}".to_string()
-        } else {
-            "0".to_string()
-        };
-        let _ = writeln!(
-            out,
-            "    {} l_{} = {init};",
-            c_ty_for_fn(&l.ty, l.is_inout_ptr, is_exp, structs),
-            l.id.0
-        );
     }
 
     // For MVS `noalias` `Slice<T>` params, bind a `const uint8_t* __restrict` local shadow
@@ -2959,6 +3092,8 @@ fn emit_fn(
     let mut arr_ptr_shadows: BTreeSet<LocalId> = BTreeSet::new();
     let mut map_shadows: BTreeSet<LocalId> = BTreeSet::new();
     let mut soa_shadows: BTreeSet<LocalId> = BTreeSet::new();
+    let mut obj_shadows: BTreeSet<LocalId> = BTreeSet::new();
+    let mut vreg_to_obj_local: BTreeMap<VReg, LocalId> = BTreeMap::new();
     for (bi, bb) in f.blocks.iter().enumerate() {
         for (ii, inst) in bb.insts.iter().enumerate() {
             if let Some(d) = mir_inst_dst(inst) {
@@ -3057,6 +3192,36 @@ fn emit_fn(
     }
     for bb in &f.blocks {
         for inst in &bb.insts {
+            if let MirInst::LoadPtr(d, p, _) = inst
+                && let Some(&lid) = vreg_to_local.get(p)
+                && let Some(loc) = f.locals.get(lid.0 as usize)
+                && loc.is_inout_ptr
+                && matches!(loc.ty, MirType::Struct(_))
+            {
+                vreg_to_obj_local.insert(*d, lid);
+            }
+        }
+    }
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let MirInst::Call { callee, args, .. } = inst
+                && matches!(callee.as_str(), "__obj_get" | "__obj_set")
+                && let Some(a0) = args.first()
+            {
+                let obj_lid = vreg_to_obj_local.get(a0).copied().or_else(|| {
+                    vreg_to_local.get(a0).copied().filter(|lid| {
+                        f.locals.get(lid.0 as usize).is_some_and(|loc| {
+                            !loc.is_inout_ptr
+                                && matches!(loc.ty, MirType::Struct(ref sn) if !(is_exp && is_repr_c_value_struct(sn, structs)))
+                        })
+                    })
+                });
+                if let Some(lid) = obj_lid
+                    && !addr_taken_locals.contains(&lid)
+                {
+                    obj_shadows.insert(lid);
+                }
+            }
             if let MirInst::Call { callee, args, .. } = inst
                 && let Some(a0) = args.first()
                 && let Some(&lid) = vreg_to_local.get(a0)
@@ -3276,10 +3441,23 @@ fn emit_fn(
         }
     }
     buf_shadows.retain(|lid| !is_reassigned(lid));
+    // Reassigned `var` array locals (like `var code` / `var regs` in VM dispatch loops) stay in
+    // `arr_ptr_shadows` (`TkArr* l_N_arr`, refreshed at every `StoreLocal` and `may_touch_arr_slots`),
+    // guarded by per-BB `bb_vreg_local` so pre-reassignment VRegs never alias the new handle!
+    let mut reassigned_arr_ptr_shadows: BTreeSet<LocalId> = BTreeSet::new();
+    for &lid in arr_shadows.iter().chain(arr_ptr_shadows.iter()) {
+        if is_reassigned(&lid) && !addr_taken_locals.contains(&lid) {
+            reassigned_arr_ptr_shadows.insert(lid);
+        }
+    }
     arr_shadows.retain(|lid| !is_reassigned(lid));
-    arr_ptr_shadows.retain(|lid| !is_reassigned(lid));
+    arr_ptr_shadows.retain(|lid| !is_reassigned(lid) || reassigned_arr_ptr_shadows.contains(lid));
+    for &lid in &reassigned_arr_ptr_shadows {
+        arr_ptr_shadows.insert(lid);
+    }
     map_shadows.retain(|lid| !is_reassigned(lid));
     soa_shadows.retain(|lid| !is_reassigned(lid));
+    obj_shadows.retain(|lid| !is_reassigned(lid));
     let mut fresh_unique_bufs: BTreeSet<LocalId> = BTreeSet::new();
     for &lid in &buf_shadows {
         let is_fresh_unique = !param_set.contains(&lid.0)
@@ -3381,6 +3559,90 @@ fn emit_fn(
             arr_ptr_shadows.insert(lid);
         }
     }
+    // Assign single-BB color slots for eligible non-shadowed scalar locals
+    let mut local_color: BTreeMap<u32, String> = BTreeMap::new();
+    let mut max_bl_i64: usize = 0;
+    let mut max_bl_f64: usize = 0;
+    let mut bb_i64_used: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut bb_f64_used: BTreeMap<usize, usize> = BTreeMap::new();
+    for l in &f.locals {
+        if !used_locals.contains(&l.id.0)
+            || param_set.contains(&l.id.0)
+            || l.is_inout_ptr
+            || early_addr_taken.contains(&l.id.0)
+            || buf_shadows.contains(&l.id)
+            || arr_shadows.contains(&l.id)
+            || arr_ptr_shadows.contains(&l.id)
+            || map_shadows.contains(&l.id)
+            || soa_shadows.contains(&l.id)
+            || obj_shadows.contains(&l.id)
+            || restrict_slices.contains(&l.id)
+        {
+            continue;
+        }
+        let Some(bbs) = local_bb_set.get(&l.id.0) else {
+            continue;
+        };
+        if bbs.len() != 1 || !local_first_is_store.get(&l.id.0).copied().unwrap_or(false) {
+            continue;
+        }
+        let bi = *bbs.iter().next().unwrap();
+        match l.ty {
+            MirType::I64 | MirType::Bool | MirType::Str => {
+                let slot = *bb_i64_used.entry(bi).or_insert(0);
+                *bb_i64_used.get_mut(&bi).unwrap() += 1;
+                max_bl_i64 = max_bl_i64.max(slot + 1);
+                local_color.insert(l.id.0, format!("_bl_i64_{slot}"));
+            }
+            MirType::F64 => {
+                let slot = *bb_f64_used.entry(bi).or_insert(0);
+                *bb_f64_used.get_mut(&bi).unwrap() += 1;
+                max_bl_f64 = max_bl_f64.max(slot + 1);
+                local_color.insert(l.id.0, format!("_bl_f64_{slot}"));
+            }
+            _ => {}
+        }
+    }
+    for slot in 0..max_bl_i64 {
+        let _ = writeln!(out, "    int64_t _bl_i64_{slot} = 0;");
+    }
+    for slot in 0..max_bl_f64 {
+        let _ = writeln!(out, "    double _bl_f64_{slot} = 0.0;");
+    }
+    for l in &f.locals {
+        if l.ty == MirType::Void
+            || !used_locals.contains(&l.id.0)
+            || local_color.contains_key(&l.id.0)
+        {
+            continue;
+        }
+        let is_val_struct = !l.is_inout_ptr
+            && is_exp
+            && matches!(&l.ty, MirType::Struct(sn) if is_repr_c_value_struct(sn, structs));
+        let init = if param_set.contains(&l.id.0) {
+            format!("p_{}", l.id.0)
+        } else if is_val_struct {
+            "{0}".to_string()
+        } else if l.is_inout_ptr || matches!(l.ty, MirType::BitStruct(_) | MirType::Ptr) {
+            "NULL".to_string()
+        } else if matches!(l.ty, MirType::Slice(_)) {
+            "{NULL, 0}".to_string()
+        } else if l.ty == MirType::F64 || l.ty == MirType::F32 {
+            "0.0".to_string()
+        } else if l.ty == MirType::F64x2 {
+            "{0.0, 0.0}".to_string()
+        } else if l.ty == MirType::I64x2 {
+            "{0, 0}".to_string()
+        } else {
+            "0".to_string()
+        };
+        let _ = writeln!(
+            out,
+            "    {} l_{} = {init};",
+            c_ty_for_fn(&l.ty, l.is_inout_ptr, is_exp, structs),
+            l.id.0
+        );
+    }
     for &lid in &buf_shadows {
         if fresh_unique_bufs.contains(&lid) {
             let _ = writeln!(out, "    uint8_t* __restrict l_{}_ptr = NULL;", lid.0);
@@ -3411,6 +3673,9 @@ fn emit_fn(
             );
         }
     }
+    let use_flat_arr_ptr = arr_ptr_shadows.len() <= 2 && obj_shadows.is_empty();
+    let use_flat_obj_field_ptrs = false;
+    let mut fresh_unique_arr_ptrs: BTreeSet<LocalId> = BTreeSet::new();
     for &lid in &arr_ptr_shadows {
         let is_fresh_unique = !param_set.contains(&lid.0)
             && !copied_from_locals.contains(&lid)
@@ -3420,15 +3685,35 @@ fn emit_fn(
                     && fresh_arr_vregs.contains(&srcs[0])
                     && vreg_store_count.get(&srcs[0]).copied() == Some(1)
             });
+        let flat_this = use_flat_arr_ptr || is_fresh_unique;
         if is_fresh_unique {
+            fresh_unique_arr_ptrs.insert(lid);
             let _ = writeln!(out, "    TkArr* __restrict l_{}_arr = NULL;", lid.0);
+            if flat_this {
+                let _ = writeln!(out, "    int64_t* __restrict l_{}_dptr = NULL;", lid.0);
+            }
         } else {
             let _ = writeln!(out, "    TkArr* l_{}_arr = NULL;", lid.0);
+            if flat_this {
+                let _ = writeln!(out, "    int64_t* l_{}_dptr = NULL;", lid.0);
+            }
+        }
+        if flat_this {
+            let _ = writeln!(out, "    int64_t l_{}_dlen = 0;", lid.0);
         }
         if param_set.contains(&lid.0) {
-            let _ = writeln!(out, "    l_{0}_arr = tk_arr_lookup(l_{0});", lid.0);
+            if flat_this {
+                let _ = writeln!(
+                    out,
+                    "    l_{0}_arr = tk_arr_lookup(l_{0}); l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
+                    lid.0
+                );
+            } else {
+                let _ = writeln!(out, "    l_{0}_arr = tk_arr_lookup(l_{0});", lid.0);
+            }
         }
     }
+    let is_flat_arr_ptr = |lid: LocalId| use_flat_arr_ptr || fresh_unique_arr_ptrs.contains(&lid);
     for &lid in &map_shadows {
         let _ = writeln!(out, "    TkMap* l_{}_map = NULL;", lid.0);
         if param_set.contains(&lid.0) {
@@ -3453,6 +3738,493 @@ fn emit_fn(
             let _ = writeln!(out, "    l_{0}_soa = tk_soa_lookup(l_{0});", lid.0);
         }
     }
+    for &lid in &obj_shadows {
+        let is_inout = f.locals.get(lid.0 as usize).is_some_and(|l| l.is_inout_ptr);
+        let _ = writeln!(out, "    int64_t* l_{}_flds = NULL;", lid.0);
+        let _ = writeln!(out, "    int64_t l_{}_flen = 0;", lid.0);
+        if param_set.contains(&lid.0) {
+            if is_inout {
+                let _ = writeln!(
+                    out,
+                    "    {{ TkObj* _to = l_{0} ? tk_obj_lookup(*l_{0}) : NULL; l_{0}_flds = tk_obj_fields_ptr(_to); l_{0}_flen = _to ? _to->len : 0; }}",
+                    lid.0
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    {{ TkObj* _to = tk_obj_lookup(l_{0}); l_{0}_flds = tk_obj_fields_ptr(_to); l_{0}_flen = _to ? _to->len : 0; }}",
+                    lid.0
+                );
+            }
+        }
+    }
+    // Function-wide `TkBuf*` shadows for struct-field ByteBufs (e.g. `h.str_arena` on
+    // `inout h: Heap`), eliminating `tk_buf_lookup` across every arm of a VM dispatch loop!
+    let mut obj_field_buf_shadows: BTreeSet<(LocalId, i64)> = BTreeSet::new();
+    if !obj_shadows.is_empty() {
+        let mut scan_vreg_obj_field: BTreeMap<VReg, (LocalId, i64)> = BTreeMap::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let MirInst::Call { dst, callee, args } = inst {
+                    if callee == "__obj_get"
+                        && args.len() == 2
+                        && let Some(d) = dst
+                        && let Some(&fidx) = const_ints.get(&args[1])
+                        && fidx >= 0
+                    {
+                        let olid = vreg_to_obj_local
+                            .get(&args[0])
+                            .copied()
+                            .or_else(|| vreg_to_local.get(&args[0]).copied())
+                            .filter(|lid| obj_shadows.contains(lid));
+                        if let Some(olid) = olid {
+                            scan_vreg_obj_field.insert(*d, (olid, fidx));
+                        }
+                    } else if matches!(callee.as_str(), "buf_len" | "buf_get" | "buf_set")
+                        && let Some(a0) = args.first()
+                        && let Some(&(olid, fidx)) = scan_vreg_obj_field.get(a0)
+                    {
+                        obj_field_buf_shadows.insert((olid, fidx));
+                    }
+                }
+            }
+        }
+        for &(olid, fidx) in &obj_field_buf_shadows {
+            let _ = writeln!(out, "    TkBuf* l_{}_f{}_buf = NULL;", olid.0, fidx);
+            if use_flat_obj_field_ptrs {
+                let _ = writeln!(out, "    uint8_t* l_{}_f{}_bptr = NULL;", olid.0, fidx);
+                let _ = writeln!(out, "    int64_t l_{}_f{}_blen = 0;", olid.0, fidx);
+            }
+            if param_set.contains(&olid.0) {
+                if use_flat_obj_field_ptrs {
+                    let _ = writeln!(
+                        out,
+                        "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_bptr = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->ptr : NULL; l_{0}_f{1}_blen = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->len : 0;",
+                        olid.0, fidx
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL;",
+                        olid.0, fidx
+                    );
+                }
+            }
+        }
+    }
+    // Function-wide `TkArr*` shadows for struct-field arrays (e.g. `h.kinds`, `h.a`, `h.b` on
+    // `inout h: Heap`), eliminating `tk_arr_lookup` across every arm of a VM dispatch loop!
+    let mut obj_field_arr_shadows: BTreeSet<(LocalId, i64)> = BTreeSet::new();
+    if !obj_shadows.is_empty() {
+        let mut scan_vreg_obj_field: BTreeMap<VReg, (LocalId, i64)> = BTreeMap::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let MirInst::Call { dst, callee, args } = inst {
+                    if callee == "__obj_get"
+                        && args.len() == 2
+                        && let Some(d) = dst
+                        && let Some(&fidx) = const_ints.get(&args[1])
+                        && fidx >= 0
+                    {
+                        let olid = vreg_to_obj_local
+                            .get(&args[0])
+                            .copied()
+                            .or_else(|| vreg_to_local.get(&args[0]).copied())
+                            .filter(|lid| obj_shadows.contains(lid));
+                        if let Some(olid) = olid {
+                            scan_vreg_obj_field.insert(*d, (olid, fidx));
+                        }
+                    } else if matches!(
+                        callee.as_str(),
+                        "arr_len"
+                            | "vec_len"
+                            | "arr_get"
+                            | "vec_get"
+                            | "arr_set"
+                            | "vec_set"
+                            | "arr_push"
+                            | "vec_push"
+                    ) && let Some(a0) = args.first()
+                        && let Some(&(olid, fidx)) = scan_vreg_obj_field.get(a0)
+                    {
+                        obj_field_arr_shadows.insert((olid, fidx));
+                    }
+                }
+            }
+        }
+        for &(olid, fidx) in &obj_field_arr_shadows {
+            let _ = writeln!(out, "    TkArr* l_{}_f{}_arr = NULL;", olid.0, fidx);
+            if use_flat_obj_field_ptrs {
+                let _ = writeln!(out, "    int64_t* l_{}_f{}_dptr = NULL;", olid.0, fidx);
+                let _ = writeln!(out, "    int64_t l_{}_f{}_dlen = 0;", olid.0, fidx);
+            }
+            if param_set.contains(&olid.0) {
+                if use_flat_obj_field_ptrs {
+                    let _ = writeln!(
+                        out,
+                        "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
+                        olid.0, fidx
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL;",
+                        olid.0, fidx
+                    );
+                }
+            }
+        }
+    }
+
+    // Automatic loop-scoped C11 string arena mark/reset for `RuntimeTier::Full`:
+    // Keeps temporary strings created inside tight single-threaded loops (e.g. `str_trim`,
+    // `str_to_lower`, `str_replace`, `str_split_get`, `f"..."`) 100% resident in L1 cache!
+    let mut fstr_loop_marks: BTreeMap<tektite_mir::BlockId, tektite_mir::BlockId> = BTreeMap::new();
+    let mut fstr_loop_resets: BTreeMap<
+        (tektite_mir::BlockId, tektite_mir::BlockId),
+        tektite_mir::BlockId,
+    > = BTreeMap::new();
+    if enable_fstr_loop_arena {
+        let mut bid_to_idx: BTreeMap<tektite_mir::BlockId, usize> = BTreeMap::new();
+        let mut preds: BTreeMap<tektite_mir::BlockId, Vec<tektite_mir::BlockId>> = BTreeMap::new();
+        for (idx, bb) in f.blocks.iter().enumerate() {
+            bid_to_idx.insert(bb.id, idx);
+            let mut add_edge = |to: tektite_mir::BlockId| {
+                preds.entry(to).or_default().push(bb.id);
+            };
+            match &bb.term {
+                Terminator::Jump(t) => add_edge(*t),
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    add_edge(*then_bb);
+                    add_edge(*else_bb);
+                }
+                Terminator::SwitchInt {
+                    targets, otherwise, ..
+                } => {
+                    for &(_, t) in targets {
+                        add_edge(t);
+                    }
+                    add_edge(*otherwise);
+                }
+                Terminator::Return(_) => {}
+            }
+        }
+        let is_fstr_alloc_callee = |c: &str| {
+            matches!(
+                c,
+                "str_trim"
+                    | "str_to_lower"
+                    | "str_to_upper"
+                    | "str_replace"
+                    | "str_split_get"
+                    | "str_slice"
+                    | "str_concat"
+                    | "str_from_i64"
+                    | "str_from_f64_bits"
+                    | "sbuf_finish"
+            )
+        };
+        let is_fstr_non_retaining = |c: &str| {
+            matches!(
+                c,
+                "str_len"
+                    | "str_byte_at"
+                    | "str_eq"
+                    | "str_cmp"
+                    | "str_count"
+                    | "str_index_of"
+                    | "str_contains"
+                    | "str_starts_with"
+                    | "str_ends_with"
+                    | "str_hash_i64"
+                    | "str_blake3_i64"
+                    | "str_to_i64"
+                    | "str_to_f64_bits"
+                    | "str_from_i64"
+                    | "str_from_f64_bits"
+                    | "str_trim"
+                    | "str_to_lower"
+                    | "str_to_upper"
+                    | "str_replace"
+                    | "str_split_count"
+                    | "str_split_get"
+                    | "str_slice"
+                    | "str_concat"
+                    | "str_free"
+                    | "sbuf_begin"
+                    | "sbuf_push_str"
+                    | "sbuf_push_i64"
+                    | "sbuf_push_bool"
+                    | "sbuf_push_html_escape"
+                    | "sbuf_push_svec"
+                    | "sbuf_push_svec_html"
+                    | "sbuf_finish"
+                    | "sbuf_write_stdout"
+                    | "svec_get"
+                    | "svec_len"
+                    | "regex_is_match"
+                    | "regex_find_bounds"
+                    | "sqlite_bind_i64"
+                    | "sqlite_bind_f64_bits"
+                    | "sqlite_bind_str"
+                    | "sqlite_bind_null"
+                    | "sqlite_step"
+                    | "sqlite_reset"
+                    | "sqlite_stmt_query_json"
+                    | "buf_push_str"
+                    | "buf_push"
+                    | "buf_push_i64"
+                    | "stdout_write"
+                    | "time_mono_us"
+            ) || container_pure_fns.contains(c)
+        };
+        let mut claimed_blocks: BTreeSet<tektite_mir::BlockId> = BTreeSet::new();
+        for hdr_bb in &f.blocks {
+            let Terminator::Branch {
+                then_bb, else_bb, ..
+            } = hdr_bb.term
+            else {
+                continue;
+            };
+            let hdr_id = hdr_bb.id;
+            let fwd_reach =
+                |start: tektite_mir::BlockId| -> (BTreeSet<tektite_mir::BlockId>, bool) {
+                    let mut vis: BTreeSet<tektite_mir::BlockId> = BTreeSet::new();
+                    let mut q: Vec<tektite_mir::BlockId> = vec![start];
+                    let mut hits_hdr = false;
+                    while let Some(cur) = q.pop() {
+                        if cur == hdr_id {
+                            hits_hdr = true;
+                            continue;
+                        }
+                        if !vis.insert(cur) {
+                            continue;
+                        }
+                        if let Some(&ci) = bid_to_idx.get(&cur) {
+                            match &f.blocks[ci].term {
+                                Terminator::Jump(t) => q.push(*t),
+                                Terminator::Branch {
+                                    then_bb: tb,
+                                    else_bb: eb,
+                                    ..
+                                } => {
+                                    q.push(*tb);
+                                    q.push(*eb);
+                                }
+                                Terminator::SwitchInt {
+                                    targets, otherwise, ..
+                                } => {
+                                    for &(_, t) in targets {
+                                        q.push(t);
+                                    }
+                                    q.push(*otherwise);
+                                }
+                                Terminator::Return(_) => {}
+                            }
+                        }
+                    }
+                    (vis, hits_hdr)
+                };
+            let (then_fwd, then_loops) = fwd_reach(then_bb);
+            let (else_fwd, else_loops) = fwd_reach(else_bb);
+            let (body_entry, fwd_set) = if then_loops && !else_loops {
+                (then_bb, then_fwd)
+            } else if else_loops && !then_loops {
+                (else_bb, else_fwd)
+            } else {
+                continue;
+            };
+            let back_bbs: Vec<tektite_mir::BlockId> = fwd_set
+                .iter()
+                .copied()
+                .filter(|b| {
+                    bid_to_idx.get(b).is_some_and(
+                        |&bi| matches!(f.blocks[bi].term, Terminator::Jump(t) if t == hdr_id),
+                    )
+                })
+                .collect();
+            if back_bbs.is_empty() {
+                continue;
+            }
+            let mut body_blocks: BTreeSet<tektite_mir::BlockId> = BTreeSet::new();
+            let mut work: Vec<tektite_mir::BlockId> = back_bbs.clone();
+            while let Some(cur) = work.pop() {
+                if cur == hdr_id || !fwd_set.contains(&cur) || !body_blocks.insert(cur) {
+                    continue;
+                }
+                if let Some(ps) = preds.get(&cur) {
+                    for &p in ps {
+                        if p != hdr_id && fwd_set.contains(&p) && !body_blocks.contains(&p) {
+                            work.push(p);
+                        }
+                    }
+                }
+            }
+            if !body_blocks.contains(&body_entry) {
+                continue;
+            }
+            if body_blocks.iter().any(|b| claimed_blocks.contains(b))
+                || claimed_blocks.contains(&hdr_id)
+            {
+                continue;
+            }
+            let single_entry = preds
+                .get(&body_entry)
+                .is_some_and(|ps| ps.len() == 1 && ps[0] == hdr_id)
+                && body_blocks.iter().all(|&b| {
+                    preds.get(&b).is_none_or(|ps| {
+                        ps.iter().all(|&p| p == hdr_id || body_blocks.contains(&p))
+                    })
+                });
+            if !single_entry {
+                continue;
+            }
+            let mut has_fstr_alloc = false;
+            let mut safe = true;
+            let mut written_non_scalar_locals: BTreeSet<LocalId> = BTreeSet::new();
+            for &bid in &body_blocks {
+                let Some(&idx) = bid_to_idx.get(&bid) else {
+                    safe = false;
+                    break;
+                };
+                for inst in &f.blocks[idx].insts {
+                    match inst {
+                        MirInst::StorePtr(_, _) => {
+                            safe = false;
+                            break;
+                        }
+                        MirInst::Call { callee, .. } => {
+                            if is_fstr_alloc_callee(callee.as_str()) {
+                                has_fstr_alloc = true;
+                            }
+                            if !is_fstr_non_retaining(callee.as_str()) {
+                                safe = false;
+                                break;
+                            }
+                        }
+                        MirInst::StoreLocal(lid, _) => {
+                            let is_prim = f.locals.get(lid.0 as usize).is_some_and(|loc| {
+                                matches!(
+                                    loc.ty,
+                                    MirType::I64
+                                        | MirType::U64
+                                        | MirType::I32
+                                        | MirType::U32
+                                        | MirType::U16
+                                        | MirType::U8
+                                        | MirType::F64
+                                        | MirType::F32
+                                        | MirType::Bool
+                                        | MirType::Void
+                                )
+                            });
+                            if !is_prim {
+                                written_non_scalar_locals.insert(*lid);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !safe {
+                    break;
+                }
+            }
+            if !safe || !has_fstr_alloc {
+                continue;
+            }
+            if !written_non_scalar_locals.is_empty() {
+                for &lid in &written_non_scalar_locals {
+                    let read_outside = f.blocks.iter().any(|b| {
+                        !body_blocks.contains(&b.id)
+                            && b.insts
+                                .iter()
+                                .any(|inst| matches!(inst, MirInst::LoadLocal(_, l) if *l == lid))
+                    });
+                    if read_outside {
+                        safe = false;
+                        break;
+                    }
+                    if !local_color.contains_key(&lid.0) {
+                        let Some(&eidx) = bid_to_idx.get(&body_entry) else {
+                            safe = false;
+                            break;
+                        };
+                        let mut stored_in_entry = false;
+                        let mut read_before_store = false;
+                        for inst in &f.blocks[eidx].insts {
+                            match inst {
+                                MirInst::LoadLocal(_, l) if *l == lid && !stored_in_entry => {
+                                    read_before_store = true;
+                                    break;
+                                }
+                                MirInst::StoreLocal(l, _) if *l == lid => {
+                                    stored_in_entry = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if read_before_store
+                            || (!stored_in_entry
+                                && body_blocks.iter().any(|&bid| {
+                                    bid != body_entry
+                                        && bid_to_idx.get(&bid).is_some_and(|&i| {
+                                            let mut seen_store = false;
+                                            for inst in &f.blocks[i].insts {
+                                                match inst {
+                                                    MirInst::StoreLocal(l, _) if *l == lid => {
+                                                        seen_store = true;
+                                                    }
+                                                    MirInst::LoadLocal(_, l)
+                                                        if *l == lid && !seen_store =>
+                                                    {
+                                                        let all_preds_write = preds
+                                                            .get(&bid)
+                                                            .is_some_and(|ps| {
+                                                                !ps.is_empty()
+                                                                    && ps.iter().all(|p| {
+                                                                        body_blocks.contains(p)
+                                                                            && bid_to_idx
+                                                                                .get(p)
+                                                                                .is_some_and(
+                                                                                    |&pi| {
+                                                                                        f.blocks[pi].insts.iter().any(|pi_inst| matches!(pi_inst, MirInst::StoreLocal(pl, _) if *pl == lid))
+                                                                                    },
+                                                                                )
+                                                                    })
+                                                            });
+                                                        if !all_preds_write {
+                                                            return true;
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            false
+                                        })
+                                }))
+                        {
+                            safe = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !safe {
+                continue;
+            }
+            claimed_blocks.insert(hdr_id);
+            for &b in &body_blocks {
+                claimed_blocks.insert(b);
+            }
+            fstr_loop_marks.insert(body_entry, hdr_id);
+            for back in back_bbs {
+                fstr_loop_resets.insert((back, hdr_id), hdr_id);
+            }
+            let _ = writeln!(out, "    TkFStrMark _fm_{} = {{0, 0, 0}};", hdr_id.0);
+        }
+    }
 
     enum FusedSeg<'s> {
         Lit(&'s str),
@@ -3463,9 +4235,14 @@ fn emit_fn(
     // Track whether `main` has already injected an anti-fold barrier on large loop bounds (`>= 10_000`)
     for (bi, bb) in f.blocks.iter().enumerate() {
         let _ = writeln!(out, "bb_{}:;", bb.id.0);
+        if let Some(hdr_id) = fstr_loop_marks.get(&bb.id) {
+            let _ = writeln!(out, "    _fm_{} = tk_fstr_arena_mark();", hdr_id.0);
+        }
         let mut bb_vreg_local: BTreeMap<VReg, LocalId> = BTreeMap::new();
         let mut bb_arr_cache: BTreeMap<VReg, String> = BTreeMap::new();
         let mut bb_local_arr_cache: BTreeMap<LocalId, String> = BTreeMap::new();
+        let mut bb_vreg_obj_field: BTreeMap<VReg, (LocalId, i64)> = BTreeMap::new();
+        let mut bb_obj_field_arr_cache: BTreeMap<(LocalId, i64), String> = BTreeMap::new();
         // Pre-scan `sbuf_begin` .. `sbuf_finish` f-string sequences so bounded literal+int+bool
         // f-strings format directly in a C11 stack buffer with 1 single `tk_rt_str_new_raw` call!
         let mut fused_skip: BTreeSet<usize> = BTreeSet::new();
@@ -3677,11 +4454,20 @@ fn emit_fn(
                 }
                 MirInst::LoadLocal(d, l) => {
                     bb_vreg_local.insert(*d, *l);
-                    let _ = writeln!(out, "    v_{} = l_{};", d.0, l.0);
+                    if let Some(col) = local_color.get(&l.0) {
+                        let _ = writeln!(out, "    v_{} = {col};", d.0);
+                    } else {
+                        let _ = writeln!(out, "    v_{} = l_{};", d.0, l.0);
+                    }
                 }
                 MirInst::StoreLocal(l, s) => {
+                    bb_vreg_local.retain(|_, v| v != l);
                     bb_local_arr_cache.remove(l);
-                    let _ = writeln!(out, "    l_{} = v_{};", l.0, s.0);
+                    if let Some(col) = local_color.get(&l.0) {
+                        let _ = writeln!(out, "    {col} = v_{};", s.0);
+                    } else {
+                        let _ = writeln!(out, "    l_{} = v_{};", l.0, s.0);
+                    }
                     if buf_shadows.contains(l) {
                         let _ = writeln!(
                             out,
@@ -3697,13 +4483,68 @@ fn emit_fn(
                         );
                     }
                     if arr_ptr_shadows.contains(l) {
-                        let _ = writeln!(out, "    l_{0}_arr = tk_arr_lookup(l_{0});", l.0);
+                        if is_flat_arr_ptr(*l) {
+                            let _ = writeln!(
+                                out,
+                                "    l_{0}_arr = tk_arr_lookup(l_{0}); l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
+                                l.0
+                            );
+                        } else {
+                            let _ = writeln!(out, "    l_{0}_arr = tk_arr_lookup(l_{0});", l.0);
+                        }
                     }
                     if map_shadows.contains(l) {
                         let _ = writeln!(out, "    l_{0}_map = tk_map_lookup(l_{0});", l.0);
                     }
                     if soa_shadows.contains(l) {
                         let _ = writeln!(out, "    l_{0}_soa = tk_soa_lookup(l_{0});", l.0);
+                    }
+                    if obj_shadows.contains(l)
+                        && !f
+                            .locals
+                            .get(l.0 as usize)
+                            .is_some_and(|loc| loc.is_inout_ptr)
+                    {
+                        let _ = writeln!(
+                            out,
+                            "    {{ TkObj* _to = tk_obj_lookup(l_{0}); l_{0}_flds = tk_obj_fields_ptr(_to); l_{0}_flen = _to ? _to->len : 0; }}",
+                            l.0
+                        );
+                        for &(olid, fidx) in &obj_field_buf_shadows {
+                            if olid == *l {
+                                if use_flat_obj_field_ptrs {
+                                    let _ = writeln!(
+                                        out,
+                                        "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_bptr = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->ptr : NULL; l_{0}_f{1}_blen = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->len : 0;",
+                                        olid.0, fidx
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL;",
+                                        olid.0, fidx
+                                    );
+                                }
+                            }
+                        }
+                        for &(olid, fidx) in &obj_field_arr_shadows {
+                            if olid == *l {
+                                if use_flat_obj_field_ptrs {
+                                    let _ = writeln!(
+                                        out,
+                                        "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
+                                        olid.0, fidx
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL;",
+                                        olid.0, fidx
+                                    );
+                                }
+                            }
+                        }
+                        bb_obj_field_arr_cache.retain(|(olid, _), _| olid != l);
                     }
                 }
                 MirInst::AddrOfLocal(d, l) => {
@@ -3714,7 +4555,54 @@ fn emit_fn(
                 }
                 MirInst::StorePtr(p, s) => {
                     bb_local_arr_cache.clear();
+                    bb_obj_field_arr_cache.clear();
                     let _ = writeln!(out, "    *v_{} = v_{};", p.0, s.0);
+                    for &olid in &obj_shadows {
+                        if f.locals
+                            .get(olid.0 as usize)
+                            .is_some_and(|loc| loc.is_inout_ptr)
+                        {
+                            let _ = writeln!(
+                                out,
+                                "    {{ TkObj* _to = l_{0} ? tk_obj_lookup(*l_{0}) : NULL; l_{0}_flds = tk_obj_fields_ptr(_to); l_{0}_flen = _to ? _to->len : 0; }}",
+                                olid.0
+                            );
+                            for &(ol, fidx) in &obj_field_buf_shadows {
+                                if ol == olid {
+                                    if use_flat_obj_field_ptrs {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_bptr = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->ptr : NULL; l_{0}_f{1}_blen = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->len : 0;",
+                                            ol.0, fidx
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL;",
+                                            ol.0, fidx
+                                        );
+                                    }
+                                }
+                            }
+                            for &(ol, fidx) in &obj_field_arr_shadows {
+                                if ol == olid {
+                                    if use_flat_obj_field_ptrs {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
+                                            ol.0, fidx
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL;",
+                                            ol.0, fidx
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 MirInst::BinOp(d, op, a, b) => {
                     let expr = match op {
@@ -4237,6 +5125,86 @@ fn emit_fn(
                     }
                     if callee == "buf_len"
                         && args.len() == 1
+                        && let Some(&(olid, fidx)) = bb_vreg_obj_field.get(&args[0])
+                        && obj_field_buf_shadows.contains(&(olid, fidx))
+                    {
+                        if let Some(d) = dst {
+                            if use_flat_obj_field_ptrs {
+                                let _ =
+                                    writeln!(out, "    v_{} = l_{}_f{}_blen;", d.0, olid.0, fidx);
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = l_{}_f{}_buf ? l_{}_f{}_buf->len : 0LL;",
+                                    d.0, olid.0, fidx, olid.0, fidx
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if callee == "buf_get"
+                        && args.len() == 2
+                        && let Some(&(olid, fidx)) = bb_vreg_obj_field.get(&args[0])
+                        && obj_field_buf_shadows.contains(&(olid, fidx))
+                    {
+                        if let Some(d) = dst {
+                            if use_flat_obj_field_ptrs {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_blen, 1) ? (int64_t)l_{}_f{}_bptr[v_{}] : -1LL;",
+                                    d.0, args[1].0, olid.0, fidx, olid.0, fidx, args[1].0
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = __builtin_expect(l_{}_f{}_buf && (uint64_t)v_{} < (uint64_t)l_{}_f{}_buf->len, 1) ? (int64_t)l_{}_f{}_buf->ptr[v_{}] : -1LL;",
+                                    d.0,
+                                    olid.0,
+                                    fidx,
+                                    args[1].0,
+                                    olid.0,
+                                    fidx,
+                                    olid.0,
+                                    fidx,
+                                    args[1].0
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if callee == "buf_set"
+                        && args.len() == 3
+                        && let Some(&(olid, fidx)) = bb_vreg_obj_field.get(&args[0])
+                        && obj_field_buf_shadows.contains(&(olid, fidx))
+                    {
+                        if use_flat_obj_field_ptrs {
+                            let _ = writeln!(
+                                out,
+                                "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_blen, 1)) {{ l_{}_f{}_bptr[v_{}] = (uint8_t)v_{}; }}",
+                                args[1].0, olid.0, fidx, olid.0, fidx, args[1].0, args[2].0
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "    if (__builtin_expect(l_{}_f{}_buf && (uint64_t)v_{} < (uint64_t)l_{}_f{}_buf->len, 1)) {{ l_{}_f{}_buf->ptr[v_{}] = (uint8_t)v_{}; }}",
+                                olid.0,
+                                fidx,
+                                args[1].0,
+                                olid.0,
+                                fidx,
+                                olid.0,
+                                fidx,
+                                args[1].0,
+                                args[2].0
+                            );
+                        }
+                        if let Some(d) = dst {
+                            let _ = writeln!(out, "    v_{} = 0LL;", d.0);
+                        }
+                        continue;
+                    }
+                    if callee == "buf_len"
+                        && args.len() == 1
                         && let Some(&lid) = vreg_to_local.get(&args[0])
                         && buf_shadows.contains(&lid)
                     {
@@ -4343,18 +5311,158 @@ fn emit_fn(
                         }
                         continue;
                     }
+                    // Direct `TkObj` field-pointer shadows (`l_h_flds[k]`, zero `tk_obj_lookup`)
+                    if callee == "__obj_get" && args.len() == 2 {
+                        let obj_lid = vreg_to_obj_local
+                            .get(&args[0])
+                            .copied()
+                            .or_else(|| vreg_to_local.get(&args[0]).copied())
+                            .filter(|lid| obj_shadows.contains(lid));
+                        if let Some(olid) = obj_lid {
+                            if let Some(d) = dst {
+                                if let Some(&fidx) = const_ints.get(&args[1]) {
+                                    bb_vreg_obj_field.insert(*d, (olid, fidx));
+                                }
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = __builtin_expect(l_{}_flds && (uint64_t)v_{} < (uint64_t)l_{}_flen, 1) ? l_{}_flds[v_{}] : 0LL;",
+                                    d.0, olid.0, args[1].0, olid.0, olid.0, args[1].0
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                    if callee == "__obj_set" && args.len() == 3 {
+                        let obj_lid = vreg_to_obj_local
+                            .get(&args[0])
+                            .copied()
+                            .or_else(|| vreg_to_local.get(&args[0]).copied())
+                            .filter(|lid| obj_shadows.contains(lid));
+                        if let Some(olid) = obj_lid {
+                            if let Some(&fidx) = const_ints.get(&args[1]) {
+                                bb_obj_field_arr_cache.remove(&(olid, fidx));
+                            } else {
+                                bb_obj_field_arr_cache.retain(|(l, _), _| *l != olid);
+                            }
+                            if let Some(d) = dst {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect(l_{}_flds && (uint64_t)v_{} < (uint64_t)l_{}_flen, 1)) {{ l_{}_flds[v_{}] = v_{}; v_{} = 0LL; }} else {{ v_{} = -1LL; }}",
+                                    olid.0,
+                                    args[1].0,
+                                    olid.0,
+                                    olid.0,
+                                    args[1].0,
+                                    args[2].0,
+                                    d.0,
+                                    d.0
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect(l_{}_flds && (uint64_t)v_{} < (uint64_t)l_{}_flen, 1)) {{ l_{}_flds[v_{}] = v_{}; }}",
+                                    olid.0, args[1].0, olid.0, olid.0, args[1].0, args[2].0
+                                );
+                            }
+                            if let Some(&fidx) = const_ints.get(&args[1]) {
+                                if obj_field_buf_shadows.contains(&(olid, fidx)) {
+                                    if use_flat_obj_field_ptrs {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_bptr = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->ptr : NULL; l_{0}_f{1}_blen = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->len : 0;",
+                                            olid.0, fidx
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL;",
+                                            olid.0, fidx
+                                        );
+                                    }
+                                }
+                                if obj_field_arr_shadows.contains(&(olid, fidx)) {
+                                    if use_flat_obj_field_ptrs {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
+                                            olid.0, fidx
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL;",
+                                            olid.0, fidx
+                                        );
+                                    }
+                                }
+                            } else {
+                                for &(ol, fidx) in &obj_field_buf_shadows {
+                                    if ol == olid {
+                                        if use_flat_obj_field_ptrs {
+                                            let _ = writeln!(
+                                                out,
+                                                "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_bptr = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->ptr : NULL; l_{0}_f{1}_blen = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->len : 0;",
+                                                ol.0, fidx
+                                            );
+                                        } else {
+                                            let _ = writeln!(
+                                                out,
+                                                "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL;",
+                                                ol.0, fidx
+                                            );
+                                        }
+                                    }
+                                }
+                                for &(ol, fidx) in &obj_field_arr_shadows {
+                                    if ol == olid {
+                                        if use_flat_obj_field_ptrs {
+                                            let _ = writeln!(
+                                                out,
+                                                "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
+                                                ol.0, fidx
+                                            );
+                                        } else {
+                                            let _ = writeln!(
+                                                out,
+                                                "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL;",
+                                                ol.0, fidx
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    let resolve_arr_shadow = |vr: VReg| -> Option<LocalId> {
+                        if let Some(&lid) = bb_vreg_local.get(&vr)
+                            && (arr_shadows.contains(&lid) || arr_ptr_shadows.contains(&lid))
+                        {
+                            return Some(lid);
+                        }
+                        if let Some(&lid) = vreg_to_local.get(&vr)
+                            && !reassigned_arr_ptr_shadows.contains(&lid)
+                            && (arr_shadows.contains(&lid) || arr_ptr_shadows.contains(&lid))
+                        {
+                            return Some(lid);
+                        }
+                        None
+                    };
                     if matches!(callee.as_str(), "arr_len" | "vec_len")
                         && args.len() == 1
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && (arr_shadows.contains(&lid) || arr_ptr_shadows.contains(&lid))
+                        && let Some(lid) = resolve_arr_shadow(args[0])
                     {
                         if let Some(d) = dst {
                             if arr_ptr_shadows.contains(&lid) {
-                                let _ = writeln!(
-                                    out,
-                                    "    v_{} = l_{}_arr ? l_{}_arr->len : 0LL;",
-                                    d.0, lid.0, lid.0
-                                );
+                                if is_flat_arr_ptr(lid) {
+                                    let _ = writeln!(out, "    v_{} = l_{}_dlen;", d.0, lid.0);
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    v_{} = l_{}_arr ? l_{}_arr->len : 0LL;",
+                                        d.0, lid.0, lid.0
+                                    );
+                                }
                             } else {
                                 let _ = writeln!(out, "    v_{} = l_{}_len;", d.0, lid.0);
                             }
@@ -4363,21 +5471,37 @@ fn emit_fn(
                     }
                     if matches!(callee.as_str(), "arr_get" | "vec_get")
                         && args.len() == 2
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && (arr_shadows.contains(&lid) || arr_ptr_shadows.contains(&lid))
+                        && let Some(lid) = resolve_arr_shadow(args[0])
                     {
                         if let Some(d) = dst {
                             if arr_ptr_shadows.contains(&lid) {
                                 let len_lid = soa_len_owner
                                     .get(&lid)
                                     .copied()
-                                    .filter(|c0| arr_ptr_shadows.contains(c0))
+                                    .filter(|c0| {
+                                        arr_ptr_shadows.contains(c0)
+                                            && !reassigned_arr_ptr_shadows.contains(c0)
+                                    })
                                     .unwrap_or(lid);
-                                let _ = writeln!(
-                                    out,
-                                    "    v_{} = __builtin_expect(l_{}_arr && l_{}_arr && (uint64_t)v_{} < (uint64_t)l_{}_arr->len, 1) ? l_{}_arr->ptr[v_{}] : 0LL;",
-                                    d.0, lid.0, len_lid.0, args[1].0, len_lid.0, lid.0, args[1].0
-                                );
+                                if is_flat_arr_ptr(lid) && is_flat_arr_ptr(len_lid) {
+                                    let _ = writeln!(
+                                        out,
+                                        "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_dlen, 1) ? l_{}_dptr[v_{}] : 0LL;",
+                                        d.0, args[1].0, len_lid.0, lid.0, args[1].0
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    v_{} = __builtin_expect(l_{}_arr && l_{}_arr && (uint64_t)v_{} < (uint64_t)l_{}_arr->len, 1) ? l_{}_arr->ptr[v_{}] : 0LL;",
+                                        d.0,
+                                        lid.0,
+                                        len_lid.0,
+                                        args[1].0,
+                                        len_lid.0,
+                                        lid.0,
+                                        args[1].0
+                                    );
+                                }
                             } else {
                                 let _ = writeln!(
                                     out,
@@ -4390,12 +5514,25 @@ fn emit_fn(
                     }
                     if matches!(callee.as_str(), "arr_set" | "vec_set")
                         && args.len() == 3
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && (arr_shadows.contains(&lid) || arr_ptr_shadows.contains(&lid))
+                        && let Some(lid) = resolve_arr_shadow(args[0])
                     {
                         let ok_ret = if callee == "vec_set" { "1LL" } else { "0LL" };
                         if arr_ptr_shadows.contains(&lid) {
-                            if let Some(d) = dst {
+                            if is_flat_arr_ptr(lid) {
+                                if let Some(d) = dst {
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_dlen, 1)) {{ l_{}_dptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
+                                        args[1].0, lid.0, lid.0, args[1].0, args[2].0, d.0, d.0
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_dlen, 1)) {{ l_{}_dptr[v_{}] = v_{}; }}",
+                                        args[1].0, lid.0, lid.0, args[1].0, args[2].0
+                                    );
+                                }
+                            } else if let Some(d) = dst {
                                 let _ = writeln!(
                                     out,
                                     "    if (__builtin_expect(l_{}_arr && (uint64_t)v_{} < (uint64_t)l_{}_arr->len, 1)) {{ l_{}_arr->ptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
@@ -4425,7 +5562,7 @@ fn emit_fn(
                     }
                     if matches!(callee.as_str(), "arr_push" | "vec_push")
                         && args.len() == 2
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
+                        && let Some(lid) = resolve_arr_shadow(args[0])
                         && arr_ptr_shadows.contains(&lid)
                     {
                         let push_fn = if callee == "vec_push" {
@@ -4446,8 +5583,38 @@ fn emit_fn(
                                 lid.0, args[1].0
                             );
                         }
+                        if is_flat_arr_ptr(lid) {
+                            let _ = writeln!(
+                                out,
+                                "    l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
+                                lid.0
+                            );
+                        }
+                        let pushed_unique = fresh_unique_arr_ptrs.contains(&lid);
+                        if !pushed_unique {
+                            if use_flat_arr_ptr {
+                                for &alid in &arr_ptr_shadows {
+                                    if alid != lid && !fresh_unique_arr_ptrs.contains(&alid) {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
+                                            alid.0
+                                        );
+                                    }
+                                }
+                            }
+                            if use_flat_obj_field_ptrs {
+                                for &(olid, fidx) in &obj_field_arr_shadows {
+                                    let _ = writeln!(
+                                        out,
+                                        "    l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
+                                        olid.0, fidx
+                                    );
+                                }
+                            }
+                        }
                         for &alid in &arr_shadows {
-                            if !fresh_unique_arrs.contains(&alid) {
+                            if !fresh_unique_arrs.contains(&alid) && !pushed_unique {
                                 let _ = writeln!(
                                     out,
                                     "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
@@ -4456,6 +5623,65 @@ fn emit_fn(
                             }
                         }
                         continue;
+                    }
+                    // Direct `dptr`/`dlen` fast path for `obj_field_arr_shadows` when register budget permits.
+                    if use_flat_obj_field_ptrs
+                        && matches!(
+                            callee.as_str(),
+                            "arr_len" | "vec_len" | "arr_get" | "vec_get" | "arr_set" | "vec_set"
+                        )
+                        && !args.is_empty()
+                        && let Some(&(olid, fidx)) = bb_vreg_obj_field.get(&args[0])
+                        && obj_field_arr_shadows.contains(&(olid, fidx))
+                    {
+                        match callee.as_str() {
+                            "arr_len" | "vec_len" if args.len() == 1 => {
+                                if let Some(d) = dst {
+                                    let _ = writeln!(
+                                        out,
+                                        "    v_{} = l_{}_f{}_dlen;",
+                                        d.0, olid.0, fidx
+                                    );
+                                }
+                                continue;
+                            }
+                            "arr_get" | "vec_get" if args.len() == 2 => {
+                                if let Some(d) = dst {
+                                    let _ = writeln!(
+                                        out,
+                                        "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_dlen, 1) ? l_{}_f{}_dptr[v_{}] : 0LL;",
+                                        d.0, args[1].0, olid.0, fidx, olid.0, fidx, args[1].0
+                                    );
+                                }
+                                continue;
+                            }
+                            "arr_set" | "vec_set" if args.len() == 3 => {
+                                let ok_ret = if callee == "vec_set" { "1LL" } else { "0LL" };
+                                if let Some(d) = dst {
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_dlen, 1)) {{ l_{}_f{}_dptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
+                                        args[1].0,
+                                        olid.0,
+                                        fidx,
+                                        olid.0,
+                                        fidx,
+                                        args[1].0,
+                                        args[2].0,
+                                        d.0,
+                                        d.0
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_dlen, 1)) {{ l_{}_f{}_dptr[v_{}] = v_{}; }}",
+                                        args[1].0, olid.0, fidx, olid.0, fidx, args[1].0, args[2].0
+                                    );
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
                     // Per-basic-block `TkArr*` cache for handles not in `arr_shadows`/`arr_ptr_shadows`
                     // (e.g. struct-field arrays like `h.kinds`, `h.a`, `h.b` or reassigned `regs`/`code`).
@@ -4473,10 +5699,20 @@ fn emit_fn(
                     {
                         let h_vr = args[0];
                         let h_lid = bb_vreg_local.get(&h_vr).copied();
-                        let ta_var = if let Some(cached) = bb_arr_cache.get(&h_vr) {
+                        let h_obj_fld = bb_vreg_obj_field.get(&h_vr).copied();
+                        let ta_var = if let Some(of) = h_obj_fld
+                            && obj_field_arr_shadows.contains(&of)
+                        {
+                            format!("l_{}_f{}_arr", of.0.0, of.1)
+                        } else if let Some(cached) = bb_arr_cache.get(&h_vr) {
                             cached.clone()
                         } else if let Some(lid) = h_lid
                             && let Some(cached) = bb_local_arr_cache.get(&lid)
+                        {
+                            bb_arr_cache.insert(h_vr, cached.clone());
+                            cached.clone()
+                        } else if let Some(of) = h_obj_fld
+                            && let Some(cached) = bb_obj_field_arr_cache.get(&of)
                         {
                             bb_arr_cache.insert(h_vr, cached.clone());
                             cached.clone()
@@ -4487,6 +5723,9 @@ fn emit_fn(
                             bb_arr_cache.insert(h_vr, name.clone());
                             if let Some(lid) = h_lid {
                                 bb_local_arr_cache.insert(lid, name.clone());
+                            }
+                            if let Some(of) = h_obj_fld {
+                                bb_obj_field_arr_cache.insert(of, name.clone());
                             }
                             name
                         };
@@ -4553,6 +5792,26 @@ fn emit_fn(
                                             out,
                                             "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
                                             alid.0
+                                        );
+                                    }
+                                }
+                                if use_flat_arr_ptr {
+                                    for &alid in &arr_ptr_shadows {
+                                        if !fresh_unique_arr_ptrs.contains(&alid) {
+                                            let _ = writeln!(
+                                                out,
+                                                "    l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
+                                                alid.0
+                                            );
+                                        }
+                                    }
+                                }
+                                if use_flat_obj_field_ptrs {
+                                    for &(olid, fidx) in &obj_field_arr_shadows {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
+                                            olid.0, fidx
                                         );
                                     }
                                 }
@@ -4836,6 +6095,16 @@ fn emit_fn(
                             );
                         let may_touch_soa_slots = is_user_fn
                             || matches!(callee.as_str(), "soa_new" | "soa_free" | "__drop_handle");
+                        let may_touch_obj_slots = (is_user_fn
+                            && !obj_slot_stable_fns.contains(callee.as_str()))
+                            || matches!(
+                                callee.as_str(),
+                                "__obj_new" | "__obj_free" | "__drop_handle"
+                            )
+                            || callee.starts_with("closure_call");
+                        if is_user_fn && !is_pure_user_fn {
+                            bb_obj_field_arr_cache.clear();
+                        }
                         if may_touch_buf {
                             let is_buf_alloc_only = !is_user_fn
                                 && matches!(
@@ -4921,13 +6190,120 @@ fn emit_fn(
                                     lid.0
                                 );
                             }
+                            for &lid in &arr_ptr_shadows {
+                                if !is_flat_arr_ptr(lid) {
+                                    continue;
+                                }
+                                let must_refresh = if is_user_fn {
+                                    !fresh_unique_arr_ptrs.contains(&lid)
+                                } else {
+                                    match target_lid {
+                                        Some(tlid) => {
+                                            tlid == lid
+                                                || (!fresh_unique_arr_ptrs.contains(&lid)
+                                                    && !fresh_unique_arr_ptrs.contains(&tlid))
+                                        }
+                                        None => true,
+                                    }
+                                };
+                                if !must_refresh {
+                                    continue;
+                                }
+                                let _ = writeln!(
+                                    out,
+                                    "    l_{0}_arr = tk_arr_lookup(l_{0}); l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
+                                    lid.0
+                                );
+                            }
+                            if use_flat_obj_field_ptrs {
+                                for &(olid, fidx) in &obj_field_arr_shadows {
+                                    let _ = writeln!(
+                                        out,
+                                        "    l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
+                                        olid.0, fidx
+                                    );
+                                }
+                            }
                         }
                         if may_touch_arr_slots {
                             bb_arr_cache.clear();
                             bb_local_arr_cache.clear();
+                            bb_obj_field_arr_cache.clear();
                             for &lid in &arr_ptr_shadows {
-                                let _ =
-                                    writeln!(out, "    l_{0}_arr = tk_arr_lookup(l_{0});", lid.0);
+                                if is_flat_arr_ptr(lid) {
+                                    let _ = writeln!(
+                                        out,
+                                        "    l_{0}_arr = tk_arr_lookup(l_{0}); l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
+                                        lid.0
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    l_{0}_arr = tk_arr_lookup(l_{0});",
+                                        lid.0
+                                    );
+                                }
+                            }
+                        }
+                        if may_touch_obj_slots {
+                            bb_obj_field_arr_cache.clear();
+                            for &olid in &obj_shadows {
+                                if f.locals
+                                    .get(olid.0 as usize)
+                                    .is_some_and(|loc| loc.is_inout_ptr)
+                                {
+                                    let _ = writeln!(
+                                        out,
+                                        "    {{ TkObj* _to = l_{0} ? tk_obj_lookup(*l_{0}) : NULL; l_{0}_flds = tk_obj_fields_ptr(_to); l_{0}_flen = _to ? _to->len : 0; }}",
+                                        olid.0
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    {{ TkObj* _to = tk_obj_lookup(l_{0}); l_{0}_flds = tk_obj_fields_ptr(_to); l_{0}_flen = _to ? _to->len : 0; }}",
+                                        olid.0
+                                    );
+                                }
+                            }
+                        }
+                        if (may_touch_buf || may_touch_obj_slots || callee == "__obj_set")
+                            && !obj_field_buf_shadows.is_empty()
+                        {
+                            for &(olid, fidx) in &obj_field_buf_shadows {
+                                if use_flat_obj_field_ptrs {
+                                    let _ = writeln!(
+                                        out,
+                                        "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_bptr = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->ptr : NULL; l_{0}_f{1}_blen = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->len : 0;",
+                                        olid.0, fidx
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL;",
+                                        olid.0, fidx
+                                    );
+                                }
+                            }
+                        }
+                        let may_touch_obj_field_arr = may_touch_arr_slots
+                            || may_touch_obj_slots
+                            || (is_user_fn && !obj_field_arr_stable_fns.contains(callee.as_str()))
+                            || callee == "__obj_set";
+                        if may_touch_obj_field_arr && !obj_field_arr_shadows.is_empty() {
+                            for &(olid, fidx) in &obj_field_arr_shadows {
+                                if use_flat_obj_field_ptrs {
+                                    let _ = writeln!(
+                                        out,
+                                        "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
+                                        olid.0, fidx
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL;",
+                                        olid.0, fidx
+                                    );
+                                }
                             }
                         }
                         if may_touch_map_slots {
@@ -4986,6 +6362,9 @@ fn emit_fn(
         }
         match &bb.term {
             Terminator::Jump(t) => {
+                if let Some(hdr_id) = fstr_loop_resets.get(&(bb.id, *t)) {
+                    let _ = writeln!(out, "    tk_fstr_arena_reset(_fm_{});", hdr_id.0);
+                }
                 let _ = writeln!(out, "    goto bb_{};", t.0);
             }
             Terminator::Branch {

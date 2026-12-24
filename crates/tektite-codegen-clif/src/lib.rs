@@ -412,6 +412,14 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_str_contains as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_str_cmp",
+            tektite_runtime::stdlib_abi::tk_rt_str_cmp as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_str_count",
+            tektite_runtime::stdlib_abi::tk_rt_str_count as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_str_slice",
             tektite_runtime::stdlib_abi::tk_rt_str_slice as *const u8,
         );
@@ -1333,6 +1341,78 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_http_client_post",
             tektite_runtime::stdlib_abi::tk_rt_http_client_post as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_http_client_fetch",
+            tektite_runtime::stdlib_abi::tk_rt_http_client_fetch as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_http_resp_status",
+            tektite_runtime::stdlib_abi::tk_rt_http_resp_status as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_http_resp_headers_json",
+            tektite_runtime::stdlib_abi::tk_rt_http_resp_headers_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_http_resp_header",
+            tektite_runtime::stdlib_abi::tk_rt_http_resp_header as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_http_resp_body",
+            tektite_runtime::stdlib_abi::tk_rt_http_resp_body as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_http_resp_free",
+            tektite_runtime::stdlib_abi::tk_rt_http_resp_free as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_web_route_id",
+            tektite_runtime::stdlib_abi::tk_rt_web_route_id as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_web_match_id",
+            tektite_runtime::stdlib_abi::tk_rt_web_match_id as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_web_params_json",
+            tektite_runtime::stdlib_abi::tk_rt_web_params_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_compile",
+            tektite_runtime::stdlib_abi::tk_rt_regex_compile as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_is_match",
+            tektite_runtime::stdlib_abi::tk_rt_regex_is_match as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_find",
+            tektite_runtime::stdlib_abi::tk_rt_regex_find as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_find_bounds",
+            tektite_runtime::stdlib_abi::tk_rt_regex_find_bounds as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_captures_json",
+            tektite_runtime::stdlib_abi::tk_rt_regex_captures_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_find_all_json",
+            tektite_runtime::stdlib_abi::tk_rt_regex_find_all_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_replace",
+            tektite_runtime::stdlib_abi::tk_rt_regex_replace as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_replace_all",
+            tektite_runtime::stdlib_abi::tk_rt_regex_replace_all as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_free",
+            tektite_runtime::stdlib_abi::tk_rt_regex_free as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_closure_new",
@@ -4145,6 +4225,8 @@ impl ClifJit {
                 "tk_rt_str_contains",
                 &[types::I64, types::I64],
             ),
+            ("str_cmp", "tk_rt_str_cmp", &[types::I64, types::I64]),
+            ("str_count", "tk_rt_str_count", &[types::I64, types::I64]),
             (
                 "str_slice",
                 "tk_rt_str_slice",
@@ -4898,6 +4980,68 @@ impl ClifJit {
                 "tk_rt_http_client_post",
                 &[types::I64, types::I64, types::I64],
             ),
+            (
+                "http_client_fetch",
+                "tk_rt_http_client_fetch",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("http_resp_status", "tk_rt_http_resp_status", &[types::I64]),
+            (
+                "http_resp_headers_json",
+                "tk_rt_http_resp_headers_json",
+                &[types::I64],
+            ),
+            (
+                "http_resp_header",
+                "tk_rt_http_resp_header",
+                &[types::I64, types::I64],
+            ),
+            ("http_resp_body", "tk_rt_http_resp_body", &[types::I64]),
+            ("http_resp_free", "tk_rt_http_resp_free", &[types::I64]),
+            (
+                "web_route_id",
+                "tk_rt_web_route_id",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "web_match_id",
+                "tk_rt_web_match_id",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("web_params_json", "tk_rt_web_params_json", &[]),
+            ("regex_compile", "tk_rt_regex_compile", &[types::I64]),
+            (
+                "regex_is_match",
+                "tk_rt_regex_is_match",
+                &[types::I64, types::I64],
+            ),
+            ("regex_find", "tk_rt_regex_find", &[types::I64, types::I64]),
+            (
+                "regex_find_bounds",
+                "tk_rt_regex_find_bounds",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "regex_captures_json",
+                "tk_rt_regex_captures_json",
+                &[types::I64, types::I64],
+            ),
+            (
+                "regex_find_all_json",
+                "tk_rt_regex_find_all_json",
+                &[types::I64, types::I64],
+            ),
+            (
+                "regex_replace",
+                "tk_rt_regex_replace",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "regex_replace_all",
+                "tk_rt_regex_replace_all",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("regex_free", "tk_rt_regex_free", &[types::I64]),
             (
                 "__closure_new",
                 "tk_rt_closure_new",

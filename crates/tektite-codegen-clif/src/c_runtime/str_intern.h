@@ -221,6 +221,28 @@ TK_INLINE int64_t tk_cstr_contains(int64_t hay, int64_t pat) {
     return tk_cstr_find(hay, pat) >= 0 ? 1 : 0;
 }
 
+static inline int64_t tk_cstr_count(int64_t hay, int64_t pat) {
+    int64_t hl = 0, pl = 0;
+    const uint8_t* hp = tk_cstr_ptr(hay, &hl);
+    const uint8_t* pp = tk_cstr_ptr(pat, &pl);
+    if (pl <= 0 || pl > hl) return 0;
+    int64_t cnt = 0;
+    const uint8_t* cur = hp;
+    const uint8_t* end = hp + hl;
+    uint8_t first = pp[0];
+    while (cur + pl <= end) {
+        const uint8_t* hit = (const uint8_t*)memchr(cur, first, (size_t)(end - pl - cur + 1));
+        if (!hit) break;
+        if (pl == 1 || memcmp(hit + 1, pp + 1, (size_t)(pl - 1)) == 0) {
+            cnt++;
+            cur = hit + pl;
+        } else {
+            cur = hit + 1;
+        }
+    }
+    return cnt;
+}
+
 TK_INLINE int64_t tk_cstr_starts_with(int64_t hay, int64_t pre) {
     int64_t hl, pl;
     const uint8_t* hp = tk_cstr_ptr(hay, &hl);
@@ -470,6 +492,7 @@ static inline int64_t tk_csbuf_write_stdout(void) {
 #define tk_rt_str_slice tk_cstr_slice
 #define tk_rt_str_byte_at tk_cstr_byte_at
 #define tk_rt_str_contains tk_cstr_contains
+#define tk_rt_str_count tk_cstr_count
 #define tk_rt_str_starts_with tk_cstr_starts_with
 #define tk_rt_str_ends_with tk_cstr_ends_with
 #define tk_rt_str_find tk_cstr_find

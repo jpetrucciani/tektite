@@ -21,27 +21,234 @@ extern const TkRtStrView* _Atomic TK_RT_STR_CHUNKS[2048];
 extern _Atomic size_t TK_RT_STR_LEN;
 extern _Atomic uint64_t TK_RT_STR_FAST_OK;
 
+extern TkRtStrView* _Atomic TK_RT_CSTR_CHUNKS[2048];
+extern _Atomic size_t TK_RT_CSTR_LEN;
+
 extern const TkRtSvecView* _Atomic TK_RT_SVEC_CHUNKS[512];
 extern _Atomic size_t TK_RT_SVEC_LEN;
 extern _Atomic uint64_t TK_RT_SVEC_FAST_OK;
 
 extern int64_t tk_rt_str_new_raw(const uint8_t* ptr, int64_t len);
+extern int64_t tk_rt_str_new_utf8(const uint8_t* ptr, int64_t len);
+extern int64_t tk_rt_str_free(int64_t id);
+extern int64_t tk_rt_str_copy_to_buf(int64_t id, uint8_t* dst, int64_t cap);
+extern int64_t tk_rt_regex_find_bounds(int64_t re_id, int64_t text, int64_t start);
+extern int64_t tk_rt_regex_find_bounds_raw(int64_t re_id, const uint8_t* ptr, int64_t len, int64_t start);
+extern int64_t tk_rt_regex_is_match(int64_t re_id, int64_t text);
+extern int64_t tk_rt_regex_is_match_raw(int64_t re_id, const uint8_t* ptr, int64_t len);
+extern int64_t tk_rt_sqlite_bind_str(int64_t stmt_id, int64_t idx, int64_t val_id);
+extern int64_t tk_rt_sqlite_bind_str_raw(int64_t stmt_id, int64_t idx, const uint8_t* ptr, int64_t len);
 extern int64_t tk_rt_str_len(int64_t id);
 extern int64_t tk_rt_str_byte_at(int64_t id, int64_t idx);
 extern int64_t tk_rt_str_eq(int64_t a, int64_t b);
+extern int64_t tk_rt_str_cmp(int64_t a, int64_t b);
+extern int64_t tk_rt_str_from_f64_bits(int64_t bits);
+extern int64_t tk_rt_str_to_f64_bits(int64_t id, int64_t def_bits);
+extern int64_t tk_rt_str_replace(int64_t id, int64_t from, int64_t to);
 extern int64_t tk_rt_str_hash_i64(int64_t id);
 extern int64_t tk_rt_str_index_of(int64_t hay, int64_t pat);
 extern int64_t tk_rt_str_contains(int64_t hay, int64_t pat);
+extern int64_t tk_rt_str_count(int64_t hay, int64_t pat);
 extern int64_t tk_rt_str_starts_with(int64_t hay, int64_t pre);
 extern int64_t tk_rt_str_ends_with(int64_t hay, int64_t suf);
 extern int64_t tk_rt_str_slice(int64_t id, int64_t start, int64_t end);
 extern int64_t tk_rt_str_concat(int64_t a, int64_t b);
 extern int64_t tk_rt_str_to_i64(int64_t id, int64_t defv);
+extern int64_t tk_rt_str_from_i64(int64_t n);
+extern int64_t tk_rt_str_trim(int64_t id);
+extern int64_t tk_rt_str_to_lower(int64_t id);
+extern int64_t tk_rt_str_to_upper(int64_t id);
+extern int64_t tk_rt_str_split_count(int64_t id, int64_t sep);
+extern int64_t tk_rt_str_split_get(int64_t id, int64_t sep, int64_t idx);
 extern int64_t tk_rt_svec_get(int64_t id, int64_t idx);
 extern int64_t tk_rt_svec_len(int64_t id);
+extern int64_t tk_rt_stdout_write(int64_t s);
+
+#define TK_FCSTR_TAG_SHIFT 56
+#define TK_FCSTR_TAG 0x7EULL
+#define TK_FCSTR_TAG_MASK (TK_FCSTR_TAG << TK_FCSTR_TAG_SHIFT)
+#define TK_FCSTR_BLOCK_SIZE 65536ULL
+#define TK_FCSTR_MAX_BYTES (64ULL << 20)
+
+static TkRtStrView* tk_fcstr_chunks[2048];
+static size_t tk_fcstr_len = 0;
+static uint8_t* tk_fcstr_blocks[1024];
+static size_t tk_fcstr_block_count = 0;
+static uint8_t* tk_fcstr_cur_block = NULL;
+static size_t tk_fcstr_cur_used = 0;
+static size_t tk_fcstr_total_bytes = 0;
+static size_t tk_fcstr_owned_top_slot = 0;
+static int tk_fcstr_atexit_reg = 0;
+static int64_t tk_fcstr_empty_id = 0;
+
+static void tk_fcstr_cleanup(void) {
+    for (size_t i = 0; i < tk_fcstr_block_count; i++) {
+        free(tk_fcstr_blocks[i]);
+        tk_fcstr_blocks[i] = NULL;
+    }
+    tk_fcstr_block_count = 0;
+    tk_fcstr_cur_block = NULL;
+    tk_fcstr_cur_used = 0;
+    for (size_t i = 0; i < 2048; i++) {
+        if (tk_fcstr_chunks[i]) {
+            atomic_store_explicit(&TK_RT_CSTR_CHUNKS[i], NULL, memory_order_relaxed);
+            free(tk_fcstr_chunks[i]);
+            tk_fcstr_chunks[i] = NULL;
+        }
+    }
+    atomic_store_explicit(&TK_RT_CSTR_LEN, 0, memory_order_relaxed);
+    tk_fcstr_len = 0;
+}
+
+static TK_NOINLINE TkRtStrView* tk_fcstr_alloc_chunk(size_t cidx) {
+    if (!tk_fcstr_atexit_reg) {
+        tk_fcstr_atexit_reg = 1;
+        atexit(tk_fcstr_cleanup);
+    }
+    TkRtStrView* ch = (TkRtStrView*)calloc(4096, sizeof(TkRtStrView));
+    if (!ch) return NULL;
+    tk_fcstr_chunks[cidx] = ch;
+    atomic_store_explicit(&TK_RT_CSTR_CHUNKS[cidx], ch, memory_order_release);
+    return ch;
+}
+
+static TK_NOINLINE uint8_t* tk_fcstr_alloc_block(void) {
+    if (tk_fcstr_block_count >= 1024 || tk_fcstr_total_bytes >= TK_FCSTR_MAX_BYTES) return NULL;
+    if (!tk_fcstr_atexit_reg) {
+        tk_fcstr_atexit_reg = 1;
+        atexit(tk_fcstr_cleanup);
+    }
+    uint8_t* blk = (uint8_t*)malloc(TK_FCSTR_BLOCK_SIZE);
+    if (!blk) return NULL;
+    tk_fcstr_blocks[tk_fcstr_block_count++] = blk;
+    tk_fcstr_cur_block = blk;
+    tk_fcstr_cur_used = 0;
+    tk_fcstr_total_bytes += TK_FCSTR_BLOCK_SIZE;
+    return blk;
+}
+
+TK_INLINE int64_t tk_fstr_new_view(const uint8_t* ptr, int64_t len) {
+#ifndef TK_MT
+    if (__builtin_expect(
+            len >= 0 && tk_fcstr_len < (2048ULL * 4096ULL - 4) &&
+                atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0,
+            1)) {
+        if (len == 0 && tk_fcstr_empty_id != 0) return tk_fcstr_empty_id;
+        size_t idx = tk_fcstr_len;
+        size_t cidx = idx >> 12;
+        TkRtStrView* ch = tk_fcstr_chunks[cidx];
+        if (__builtin_expect(!ch, 0)) {
+            ch = tk_fcstr_alloc_chunk(cidx);
+            if (!ch) return tk_rt_str_new_utf8(ptr, len);
+        }
+        ch[idx & 4095].ptr = ptr ? ptr : (const uint8_t*)"";
+        ch[idx & 4095].len = (size_t)len;
+        tk_fcstr_len = idx + 1;
+        atomic_store_explicit(&TK_RT_CSTR_LEN, idx + 1, memory_order_release);
+        int64_t id = (int64_t)(TK_FCSTR_TAG_MASK | (uint64_t)(idx + 1));
+        if (len == 0) tk_fcstr_empty_id = id;
+        return id;
+    }
+#endif
+    return tk_rt_str_new_utf8(ptr, len);
+}
+
+TK_INLINE int64_t tk_fstr_new_utf8(const uint8_t* ptr, int64_t len) {
+#ifndef TK_MT
+    if (__builtin_expect(
+            len >= 0 && len <= 4096 && tk_fcstr_len < (2048ULL * 4096ULL - 4) &&
+                atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0,
+            1)) {
+        if (len == 0) return tk_fstr_new_view((const uint8_t*)"", 0);
+        size_t n = (size_t)len;
+        if (__builtin_expect(!tk_fcstr_cur_block || tk_fcstr_cur_used + n > TK_FCSTR_BLOCK_SIZE, 0)) {
+            if (!tk_fcstr_alloc_block()) return tk_rt_str_new_utf8(ptr, len);
+        }
+        uint8_t* dst = tk_fcstr_cur_block + tk_fcstr_cur_used;
+        memcpy(dst, ptr, n);
+        tk_fcstr_cur_used += n;
+        size_t idx = tk_fcstr_len;
+        size_t cidx = idx >> 12;
+        TkRtStrView* ch = tk_fcstr_chunks[cidx];
+        if (__builtin_expect(!ch, 0)) {
+            ch = tk_fcstr_alloc_chunk(cidx);
+            if (!ch) return tk_rt_str_new_utf8(ptr, len);
+        }
+        ch[idx & 4095].ptr = dst;
+        ch[idx & 4095].len = n;
+        tk_fcstr_len = idx + 1;
+        tk_fcstr_owned_top_slot = idx + 1;
+        atomic_store_explicit(&TK_RT_CSTR_LEN, idx + 1, memory_order_release);
+        return (int64_t)(TK_FCSTR_TAG_MASK | (uint64_t)(idx + 1));
+    }
+#endif
+    return tk_rt_str_new_utf8(ptr, len);
+}
+
+typedef struct {
+    size_t len;
+    size_t block_count;
+    size_t cur_used;
+} TkFStrMark;
+
+TK_INLINE TkFStrMark tk_fstr_arena_mark(void) {
+    TkFStrMark m = { tk_fcstr_len, tk_fcstr_block_count, tk_fcstr_cur_used };
+    return m;
+}
+
+TK_INLINE void tk_fstr_arena_reset(TkFStrMark m) {
+#ifndef TK_MT
+    if (__builtin_expect(tk_fcstr_block_count == m.block_count && tk_fcstr_len >= m.len, 1)) {
+        tk_fcstr_cur_used = m.cur_used;
+        tk_fcstr_len = m.len;
+        tk_fcstr_owned_top_slot = 0;
+        atomic_store_explicit(&TK_RT_CSTR_LEN, m.len, memory_order_release);
+    }
+#else
+    (void)m;
+#endif
+}
+
+TK_INLINE int64_t tk_fstr_free(int64_t id) {
+    if (__builtin_expect(((uint64_t)id >> TK_FCSTR_TAG_SHIFT) == TK_FCSTR_TAG, 1)) {
+#ifndef TK_MT
+        if (id == tk_fcstr_empty_id) return 1;
+        size_t slot = (size_t)((uint64_t)id & 0x00FFFFFFFFFFFFFFULL);
+        if (slot > 0 && slot == tk_fcstr_len) {
+            size_t idx = slot - 1;
+            TkRtStrView* ch = tk_fcstr_chunks[idx >> 12];
+            if (ch) {
+                TkRtStrView v = ch[idx & 4095];
+                if (slot == tk_fcstr_owned_top_slot && tk_fcstr_cur_block && v.len <= tk_fcstr_cur_used &&
+                    v.ptr == tk_fcstr_cur_block + (tk_fcstr_cur_used - v.len)) {
+                    tk_fcstr_cur_used -= v.len;
+                    tk_fcstr_owned_top_slot = 0;
+                }
+                ch[idx & 4095].ptr = NULL;
+                ch[idx & 4095].len = 0;
+            }
+            tk_fcstr_len = idx;
+            atomic_store_explicit(&TK_RT_CSTR_LEN, idx, memory_order_release);
+        }
+#endif
+        return 1;
+    }
+    return tk_rt_str_free(id);
+}
 
 TK_INLINE const uint8_t* tk_fstr_lookup(int64_t id, int64_t* out_len) {
     if (__builtin_expect(id <= 0, 0)) return NULL;
+    if (__builtin_expect(((uint64_t)id >> TK_FCSTR_TAG_SHIFT) == TK_FCSTR_TAG, 1)) {
+        size_t slot = (size_t)((uint64_t)id & 0x00FFFFFFFFFFFFFFULL);
+        if (__builtin_expect(slot == 0 || slot > tk_fcstr_len, 0)) return NULL;
+        size_t idx = slot - 1;
+        const TkRtStrView* chunk = tk_fcstr_chunks[idx >> 12];
+        if (__builtin_expect(!chunk, 0)) return NULL;
+        TkRtStrView v = chunk[idx & 4095];
+        if (__builtin_expect(!v.ptr, 0)) return NULL;
+        *out_len = (int64_t)v.len;
+        return v.ptr;
+    }
     if (__builtin_expect(atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_acquire) == 0, 0)) {
         return NULL;
     }
@@ -56,6 +263,33 @@ TK_INLINE const uint8_t* tk_fstr_lookup(int64_t id, int64_t* out_len) {
     if (__builtin_expect(!v.ptr, 0)) return NULL;
     *out_len = (int64_t)v.len;
     return v.ptr;
+}
+
+TK_INLINE int64_t tk_fstr_regex_find_bounds(int64_t re_id, int64_t text, int64_t start) {
+    int64_t len = 0;
+    const uint8_t* p = tk_fstr_lookup(text, &len);
+    if (__builtin_expect(p != NULL, 1)) {
+        return tk_rt_regex_find_bounds_raw(re_id, p, len, start);
+    }
+    return tk_rt_regex_find_bounds(re_id, text, start);
+}
+
+TK_INLINE int64_t tk_fstr_regex_is_match(int64_t re_id, int64_t text) {
+    int64_t len = 0;
+    const uint8_t* p = tk_fstr_lookup(text, &len);
+    if (__builtin_expect(p != NULL, 1)) {
+        return tk_rt_regex_is_match_raw(re_id, p, len);
+    }
+    return tk_rt_regex_is_match(re_id, text);
+}
+
+TK_INLINE int64_t tk_fstr_sqlite_bind_str(int64_t stmt_id, int64_t idx, int64_t val_id) {
+    int64_t len = 0;
+    const uint8_t* p = tk_fstr_lookup(val_id, &len);
+    if (__builtin_expect(p != NULL, 1)) {
+        return tk_rt_sqlite_bind_str_raw(stmt_id, idx, p, len);
+    }
+    return tk_rt_sqlite_bind_str(stmt_id, idx, val_id);
 }
 
 TK_INLINE int64_t tk_fstr_len(int64_t id) {
@@ -84,6 +318,134 @@ TK_INLINE int64_t tk_fstr_eq(int64_t a, int64_t b) {
         return (la == 0 || memcmp(pa, pb, (size_t)la) == 0) ? 1 : 0;
     }
     return tk_rt_str_eq(a, b);
+}
+
+TK_INLINE int64_t tk_fstr_cmp(int64_t a, int64_t b) {
+    if (a == b && a > 0) return 0;
+    int64_t la = 0, lb = 0;
+    const uint8_t* pa = tk_fstr_lookup(a, &la);
+    const uint8_t* pb = tk_fstr_lookup(b, &lb);
+    if (__builtin_expect(pa != NULL && pb != NULL, 1)) {
+        int64_t mn = la < lb ? la : lb;
+        int c = mn > 0 ? memcmp(pa, pb, (size_t)mn) : 0;
+        if (c != 0) return c < 0 ? -1 : 1;
+        return la < lb ? -1 : (la > lb ? 1 : 0);
+    }
+    return tk_rt_str_cmp(a, b);
+}
+
+static inline int64_t tk_fstr_from_f64_bits(int64_t bits) {
+    double d = 0.0;
+    memcpy(&d, &bits, 8);
+    if (d != d) return tk_fstr_new_utf8((const uint8_t*)"NaN", 3);
+    char buf[48];
+    int n = snprintf(buf, sizeof(buf), "%.15g", d);
+    if (n > 0 && (size_t)n < sizeof(buf)) {
+        char* endp = NULL;
+        double rt = strtod(buf, &endp);
+        if (rt == d) return tk_fstr_new_utf8((const uint8_t*)buf, (int64_t)n);
+    }
+    n = snprintf(buf, sizeof(buf), "%.17g", d);
+    if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1);
+    return tk_fstr_new_utf8((const uint8_t*)buf, (int64_t)n);
+}
+
+static inline int64_t tk_fstr_to_f64_bits(int64_t id, int64_t def_bits) {
+    int64_t len = 0;
+    const uint8_t* p = tk_fstr_lookup(id, &len);
+    if (__builtin_expect(p != NULL, 1)) {
+        int64_t start = 0;
+        int64_t end = len;
+        while (start < end && (p[start] == ' ' || p[start] == '\t' || p[start] == '\n' || p[start] == '\r')) start++;
+        while (end > start && (p[end - 1] == ' ' || p[end - 1] == '\t' || p[end - 1] == '\n' || p[end - 1] == '\r')) end--;
+        int64_t tlen = end - start;
+        if (tlen <= 0 || tlen >= 127) return def_bits;
+        char tmp[128];
+        memcpy(tmp, p + start, (size_t)tlen);
+        tmp[tlen] = '\0';
+        char* ep = NULL;
+        double d = strtod(tmp, &ep);
+        if (!ep || ep != tmp + tlen) return def_bits;
+        int64_t out = 0;
+        memcpy(&out, &d, 8);
+        return out;
+    }
+    return tk_rt_str_to_f64_bits(id, def_bits);
+}
+
+static inline int64_t tk_fstr_replace(int64_t id, int64_t from, int64_t to) {
+    int64_t sl = 0, fl = 0, tl = 0;
+    const uint8_t* sp = tk_fstr_lookup(id, &sl);
+    const uint8_t* fp = tk_fstr_lookup(from, &fl);
+    const uint8_t* tp = tk_fstr_lookup(to, &tl);
+    if (__builtin_expect(sp != NULL && fp != NULL && tp != NULL, 1)) {
+        if (fl <= 0 || fl > sl) return id;
+        const uint8_t* first_hit = NULL;
+        const uint8_t* cur = sp;
+        const uint8_t* end = sp + sl;
+        uint8_t f0 = fp[0];
+        while (cur + fl <= end) {
+            const uint8_t* h = (const uint8_t*)memchr(cur, f0, (size_t)(end - fl - cur + 1));
+            if (!h) break;
+            if (fl == 1 || memcmp(h + 1, fp + 1, (size_t)(fl - 1)) == 0) {
+                first_hit = h;
+                break;
+            }
+            cur = h + 1;
+        }
+        if (!first_hit) return id;
+        size_t cap = (size_t)sl + (size_t)(tl > fl ? (tl - fl) * 4 : 0) + 32;
+        uint8_t stack_buf[512];
+        uint8_t* out = (cap <= sizeof(stack_buf)) ? stack_buf : (uint8_t*)malloc(cap);
+        if (!out) return tk_rt_str_replace(id, from, to);
+        size_t olen = 0;
+        cur = sp;
+        const uint8_t* hit = first_hit;
+        while (hit) {
+            size_t pre = (size_t)(hit - cur);
+            size_t need = olen + pre + (size_t)tl;
+            if (need > cap) {
+                size_t ncap = cap * 2;
+                while (ncap < need) ncap *= 2;
+                uint8_t* np = (out == stack_buf) ? (uint8_t*)malloc(ncap) : (uint8_t*)realloc(out, ncap);
+                if (!np) { if (out != stack_buf) free(out); return tk_rt_str_replace(id, from, to); }
+                if (out == stack_buf && olen > 0) memcpy(np, stack_buf, olen);
+                out = np;
+                cap = ncap;
+            }
+            if (pre > 0) { memcpy(out + olen, cur, pre); olen += pre; }
+            if (tl > 0) { memcpy(out + olen, tp, (size_t)tl); olen += (size_t)tl; }
+            cur = hit + fl;
+            hit = NULL;
+            const uint8_t* scan = cur;
+            while (scan + fl <= end) {
+                const uint8_t* h = (const uint8_t*)memchr(scan, f0, (size_t)(end - fl - scan + 1));
+                if (!h) break;
+                if (fl == 1 || memcmp(h + 1, fp + 1, (size_t)(fl - 1)) == 0) {
+                    hit = h;
+                    break;
+                }
+                scan = h + 1;
+            }
+        }
+        size_t tail = (size_t)(end - cur);
+        if (tail > 0) {
+            size_t need = olen + tail;
+            if (need > cap) {
+                uint8_t* np = (out == stack_buf) ? (uint8_t*)malloc(need) : (uint8_t*)realloc(out, need);
+                if (!np) { if (out != stack_buf) free(out); return tk_rt_str_replace(id, from, to); }
+                if (out == stack_buf && olen > 0) memcpy(np, stack_buf, olen);
+                out = np;
+            }
+            memcpy(out + olen, cur, tail);
+            olen += tail;
+        }
+        int64_t res = tk_fstr_new_utf8(olen > 0 ? out : (const uint8_t*)"", (int64_t)olen);
+        if (out != stack_buf) free(out);
+        return res;
+    }
+    return tk_rt_str_replace(id, from, to);
 }
 
 TK_INLINE int64_t tk_fstr_hash_i64(int64_t id) {
@@ -132,6 +494,31 @@ TK_INLINE int64_t tk_fstr_contains(int64_t hay, int64_t pat) {
     return tk_fstr_index_of(hay, pat) >= 0 ? 1 : 0;
 }
 
+static inline int64_t tk_fstr_count(int64_t hay, int64_t pat) {
+    int64_t hl = 0, pl = 0;
+    const uint8_t* hp = tk_fstr_lookup(hay, &hl);
+    const uint8_t* pp = tk_fstr_lookup(pat, &pl);
+    if (__builtin_expect(hp != NULL && pp != NULL, 1)) {
+        if (pl <= 0 || pl > hl) return 0;
+        int64_t cnt = 0;
+        const uint8_t* cur = hp;
+        const uint8_t* end = hp + hl;
+        uint8_t first = pp[0];
+        while (cur + pl <= end) {
+            const uint8_t* hit = (const uint8_t*)memchr(cur, first, (size_t)(end - pl - cur + 1));
+            if (!hit) break;
+            if (pl == 1 || memcmp(hit + 1, pp + 1, (size_t)(pl - 1)) == 0) {
+                cnt++;
+                cur = hit + pl;
+            } else {
+                cur = hit + 1;
+            }
+        }
+        return cnt;
+    }
+    return tk_rt_str_count(hay, pat);
+}
+
 TK_INLINE int64_t tk_fstr_starts_with(int64_t hay, int64_t pre) {
     int64_t hl = 0, pl = 0;
     const uint8_t* hp = tk_fstr_lookup(hay, &hl);
@@ -161,7 +548,10 @@ static inline int64_t tk_fstr_slice(int64_t id, int64_t start, int64_t end) {
         int64_t b = end < a ? a : (end > len ? len : end);
         while (b > a && b < len && (p[b] & 0xC0U) == 0x80U) b--;
         if (a == 0 && b == len) return id;
-        return tk_rt_str_new_raw(p + a, b - a);
+        if (((uint64_t)id >> TK_FCSTR_TAG_SHIFT) == TK_FCSTR_TAG) {
+            return tk_fstr_new_view(p + a, b - a);
+        }
+        return tk_fstr_new_utf8(p + a, b - a);
     }
     return tk_rt_str_slice(id, start, end);
 }
@@ -177,7 +567,7 @@ static inline int64_t tk_fstr_concat(int64_t a, int64_t b) {
             uint8_t tmp[256];
             memcpy(tmp, pa, (size_t)la);
             memcpy(tmp + la, pb, (size_t)lb);
-            return tk_rt_str_new_raw(tmp, la + lb);
+            return tk_fstr_new_utf8(tmp, la + lb);
         }
     }
     return tk_rt_str_concat(a, b);
@@ -258,4 +648,349 @@ TK_INLINE int64_t tk_fstr_svec_len(int64_t id) {
     }
 #endif
     return tk_rt_svec_len(id);
+}
+
+static inline int64_t tk_fstr_trim(int64_t id) {
+    int64_t len = 0;
+    const uint8_t* p = tk_fstr_lookup(id, &len);
+    if (__builtin_expect(p != NULL, 1)) {
+        int64_t a = 0, b = len;
+        while (a < b && (p[a] == ' ' || p[a] == '\t' || p[a] == '\n' || p[a] == '\r' || p[a] == '\v' || p[a] == '\f')) a++;
+        while (b > a && (p[b - 1] == ' ' || p[b - 1] == '\t' || p[b - 1] == '\n' || p[b - 1] == '\r' || p[b - 1] == '\v' || p[b - 1] == '\f')) b--;
+        if (a < b && (p[a] >= 0x80 || p[b - 1] >= 0x80)) return tk_rt_str_trim(id);
+        if (a == 0 && b == len) return id;
+        if (((uint64_t)id >> TK_FCSTR_TAG_SHIFT) == TK_FCSTR_TAG) {
+            return tk_fstr_new_view(p + a, b - a);
+        }
+        return tk_fstr_new_utf8(p + a, b - a);
+    }
+    return tk_rt_str_trim(id);
+}
+
+static inline int64_t tk_fstr_to_lower(int64_t id) {
+    int64_t len = 0;
+    const uint8_t* p = tk_fstr_lookup(id, &len);
+    if (__builtin_expect(p != NULL, 1)) {
+        if (__builtin_expect(len <= 256, 1)) {
+            uint8_t tmp[256];
+            int changed = 0;
+            for (int64_t i = 0; i < len; i++) {
+                uint8_t c = p[i];
+                if (__builtin_expect(c >= 0x80, 0)) return tk_rt_str_to_lower(id);
+                if (c >= 'A' && c <= 'Z') {
+                    tmp[i] = (uint8_t)(c + 32);
+                    changed = 1;
+                } else {
+                    tmp[i] = c;
+                }
+            }
+            if (!changed) return id;
+            return tk_fstr_new_utf8(tmp, len);
+        }
+        int changed = 0;
+        for (int64_t i = 0; i < len; i++) {
+            uint8_t c = p[i];
+            if (c >= 0x80) return tk_rt_str_to_lower(id);
+            if (c >= 'A' && c <= 'Z') changed = 1;
+        }
+        if (!changed) return id;
+    }
+    return tk_rt_str_to_lower(id);
+}
+
+static inline int64_t tk_fstr_to_upper(int64_t id) {
+    int64_t len = 0;
+    const uint8_t* p = tk_fstr_lookup(id, &len);
+    if (__builtin_expect(p != NULL, 1)) {
+        if (__builtin_expect(len <= 256, 1)) {
+            uint8_t tmp[256];
+            int changed = 0;
+            for (int64_t i = 0; i < len; i++) {
+                uint8_t c = p[i];
+                if (__builtin_expect(c >= 0x80, 0)) return tk_rt_str_to_upper(id);
+                if (c >= 'a' && c <= 'z') {
+                    tmp[i] = (uint8_t)(c - 32);
+                    changed = 1;
+                } else {
+                    tmp[i] = c;
+                }
+            }
+            if (!changed) return id;
+            return tk_fstr_new_utf8(tmp, len);
+        }
+        int changed = 0;
+        for (int64_t i = 0; i < len; i++) {
+            uint8_t c = p[i];
+            if (c >= 0x80) return tk_rt_str_to_upper(id);
+            if (c >= 'a' && c <= 'z') changed = 1;
+        }
+        if (!changed) return id;
+    }
+    return tk_rt_str_to_upper(id);
+}
+
+static inline int64_t tk_fstr_from_i64(int64_t n) {
+    uint8_t tmp[24];
+    int pos = 24;
+    int neg = n < 0;
+    uint64_t v = neg ? (0ULL - (uint64_t)n) : (uint64_t)n;
+    static const char D2[201] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    while (v >= 100ULL) {
+        size_t d = (size_t)((v % 100ULL) * 2ULL);
+        v /= 100ULL;
+        tmp[--pos] = (uint8_t)D2[d + 1];
+        tmp[--pos] = (uint8_t)D2[d];
+    }
+    if (v < 10ULL) {
+        tmp[--pos] = (uint8_t)('0' + (uint8_t)v);
+    } else {
+        size_t d = (size_t)(v * 2ULL);
+        tmp[--pos] = (uint8_t)D2[d + 1];
+        tmp[--pos] = (uint8_t)D2[d];
+    }
+    if (neg) tmp[--pos] = (uint8_t)'-';
+    return tk_fstr_new_utf8(tmp + pos, 24 - pos);
+}
+
+static inline int64_t tk_fstr_split_count(int64_t id, int64_t sep) {
+    int64_t sl = 0, dl = 0;
+    const uint8_t* sp = tk_fstr_lookup(id, &sl);
+    const uint8_t* dp = tk_fstr_lookup(sep, &dl);
+    if (__builtin_expect(sp != NULL && dp != NULL, 1)) {
+        if (sl == 0) return 0;
+        if (dl == 0) return 1;
+        if (dl > sl) return 1;
+        int64_t cnt = 1;
+        const uint8_t* cur = sp;
+        const uint8_t* end = sp + sl;
+        uint8_t first = dp[0];
+        while (cur + dl <= end) {
+            const uint8_t* hit = (const uint8_t*)memchr(cur, first, (size_t)(end - dl - cur + 1));
+            if (!hit) break;
+            if (dl == 1 || memcmp(hit + 1, dp + 1, (size_t)(dl - 1)) == 0) {
+                cnt++;
+                cur = hit + dl;
+            } else {
+                cur = hit + 1;
+            }
+        }
+        return cnt;
+    }
+    return tk_rt_str_split_count(id, sep);
+}
+
+static inline int64_t tk_fstr_split_get(int64_t id, int64_t sep, int64_t idx) {
+    if (idx < 0) return tk_fstr_new_utf8((const uint8_t*)"", 0);
+    int64_t sl = 0, dl = 0;
+    const uint8_t* sp = tk_fstr_lookup(id, &sl);
+    const uint8_t* dp = tk_fstr_lookup(sep, &dl);
+    if (__builtin_expect(sp != NULL && dp != NULL, 1)) {
+        int is_cstr = (((uint64_t)id >> TK_FCSTR_TAG_SHIFT) == TK_FCSTR_TAG);
+        if (dl == 0) return idx == 0 ? id : tk_fstr_new_utf8((const uint8_t*)"", 0);
+        int64_t cur_idx = 0;
+        const uint8_t* seg_start = sp;
+        const uint8_t* end = sp + sl;
+        uint8_t first = dp[0];
+        while (seg_start + dl <= end) {
+            const uint8_t* hit = (const uint8_t*)memchr(seg_start, first, (size_t)(end - dl - seg_start + 1));
+            if (!hit) break;
+            if (dl == 1 || memcmp(hit + 1, dp + 1, (size_t)(dl - 1)) == 0) {
+                if (cur_idx == idx) {
+                    if (seg_start == sp && hit == end) return id;
+                    return is_cstr ? tk_fstr_new_view(seg_start, (int64_t)(hit - seg_start))
+                                   : tk_fstr_new_utf8(seg_start, (int64_t)(hit - seg_start));
+                }
+                cur_idx++;
+                seg_start = hit + dl;
+            } else {
+                const uint8_t* scan = hit + 1;
+                while (scan + dl <= end) {
+                    const uint8_t* h2 = (const uint8_t*)memchr(scan, first, (size_t)(end - dl - scan + 1));
+                    if (!h2) { scan = end; break; }
+                    if (memcmp(h2 + 1, dp + 1, (size_t)(dl - 1)) == 0) {
+                        if (cur_idx == idx) {
+                            return is_cstr ? tk_fstr_new_view(seg_start, (int64_t)(h2 - seg_start))
+                                           : tk_fstr_new_utf8(seg_start, (int64_t)(h2 - seg_start));
+                        }
+                        cur_idx++;
+                        seg_start = h2 + dl;
+                        scan = seg_start;
+                        break;
+                    }
+                    scan = h2 + 1;
+                }
+                if (scan >= end) break;
+            }
+        }
+        if (cur_idx == idx) {
+            if (seg_start == sp) return id;
+            return is_cstr ? tk_fstr_new_view(seg_start, (int64_t)(end - seg_start))
+                           : tk_fstr_new_utf8(seg_start, (int64_t)(end - seg_start));
+        }
+        return tk_fstr_new_utf8((const uint8_t*)"", 0);
+    }
+    return tk_rt_str_split_get(id, sep, idx);
+}
+
+// Thread-local stack-based pure-C11 string builder (`sbuf_*`) for `RuntimeTier::Full`:
+// supports arbitrarily nested `f"..."` / `sbuf_begin()` frames, zero FFI per push,
+// and 1 single `tk_rt_str_new_utf8` allocation on `sbuf_finish()`.
+static TK_TLS uint8_t* tk_fsbuf_data = NULL;
+static TK_TLS size_t tk_fsbuf_len = 0;
+static TK_TLS size_t tk_fsbuf_cap = 0;
+static TK_TLS size_t* tk_fsbuf_starts = NULL;
+static TK_TLS size_t tk_fsbuf_depth = 0;
+static TK_TLS size_t tk_fsbuf_starts_cap = 0;
+
+static TK_NOINLINE void tk_fsbuf_grow(size_t need) {
+    size_t ncap = tk_fsbuf_cap ? tk_fsbuf_cap : 256;
+    while (ncap < need) ncap *= 2;
+    uint8_t* np = (uint8_t*)realloc(tk_fsbuf_data, ncap);
+    if (!np) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    tk_fsbuf_data = np;
+    tk_fsbuf_cap = ncap;
+}
+
+static TK_NOINLINE void tk_fsbuf_grow_starts(void) {
+    size_t ncap = tk_fsbuf_starts_cap ? tk_fsbuf_starts_cap * 2 : 16;
+    size_t* np = (size_t*)realloc(tk_fsbuf_starts, ncap * sizeof(size_t));
+    if (!np) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    tk_fsbuf_starts = np;
+    tk_fsbuf_starts_cap = ncap;
+}
+
+TK_INLINE void tk_fsbuf_append_raw(const uint8_t* p, size_t n) {
+    if (n == 0) return;
+    if (__builtin_expect(tk_fsbuf_len + n > tk_fsbuf_cap, 0)) tk_fsbuf_grow(tk_fsbuf_len + n);
+    memcpy(tk_fsbuf_data + tk_fsbuf_len, p, n);
+    tk_fsbuf_len += n;
+}
+
+TK_INLINE size_t tk_fsbuf_cur_start(void) {
+    return tk_fsbuf_depth > 0 ? tk_fsbuf_starts[tk_fsbuf_depth - 1] : 0;
+}
+
+TK_INLINE int64_t tk_fsbuf_begin(void) {
+    if (__builtin_expect(tk_fsbuf_depth >= tk_fsbuf_starts_cap, 0)) tk_fsbuf_grow_starts();
+    tk_fsbuf_starts[tk_fsbuf_depth++] = tk_fsbuf_len;
+    return 0;
+}
+
+TK_INLINE int64_t tk_fsbuf_push_str(int64_t s) {
+    int64_t len = 0;
+    const uint8_t* p = tk_fstr_lookup(s, &len);
+    if (__builtin_expect(p != NULL, 1)) {
+        tk_fsbuf_append_raw(p, (size_t)len);
+        return (int64_t)(tk_fsbuf_len - tk_fsbuf_cur_start());
+    }
+    int64_t n = tk_rt_str_copy_to_buf(s, NULL, 0);
+    if (n > 0) {
+        if (tk_fsbuf_len + (size_t)n > tk_fsbuf_cap) tk_fsbuf_grow(tk_fsbuf_len + (size_t)n);
+        tk_rt_str_copy_to_buf(s, tk_fsbuf_data + tk_fsbuf_len, n);
+        tk_fsbuf_len += (size_t)n;
+    }
+    return (int64_t)(tk_fsbuf_len - tk_fsbuf_cur_start());
+}
+
+static inline int64_t tk_fsbuf_push_i64(int64_t n) {
+    if (__builtin_expect(tk_fsbuf_len + 24 > tk_fsbuf_cap, 0)) tk_fsbuf_grow(tk_fsbuf_len + 24);
+    uint8_t tmp[24];
+    int pos = 24;
+    int neg = n < 0;
+    uint64_t v = neg ? (0ULL - (uint64_t)n) : (uint64_t)n;
+    static const char D2[201] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    while (v >= 100ULL) {
+        size_t d = (size_t)((v % 100ULL) * 2ULL);
+        v /= 100ULL;
+        tmp[--pos] = (uint8_t)D2[d + 1];
+        tmp[--pos] = (uint8_t)D2[d];
+    }
+    if (v < 10ULL) {
+        tmp[--pos] = (uint8_t)('0' + (uint8_t)v);
+    } else {
+        size_t d = (size_t)(v * 2ULL);
+        tmp[--pos] = (uint8_t)D2[d + 1];
+        tmp[--pos] = (uint8_t)D2[d];
+    }
+    if (neg) tmp[--pos] = (uint8_t)'-';
+    size_t cnt = (size_t)(24 - pos);
+    memcpy(tk_fsbuf_data + tk_fsbuf_len, tmp + pos, cnt);
+    tk_fsbuf_len += cnt;
+    return (int64_t)(tk_fsbuf_len - tk_fsbuf_cur_start());
+}
+
+TK_INLINE int64_t tk_fsbuf_push_bool(int64_t b) {
+    if (b) tk_fsbuf_append_raw((const uint8_t*)"true", 4);
+    else tk_fsbuf_append_raw((const uint8_t*)"false", 5);
+    return (int64_t)(tk_fsbuf_len - tk_fsbuf_cur_start());
+}
+
+static inline void tk_fsbuf_append_html_bytes(const uint8_t* p, int64_t len) {
+    for (int64_t i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        if (c == '&') tk_fsbuf_append_raw((const uint8_t*)"&amp;", 5);
+        else if (c == '<') tk_fsbuf_append_raw((const uint8_t*)"&lt;", 4);
+        else if (c == '>') tk_fsbuf_append_raw((const uint8_t*)"&gt;", 4);
+        else if (c == '"') tk_fsbuf_append_raw((const uint8_t*)"&quot;", 6);
+        else if (c == '\'') tk_fsbuf_append_raw((const uint8_t*)"&#39;", 5);
+        else tk_fsbuf_append_raw(&c, 1);
+    }
+}
+
+static inline int64_t tk_fsbuf_push_html_escape(int64_t s) {
+    int64_t len = 0;
+    const uint8_t* p = tk_fstr_lookup(s, &len);
+    if (__builtin_expect(p != NULL, 1)) {
+        tk_fsbuf_append_html_bytes(p, len);
+        return (int64_t)(tk_fsbuf_len - tk_fsbuf_cur_start());
+    }
+    int64_t n = tk_rt_str_copy_to_buf(s, NULL, 0);
+    if (n > 0) {
+        uint8_t stack_buf[256];
+        uint8_t* tmp = (n <= 256) ? stack_buf : (uint8_t*)malloc((size_t)n);
+        if (tmp) {
+            tk_rt_str_copy_to_buf(s, tmp, n);
+            tk_fsbuf_append_html_bytes(tmp, n);
+            if (tmp != stack_buf) free(tmp);
+        }
+    }
+    return (int64_t)(tk_fsbuf_len - tk_fsbuf_cur_start());
+}
+
+TK_INLINE int64_t tk_fsbuf_push_svec(int64_t sv, int64_t idx) {
+    return tk_fsbuf_push_str(tk_fstr_svec_get(sv, idx));
+}
+
+TK_INLINE int64_t tk_fsbuf_push_svec_html(int64_t sv, int64_t idx) {
+    return tk_fsbuf_push_html_escape(tk_fstr_svec_get(sv, idx));
+}
+
+TK_INLINE int64_t tk_fsbuf_finish(void) {
+    size_t start = tk_fsbuf_depth > 0 ? tk_fsbuf_starts[--tk_fsbuf_depth] : 0;
+    size_t n = tk_fsbuf_len >= start ? (tk_fsbuf_len - start) : 0;
+    const uint8_t* ptr = (n > 0 && tk_fsbuf_data) ? (tk_fsbuf_data + start) : (const uint8_t*)"";
+    int64_t res = tk_fstr_new_utf8(ptr, (int64_t)n);
+    tk_fsbuf_len = start;
+    return res;
+}
+
+static inline int64_t tk_fsbuf_write_stdout(void) {
+    size_t start = tk_fsbuf_depth > 0 ? tk_fsbuf_starts[--tk_fsbuf_depth] : 0;
+    size_t n = tk_fsbuf_len >= start ? (tk_fsbuf_len - start) : 0;
+    tk_fsbuf_len = start;
+    if (n > 0 && tk_fsbuf_data) {
+        size_t w = fwrite(tk_fsbuf_data + start, 1, n, stdout);
+        return (int64_t)w;
+    }
+    return 0;
 }

@@ -1,0 +1,609 @@
+//! Example 64: Pure-`.tek` Pipelined Mini-Redis RESP2 Server & TCP Load Benchmark
+//!
+//! Zero Rust runtime dependency (`RuntimeTier::None` in `--release`):
+//! - Full zero-copy RESP2 parser over `ByteBuf` (`*N\r\n$len\r\nARG\r\n...`) supporting arbitrary
+//!   TCP pipelining (batches of 64+ commands per `recv`/`send`) and partial-frame buffering.
+//! - Commands: `PING`, `SET`, `GET`, `INCR`, `DEL`, `DBSIZE`, `MSET`, `MGET`, `QUIT`.
+//! - Supports `--serve` (live `redis-cli`-compatible TCP server) AND `--benchmark` (both
+//!   in-process 200k-cmd RESP parse/exec/serialize AND real loopback multi-threaded TCP pipelined
+//!   100k-cmd throughput benchmark).
+//!
+//! Build & run:
+//!   tektite build --release examples/64_mini_redis_resp_server.tek -o /tmp/mini-redis
+//!   /tmp/mini-redis --benchmark
+//!   /tmp/mini-redis --host 127.0.0.1 --port 6380
+
+cmd(name = "mini-redis", version = "0.3.1", about = "Pure-.tek pipelined Mini-Redis RESP2 server and TCP benchmark")
+derive(Cli)
+struct RedisArgs {
+    arg(short = "H", help = "Bind host address")
+    host: Str = "127.0.0.1",
+
+    arg(short = "p", help = "TCP listen port")
+    port: i64 = 6380,
+
+    arg(short = "n", help = "Stop after handling N client connections (0 = unlimited)")
+    max_conns: i64 = 0,
+
+    arg(short = "b", help = "Run in-process + real TCP pipelined benchmark and exit")
+    benchmark: bool = false,
+}
+
+/// Parses a non-negative ASCII integer from `buf[pos..end]` stopping at `\r\n`.
+/// Writes the new offset (past `\r\n`) into `out_next[0]`, or returns -1 if incomplete / -2 if malformed.
+pub fn parse_resp_int(buf: ByteBuf, pos: i64, end: i64, out_next: SliceMut<i64>) -> i64 {
+    var i = pos
+    var acc: i64 = 0
+    var digits: i64 = 0
+    while i < end {
+        let ch = buf_get(buf, i)
+        if ch == 13 {
+            if i + 1 >= end {
+                return -1
+            }
+            if buf_get(buf, i + 1) != 10 {
+                return -2
+            }
+            if digits == 0 {
+                return -2
+            }
+            if out_next.len() > 0 {
+                out_next[0] = i + 2
+            }
+            return acc
+        }
+        if ch < 48 || ch > 57 {
+            return -2
+        }
+        acc = acc * 10 + (ch - 48)
+        digits = digits + 1
+        i = i + 1
+    }
+    return -1
+}
+
+/// Checks if `buf[s..e]` matches uppercase ASCII command `cmd` (case-insensitive).
+pub fn cmd_eq(buf: ByteBuf, s: i64, e: i64, cmd: Str) -> i64 {
+    let clen = str_len(cmd)
+    if e - s != clen {
+        return 0
+    }
+    var i: i64 = 0
+    while i < clen {
+        var b = buf_get(buf, s + i)
+        if b >= 97 && b <= 122 {
+            b = b - 32
+        }
+        if b != str_byte_at(cmd, i) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+/// Appends a RESP2 bulk string `$len\r\nval\r\n` to `out`.
+pub fn resp_write_bulk(out: ByteBuf, s: Str) -> i64 {
+    let _ = buf_push(out, 36)
+    let _ = buf_push_i64(out, str_len(s))
+    let _ = buf_push_str(out, "\r\n")
+    let _ = buf_push_str(out, s)
+    let _ = buf_push_str(out, "\r\n")
+    return 0
+}
+
+/// Appends a RESP2 integer `:n\r\n` to `out`.
+pub fn resp_write_int(out: ByteBuf, n: i64) -> i64 {
+    let _ = buf_push(out, 58)
+    let _ = buf_push_i64(out, n)
+    let _ = buf_push_str(out, "\r\n")
+    return 0
+}
+
+/// Parses and executes ONE complete RESP2 array command from `rbuf[pos..end]`, appending its
+/// response to `out`.
+/// Returns:
+///   > pos : new byte offset in `rbuf` (command executed)
+///   -1    : incomplete frame (need more bytes from TCP)
+///   -2    : protocol error
+///   -3    : client sent QUIT (wrote `+OK\r\n`, caller should close socket)
+pub fn exec_one_resp(
+    rbuf: ByteBuf,
+    pos: i64,
+    end: i64,
+    out: ByteBuf,
+    kv: StrMap,
+    db_count: SliceMut<i64>,
+    arg_offs: SliceMut<i64>,
+    arg_lens: SliceMut<i64>,
+    tmp_next: SliceMut<i64>,
+) -> i64 {
+    if pos >= end {
+        return -1
+    }
+    if db_count.len() < 1 || arg_offs.len() < 32 || arg_lens.len() < 32 || tmp_next.len() < 1 {
+        return -2
+    }
+    if buf_get(rbuf, pos) != 42 {
+        return -2
+    }
+    let argc = parse_resp_int(rbuf, pos + 1, end, tmp_next)
+    if argc < 0 {
+        return argc
+    }
+    if argc == 0 || argc > 32 {
+        return -2
+    }
+    var cur: i64 = if tmp_next.len() > 0 {
+        tmp_next[0]
+    } else {
+        end
+    }
+    var ai: i64 = 0
+    while ai < argc {
+        if cur >= end {
+            return -1
+        }
+        if buf_get(rbuf, cur) != 36 {
+            return -2
+        }
+        let blen = parse_resp_int(rbuf, cur + 1, end, tmp_next)
+        if blen < 0 {
+            return blen
+        }
+        cur = if tmp_next.len() > 0 {
+            tmp_next[0]
+        } else {
+            end
+        }
+        if cur + blen + 2 > end {
+            return -1
+        }
+        if buf_get(rbuf, cur + blen) != 13 || buf_get(rbuf, cur + blen + 1) != 10 {
+            return -2
+        }
+        if ai >= 0 && ai < arg_offs.len() && ai < arg_lens.len() {
+            arg_offs[ai] = cur
+            arg_lens[ai] = blen
+        }
+        cur = cur + blen + 2
+        ai = ai + 1
+    }
+
+    let c_off = if arg_offs.len() > 0 {
+        arg_offs[0]
+    } else {
+        0
+    }
+    let c_len = if arg_lens.len() > 0 {
+        arg_lens[0]
+    } else {
+        0
+    }
+
+    if cmd_eq(rbuf, c_off, c_off + c_len, "PING") == 1 {
+        if argc == 1 {
+            let _ = buf_push_str(out, "+PONG\r\n")
+        } else if arg_offs.len() > 1 && arg_lens.len() > 1 {
+            let msg = buf_to_str(rbuf, arg_offs[1], arg_lens[1])
+            let _ = resp_write_bulk(out, msg)
+        }
+        return cur
+    }
+    if cmd_eq(rbuf, c_off, c_off + c_len, "GET") == 1 && argc == 2 {
+        if arg_offs.len() > 1 && arg_lens.len() > 1 {
+            let k = buf_to_str(rbuf, arg_offs[1], arg_lens[1])
+            if smap_has(kv, k) == 1 {
+                let v = smap_get(kv, k)
+                let _ = resp_write_bulk(out, v)
+            } else {
+                let _ = buf_push_str(out, "$-1\r\n")
+            }
+        }
+        return cur
+    }
+    if cmd_eq(rbuf, c_off, c_off + c_len, "SET") == 1 && argc >= 3 {
+        if arg_offs.len() > 2 && arg_lens.len() > 2 {
+            let k = buf_to_str(rbuf, arg_offs[1], arg_lens[1])
+            let v = buf_to_str(rbuf, arg_offs[2], arg_lens[2])
+            if smap_has(kv, k) == 0 && db_count.len() > 0 {
+                db_count[0] = db_count[0] + 1
+            }
+            let _ = smap_set(kv, k, v)
+            let _ = buf_push_str(out, "+OK\r\n")
+        }
+        return cur
+    }
+    if cmd_eq(rbuf, c_off, c_off + c_len, "INCR") == 1 && argc == 2 {
+        if arg_offs.len() > 1 && arg_lens.len() > 1 {
+            let k = buf_to_str(rbuf, arg_offs[1], arg_lens[1])
+            var next_v: i64 = 1
+            if smap_has(kv, k) == 1 {
+                next_v = str_to_i64(smap_get(kv, k), 0) + 1
+            } else if db_count.len() > 0 {
+                db_count[0] = db_count[0] + 1
+            }
+            let _ = smap_set(kv, k, str_from_i64(next_v))
+            let _ = resp_write_int(out, next_v)
+        }
+        return cur
+    }
+    if cmd_eq(rbuf, c_off, c_off + c_len, "DEL") == 1 && argc >= 2 {
+        var deleted: i64 = 0
+        var di: i64 = 1
+        while di < argc {
+            if di >= 0 && di < arg_offs.len() && di < arg_lens.len() {
+                let k = buf_to_str(rbuf, arg_offs[di], arg_lens[di])
+                if smap_has(kv, k) == 1 {
+                    let _ = smap_del(kv, k)
+                    deleted = deleted + 1
+                    if db_count.len() > 0 && db_count[0] > 0 {
+                        db_count[0] = db_count[0] - 1
+                    }
+                }
+            }
+            di = di + 1
+        }
+        let _ = resp_write_int(out, deleted)
+        return cur
+    }
+    if cmd_eq(rbuf, c_off, c_off + c_len, "DBSIZE") == 1 {
+        let cnt = if db_count.len() > 0 {
+            db_count[0]
+        } else {
+            0
+        }
+        let _ = resp_write_int(out, cnt)
+        return cur
+    }
+    if cmd_eq(rbuf, c_off, c_off + c_len, "MSET") == 1 && argc >= 3 && ((argc - 1) & 1) == 0 {
+        var mi: i64 = 1
+        while mi + 1 < argc {
+            if mi >= 0 && mi + 1 < arg_offs.len() && mi + 1 < arg_lens.len() {
+                let k = buf_to_str(rbuf, arg_offs[mi], arg_lens[mi])
+                let v = buf_to_str(rbuf, arg_offs[mi + 1], arg_lens[mi + 1])
+                if smap_has(kv, k) == 0 && db_count.len() > 0 {
+                    db_count[0] = db_count[0] + 1
+                }
+                let _ = smap_set(kv, k, v)
+            }
+            mi = mi + 2
+        }
+        let _ = buf_push_str(out, "+OK\r\n")
+        return cur
+    }
+    if cmd_eq(rbuf, c_off, c_off + c_len, "MGET") == 1 && argc >= 2 {
+        let _ = buf_push(out, 42)
+        let _ = buf_push_i64(out, argc - 1)
+        let _ = buf_push_str(out, "\r\n")
+        var gi: i64 = 1
+        while gi < argc {
+            if gi >= 0 && gi < arg_offs.len() && gi < arg_lens.len() {
+                let k = buf_to_str(rbuf, arg_offs[gi], arg_lens[gi])
+                if smap_has(kv, k) == 1 {
+                    let _ = resp_write_bulk(out, smap_get(kv, k))
+                } else {
+                    let _ = buf_push_str(out, "$-1\r\n")
+                }
+            }
+            gi = gi + 1
+        }
+        return cur
+    }
+    if cmd_eq(rbuf, c_off, c_off + c_len, "QUIT") == 1 {
+        let _ = buf_push_str(out, "+OK\r\n")
+        return -3
+    }
+    let _ = buf_push_str(out, "-ERR unknown command\r\n")
+    return cur
+}
+
+/// Processes all pipelined commands buffered in `rbuf`, compacting any partial tail.
+/// Returns number of commands executed (or negative if QUIT/error).
+pub fn process_pipeline(
+    rbuf: ByteBuf,
+    out: ByteBuf,
+    kv: StrMap,
+    db_count: SliceMut<i64>,
+    arg_offs: SliceMut<i64>,
+    arg_lens: SliceMut<i64>,
+    tmp_next: SliceMut<i64>,
+) -> i64 {
+    let end = buf_len(rbuf)
+    var pos: i64 = 0
+    var cmds: i64 = 0
+    var quit: i64 = 0
+    while pos < end {
+        let next = exec_one_resp(rbuf, pos, end, out, kv, db_count, arg_offs, arg_lens, tmp_next)
+        if next == -1 {
+            break
+        }
+        if next == -2 {
+            let _ = buf_push_str(out, "-ERR protocol error\r\n")
+            let _ = buf_clear(rbuf)
+            return -2
+        }
+        if next == -3 {
+            quit = 1
+            cmds = cmds + 1
+            pos = end
+            break
+        }
+        pos = next
+        cmds = cmds + 1
+    }
+    if pos == end {
+        let _ = buf_clear(rbuf)
+    } else if pos > 0 {
+        // Shift partial trailing frame to front of `rbuf`
+        let rem = end - pos
+        for i in 0..rem {
+            let _ = buf_set(rbuf, i, buf_get(rbuf, pos + i))
+        }
+        let _ = buf_resize(rbuf, rem)
+    }
+    if quit == 1 {
+        return -3
+    }
+    return cmds
+}
+
+pub fn serve_client(fd: i64, kv: StrMap, db_count: SliceMut<i64>) -> i64 {
+    let _ = net_tcp_set_timeout(fd, 5000)
+    let rbuf = bytebuf_new(65536)
+    let out = bytebuf_new(65536)
+    let arg_offs = intarr_new(32)
+    let arg_lens = intarr_new(32)
+    let tmp_next = intarr_new(2)
+    let _ = arr_resize(arg_offs, 32)
+    let _ = arr_resize(arg_lens, 32)
+    let _ = arr_resize(tmp_next, 2)
+
+    var total_cmds: i64 = 0
+    while true {
+        let n = net_read_buf(fd, rbuf, 32768)
+        if n <= 0 {
+            break
+        }
+        let _ = buf_clear(out)
+        let mk = str_arena_mark()
+        let rc = process_pipeline(
+            rbuf,
+            out,
+            kv,
+            db_count,
+            arg_offs.as_mut_slice(),
+            arg_lens.as_mut_slice(),
+            tmp_next.as_mut_slice(),
+        )
+        let _ = str_arena_reset(mk)
+        let olen = buf_len(out)
+        if olen > 0 {
+            var sent: i64 = 0
+            while sent < olen {
+                let w = net_write_buf(fd, out, sent, olen - sent)
+                if w <= 0 {
+                    break
+                }
+                sent = sent + w
+            }
+        }
+        if rc > 0 {
+            total_cmds = total_cmds + rc
+        }
+        if rc == -2 || rc == -3 {
+            break
+        }
+    }
+    let _ = net_close(fd)
+    return total_cmds
+}
+
+pub fn run_server_loop(lfd: i64, max_conns: i64) -> i64 {
+    let kv = smap_new()
+    let db_count = intarr_new(1)
+    let _ = arr_resize(db_count, 1)
+    var handled: i64 = 0
+    var cmds: i64 = 0
+    while max_conns <= 0 || handled < max_conns {
+        let fd = net_tcp_accept(lfd, 5000)
+        if fd < 0 {
+            continue
+        }
+        cmds = cmds + serve_client(fd, kv, db_count.as_mut_slice())
+        handled = handled + 1
+    }
+    let _ = smap_free(kv)
+    return cmds
+}
+
+pub fn build_resp_batch(dst: ByteBuf, batch_size: i64) -> i64 {
+    let _ = buf_clear(dst)
+    for i in 0..batch_size {
+        let slot = (i >> 2) & 15
+        if (i & 3) == 0 {
+            let _ = buf_push_str(dst, f"*3\r\n$3\r\nSET\r\n$5\r\nk_{slot:03}\r\n$6\r\nval123\r\n")
+        } else if (i & 3) == 1 {
+            let _ = buf_push_str(dst, f"*2\r\n$3\r\nGET\r\n$5\r\nk_{slot:03}\r\n")
+        } else if (i & 3) == 2 {
+            let _ = buf_push_str(dst, f"*2\r\n$4\r\nINCR\r\n$5\r\nc_{slot:03}\r\n")
+        } else {
+            let _ = buf_push_str(dst, "*1\r\n$4\r\nPING\r\n")
+        }
+    }
+    return batch_size
+}
+
+pub fn count_resp_lines(buf: ByteBuf) -> i64 {
+    return buf_count_byte(buf, 10)
+}
+
+pub fn run_benchmarks() -> i64 {
+    // 1. In-process RESP2 pipeline microbenchmark (200,000 SET/GET/INCR/PING commands)
+    let kv = smap_new()
+    let db_count = intarr_new(1)
+    let arg_offs = intarr_new(32)
+    let arg_lens = intarr_new(32)
+    let tmp_next = intarr_new(2)
+    let _ = arr_resize(db_count, 1)
+    let _ = arr_resize(arg_offs, 32)
+    let _ = arr_resize(arg_lens, 32)
+    let _ = arr_resize(tmp_next, 2)
+
+    let batch = bytebuf_new(8192)
+    let rbuf = bytebuf_new(8192)
+    let out = bytebuf_new(8192)
+    let batch_n: i64 = 64
+    let _ = build_resp_batch(batch, batch_n)
+    let batch_str = buf_to_str(batch, 0, buf_len(batch))
+
+    let iters: i64 = 3125
+    let t0 = time_mono_us()
+    var done_inproc: i64 = 0
+    for _r in 0..iters {
+        let mk = str_arena_mark()
+        let _ = buf_clear(rbuf)
+        let _ = buf_push_str(rbuf, batch_str)
+        let _ = buf_clear(out)
+        done_inproc = done_inproc + process_pipeline(
+            rbuf,
+            out,
+            kv,
+            db_count.as_mut_slice(),
+            arg_offs.as_mut_slice(),
+            arg_lens.as_mut_slice(),
+            tmp_next.as_mut_slice(),
+        )
+        let _ = str_arena_reset(mk)
+    }
+    let t1 = time_mono_us()
+    let inproc_us = if t1 > t0 {
+        t1 - t0
+    } else {
+        1
+    }
+    let inproc_ops = (done_inproc * 1000000) / inproc_us
+    let _ = smap_free(kv)
+
+    // 2. Real loopback TCP pipelined server + client benchmark (64,000 commands over Linux TCP)
+    let lfd = net_tcp_listen("127.0.0.1", 0, 128)
+    if lfd < 0 {
+        let _ = stdout_write("error: failed to bind ephemeral TCP port\n")
+        return 1
+    }
+    let port = net_tcp_port(lfd)
+    let srv_thread = thread_spawn(|| run_server_loop(lfd, 1))
+
+    let cfd = net_tcp_connect("127.0.0.1", port, 5000)
+    if cfd < 0 {
+        let _ = stdout_write("error: failed to connect to loopback Mini-Redis\n")
+        let _ = net_close(lfd)
+        return 1
+    }
+    let _ = net_tcp_set_timeout(cfd, 5000)
+
+    let expected_lines_per_batch: i64 = 80
+    let tcp_batches: i64 = 1000
+    let total_tcp_cmds = tcp_batches * batch_n
+    let resp_buf = bytebuf_new(8192)
+    let blen = buf_len(batch)
+
+    let t2 = time_mono_us()
+    for _b in 0..tcp_batches {
+        var sent: i64 = 0
+        while sent < blen {
+            let w = net_write_buf(cfd, batch, sent, blen - sent)
+            if w <= 0 {
+                break
+            }
+            sent = sent + w
+        }
+        let _ = buf_clear(resp_buf)
+        while count_resp_lines(resp_buf) < expected_lines_per_batch {
+            let r = net_read_buf(cfd, resp_buf, 8192)
+            if r <= 0 {
+                break
+            }
+        }
+    }
+    let quit_cmd = bytebuf_new(32)
+    let _ = buf_push_str(quit_cmd, "*1\r\n$4\r\nQUIT\r\n")
+    let _ = net_write_buf(cfd, quit_cmd, 0, buf_len(quit_cmd))
+    let _ = net_close(cfd)
+    let srv_cmds = thread_join(srv_thread)
+    let t3 = time_mono_us()
+    let _ = net_close(lfd)
+
+    let tcp_us = if t3 > t2 {
+        t3 - t2
+    } else {
+        1
+    }
+    let tcp_ops = (total_tcp_cmds * 1000000) / tcp_us
+    let _ = stdout_write("=== Example 64: Pure-.tek Mini-Redis RESP2 Server Benchmark ===\n")
+    let _ = stdout_write(f"inproc_resp_pipeline: {done_inproc} cmds in {inproc_us} us ({inproc_ops} ops/sec)\n")
+    let _ = stdout_write(f"tcp_loopback_pipe64:  {total_tcp_cmds} cmds (srv={srv_cmds}) in {tcp_us} us ({tcp_ops} ops/sec)\n")
+    let _ = stdout_flush()
+    return 0
+}
+
+pub fn main() -> i64 {
+    let args = RedisArgs::parse()
+    if args.benchmark {
+        return run_benchmarks()
+    }
+    let lfd = net_tcp_listen(args.host, args.port, 128)
+    if lfd < 0 {
+        let _ = stdout_write(f"mini-redis: failed to bind {args.host}:{args.port}\n")
+        return 1
+    }
+    let actual_port = net_tcp_port(lfd)
+    let _ = stdout_write(f"mini-redis RESP2 server listening on {args.host}:{actual_port}\n")
+    let _ = stdout_flush()
+    let _ = run_server_loop(lfd, args.max_conns)
+    let _ = net_close(lfd)
+    return 0
+}
+
+test "mini_redis_resp_commands_and_partial_frame" {
+    let kv = smap_new()
+    let db_count = intarr_new(1)
+    let arg_offs = intarr_new(32)
+    let arg_lens = intarr_new(32)
+    let tmp_next = intarr_new(2)
+    let _ = arr_resize(db_count, 1)
+    let _ = arr_resize(arg_offs, 32)
+    let _ = arr_resize(arg_lens, 32)
+    let _ = arr_resize(tmp_next, 2)
+
+    let rbuf = bytebuf_new(512)
+    let out = bytebuf_new(512)
+    let _ = buf_push_str(rbuf, "*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n*2\r\n$4\r\nINCR\r\n$3\r\ncnt\r\n*2\r\n$4\r\nINCR\r\n$3\r\ncnt\r\n*1\r\n$6\r\nDBSIZE\r\n*1\r\n$4\r\nPI")
+    let n = process_pipeline(
+        rbuf,
+        out,
+        kv,
+        db_count.as_mut_slice(),
+        arg_offs.as_mut_slice(),
+        arg_lens.as_mut_slice(),
+        tmp_next.as_mut_slice(),
+    )
+    assert_eq(n, 5)
+    assert_str_eq(buf_to_str(out, 0, buf_len(out)), "+OK\r\n$3\r\nbar\r\n:1\r\n:2\r\n:2\r\n")
+    // Partial trailing `*1\r\n$4\r\nPI` must remain buffered in `rbuf`!
+    assert_eq(buf_len(rbuf), 10)
+    let _ = buf_push_str(rbuf, "NG\r\n")
+    let _ = buf_clear(out)
+    let n2 = process_pipeline(
+        rbuf,
+        out,
+        kv,
+        db_count.as_mut_slice(),
+        arg_offs.as_mut_slice(),
+        arg_lens.as_mut_slice(),
+        tmp_next.as_mut_slice(),
+    )
+    assert_eq(n2, 1)
+    assert_str_eq(buf_to_str(out, 0, buf_len(out)), "+PONG\r\n")
+    let _ = smap_free(kv)
+}

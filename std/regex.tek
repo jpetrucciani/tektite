@@ -1,14 +1,45 @@
-// Tektite Standard Library: std::regex
-// Linear-time DFA Regex and single-pass RegexSet (guaranteed immune to catastrophic backtracking / ReDoS).
+//! std::regex — Guaranteed linear-time (`O(n)`) regular expressions (zero ReDoS).
 
-pub struct RegexError {
-    pub message: Str,
+pub fn compile(pattern: Str) -> i64 {
+    return regex_compile(pattern)
 }
 
-pub struct Regex {
-    pattern: Str,
+pub fn is_match(re: i64, text: Str) -> bool {
+    return regex_is_match(re, text) == 1
 }
 
-pub struct RegexSet {
-    pattern_count: usize,
+pub fn find(re: i64, text: Str) -> Str {
+    return regex_find(re, text)
+}
+
+pub fn find_bounds(re: i64, text: Str, start: i64) -> i64 {
+    return regex_find_bounds(re, text, start)
+}
+
+pub fn captures_json(re: i64, text: Str) -> Str {
+    return regex_captures_json(re, text)
+}
+
+pub fn find_all_json(re: i64, text: Str) -> Str {
+    return regex_find_all_json(re, text)
+}
+
+pub fn replace(re: i64, text: Str, rep: Str) -> Str {
+    return regex_replace(re, text, rep)
+}
+
+pub fn replace_all(re: i64, text: Str, rep: Str) -> Str {
+    return regex_replace_all(re, text, rep)
+}
+
+pub fn sub(re: i64, text: Str, rep: Str) -> Str {
+    return regex_replace(re, text, rep)
+}
+
+pub fn sub_all(re: i64, text: Str, rep: Str) -> Str {
+    return regex_replace_all(re, text, rep)
+}
+
+pub fn free(re: i64) -> i64 {
+    return regex_free(re)
 }

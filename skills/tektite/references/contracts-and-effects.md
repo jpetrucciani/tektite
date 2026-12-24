@@ -34,6 +34,8 @@
 - `W005`: Unreachable statement after `return`
 - `W006`: `SysRaw` audit notice
 - `W007` (`--strict-trusted`): Bare `trusted { ... }` block lacking `trusted requires(...)`
+- `W008`–`W022`: Unused locals/params/helpers/imports, redundant `var` (`--fix`), shadowing, duplicate branches/match arms, raw handle leaks, quadratic loop string concat, unpaired `sbuf_begin()`, unescaped HTML XSS sinks, constant boolean conditions, unparenthesized bitwise/shift precedence (`--fix`)
+- `W023`: Undefined `ALL_CAPS` identifier in a `match` arm pattern acting as a catch-all binding instead of matching a `const`
 
 ## Idiomatic `BitStruct` + Zero-Check Wire Parsing Pattern
 

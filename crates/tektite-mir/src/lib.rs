@@ -1697,6 +1697,9 @@ impl<'a> MirBuilder<'a> {
                             if seen_cases.insert(val) {
                                 switch_cases.push((val, idx));
                             }
+                        } else if self.env.const_strs.contains_key(name) {
+                            can_switch = false;
+                            break;
                         } else {
                             default_arm_idx = Some(idx);
                         }
@@ -2802,6 +2805,21 @@ impl<'a> MirBuilder<'a> {
                     self.push_inst(MirInst::ConstInt(c, val));
                     let eq = self.new_vreg(MirType::Bool);
                     self.push_inst(MirInst::BinOp(eq, MirBinOp::Eq, scrutinee, c));
+                    return Some(eq);
+                }
+                if let Some(s) = self.env.const_strs.get(name).cloned() {
+                    let cs = self.new_vreg(MirType::Str);
+                    self.push_inst(MirInst::ConstStr(cs, s));
+                    let eq_i = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::Call {
+                        dst: Some(eq_i),
+                        callee: "str_eq".to_string(),
+                        args: vec![scrutinee, cs],
+                    });
+                    let zero = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::ConstInt(zero, 0));
+                    let eq = self.new_vreg(MirType::Bool);
+                    self.push_inst(MirInst::BinOp(eq, MirBinOp::Ne, eq_i, zero));
                     return Some(eq);
                 }
                 // Bind identifier to scrutinee value
@@ -3992,6 +4010,40 @@ impl<'a> MirBuilder<'a> {
                         self.push_inst(MirInst::I64ToF64Bits(r, av));
                         return (r, MirType::F64);
                     }
+                    if fname == "sqlite_bind_f64" && args.len() == 3 {
+                        let (sv, _) = self.lower_expr(&args[0].value);
+                        let (iv, _) = self.lower_expr(&args[1].value);
+                        let (vv, vty) = self.lower_expr(&args[2].value);
+                        let fv = if vty == MirType::F64 {
+                            vv
+                        } else {
+                            let c = self.new_vreg(MirType::F64);
+                            self.push_inst(MirInst::CastIntToFloat(c, vv));
+                            c
+                        };
+                        let bits = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::F64ToBits(bits, fv));
+                        let r = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::Call {
+                            dst: Some(r),
+                            callee: "sqlite_bind_f64_bits".to_string(),
+                            args: vec![sv, iv, bits],
+                        });
+                        return (r, MirType::I64);
+                    }
+                    if fname == "sqlite_col_f64" && args.len() == 2 {
+                        let (sv, _) = self.lower_expr(&args[0].value);
+                        let (iv, _) = self.lower_expr(&args[1].value);
+                        let bits = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::Call {
+                            dst: Some(bits),
+                            callee: "sqlite_col_f64_bits".to_string(),
+                            args: vec![sv, iv],
+                        });
+                        let r = self.new_vreg(MirType::F64);
+                        self.push_inst(MirInst::I64ToF64Bits(r, bits));
+                        return (r, MirType::F64);
+                    }
                     if fname == "str_from_f64"
                         && let Some(arg) = args.first()
                     {
@@ -4772,8 +4824,19 @@ impl<'a> MirBuilder<'a> {
                     }
                 }
                 // Ergonomic stdlib method syntax on Str / Vec / Map / Bytes / Option / Result!
-                if let Some((res_v, mut res_ty)) =
-                    self.lower_stdlib_method(receiver, rv, &rty, method, args)
+                // Never hijack `mod.fn(...)` calls where `mod` is an imported module namespace
+                // (not a local/const) and `fn` is a declared user/stdlib function.
+                let is_module_call = matches!(
+                    &receiver.kind,
+                    ExprKind::Ident(m)
+                        if !self.name_to_local.contains_key(m)
+                            && !self.env.const_scalars.contains_key(m)
+                            && !self.env.const_strs.contains_key(m)
+                            && self.env.functions.contains_key(method.as_str())
+                );
+                if !is_module_call
+                    && let Some((res_v, mut res_ty)) =
+                        self.lower_stdlib_method(receiver, rv, &rty, method, args)
                 {
                     if matches!(&rty, MirType::Enum(e) if e == "Option" || e == "Result") {
                         if matches!(method.as_str(), "unwrap" | "unwrap_or" | "unwrap_err")
