@@ -733,3 +733,299 @@ pub fn lint_target(a: i64, b: i64, c: i64) -> i64 {
         "expected exactly 2 W022 warnings (not on parenthesized exprs), got {w022_count}: {warnings:#?}"
     );
 }
+
+#[test]
+fn snek_dogfood_gaps_005_to_012_raii_f64_fmt_inout_scoping_and_str_consts() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let proj = td.path().join("snek_gaps_005_012");
+    std::fs::create_dir_all(proj.join("src")).expect("mkdir src");
+
+    std::fs::write(
+        proj.join("tektite.toml"),
+        "[package]\nname = \"snek_gaps\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"snek_gaps\"\npath = \"src/main.tek\"\n",
+    )
+    .expect("write tektite.toml");
+
+    // GAP-012 + Perf #2: module-level `pub const ...: Str` and `pub const OP_*: i64`
+    std::fs::write(
+        proj.join("src/consts.tek"),
+        "pub const BUNDLE_MAGIC: Str = \"SNEKBUNDLE000001\"\npub const OP_MUL: i64 = 3\n",
+    )
+    .expect("write src/consts.tek");
+
+    std::fs::write(
+        proj.join("src/main.tek"),
+        r#"import consts
+import std::hash
+
+pub const LOCAL_TAG: Str = "LOCAL_OK"
+pub const OP_ADD: i64 = 1
+pub const OP_SUB: i64 = 2
+
+struct Holder {
+    pub s: StrVec,
+}
+
+fn make_via_copy() -> Holder {
+    let h1 = Holder { s: svec_new() }
+    let _ = svec_push(h1.s, "hello")
+    return Holder { s: h1.s }
+}
+
+struct BoxF {
+    pub val: f64,
+    pub label: Str,
+}
+
+fn make_map_holder() -> IntArr {
+    let slots = intarr_new(4)
+    let m = map_new()
+    let _ = map_set(m, 7, 777)
+    let _ = slots.push(m)
+    return slots
+}
+
+fn stash_raw_map(slots: IntArr, sink raw_m: i64) -> i64 {
+    let _ = arr_push(slots, raw_m)
+    return 1
+}
+
+fn make_map_via_helper() -> IntArr {
+    let slots = intarr_new(4)
+    let m = map_new()
+    let _ = map_set(m, 9, 999)
+    let _ = stash_raw_map(slots, m)
+    return slots
+}
+
+struct Inner {
+    pub x: i64,
+}
+
+struct Outer {
+    pub inner: Inner,
+}
+
+fn bump(inout i: Inner) -> i64 {
+    i.x = i.x + 1
+    return i.x
+}
+
+fn replace_inner(inout i: Inner, nv: i64) -> i64 {
+    i = Inner { x: nv }
+    return i.x
+}
+
+fn test_nested_inout_and_shadow(inout o: Outer, flag: bool) -> i64 {
+    // GAP-011: block-scoped `let o` inside `if` must NOT clobber outer `inout o: Outer`!
+    if flag {
+        let o = 123
+        return o
+    }
+    // GAP-010: `inout o.inner` field projection must typecheck and mutate `o.inner`!
+    let a = bump(inout o.inner)
+    let b = replace_inner(inout o.inner, a + 10)
+    return b
+}
+
+fn pack_bits(exp: i64, mant: i64) -> i64 {
+    // GAP-008: `tektite fmt` must keep grouping parens so `tektite lint` W022 passes!
+    let bits = (exp << 52) | (mant & 4503599627370495)
+    return bits
+}
+
+fn dispatch_op(op: i64, a: i64, b: i64) -> i64 {
+    return match op {
+        OP_ADD => a + b,
+        OP_SUB => a - b,
+        consts::OP_MUL => a * b,
+        _ => -1,
+    }
+}
+
+fn run_vm_slice(code: Slice<i64>) -> i64 {
+    var acc: i64 = 0
+    var pc: i64 = 0
+    let n = code.len()
+    while pc < n {
+        let op = code[pc]
+        acc = dispatch_op(op, acc, 3)
+        pc = pc + 1
+    }
+    return acc
+}
+
+pub fn run_all_checks() -> i64 {
+    // GAP-005: copying StrVec field into returned struct must not UAF
+    let h = make_via_copy()
+    assert_str_eq(svec_get(h.s, 0), "hello")
+
+    // GAP-006: f64 interpolation + str_from_f64 + str_to_f64 + .to_f64()
+    let x: f64 = 3.5
+    assert_str_eq(f"{x}", "3.5")
+    assert_str_eq(f"val={x}", "val=3.5")
+    assert_str_eq(str_from_f64(5.75), "5.75")
+    assert(str_to_f64("3.5") == 3.5)
+    assert(str_to_f64("bad", 1.25) == 1.25)
+    assert("6.25".to_f64() == 6.25)
+
+    // GAP-007: f64 struct fields + f64_to_bits / f64_from_bits
+    let z: f64 = 5.75
+    let bx = BoxF { val: z, label: "ok" }
+    assert(bx.val == 5.75)
+    bx.val = 9.125
+    assert(bx.val == 9.125)
+    let bits = f64_to_bits(3.5)
+    assert(f64_from_bits(bits) == 3.5)
+
+    // GAP-008: bitwise packing expression
+    assert_eq(pack_bits(1, 3), (1 << 52) | 3)
+
+    // GAP-009: map_new() stored into IntArr via method or helper survives scope exit
+    let s1 = make_map_holder()
+    let m1 = arr_get(s1, 0)
+    assert_eq(map_get(m1, 7, -1), 777)
+    let _ = map_free(m1)
+    let s2 = make_map_via_helper()
+    let m2 = arr_get(s2, 0)
+    assert_eq(map_get(m2, 9, -1), 999)
+    let _ = map_free(m2)
+
+    // GAP-010 & GAP-011: nested `inout o.inner` + block-scoped `let` shadowing
+    var o = Outer { inner: Inner { x: 4 } }
+    assert_eq(test_nested_inout_and_shadow(inout o, true), 123)
+    assert_eq(test_nested_inout_and_shadow(inout o, false), 15)
+    assert_eq(o.inner.x, 15)
+
+    // GAP-012: `const ...: Str` (bare and qualified)
+    assert_str_eq(LOCAL_TAG, "LOCAL_OK")
+    assert_str_eq(BUNDLE_MAGIC, "SNEKBUNDLE000001")
+    assert_str_eq(consts::BUNDLE_MAGIC, "SNEKBUNDLE000001")
+
+    // Perf #1 & #2: `arr_as_slice` / `a.as_slice()` (`Slice<i64>`) + `const` opcode `SwitchInt`
+    let prog = intarr_new(8)
+    let _ = prog.push(OP_ADD)
+    let _ = prog.push(OP_ADD)
+    let _ = prog.push(consts::OP_MUL)
+    let _ = prog.push(OP_SUB)
+    let s_fn = arr_as_slice(prog)
+    let s_m = prog.as_slice()
+    assert_eq(s_fn.len(), 4)
+    assert_eq(s_m.len(), 4)
+    assert_eq(s_fn[0], 1)
+    assert_eq(s_m[2], 3)
+    // ((0 + 3) + 3) * 3 - 3 = 15
+    assert_eq(run_vm_slice(s_fn), 15)
+    assert_eq(run_vm_slice(s_m), 15)
+
+    // Perf #3: Fast non-crypto `str_hash_i64` / `.hash()` deterministic across JIT & C11 AOT
+    let h_hello = str_hash_i64("hello")
+    assert_eq(h_hello, "hello".hash())
+    assert_eq(str_hash_i64(""), "".hash())
+    assert(h_hello != str_hash_i64("world"))
+    assert(str_hash_i64("a") != str_hash_i64("b"))
+    // Known FNV-1a + splitmix64 value for "hello" ensures JIT == C11 AOT bit-for-bit!
+    assert_eq(h_hello, -1601765511430786492)
+
+    // Pure-tek `std::hash` + `Str.as_bytes()` parity across JIT & C11 AOT
+    assert_eq(hash::fnv1a_str("hello"), h_hello)
+    assert_eq(hash::fnv1a_str(""), str_hash_i64(""))
+    assert(hash::bytes_eq("hello".as_bytes(), "hello".as_bytes()))
+    assert(!hash::bytes_eq("hello".as_bytes(), "world".as_bytes()))
+    assert(!hash::bytes_eq("hi".as_bytes(), "world".as_bytes()))
+    assert_eq(hash::bytes_count("banana".as_bytes(), 97), 3)
+    assert(hash::fnv1a_i64_slice(s_m) != 0)
+    assert_eq(str_byte_at("hello", 0), 104)
+    assert_eq(str_byte_at("hello", 4), 111)
+    assert_eq(str_byte_at("hello", 5), -1)
+    return 0
+}
+
+pub fn main() -> i64 {
+    return run_all_checks()
+}
+
+test "all_gaps_005_to_012_jit" {
+    assert_eq(run_all_checks(), 0)
+}
+"#,
+    )
+    .expect("write src/main.tek");
+
+    // 1. Format with `tektite fmt --write .` and verify `tektite lint --deny-warnings .` stays clean (GAP-008!)
+    let fmt_out = Command::new(tektite_bin())
+        .current_dir(&proj)
+        .args(["fmt", "--write", "."])
+        .output()
+        .expect("tektite fmt --write .");
+    assert!(
+        fmt_out.status.success(),
+        "fmt failed:\n{}",
+        String::from_utf8_lossy(&fmt_out.stderr)
+    );
+    let lint_out = Command::new(tektite_bin())
+        .current_dir(&proj)
+        .args(["lint", "--json", "."])
+        .output()
+        .expect("tektite lint --json .");
+    assert!(
+        lint_out.status.success(),
+        "lint --json after fmt failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lint_out.stdout),
+        String::from_utf8_lossy(&lint_out.stderr)
+    );
+    let lint_warnings: Vec<Value> =
+        serde_json::from_slice(&lint_out.stdout).expect("valid lint json");
+    assert!(
+        !lint_warnings
+            .iter()
+            .any(|w| w["code"].as_str() == Some("W022")),
+        "formatted bitwise expression must NOT trigger W022 (GAP-008): {lint_warnings:#?}"
+    );
+    let formatted_src = std::fs::read_to_string(proj.join("src/main.tek")).expect("read formatted");
+    assert!(
+        formatted_src.contains("(exp << 52) | (mant & 4503599627370495)"),
+        "expected fmt to preserve clarifying parens on mixed bitwise ops, got:\n{formatted_src}"
+    );
+
+    // 2. Run Cranelift JIT `tektite test .`
+    let test_out = Command::new(tektite_bin())
+        .current_dir(&proj)
+        .args(["test", "."])
+        .output()
+        .expect("tektite test .");
+    assert!(
+        test_out.status.success(),
+        "JIT tektite test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&test_out.stdout),
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+
+    // 3. Build & execute C11 `--release` AOT binary
+    let bin = td.path().join("snek_gaps_bin");
+    let build_out = Command::new(tektite_bin())
+        .current_dir(&proj)
+        .args([
+            "build",
+            "--release",
+            "src/main.tek",
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("tektite build --release");
+    assert!(
+        build_out.status.success(),
+        "release build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let run_out = Command::new(&bin).output().expect("run release bin");
+    assert!(
+        run_out.status.success(),
+        "release bin failed: status={:?}\nstdout={}\nstderr={}",
+        run_out.status,
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+}

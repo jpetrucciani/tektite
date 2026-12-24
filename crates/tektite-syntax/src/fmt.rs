@@ -832,10 +832,8 @@ impl Formatter {
                 self.fmt_expr(expr);
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                let l_parens =
-                    matches!(lhs.kind, ExprKind::Binary { op: lop, .. } if prec(lop) < prec(*op));
-                let r_parens =
-                    matches!(rhs.kind, ExprKind::Binary { op: rop, .. } if prec(rop) <= prec(*op));
+                let l_parens = matches!(lhs.kind, ExprKind::Binary { op: lop, .. } if prec(lop) < prec(*op) || needs_clarifying_parens(*op, lop));
+                let r_parens = matches!(rhs.kind, ExprKind::Binary { op: rop, .. } if prec(rop) <= prec(*op) || needs_clarifying_parens(*op, rop));
                 if l_parens {
                     self.out.push('(');
                 }
@@ -987,4 +985,22 @@ const fn prec(op: BinaryOp) -> u8 {
         BinaryOp::Add | BinaryOp::Sub => 9,
         BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 10,
     }
+}
+
+/// Parenthesize mixed bitwise and shift/arithmetic combinations so formatted code
+/// never conflicts with `tektite lint` (`W022`) and remains unambiguous to readers.
+const fn needs_clarifying_parens(parent: BinaryOp, child: BinaryOp) -> bool {
+    matches!(
+        (parent, child),
+        (BinaryOp::Shl | BinaryOp::Shr, BinaryOp::Add | BinaryOp::Sub)
+            | (
+                BinaryOp::BitOr,
+                BinaryOp::BitAnd | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr
+            )
+            | (
+                BinaryOp::BitXor,
+                BinaryOp::BitAnd | BinaryOp::Shl | BinaryOp::Shr
+            )
+            | (BinaryOp::BitAnd, BinaryOp::Shl | BinaryOp::Shr)
+    )
 }

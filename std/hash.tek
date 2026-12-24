@@ -1,0 +1,68 @@
+pub const FNV_OFFSET_BASIS: i64 = -3750763034362895579
+
+pub const FNV_PRIME: i64 = 1099511628211
+
+pub const SPLITMIX_C1: i64 = -49064778989728563
+
+pub const SPLITMIX_C2: i64 = -4265267296055464877
+
+pub fn mix64(x: i64) -> i64 {
+    var h: i64 = x ^ ushr(x, 33)
+    h = h * SPLITMIX_C1
+    h = h ^ ushr(h, 33)
+    h = h * SPLITMIX_C2
+    return h ^ ushr(h, 33)
+}
+
+pub fn hash_combine(h1: i64, h2: i64) -> i64 {
+    let mixed = h2 + -7046029254386353131 + (h1 << 6) + ushr(h1, 2)
+    return mix64(h1 ^ mixed)
+}
+
+pub fn fnv1a_bytes(data: Slice<u8>) -> i64 {
+    var h: i64 = FNV_OFFSET_BASIS
+    for i in 0..data.len {
+        h = (h ^ i64(data[i])) * FNV_PRIME
+    }
+    return mix64(h)
+}
+
+pub fn fnv1a_str(s: Str) -> i64 {
+    return fnv1a_bytes(s.as_bytes())
+}
+
+pub fn fnv1a_i64_slice(data: Slice<i64>) -> i64 {
+    var h: i64 = FNV_OFFSET_BASIS
+    for i in 0..data.len {
+        h = (h ^ data[i]) * FNV_PRIME
+    }
+    return mix64(h)
+}
+
+fn bytes_eq_same_len(a: Slice<u8>, b: Slice<u8>) -> bool
+    where a.len == b.len
+{
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn bytes_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if a.len == b.len {
+        return bytes_eq_same_len(a, b)
+    }
+    return false
+}
+
+pub fn bytes_count(data: Slice<u8>, needle: i64) -> i64 {
+    var count: i64 = 0
+    for i in 0..data.len {
+        if i64(data[i]) == needle {
+            count = count + 1
+        }
+    }
+    return count
+}

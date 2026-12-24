@@ -490,6 +490,32 @@ pub extern "C" fn tk_rt_str_from_i64(n: i64) -> i64 {
     insert_str_with(|out| push_i64_fast(out, n))
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_from_f64_bits(bits: i64) -> i64 {
+    let f = f64::from_bits(bits as u64);
+    insert_str_with(|out| {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{f}");
+    })
+}
+#[inline]
+fn fnv1a_mix64(bytes: &[u8]) -> i64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^= h >> 33;
+    h as i64
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_hash_i64(id: i64) -> i64 {
+    with_str(id, |s| fnv1a_mix64(s.as_bytes())).unwrap_or_else(|| fnv1a_mix64(b""))
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_str_from_bool(b: i64) -> i64 {
     insert_str_with(|out| {
         out.push_str(if b != 0 { "true" } else { "false" });
@@ -498,6 +524,10 @@ pub extern "C" fn tk_rt_str_from_bool(b: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_str_len(id: i64) -> i64 {
     with_str(id, |s| s.len() as i64).unwrap_or(0)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_ptr(id: i64) -> i64 {
+    with_str(id, |s| s.as_ptr() as i64).unwrap_or(0)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_str_concat(a: i64, b: i64) -> i64 {
@@ -585,6 +615,15 @@ pub extern "C" fn tk_rt_str_split_get(id: i64, sep: i64, idx: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_str_to_i64(id: i64, def: i64) -> i64 {
     with_str(id, |s| s.trim().parse::<i64>().unwrap_or(def)).unwrap_or(def)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_to_f64_bits(id: i64, def_bits: i64) -> i64 {
+    with_str(id, |s| {
+        s.trim()
+            .parse::<f64>()
+            .map_or(def_bits, |f| f.to_bits() as i64)
+    })
+    .unwrap_or(def_bits)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_str_replace(id: i64, from: i64, to: i64) -> i64 {

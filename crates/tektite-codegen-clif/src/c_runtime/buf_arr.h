@@ -967,6 +967,19 @@ TK_INLINE int64_t tk_slice_crc32(TkSlice s) {
 }
 #endif
 
+TK_INLINE TkSlice tk_str_as_slice(int64_t str_id) {
+#ifdef TK_NATIVE_STR
+    int64_t slen = 0;
+    const uint8_t* sp = tk_cstr_ptr(str_id, &slen);
+    return (TkSlice){ sp, slen };
+#elif defined(TK_HAS_RT_DROP)
+    return (TkSlice){ (const uint8_t*)(uintptr_t)tk_rt_str_ptr(str_id), tk_rt_str_len(str_id) };
+#else
+    (void)str_id;
+    return (TkSlice){ NULL, 0 };
+#endif
+}
+
 TK_INLINE int64_t tk_slice_eq_str(TkSlice s, int64_t str_id) {
 #ifdef TK_NATIVE_STR
     int64_t slen = 0;
@@ -1482,6 +1495,11 @@ static TK_NOINLINE int64_t tk_arr_free(int64_t h) {
 static inline int64_t tk_arr_len(int64_t h) {
     TkArr* a = tk_arr_lookup(h);
     return a ? a->len : 0;
+}
+
+static inline TkSlice tk_arr_as_slice(int64_t h) {
+    TkArr* a = tk_arr_lookup(h);
+    return a ? (TkSlice){ (const uint8_t*)a->ptr, a->len } : (TkSlice){ NULL, 0 };
 }
 
 TK_INLINE int64_t tk_arr_get(int64_t h, int64_t idx) {

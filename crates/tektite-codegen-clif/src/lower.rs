@@ -1071,6 +1071,34 @@ pub(crate) fn lower_mir_fn_to_clif_with_sink(
                             vregs.insert(*d, pv);
                             slice_vregs.insert(*d, (pv, lv));
                         }
+                    } else if callee == "arr_as_slice"
+                        && args.len() == 1
+                        && let Some(&h_val) = vregs.get(&args[0])
+                        && let (Some(&ptr_ref), Some(&len_ref)) =
+                            (callees.get("arr_ptr"), callees.get("arr_len"))
+                    {
+                        let p_call = fb.ins().call(ptr_ref, &[h_val]);
+                        let pv = fb.inst_results(p_call)[0];
+                        let l_call = fb.ins().call(len_ref, &[h_val]);
+                        let lv = fb.inst_results(l_call)[0];
+                        if let Some(d) = dst {
+                            vregs.insert(*d, pv);
+                            slice_vregs.insert(*d, (pv, lv));
+                        }
+                    } else if callee == "str_as_bytes"
+                        && args.len() == 1
+                        && let Some(&h_val) = vregs.get(&args[0])
+                        && let (Some(&ptr_ref), Some(&len_ref)) =
+                            (callees.get("str_ptr"), callees.get("str_len"))
+                    {
+                        let p_call = fb.ins().call(ptr_ref, &[h_val]);
+                        let pv = fb.inst_results(p_call)[0];
+                        let l_call = fb.ins().call(len_ref, &[h_val]);
+                        let lv = fb.inst_results(l_call)[0];
+                        if let Some(d) = dst {
+                            vregs.insert(*d, pv);
+                            slice_vregs.insert(*d, (pv, lv));
+                        }
                     } else if callee == "slice_len_val"
                         && args.len() == 1
                         && let Some(&(_, lv)) = slice_vregs.get(&args[0])

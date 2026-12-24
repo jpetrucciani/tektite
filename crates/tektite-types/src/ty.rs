@@ -272,6 +272,7 @@ pub struct TypeEnv {
     pub functions: BTreeMap<String, FnInfo>,
     pub extern_fns: BTreeMap<String, FnInfo>,
     pub const_scalars: BTreeMap<String, (Ty, i64)>,
+    pub const_strs: BTreeMap<String, String>,
     pub const_arrays: BTreeMap<String, (Ty, Vec<i64>)>,
     pub imported_namespaces: BTreeSet<String>,
 }

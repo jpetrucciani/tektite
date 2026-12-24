@@ -350,6 +350,37 @@ pub fn check_module(
                         ));
                     }
                 }
+                Ty::Str => match &c.value.kind {
+                    ExprKind::Str(s) => {
+                        env.const_strs.insert(c.name.clone(), s.clone());
+                    }
+                    ExprKind::Ident(other) => {
+                        if let Some(s) = env.const_strs.get(other).cloned() {
+                            env.const_strs.insert(c.name.clone(), s);
+                        } else {
+                            diags.push(Diagnostic::error(
+                                "E0218",
+                                Category::Type,
+                                format!(
+                                    "const `{}` initializer must be a compile-time constant",
+                                    c.name
+                                ),
+                                c.value.span,
+                            ));
+                        }
+                    }
+                    _ => {
+                        diags.push(Diagnostic::error(
+                            "E0218",
+                            Category::Type,
+                            format!(
+                                "const `{}` initializer must be a compile-time constant",
+                                c.name
+                            ),
+                            c.value.span,
+                        ));
+                    }
+                },
                 _ => match eval_const_i64(&c.value, &env.const_scalars) {
                     Some(v) => {
                         env.const_scalars.insert(c.name.clone(), (cty, v));
@@ -515,7 +546,7 @@ pub fn check_module(
                     t.span,
                 );
                 checker.in_test = true;
-                checker.check_block(&t.body);
+                checker.check_block_root(&t.body);
                 checker.finish_scope();
             }
             HirItemKind::Bench(b) => {
@@ -541,7 +572,7 @@ pub fn check_module(
                         deferred_consume: false,
                     },
                 );
-                checker.check_block(&b.body);
+                checker.check_block_root(&b.body);
                 checker.finish_scope();
             }
             _ => {}
@@ -799,7 +830,7 @@ fn check_fn(
         }
     }
 
-    checker.check_block(&f.body);
+    checker.check_block_root(&f.body);
     if !block_always_exits(&f.body) && !f.sig.ensures_clauses.is_empty() {
         checker.verify_ensures_at_return(None, f.body.span);
     }
@@ -1042,10 +1073,39 @@ impl<'a> FnChecker<'a> {
         );
     }
 
-    fn check_block(&mut self, block: &Block) {
+    fn check_block_root(&mut self, block: &Block) {
         for stmt in &block.stmts {
             self.check_stmt(stmt);
         }
+    }
+
+    fn restore_scoped_locals(&mut self, saved_locals: BTreeMap<String, LocalBinding>) {
+        // Preserve consumption state of outer linear bindings that were NOT shadowed in this block.
+        let inner_locals = std::mem::replace(&mut self.locals, saved_locals);
+        for (name, inner) in inner_locals {
+            if let Some(outer) = self.locals.get_mut(&name)
+                && outer.def_span == inner.def_span
+            {
+                outer.state = inner.state;
+                outer.moved_span = inner.moved_span;
+                outer.deferred_consume = inner.deferred_consume;
+            } else if inner.linear && inner.state == VarState::Live && !inner.deferred_consume {
+                self.diags.push(Diagnostic::error(
+                    "E0401",
+                    Category::Linearity,
+                    format!("linear resource `{name}` is not consumed before scope exit"),
+                    inner.def_span,
+                ));
+            }
+        }
+    }
+
+    fn check_block(&mut self, block: &Block) {
+        let saved = self.locals.clone();
+        for stmt in &block.stmts {
+            self.check_stmt(stmt);
+        }
+        self.restore_scoped_locals(saved);
     }
 
     fn check_stmt(&mut self, stmt: &Stmt) {
@@ -1627,22 +1687,24 @@ impl<'a> FnChecker<'a> {
                             has_catchall = true;
                         }
                         Pattern::Ident(name, sp) => {
-                            if arm.guard.is_none() {
-                                has_catchall = true;
+                            if !self.env.const_scalars.contains_key(name) {
+                                if arm.guard.is_none() {
+                                    has_catchall = true;
+                                }
+                                let prev = self.locals.insert(
+                                    name.clone(),
+                                    LocalBinding {
+                                        ty: scr_ty.clone(),
+                                        mutable: false,
+                                        linear: false,
+                                        state: VarState::Live,
+                                        def_span: *sp,
+                                        moved_span: None,
+                                        deferred_consume: false,
+                                    },
+                                );
+                                bound_names.push((name.clone(), prev));
                             }
-                            let prev = self.locals.insert(
-                                name.clone(),
-                                LocalBinding {
-                                    ty: scr_ty.clone(),
-                                    mutable: false,
-                                    linear: false,
-                                    state: VarState::Live,
-                                    def_span: *sp,
-                                    moved_span: None,
-                                    deferred_consume: false,
-                                },
-                            );
-                            bound_names.push((name.clone(), prev));
                         }
                         Pattern::Variant { path, args, .. } => {
                             if arm.guard.is_none()
@@ -1825,6 +1887,9 @@ impl<'a> FnChecker<'a> {
                 if let Some((cty, _)) = self.env.const_scalars.get(name) {
                     return cty.clone();
                 }
+                if self.env.const_strs.contains_key(name) {
+                    return Ty::Str;
+                }
                 if let Some((elem_ty, vals)) = self.env.const_arrays.get(name) {
                     return Ty::ConstArray(Box::new(elem_ty.clone()), vals.len());
                 }
@@ -1889,24 +1954,28 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Inout => {
-                    if let ExprKind::Ident(var) = &inner.kind
-                        && let Some(b) = self.locals.get(var)
+                    if let Some(root) = root_ident(inner)
+                        && let Some(b) = self.locals.get(&root)
                         && !b.mutable
                     {
                         self.diags.push(Diagnostic::error(
                             "E0304",
                             Category::Ownership,
-                            format!("cannot pass immutable binding `{var}` as `inout`"),
+                            format!("cannot pass immutable binding `{root}` as `inout`"),
                             expr.span,
                         ));
                     }
-                    self.check_expr(inner);
+                    let inner_ty = self.check_expr(inner);
                     if let Some(root) = root_ident(inner) {
                         self.invalidate_solver_var(&root);
                     }
-                    self.locals
-                        .get(root_ident(inner).as_deref().unwrap_or(""))
-                        .map_or(Ty::Unknown, |b| b.ty.clone())
+                    if inner_ty != Ty::Unknown {
+                        inner_ty
+                    } else {
+                        self.locals
+                            .get(root_ident(inner).as_deref().unwrap_or(""))
+                            .map_or(Ty::Unknown, |b| b.ty.clone())
+                    }
                 }
                 UnaryOp::Sink => {
                     let ty = self.check_expr(inner);
@@ -2017,13 +2086,20 @@ impl<'a> FnChecker<'a> {
                     && !self.env.structs.contains_key(ns)
                     && !self.env.enums.contains_key(ns)
                     && !self.env.bitstructs.contains_key(ns)
-                    && let Some((cty, _)) = self
+                {
+                    if let Some((cty, _)) = self
                         .env
                         .const_scalars
                         .get(&format!("{ns}__{field}"))
                         .or_else(|| self.env.const_scalars.get(field))
-                {
-                    return cty.clone();
+                    {
+                        return cty.clone();
+                    }
+                    if self.env.const_strs.contains_key(&format!("{ns}__{field}"))
+                        || self.env.const_strs.contains_key(field)
+                    {
+                        return Ty::Str;
+                    }
                 }
                 let bty = self.check_expr(base);
                 match bty {
@@ -2122,7 +2198,7 @@ impl<'a> FnChecker<'a> {
                         self.inferred_effects.insert(eff.to_string());
                     }
                     match fname.as_str() {
-                        "f64" => return Ty::F64,
+                        "f64" | "str_to_f64" | "f64_from_bits" => return Ty::F64,
                         "f32" => return Ty::F32,
                         "u64" => return Ty::U64,
                         "u32" => return Ty::U32,
@@ -2152,9 +2228,13 @@ impl<'a> FnChecker<'a> {
                         "map_new" | "map_with_capacity" => {
                             return Ty::Map(Box::new(Ty::Unknown), Box::new(Ty::Unknown));
                         }
-                        "buf_as_slice" | "slice_sub" => return Ty::Slice(Box::new(Ty::U8)),
+                        "buf_as_slice" | "slice_sub" | "str_as_bytes" => {
+                            return Ty::Slice(Box::new(Ty::U8));
+                        }
+                        "arr_as_slice" => return Ty::Slice(Box::new(Ty::I64)),
                         "generate_synthetic_trades" => return Ty::Table(BTreeMap::new()),
-                        "buf_crc32" | "buf_crc32_range" => return Ty::I64,
+                        "buf_crc32" | "buf_crc32_range" | "f64_to_bits" | "arr_ptr" | "str_ptr"
+                        | "str_hash_i64" => return Ty::I64,
                         "smap_new" | "smap_named" => return Ty::Struct("StrMap".to_string()),
                         "svec_new" | "io_read_lines" | "sha256_files" | "fs_readdir"
                         | "fs_walk" | "env_list" => {
@@ -2196,6 +2276,7 @@ impl<'a> FnChecker<'a> {
                             return Ty::Struct("IntArr".to_string());
                         }
                         "str_from_i64"
+                        | "str_from_f64"
                         | "str_from_bool"
                         | "str_concat"
                         | "str_slice"
@@ -3474,10 +3555,11 @@ impl<'a> FnChecker<'a> {
                 // Common methods on built-in types
                 match (&recv_ty, method.as_str()) {
                     (Ty::Str, "as_bytes") => Ty::Slice(Box::new(Ty::U8)),
+                    (Ty::Str, "to_f64") => Ty::F64,
                     (
                         Ty::Str,
                         "len" | "contains" | "eq" | "starts_with" | "ends_with" | "split_count"
-                        | "to_i64" | "blake3" | "print" | "index_of" | "byte_at",
+                        | "to_i64" | "blake3" | "hash" | "print" | "index_of" | "byte_at",
                     ) => Ty::I64,
                     (
                         Ty::Str,
@@ -3569,6 +3651,7 @@ impl<'a> FnChecker<'a> {
                     (Ty::Struct(s), "as_slice") if s == "MappedFile" || s == "ByteBuf" => {
                         Ty::Slice(Box::new(Ty::U8))
                     }
+                    (Ty::Struct(s), "as_slice") if s == "IntArr" => Ty::Slice(Box::new(Ty::I64)),
                     (Ty::Slice(inner), "slice") => Ty::Slice(inner.clone()),
                     (
                         Ty::Slice(_),
@@ -3710,22 +3793,24 @@ impl<'a> FnChecker<'a> {
                             has_catchall = true;
                         }
                         Pattern::Ident(name, sp) => {
-                            if arm.guard.is_none() {
-                                has_catchall = true;
+                            if !self.env.const_scalars.contains_key(name) {
+                                if arm.guard.is_none() {
+                                    has_catchall = true;
+                                }
+                                let prev = self.locals.insert(
+                                    name.clone(),
+                                    LocalBinding {
+                                        ty: scr_ty.clone(),
+                                        mutable: false,
+                                        linear: false,
+                                        state: VarState::Live,
+                                        def_span: *sp,
+                                        moved_span: None,
+                                        deferred_consume: false,
+                                    },
+                                );
+                                bound_names.push((name.clone(), prev));
                             }
-                            let prev = self.locals.insert(
-                                name.clone(),
-                                LocalBinding {
-                                    ty: scr_ty.clone(),
-                                    mutable: false,
-                                    linear: false,
-                                    state: VarState::Live,
-                                    def_span: *sp,
-                                    moved_span: None,
-                                    deferred_consume: false,
-                                },
-                            );
-                            bound_names.push((name.clone(), prev));
                         }
                         Pattern::Variant { path, args, .. } => {
                             if arm.guard.is_none()
@@ -3815,16 +3900,19 @@ impl<'a> FnChecker<'a> {
         if len == 0 {
             return Ty::Unit;
         }
+        let saved = self.locals.clone();
         for stmt in &block.stmts[..len - 1] {
             self.check_stmt(stmt);
         }
-        match &block.stmts[len - 1].kind {
+        let res = match &block.stmts[len - 1].kind {
             StmtKind::Expr(e) => self.check_expr(e),
             _ => {
                 self.check_stmt(&block.stmts[len - 1]);
                 Ty::Unit
             }
-        }
+        };
+        self.restore_scoped_locals(saved);
+        res
     }
 
     fn check_mvs_call_aliasing(&mut self, args: &[tektite_syntax::ast::CallArg], call_span: Span) {

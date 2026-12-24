@@ -241,6 +241,62 @@ TK_INLINE int64_t tk_cstr_from_i64(int64_t n) {
     return tk_cstr_new_utf8(buf, (int64_t)len);
 }
 
+static inline int64_t tk_cstr_from_f64_bits(int64_t bits) {
+    double d = 0.0;
+    memcpy(&d, &bits, 8);
+    if (d != d) return tk_cstr_new_utf8((const uint8_t*)"NaN", 3);
+    char buf[48];
+    int n = snprintf(buf, sizeof(buf), "%.15g", d);
+    if (n > 0 && (size_t)n < sizeof(buf)) {
+        char* endp = NULL;
+        double rt = strtod(buf, &endp);
+        if (rt == d) return tk_cstr_new_utf8((const uint8_t*)buf, (int64_t)n);
+    }
+    n = snprintf(buf, sizeof(buf), "%.17g", d);
+    if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1);
+    return tk_cstr_new_utf8((const uint8_t*)buf, (int64_t)n);
+}
+
+static inline int64_t tk_cstr_to_f64_bits(int64_t id, int64_t def_bits) {
+    int64_t len = 0;
+    const uint8_t* p = tk_cstr_ptr(id, &len);
+    if (!p || len <= 0) return def_bits;
+    int64_t start = 0;
+    int64_t end = len;
+    while (start < end && (p[start] == ' ' || p[start] == '\t' || p[start] == '\n' || p[start] == '\r')) start++;
+    while (end > start && (p[end - 1] == ' ' || p[end - 1] == '\t' || p[end - 1] == '\n' || p[end - 1] == '\r')) end--;
+    int64_t tlen = end - start;
+    if (tlen <= 0 || tlen >= 127) return def_bits;
+    char tmp[128];
+    memcpy(tmp, p + start, (size_t)tlen);
+    tmp[tlen] = '\0';
+    char* ep = NULL;
+    double d = strtod(tmp, &ep);
+    if (!ep || ep != tmp + tlen) return def_bits;
+    int64_t out = 0;
+    memcpy(&out, &d, 8);
+    return out;
+}
+
+static inline int64_t tk_cstr_hash_i64(int64_t id) {
+    int64_t len = 0;
+    const uint8_t* p = tk_cstr_ptr(id, &len);
+    uint64_t h = 0xcbf29ce484222325ULL;
+    if (p && len > 0) {
+        for (int64_t i = 0; i < len; i++) {
+            h ^= (uint64_t)p[i];
+            h *= 0x00000100000001b3ULL;
+        }
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return (int64_t)h;
+}
+
 TK_INLINE int64_t tk_cstr_from_bool(int64_t b) {
     return b ? tk_cstr_new_utf8((const uint8_t*)"true", 4) : tk_cstr_new_utf8((const uint8_t*)"false", 5);
 }
@@ -325,6 +381,9 @@ static inline int64_t tk_csbuf_write_stdout(void) {
 #define tk_rt_str_ends_with tk_cstr_ends_with
 #define tk_rt_str_find tk_cstr_find
 #define tk_rt_str_from_i64 tk_cstr_from_i64
+#define tk_rt_str_from_f64_bits tk_cstr_from_f64_bits
+#define tk_rt_str_to_f64_bits tk_cstr_to_f64_bits
+#define tk_rt_str_hash_i64 tk_cstr_hash_i64
 #define tk_rt_str_from_bool tk_cstr_from_bool
 #define tk_rt_str_parse_i64 tk_cstr_parse_i64
 #define tk_rt_str_print tk_cstr_print

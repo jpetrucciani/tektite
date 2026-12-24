@@ -10,6 +10,8 @@ use tektite_types::Ty;
 
 pub(crate) fn builtin_return_mir_type(fname: &str) -> MirType {
     match fname {
+        "buf_as_slice" | "slice_sub" | "str_as_bytes" => MirType::Slice(Box::new(MirType::U8)),
+        "arr_as_slice" => MirType::Slice(Box::new(MirType::I64)),
         "vec_new" | "vec_with_capacity" => MirType::Vec,
         "map_new" | "map_with_capacity" => MirType::Map,
         "smap_new" | "smap_named" => MirType::StrMap,

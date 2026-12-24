@@ -70,6 +70,7 @@ pub(crate) const STANDALONE_INTRINSICS: &[(&str, &str, &[types::Type], &[types::
         &[types::I64],
     ),
     ("str_len", "tk_rt_str_len", &[types::I64], &[types::I64]),
+    ("str_ptr", "tk_rt_buf_ptr", &[types::I64], &[types::I64]),
     (
         "str_eq",
         "tk_rt_str_eq",
@@ -170,6 +171,7 @@ pub(crate) const STANDALONE_INTRINSICS: &[(&str, &str, &[types::Type], &[types::
         &[types::I64],
     ),
     ("arr_len", "tk_rt_vec_len", &[types::I64], &[types::I64]),
+    ("arr_ptr", "tk_rt_buf_ptr", &[types::I64], &[types::I64]),
     ("arr_clear", "tk_rt_vec_clear", &[types::I64], &[types::I64]),
     (
         "arr_resize",
@@ -323,6 +325,8 @@ pub(crate) fn is_standalone_intrinsic(callee: &str) -> bool {
             | "ctz64"
             | "clz64"
             | "buf_as_slice"
+            | "arr_as_slice"
+            | "str_as_bytes"
             | "slice_len_val"
             | "slice_sub"
     ) || STANDALONE_INTRINSICS

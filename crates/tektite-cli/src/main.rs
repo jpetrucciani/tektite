@@ -2992,6 +2992,7 @@ fn embedded_std_module(sub_path: &str) -> Option<&'static str> {
         "dom_ui" => Some(include_str!("../../../std/dom_ui.tek")),
         "fs" => Some(include_str!("../../../std/fs.tek")),
         "git" => Some(include_str!("../../../std/git.tek")),
+        "hash" => Some(include_str!("../../../std/hash.tek")),
         "image" => Some(include_str!("../../../std/image.tek")),
         "lz4" => Some(include_str!("../../../std/lz4.tek")),
         "md" => Some(include_str!("../../../std/md.tek")),

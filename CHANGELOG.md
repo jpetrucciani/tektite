@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-24
+
+### Added
+
+- **Pure-Tektite `std::hash` Module & Zero-Copy `Str.as_bytes()` / `IntArr.as_slice()` (`std/hash.tek`, `crates/tektite-types`, `tektite-mir`, `tektite-codegen-clif`, `tektite-runtime`, `tektite-runtime-core`)**:
+  - Wired zero-copy `s.as_bytes()` / `str_as_bytes(s) -> Slice<u8>` and `a.as_slice()` / `arr_as_slice(a) -> Slice<i64>` across Cranelift JIT, zero-C Standalone Cranelift (`pure_rt`), LLVM IR, and C11 release codegen with compile-time refinement bounds elision (scanning 130 KB strings at **18.5 GB/s** in 7 µs across both Pure C11 and Full Runtime builds).
+  - Added embedded pure-`.tek` standard library module `std::hash` (`mix64`, `hash_combine`, `fnv1a_bytes`, `fnv1a_str`, `fnv1a_i64_slice`, `bytes_eq`, `bytes_count`) with 100% statically elided slice bounds checks and zero lint warnings (`std/` 57 files, 0 warnings), hashing 3.2M strings in **9.3 ms** (C11) / **20 ms** in a **2.1 KB** zero-C standalone ELF.
+  - Added fast deterministic 64-bit non-cryptographic `str_hash_i64(s)` / `s.hash()` (FNV-1a + SplitMix64), bit-for-bit identical across Cranelift JIT, `libtektite_runtime.a`, `libtektite_runtime_core.a`, C11 inline strings, and pure-`.tek` `std::hash::fnv1a_str`.
+  - Added native `f64` string conversions (`str_from_f64`, `str_to_f64`, `s.to_f64()`) and 1-cycle IEEE-754 bitcasts (`f64_to_bits`, `f64_from_bits` — **19.6×** faster than software IEEE-754 bit-packing).
+- **`const` Scalar Pattern Jump-Table Lowering (`crates/tektite-mir/src/lib.rs`, `crates/tektite-types/src/checker.rs`)**:
+  - Bare (`OP_ADD`) and module-qualified (`opcodes::OP_ADD`) `const` integer patterns in `match` expressions now lower directly to `Terminator::SwitchInt` (O(1) C11 `switch` / Cranelift / LLVM jump tables) instead of catch-all bindings or `if/else` chains (**1.55×–1.60×** faster hot bytecode VM dispatch, ~1.05B ops/sec).
+- **Module-Level `const ...: Str` Declarations (`crates/tektite-types`, `crates/tektite-mir`)**:
+  - Supported bare and qualified (`mod::CONST`) `Str` constant declarations without rejecting string literal initializers (`E0218`).
+
+### Performance
+
+- **Lock-Free Zero-Clone `STR_SLAB` & Generational O(1) `SlabTable`s in `tektite-runtime` (`crates/tektite-runtime/src/stdlib_abi.rs`)**:
+  - Replaced `STR_TABLE: Mutex<HashMap<i64, String>>` with a lock-free thread-local cached slab (`STR_SLAB` + `TL_GLOBAL_STRS`), and eliminated per-call `String::clone()` heap allocations across `str_byte_at`, `str_index_of`, `str_len`, `str_ptr`, `str_eq`, `str_hash_i64`, `str_blake3_i64`, `str_contains`, `str_starts_with`, `str_ends_with`, `str_slice`, `str_trim`, `str_split_*`, `str_replace`, `str_to_lower`, `str_to_upper`, `str_pad_*`, `str_to_i64`, `str_to_f64_bits`, `sbuf_push_*`, `buf_push_str`, and `smap_{get,get_i64,has,del}` — eliminating the $O(N^2)$ 130 KB string scan blowup (`~6,362 ms → 269 µs`, **~23,000×** faster; **7 µs** with `s.as_bytes()`) and speeding up full-runtime string hashing **26×** (`352 ms → 13.5 ms`, **61×** vs `str_blake3_i64`).
+  - Replaced `VEC_TABLE`, `MAP_TABLE`, `BUF_TABLE` (`BTreeMap`), and `ARR_TABLE` (`BTreeMap`) with O(1) type-tagged generational `SlabTable<T>` handle tables.
+
+### Fixed
+
+- **RAII Struct-Field Copy & Container-Escape Safety (`crates/tektite-mir/src/lib.rs`)**:
+  - Copying an owned/RAII field (`StrVec`, `StrMap`, `Vec`, `Map`, nested struct/enum) out of a local struct into a new struct literal or return value now marks the owning struct escaped so scope exit does not cause use-after-free (`GAP-005`).
+  - Storing RAII-managed handles into `IntArr`/`Vec`/`Map`/`StrMap`/`ByteBuf` (`arr_push`, `arr_set`, `slots.push`, `slots.set`, `vec_set`, `skeymap_set`, `smap_set_i64`, `buf_push_i64`, `buf_write_u64_le`) or passing them to `sink` parameters now properly marks them escaped while keeping borrowed parameters zero-leak (`GAP-009`).
+- **Float Interpolation & `f64` Struct Fields (`crates/tektite-mir/src/lib.rs`, `crates/tektite-codegen-clif`)**:
+  - Fixed `f"{x}"` formatting of `f64` values (previously truncated to integer) and `f64` struct field loads/stores in Cranelift JIT and C11 via IEEE-754 slot bitcasts (`GAP-006`, `GAP-007`).
+- **Nested `inout o.inner` Field Projections (`crates/tektite-types/src/checker.rs`, `crates/tektite-mir/src/lib.rs`)**:
+  - Fixed `inout` on nested struct field projections to check root mutability, typecheck with the projected field type, and emit MIR copy-in/copy-out writebacks (`GAP-010`).
+- **Block-Scoped `let` Shadowing Isolation (`crates/tektite-types/src/checker.rs`)**:
+  - Restored outer local/parameter bindings on nested block exit so `let` shadowing inside `if`/block scopes never leaks past `}` while preserving outer linear-resource consumption (`GAP-011`).
+- **Formatter Bitwise Parentheses Parity with `lint W022` (`crates/tektite-syntax/src/fmt.rs`)**:
+  - Preserved clarifying grouping parentheses on mixed bitwise/shift expressions in `tektite fmt` so formatted code stays clean under `tektite lint` rule `W022` (`GAP-008`).
+
 ## [0.2.1] - 2026-12-23
 
 ### Added

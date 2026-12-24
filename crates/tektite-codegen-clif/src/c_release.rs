@@ -346,6 +346,8 @@ fn inline_c_intrinsic_name(name: &str) -> Option<&'static str> {
         "__drop_handle" => Some("tk_drop_handle"),
         "rt_live_handles" => Some("tk_live_handles"),
         "buf_as_slice" => Some("tk_buf_as_slice"),
+        "arr_as_slice" => Some("tk_arr_as_slice"),
+        "str_as_bytes" => Some("tk_str_as_slice"),
         "buf_crc32" => Some("tk_buf_crc32"),
         "buf_crc32_range" => Some("tk_buf_crc32_range"),
         "slice_sub" => Some("tk_slice_sub"),
@@ -403,10 +405,13 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "ns_put_i64" => Some(("tk_rt_ns_put_i64", 3)),
         "ns_get_i64" => Some(("tk_rt_ns_get_i64", 2)),
         "str_from_i64" => Some(("tk_rt_str_from_i64", 1)),
+        "str_from_f64_bits" => Some(("tk_rt_str_from_f64_bits", 1)),
         "str_len" => Some(("tk_rt_str_len", 1)),
+        "str_ptr" => Some(("tk_rt_str_ptr", 1)),
         "str_concat" => Some(("tk_rt_str_concat", 2)),
         "str_eq" => Some(("tk_rt_str_eq", 2)),
         "str_blake3_i64" => Some(("tk_rt_str_blake3_i64", 1)),
+        "str_hash_i64" => Some(("tk_rt_str_hash_i64", 1)),
         "str_free" => Some(("tk_rt_str_free", 1)),
         "pipe_new" => Some(("tk_rt_pipe_new", 1)),
         "pipe_write_i64" => Some(("tk_rt_pipe_write_i64", 2)),
@@ -796,6 +801,7 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "str_split_count" => Some(("tk_rt_str_split_count", 2)),
         "str_split_get" => Some(("tk_rt_str_split_get", 3)),
         "str_to_i64" => Some(("tk_rt_str_to_i64", 2)),
+        "str_to_f64_bits" => Some(("tk_rt_str_to_f64_bits", 2)),
         "str_replace" => Some(("tk_rt_str_replace", 3)),
         "eprint_str" => Some(("tk_rt_eprint_str", 1)),
         "env_get" => Some(("tk_rt_env_get", 1)),
@@ -1181,6 +1187,9 @@ fn is_native_c11_str_sym(c_sym: &str) -> bool {
             | "tk_rt_str_ends_with"
             | "tk_rt_str_find"
             | "tk_rt_str_from_i64"
+            | "tk_rt_str_from_f64_bits"
+            | "tk_rt_str_to_f64_bits"
+            | "tk_rt_str_hash_i64"
             | "tk_rt_str_from_bool"
             | "tk_rt_str_parse_i64"
             | "tk_rt_str_print"
@@ -2007,6 +2016,8 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
             out.push_str("extern int64_t tk_rt_drop_handle(int64_t kind, int64_t id);\n");
             out.push_str("extern int64_t tk_rt_live_handles(void);\n");
             out.push_str("extern int64_t tk_rt_str_new_raw(const uint8_t* ptr, int64_t len);\n");
+            out.push_str("extern int64_t tk_rt_str_ptr(int64_t id);\n");
+            out.push_str("extern int64_t tk_rt_str_len(int64_t id);\n");
         }
         if uses_simd {
             out.push_str("#define TK_NEED_SIMD 1\n");
@@ -2644,8 +2655,13 @@ fn infer_vreg_types(
                     callee,
                     ..
                 } => {
-                    let ty = if callee == "buf_as_slice" || callee == "slice_sub" {
+                    let ty = if callee == "buf_as_slice"
+                        || callee == "slice_sub"
+                        || callee == "str_as_bytes"
+                    {
                         MirType::Slice(Box::new(MirType::U8))
+                    } else if callee == "arr_as_slice" {
+                        MirType::Slice(Box::new(MirType::I64))
                     } else {
                         fn_map
                             .get(callee.as_str())
@@ -4422,6 +4438,8 @@ fn emit_fn(
                                     | "buf_find_sub"
                                     | "buf_reverse_range"
                                     | "buf_as_slice"
+                                    | "arr_as_slice"
+                                    | "str_as_bytes"
                                     | "buf_crc32"
                                     | "buf_crc32_range"
                                     | "slice_sub"

@@ -348,8 +348,16 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_str_from_i64 as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_str_from_f64_bits",
+            tektite_runtime::stdlib_abi::tk_rt_str_from_f64_bits as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_str_len",
             tektite_runtime::stdlib_abi::tk_rt_str_len as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_str_ptr",
+            tektite_runtime::stdlib_abi::tk_rt_str_ptr as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_str_concat",
@@ -362,6 +370,10 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_str_blake3_i64",
             tektite_runtime::stdlib_abi::tk_rt_str_blake3_i64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_str_hash_i64",
+            tektite_runtime::stdlib_abi::tk_rt_str_hash_i64 as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_str_free",
@@ -953,6 +965,10 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_str_to_i64",
             tektite_runtime::stdlib_abi::tk_rt_str_to_i64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_str_to_f64_bits",
+            tektite_runtime::stdlib_abi::tk_rt_str_to_f64_bits as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_str_replace",
@@ -2073,6 +2089,10 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_arr_len",
             tektite_runtime::stdlib_abi::tk_rt_arr_len as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_ptr",
+            tektite_runtime::stdlib_abi::tk_rt_arr_ptr as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_arr_get",
@@ -4021,10 +4041,17 @@ impl ClifJit {
             ("map_len", "tk_rt_map_len", &[types::I64]),
             ("map_free", "tk_rt_map_free", &[types::I64]),
             ("str_from_i64", "tk_rt_str_from_i64", &[types::I64]),
+            (
+                "str_from_f64_bits",
+                "tk_rt_str_from_f64_bits",
+                &[types::I64],
+            ),
             ("str_len", "tk_rt_str_len", &[types::I64]),
+            ("str_ptr", "tk_rt_str_ptr", &[types::I64]),
             ("str_concat", "tk_rt_str_concat", &[types::I64, types::I64]),
             ("str_eq", "tk_rt_str_eq", &[types::I64, types::I64]),
             ("str_blake3_i64", "tk_rt_str_blake3_i64", &[types::I64]),
+            ("str_hash_i64", "tk_rt_str_hash_i64", &[types::I64]),
             ("str_free", "tk_rt_str_free", &[types::I64]),
             ("pipe_new", "tk_rt_pipe_new", &[types::I64]),
             (
@@ -4503,6 +4530,11 @@ impl ClifJit {
                 &[types::I64, types::I64, types::I64],
             ),
             ("str_to_i64", "tk_rt_str_to_i64", &[types::I64, types::I64]),
+            (
+                "str_to_f64_bits",
+                "tk_rt_str_to_f64_bits",
+                &[types::I64, types::I64],
+            ),
             (
                 "str_replace",
                 "tk_rt_str_replace",
@@ -5169,6 +5201,7 @@ impl ClifJit {
             ("arr_new", "tk_rt_arr_new", &[types::I64]),
             ("arr_free", "tk_rt_arr_free", &[types::I64]),
             ("arr_len", "tk_rt_arr_len", &[types::I64]),
+            ("arr_ptr", "tk_rt_arr_ptr", &[types::I64]),
             ("arr_get", "tk_rt_arr_get", &[types::I64, types::I64]),
             (
                 "arr_set",
