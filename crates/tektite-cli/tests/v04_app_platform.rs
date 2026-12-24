@@ -2551,8 +2551,10 @@ fn pq_ssh_kex_unix_socket_and_streaming_mtls_e2e() {
                     if let Ok(n) = s.read(&mut buf)
                         && n > 0
                     {
-                        let _ = s.write_all(b"UNIX-ECHO-OK:");
-                        let _ = s.write_all(&buf[..n]);
+                        let mut reply = Vec::with_capacity(13 + n);
+                        reply.extend_from_slice(b"UNIX-ECHO-OK:");
+                        reply.extend_from_slice(&buf[..n]);
+                        let _ = s.write_all(&reply);
                     }
                 }
             }
@@ -2569,9 +2571,11 @@ pub fn main() -> i64 {{
     let req = buf_from_str("ssh-agent-ping")
     let _ = sock_write_buf(fd, req, 0, buf_len(req))
     let resp = buf_new(128)
-    let n = sock_read_buf(fd, resp, 128)
+    while sock_read_buf(fd, resp, 128) > 0 {{
+        let _ = 0
+    }}
     let _ = sock_close(fd)
-    let out = buf_to_str(resp, 0, n)
+    let out = buf_to_str(resp, 0, buf_len(resp))
     let _ = buf_free(req)
     let _ = buf_free(resp)
     let _ = str_print(out)
