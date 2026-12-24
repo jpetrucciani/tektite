@@ -648,6 +648,9 @@ pub fn http11_client_ip(buf: i64, head_end: i64, remote_ip: Str, trusted_csv: St
     }
     // Collect all X-Forwarded-For lines so we can walk bottom-to-top
     let xffs = svec_new()
+    defer {
+        let _ = svec_free(xffs)
+    }
     var cur = 0
     while cur + 1 < head_end {
         if buf_get(buf, cur) == 13 && buf_get(buf, cur + 1) == 10 {
@@ -931,7 +934,7 @@ pub fn http11_multipart_part(ct: Str, body_buf: i64, want_name: Str, out_bytes: 
         let hsep = buf_find_sub(body_buf, cur, next_hit, sep, 0, 4)
         if hsep >= cur {
             let phead = buf_to_str(body_buf, cur, hsep - cur)
-            var vstart = hsep + 4
+            let vstart = hsep + 4
             var vend = next_hit
             if vend - 2 >= vstart && buf_get(body_buf, vend - 2) == 13 && buf_get(body_buf, vend - 1) == 10 {
                 vend = vend - 2

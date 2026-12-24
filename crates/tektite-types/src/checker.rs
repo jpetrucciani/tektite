@@ -113,6 +113,16 @@ pub fn check_module(
     );
     env.enum_has_payload.insert("Result".to_string());
 
+    // Record imported non-builtin-std module namespaces so qualified calls `mod::missing()`
+    // produce `E0220` instead of silently returning `Ty::Unknown`.
+    for imp in &module.imports {
+        if imp.path.first().map(String::as_str) != Some("std")
+            && let Some(ns) = imp.alias.as_ref().or_else(|| imp.path.last())
+        {
+            env.imported_namespaces.insert(ns.clone());
+        }
+    }
+
     // Pass 1: Collect type declarations, bitstructs, enums, structs, derives, and function signatures
     for item in &module.items {
         match &item.kind {
@@ -2142,6 +2152,8 @@ impl<'a> FnChecker<'a> {
                         "map_new" | "map_with_capacity" => {
                             return Ty::Map(Box::new(Ty::Unknown), Box::new(Ty::Unknown));
                         }
+                        "buf_as_slice" | "slice_sub" => return Ty::Slice(Box::new(Ty::U8)),
+                        "generate_synthetic_trades" => return Ty::Table(BTreeMap::new()),
                         "buf_crc32" | "buf_crc32_range" => return Ty::I64,
                         "smap_new" | "smap_named" => return Ty::Struct("StrMap".to_string()),
                         "svec_new" | "io_read_lines" | "sha256_files" | "fs_readdir"
@@ -2230,6 +2242,7 @@ impl<'a> FnChecker<'a> {
                         | "fs_readlink"
                         | "fs_realpath"
                         | "buf_to_str"
+                        | "slice_to_str"
                         | "sys_username"
                         | "sys_groupname"
                         | "str_to_lower"
@@ -2873,6 +2886,34 @@ impl<'a> FnChecker<'a> {
                         | "sbuf_push_html_escape"
                         | "sbuf_push_svec"
                         | "sbuf_push_svec_html"
+                        | "sbuf_write_stdout"
+                        | "buf_find_any3"
+                        | "buf_ptr"
+                        | "skeymap_new"
+                        | "skeymap_with_capacity"
+                        | "skeymap_set"
+                        | "skeymap_get"
+                        | "skeymap_has"
+                        | "skeymap_del"
+                        | "skeymap_len"
+                        | "skeymap_free"
+                        | "slice_crc32"
+                        | "slice_eq_str"
+                        | "slice_find_any3"
+                        | "slice_find_byte"
+                        | "slice_len_val"
+                        | "slice_parse_i64"
+                        | "slice_starts_with_str"
+                        | "soa_new"
+                        | "soa_free"
+                        | "soa_len"
+                        | "soa_get"
+                        | "soa_push1"
+                        | "soa_push2"
+                        | "soa_push3"
+                        | "soa_push4"
+                        | "vec_sort_f64"
+                        | "vec_sum_f64_bits"
                         | "web_resp_send_sbuf"
                         | "ushr"
                         | "rotl32"
@@ -3156,6 +3197,17 @@ impl<'a> FnChecker<'a> {
                                 ),
                                 expr.span,
                             ));
+                        } else if !self.env.structs.contains_key(fname)
+                            && !self.env.enums.contains_key(fname)
+                            && !self.env.bitstructs.contains_key(fname)
+                            && !fname.starts_with("__")
+                        {
+                            self.diags.push(Diagnostic::error(
+                                "E0220",
+                                Category::Name,
+                                format!("undefined function `{fname}`"),
+                                expr.span,
+                            ));
                         }
                     }
                     return Ty::Unknown;
@@ -3215,29 +3267,42 @@ impl<'a> FnChecker<'a> {
                             | "Net"
                             | "http"
                     )
-                    && let Some(finfo) = self
+                {
+                    if let Some(finfo) = self
                         .env
                         .functions
                         .get(&format!("{ns}__{method}"))
                         .or_else(|| self.env.functions.get(method))
                         .cloned()
-                {
-                    if finfo.visibility == tektite_syntax::ast::Visibility::Private
-                        && finfo.def_file != expr.span.file
+                    {
+                        if finfo.visibility == tektite_syntax::ast::Visibility::Private
+                            && finfo.def_file != expr.span.file
+                        {
+                            self.diags.push(Diagnostic::error(
+                                "E0217",
+                                Category::Type,
+                                format!(
+                                    "cannot call private function `{ns}::{method}` from an imported module; declare it `pub fn {method}`"
+                                ),
+                                expr.span,
+                            ));
+                        }
+                        for eff in &finfo.needs {
+                            self.require_effect(eff, expr.span);
+                        }
+                        return finfo.ret_ty;
+                    }
+                    if self.env.imported_namespaces.contains(ns)
+                        && !self.env.effects.contains_key(ns)
                     {
                         self.diags.push(Diagnostic::error(
-                            "E0217",
-                            Category::Type,
-                            format!(
-                                "cannot call private function `{ns}::{method}` from an imported module; declare it `pub fn {method}`"
-                            ),
+                            "E0220",
+                            Category::Name,
+                            format!("undefined function `{ns}::{method}`"),
                             expr.span,
                         ));
+                        return Ty::Unknown;
                     }
-                    for eff in &finfo.needs {
-                        self.require_effect(eff, expr.span);
-                    }
-                    return finfo.ret_ty;
                 }
                 // Effectful stdlib namespace calls & nominal RAII type constructors
                 if let ExprKind::Ident(ns) = &receiver.kind {

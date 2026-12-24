@@ -81,16 +81,17 @@ pub fn tek_router_match(r: StrMap, method: Str, path: Str, params_map: StrMap) -
                 if ps.starts_with("*") == 1 {
                     // Capture remaining path segments
                     let pname = ps.slice(1, ps.len())
-                    var rest = ""
+                    let _ = sbuf_begin()
                     var ui = pi
                     while ui < u_segs {
                         if ui > pi {
-                            rest = f"{rest}/"
+                            let _ = sbuf_push_str("/")
                         }
                         let seg = clean.split_get("/", ui)
-                        rest = f"{rest}{seg}"
+                        let _ = sbuf_push_str(seg)
                         ui = ui + 1
                     }
+                    let rest = sbuf_finish()
                     let dec = http11_url_decode(rest)
                     if tek_has_nul_byte(dec) == 1 {
                         ok = 0

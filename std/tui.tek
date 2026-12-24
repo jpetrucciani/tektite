@@ -963,7 +963,7 @@ pub fn tui_input_update(inp: i64, msg: Str) -> i64 {
     if smap_get_i64(inp, "focus") == 0 {
         return 0
     }
-    var val = smap_get(inp, "val")
+    let val = smap_get(inp, "val")
     var cur = smap_get_i64(inp, "cur")
     let n = val.len()
     if cur < 0 { cur = 0 }

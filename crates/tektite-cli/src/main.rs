@@ -22,7 +22,7 @@ use tektite_codegen_clif::{
     normalize_target_triple, wasm_emit::emit_wasm_module,
 };
 use tektite_codegen_llvm::{LlvmTarget, emit_llvm_ir};
-use tektite_diag::DiagBag;
+use tektite_diag::{Category, DiagBag, Diagnostic};
 use tektite_ffi::{
     build_python_wheel_with_binary, compile_python_abi3_extension, detect_python_include_dir,
     generate_c_header, generate_python_bindings_with_mir, host_wheel_platform_tag,
@@ -489,6 +489,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             let fid = sources.add_path(&entry, src.clone());
             let mut diags = DiagBag::new();
             let mut ast = parse(fid, &src, &mut diags);
+            let parse_failed = diags.has_errors();
             inject_transparent_schemas(
                 &entry,
                 &dep_opts,
@@ -545,7 +546,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             let need_check = plan
                 .as_ref()
                 .is_none_or(|p| !p.recheck.is_empty() || !p.removed.is_empty());
-            if need_check && !diags.has_errors() {
+            if (need_check || diags.has_errors()) && !parse_failed {
                 let _ = check_module(&hir, &policy, &mut diags);
             }
 
@@ -1319,28 +1320,44 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
         }
 
         Commands::Fmt { path, check, write } => {
-            let src = std::fs::read_to_string(&path)
-                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-            let mut sm = SourceMap::new();
-            let fid = sm.add_path(&path, src.clone());
-            let mut diags = DiagBag::new();
-            let ast = parse(fid, &src, &mut diags);
-            if diags.has_errors() {
-                emit_diagnostics(&diags, &sm, ErrorFormat::Human);
-                return Ok(ExitCode::FAILURE);
+            let files = discover_tek_files(&path)?;
+            if files.is_empty() {
+                return Err(format!("no `.tek` files found under {}", path.display()));
             }
-            let formatted = format_program(&ast);
-            if check {
-                if formatted != src {
-                    eprintln!("diff: {} is not formatted", path.display());
-                    return Ok(ExitCode::FAILURE);
+            let multi = path.is_dir();
+            let mut any_error = false;
+            let mut any_unformatted = false;
+            for file in &files {
+                let src = std::fs::read_to_string(file)
+                    .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
+                let mut sm = SourceMap::new();
+                let fid = sm.add_path(file, src.clone());
+                let mut diags = DiagBag::new();
+                let ast = parse(fid, &src, &mut diags);
+                if diags.has_errors() {
+                    emit_diagnostics(&diags, &sm, ErrorFormat::Human);
+                    any_error = true;
+                    continue;
                 }
-                return Ok(ExitCode::SUCCESS);
+                let formatted = format_program(&ast);
+                if check {
+                    if formatted != src {
+                        eprintln!("diff: {} is not formatted", file.display());
+                        any_unformatted = true;
+                    }
+                } else if write {
+                    if formatted != src {
+                        std::fs::write(file, &formatted).map_err(|e| e.to_string())?;
+                    }
+                } else if multi {
+                    println!("// === {} ===", file.display());
+                    print!("{formatted}");
+                } else {
+                    print!("{formatted}");
+                }
             }
-            if write {
-                std::fs::write(&path, &formatted).map_err(|e| e.to_string())?;
-            } else {
-                print!("{formatted}");
+            if any_error || any_unformatted {
+                return Ok(ExitCode::FAILURE);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1801,51 +1818,82 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             deny_warnings,
             strict_trusted,
         } => {
-            let (entry, mut policy) = resolve_entry_and_policy(&path)?;
-            let src = std::fs::read_to_string(&entry)
-                .map_err(|e| format!("failed to read {}: {e}", entry.display()))?;
-            let mut sources = SourceMap::new();
-            let fid = sources.add_path(&entry, src.clone());
-            let mut diags = DiagBag::new();
-            let mut ast = parse(fid, &src, &mut diags);
+            let files = if path.is_dir() {
+                let discovered = discover_tek_files(&path)?;
+                if discovered.is_empty() {
+                    let (entry, _) = resolve_entry_and_policy(&path)?;
+                    vec![entry]
+                } else {
+                    discovered
+                }
+            } else {
+                let (entry, _) = resolve_entry_and_policy(&path)?;
+                vec![entry]
+            };
+            let is_dir_lint = path.is_dir();
             let dep_opts = ResolveOptions::from_env_and_args(&[]);
-            inject_transparent_schemas(
-                &entry,
-                &dep_opts,
-                &mut policy,
-                &mut sources,
-                &mut ast,
-                &mut diags,
-            )?;
-            let mod_name = module_name_from_path(&entry);
-            let hir = lower(&mod_name, &ast, &mut diags);
-            let (_env, rep) = check_module(&hir, &policy, &mut diags);
-            let warnings = lint::lint_module_with_opts(&sources, &ast, &hir, &rep, strict_trusted);
+            let mut all_warnings: Vec<lint::LintWarning> = Vec::new();
+            let mut any_error = false;
+            for file in &files {
+                let (_, mut policy) = resolve_entry_and_policy(file)?;
+                let src = std::fs::read_to_string(file)
+                    .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
+                let mut sources = SourceMap::new();
+                let fid = sources.add_path(file, src.clone());
+                let mut diags = DiagBag::new();
+                let mut ast = parse(fid, &src, &mut diags);
+                inject_transparent_schemas(
+                    file,
+                    &dep_opts,
+                    &mut policy,
+                    &mut sources,
+                    &mut ast,
+                    &mut diags,
+                )?;
+                let mod_name = module_name_from_path(file);
+                let hir = lower(&mod_name, &ast, &mut diags);
+                let (_env, rep) = check_module(&hir, &policy, &mut diags);
+                if diags.has_errors() {
+                    emit_diagnostics(&diags, &sources, ErrorFormat::Human);
+                    any_error = true;
+                }
+                let mut warnings =
+                    lint::lint_module_with_opts(&sources, &ast, &hir, &rep, strict_trusted);
+                for w in &mut warnings {
+                    w.file = Some(file.display().to_string());
+                }
+                all_warnings.extend(warnings);
+            }
 
             if as_json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&warnings).unwrap_or_else(|_| "[]".to_string())
+                    serde_json::to_string_pretty(&all_warnings)
+                        .unwrap_or_else(|_| "[]".to_string())
                 );
-            } else if warnings.is_empty() {
-                println!("lint ok: `{}` (0 warnings)", entry.display());
+            } else if all_warnings.is_empty() && !any_error {
+                if is_dir_lint {
+                    println!(
+                        "lint ok: `{}` ({} files, 0 warnings)",
+                        path.display(),
+                        files.len()
+                    );
+                } else {
+                    println!("lint ok: `{}` (0 warnings)", files[0].display());
+                }
             } else {
-                for w in &warnings {
+                for w in &all_warnings {
+                    let fdisp = w.file.as_deref().unwrap_or("<unknown>");
                     println!(
                         "{}[{}] {}:{}:{}: {}",
-                        w.severity,
-                        w.code,
-                        entry.display(),
-                        w.line,
-                        w.col,
-                        w.message
+                        w.severity, w.code, fdisp, w.line, w.col, w.message
                     );
                     if let Some(h) = &w.hint {
                         println!("  hint: {h}");
                     }
                 }
             }
-            if deny_warnings && !warnings.is_empty() {
+            if any_error || (deny_warnings && !all_warnings.is_empty()) {
                 Ok(ExitCode::FAILURE)
             } else {
                 Ok(ExitCode::SUCCESS)
@@ -2962,6 +3010,46 @@ fn embedded_std_module(sub_path: &str) -> Option<&'static str> {
     }
 }
 
+fn is_known_std_module(sub_path: &str) -> bool {
+    embedded_std_module(sub_path).is_some()
+        || matches!(
+            sub_path,
+            "arrow"
+                | "auth"
+                | "chan"
+                | "cli"
+                | "compress"
+                | "config"
+                | "csv"
+                | "db"
+                | "http"
+                | "io"
+                | "json"
+                | "log"
+                | "mcp"
+                | "mux"
+                | "net_l3"
+                | "ninep"
+                | "ninep_l"
+                | "ns"
+                | "nursery"
+                | "parquet"
+                | "pipe"
+                | "plumber"
+                | "regex"
+                | "rfork"
+                | "sim"
+                | "sqlite"
+                | "sys"
+                | "table"
+                | "test"
+                | "toml"
+                | "trace"
+                | "vec"
+                | "web"
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_local_imports(
     base_dir: &Path,
@@ -2999,6 +3087,7 @@ fn resolve_local_imports(
         }
         let mut child_sys_raw = inherited_sys_raw;
         let mut embedded_src: Option<(&'static str, String)> = None;
+        let mut is_builtin_std = false;
         let found = if imp.path.first().map(String::as_str) == Some("std") {
             let sub = imp.path[1..].join("/");
             // Load pure-.tek stdlib implementations directly into native compilation units!
@@ -3012,33 +3101,110 @@ fn resolve_local_imports(
                         None
                     }
                 }
+            } else if is_known_std_module(&sub) || find_std_module(base_dir, &sub).is_some() {
+                is_builtin_std = true;
+                None
             } else {
+                diags.push(Diagnostic::error(
+                    "E0219",
+                    Category::Name,
+                    format!("unresolved stdlib module `std::{sub}`"),
+                    imp.span,
+                ));
                 None
             }
         } else {
-            // Try `<base_dir>/a/b.tek`, `<base_dir>/a.tek`, `<base_dir>/src/a/b.tek` first
-            // before lazily reading workspace/project `tektite.toml` manifests!
+            // 1. Check relative to current file's directory (`a/b.tek`, `a/b/mod.tek`, `src/a/b.tek`)
             let rel_full = imp.path.join("/");
-            let candidates = [
+            let local_candidates = [
                 base_dir.join(format!("{rel_full}.tek")),
-                base_dir.join(format!("{}.tek", imp.path[0])),
+                base_dir.join(&rel_full).join("mod.tek"),
                 base_dir.join("src").join(format!("{rel_full}.tek")),
+                base_dir.join("src").join(&rel_full).join("mod.tek"),
             ];
-            let local_hit = candidates.into_iter().find(|p| p.is_file());
-            let local_or_ws = if local_hit.is_some() {
+            let local_hit = local_candidates.into_iter().find(|p| p.is_file());
+
+            // 2. Check relative to the enclosing package root (`src/<rel>.tek`, `<rel>.tek`,
+            //    and `<pkg_name>::<subpath>` -> `src/<subpath>.tek`), enabling `tests/**/*.tek`
+            //    and nested `src/**/*.tek` modules to import package modules cleanly.
+            let proj_ref = project
+                .get_or_insert_with(|| find_ancestor_manifest(base_dir))
+                .as_ref();
+            let proj_src_hit = if local_hit.is_some() {
                 local_hit
+            } else if let Some((proj_root, m)) = proj_ref {
+                let mut cands = vec![
+                    proj_root.join("src").join(format!("{rel_full}.tek")),
+                    proj_root.join("src").join(&rel_full).join("mod.tek"),
+                    proj_root.join(format!("{rel_full}.tek")),
+                    proj_root.join(&rel_full).join("mod.tek"),
+                ];
+                let pkg_norm = m.package.name.replace('-', "_");
+                if imp.path[0] == m.package.name || imp.path[0] == pkg_norm {
+                    if imp.path.len() >= 2 {
+                        let rest = imp.path[1..].join("/");
+                        cands.push(proj_root.join("src").join(format!("{rest}.tek")));
+                        cands.push(proj_root.join("src").join(&rest).join("mod.tek"));
+                    } else {
+                        cands.push(proj_root.join("src").join("lib.tek"));
+                        if let Some(b) = m.bin.first() {
+                            cands.push(proj_root.join(&b.path));
+                        }
+                    }
+                }
+                cands.into_iter().find(|p| p.is_file())
+            } else {
+                // Fallback for manifest-less `tests/` -> `src/` projects (walk up to 4 ancestors)
+                base_dir.ancestors().skip(1).take(4).find_map(|anc| {
+                    if !anc.join("src").is_dir() {
+                        return None;
+                    }
+                    let c1 = anc.join("src").join(format!("{rel_full}.tek"));
+                    if c1.is_file() {
+                        return Some(c1);
+                    }
+                    let c2 = anc.join("src").join(&rel_full).join("mod.tek");
+                    if c2.is_file() {
+                        return Some(c2);
+                    }
+                    let c3 = anc.join(format!("{rel_full}.tek"));
+                    if c3.is_file() {
+                        return Some(c3);
+                    }
+                    None
+                })
+            };
+
+            let local_or_ws = if proj_src_hit.is_some() {
+                proj_src_hit
             } else {
                 workspace
                     .get_or_insert_with(|| find_workspace_manifest(base_dir))
                     .as_ref()
-                    .and_then(|(ws_root, m)| m.resolve_workspace_member(ws_root, &imp.path[0]))
+                    .and_then(|(ws_root, m)| {
+                        m.resolve_workspace_member(ws_root, &imp.path[0])
+                            .map(|entry_p| {
+                                if imp.path.len() >= 2
+                                    && let Some(member_src) = entry_p.parent()
+                                {
+                                    let sub = imp.path[1..].join("/");
+                                    let sub_p = member_src.join(format!("{sub}.tek"));
+                                    if sub_p.is_file() {
+                                        return sub_p;
+                                    }
+                                    let sub_mod = member_src.join(&sub).join("mod.tek");
+                                    if sub_mod.is_file() {
+                                        return sub_mod;
+                                    }
+                                }
+                                entry_p
+                            })
+                    })
             };
+
             if local_or_ws.is_some() {
                 local_or_ws
-            } else if let Some((proj_root, m)) = project
-                .get_or_insert_with(|| find_ancestor_manifest(base_dir))
-                .as_ref()
-            {
+            } else if let Some((proj_root, m)) = proj_ref {
                 let dep_name = &imp.path[0];
                 let entry_opt = m
                     .resolve_dependency_entry(proj_root, dep_opts, dep_name)
@@ -3066,6 +3232,9 @@ fn resolve_local_imports(
                 None
             }
         };
+        if is_builtin_std {
+            continue;
+        }
         if let Some((src, vname)) = embedded_src {
             let vpath = PathBuf::from(&vname);
             if !visited.insert(vpath) {
@@ -3077,6 +3246,17 @@ fn resolve_local_imports(
             continue;
         }
         let Some(found) = found else {
+            if imp.path.first().map(String::as_str) != Some("std") {
+                diags.push(Diagnostic::error(
+                    "E0219",
+                    Category::Name,
+                    format!(
+                        "unresolved import `{}`: module not found",
+                        imp.path.join("::")
+                    ),
+                    imp.span,
+                ));
+            }
             continue;
         };
         let canon = std::fs::canonicalize(&found).unwrap_or_else(|_| found.clone());
@@ -3671,6 +3851,43 @@ fn compile_unit_inner(
         mir,
         diags,
     })
+}
+
+fn discover_tek_files(path: &Path) -> Result<Vec<PathBuf>, String> {
+    if path.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    if !path.exists() {
+        return Err(format!("path not found: {}", path.display()));
+    }
+    let mut out = Vec::new();
+    walk_tek_files_all(path, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn walk_tek_files_all(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let skip = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with('.')
+                    || matches!(
+                        n,
+                        "target" | "node_modules" | "tmp" | "dist" | "result" | ".git" | ".direnv"
+                    )
+                    || n.starts_with("result-")
+            });
+            if !skip {
+                walk_tek_files_all(&p, out)?;
+            }
+        } else if p.extension().is_some_and(|e| e == "tek") {
+            out.push(p);
+        }
+    }
+    Ok(())
 }
 
 fn module_name_from_path(path: &Path) -> String {

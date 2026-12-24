@@ -110,10 +110,10 @@ pub fn pager_html(page: i64, total_pages: i64, shown: i64, total: i64) -> Str {
 
 /// Rich numbered pagination strip with First / Prev / page numbers / Next / Last buttons (authored SVG icons).
 pub fn pager_rich(page: i64, total_pages: i64, shown: i64, total: i64) -> Str {
-    var btns = ""
+    let _ = sbuf_begin()
     if page > 1 {
         let prev_p = page - 1
-        btns = f"{btns}<button type=\"button\" class=\"tk-btn tk-btn-ghost tk-btn-sm\" data-action=\"page\" data-id=\"1\" aria-label=\"First page\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><polyline points=\"11 17 6 12 11 7\"/><polyline points=\"18 17 13 12 18 7\"/></svg></button><button type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\" data-action=\"page\" data-id=\"{prev_p}\">Prev</button>"
+        let _ = sbuf_push_str(f"<button type=\"button\" class=\"tk-btn tk-btn-ghost tk-btn-sm\" data-action=\"page\" data-id=\"1\" aria-label=\"First page\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><polyline points=\"11 17 6 12 11 7\"/><polyline points=\"18 17 13 12 18 7\"/></svg></button><button type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\" data-action=\"page\" data-id=\"{prev_p}\">Prev</button>")
     }
     var start_p = page - 1
     if start_p < 1 {
@@ -127,13 +127,14 @@ pub fn pager_rich(page: i64, total_pages: i64, shown: i64, total: i64) -> Str {
     while p <= end_p {
         let variant = if p == page { "primary" } else { "ghost" }
         let b_num = action_btn(f"{p}", variant, "page", f"{p}")
-        btns = f"{btns}{b_num}"
+        let _ = sbuf_push_str(b_num)
         p = p + 1
     }
     if page < total_pages {
         let next_p = page + 1
-        btns = f"{btns}<button type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\" data-action=\"page\" data-id=\"{next_p}\">Next</button><button type=\"button\" class=\"tk-btn tk-btn-ghost tk-btn-sm\" data-action=\"page\" data-id=\"{total_pages}\" aria-label=\"Last page\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><polyline points=\"13 17 18 12 13 7\"/><polyline points=\"6 17 11 12 6 7\"/></svg></button>"
+        let _ = sbuf_push_str(f"<button type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\" data-action=\"page\" data-id=\"{next_p}\">Next</button><button type=\"button\" class=\"tk-btn tk-btn-ghost tk-btn-sm\" data-action=\"page\" data-id=\"{total_pages}\" aria-label=\"Last page\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><polyline points=\"13 17 18 12 13 7\"/><polyline points=\"6 17 11 12 6 7\"/></svg></button>")
     }
+    let btns = sbuf_finish()
     return f"<span>Page {page} of {total_pages} &middot; {shown} of {total} rows</span><div class=\"tk-pager-acts\">{btns}</div>"
 }
 

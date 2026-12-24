@@ -81,6 +81,9 @@ pub fn scrape_sources_to_prometheus(
 ) -> Str {
     let n_files = files_csv.split_count(",")
     let dedup = smap_new()
+    defer {
+        let _ = smap_free(dedup)
+    }
     var sources = 0
 
     var i = 0
