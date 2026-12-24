@@ -273,9 +273,194 @@ impl<T> SlabTable<T> {
 
 static VEC_TABLE: OnceLock<Mutex<SlabTable<Vec<i64>>>> = OnceLock::new();
 static MAP_TABLE: OnceLock<Mutex<SlabTable<HashMap<i64, i64>>>> = OnceLock::new();
+static SVEC_HANDLE_TABLE: OnceLock<Mutex<SlabTable<Vec<i64>>>> = OnceLock::new();
 static STR_SLAB: OnceLock<RwLock<Vec<Option<Arc<String>>>>> = OnceLock::new();
 static STR_SLAB_LEN: AtomicUsize = AtomicUsize::new(0);
 static STR_SLAB_FREE_GEN: AtomicU64 = AtomicU64::new(1);
+static EMPTY_STR_HANDLE: OnceLock<i64> = OnceLock::new();
+static TK_RT_MULTITHREADED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// C11-readable immutable string view entry (`{ ptr, len }`) stored in fixed-size 4096-entry
+/// chunks so `RuntimeTier::Full` C11 `--release` binaries can inline `str_len`, `str_byte_at`,
+/// `str_eq`, `str_hash_i64`, `str_index_of`, etc. with zero FFI overhead and zero lock contention.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct TkRtStrView {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+/// C11-readable handle-backed `SVEC` view entry (`{ ptr, len, epoch, alive }`) for zero-clone,
+/// zero-lock single-threaded `svec_get` / `svec_len` in `RuntimeTier::Full` C11 `--release` binaries.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct TkRtSvecView {
+    pub ptr: *const i64,
+    pub len: usize,
+    pub epoch: u32,
+    pub alive: u32,
+}
+
+const TK_RT_STR_CHUNK_SHIFT: usize = 12;
+const TK_RT_STR_CHUNK_SIZE: usize = 1 << TK_RT_STR_CHUNK_SHIFT;
+const TK_RT_STR_MAX_CHUNKS: usize = 2048;
+
+const TK_RT_SVEC_CHUNK_SHIFT: usize = 10;
+const TK_RT_SVEC_CHUNK_SIZE: usize = 1 << TK_RT_SVEC_CHUNK_SHIFT;
+const TK_RT_SVEC_MAX_CHUNKS: usize = 512;
+
+#[unsafe(no_mangle)]
+pub static TK_RT_STR_CHUNKS: [std::sync::atomic::AtomicPtr<TkRtStrView>; TK_RT_STR_MAX_CHUNKS] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; TK_RT_STR_MAX_CHUNKS];
+#[unsafe(no_mangle)]
+pub static TK_RT_STR_LEN: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+pub static TK_RT_STR_FAST_OK: AtomicU64 = AtomicU64::new(1);
+
+#[unsafe(no_mangle)]
+pub static TK_RT_SVEC_CHUNKS: [std::sync::atomic::AtomicPtr<TkRtSvecView>; TK_RT_SVEC_MAX_CHUNKS] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; TK_RT_SVEC_MAX_CHUNKS];
+#[unsafe(no_mangle)]
+pub static TK_RT_SVEC_LEN: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+pub static TK_RT_SVEC_FAST_OK: AtomicU64 = AtomicU64::new(1);
+
+/// Called before spawning any OS thread so single-threaded C11 fast paths that could race
+/// with concurrent mutations/frees cleanly disable themselves (100% TSan-clean).
+pub(crate) fn mark_multithreaded() {
+    TK_RT_MULTITHREADED.store(true, Ordering::Release);
+    TK_RT_SVEC_FAST_OK.store(0, Ordering::Release);
+    if STR_SLAB_FREE_GEN.load(Ordering::Acquire) > 1 {
+        TK_RT_STR_FAST_OK.store(0, Ordering::Release);
+    }
+}
+
+#[inline]
+fn publish_str_view(idx: usize, ptr: *const u8, len: usize) {
+    let chunk_idx = idx >> TK_RT_STR_CHUNK_SHIFT;
+    if chunk_idx >= TK_RT_STR_MAX_CHUNKS {
+        return;
+    }
+    let slot_idx = idx & (TK_RT_STR_CHUNK_SIZE - 1);
+    let mut chunk = TK_RT_STR_CHUNKS[chunk_idx].load(Ordering::Acquire);
+    if chunk.is_null() {
+        let boxed = vec![
+            TkRtStrView {
+                ptr: std::ptr::null(),
+                len: 0,
+            };
+            TK_RT_STR_CHUNK_SIZE
+        ]
+        .into_boxed_slice();
+        chunk = Box::into_raw(boxed).cast::<TkRtStrView>();
+        TK_RT_STR_CHUNKS[chunk_idx].store(chunk, Ordering::Release);
+    }
+    // SAFETY: `str_slab().write()` serializes all writes to `TK_RT_STR_CHUNKS` and `slot_idx < 4096`.
+    unsafe {
+        std::ptr::write(chunk.add(slot_idx), TkRtStrView { ptr, len });
+    }
+}
+
+#[inline]
+fn clear_str_view(idx: usize) {
+    if TK_RT_MULTITHREADED.load(Ordering::Acquire) {
+        TK_RT_STR_FAST_OK.store(0, Ordering::Release);
+        return;
+    }
+    let chunk_idx = idx >> TK_RT_STR_CHUNK_SHIFT;
+    if chunk_idx >= TK_RT_STR_MAX_CHUNKS {
+        return;
+    }
+    let chunk = TK_RT_STR_CHUNKS[chunk_idx].load(Ordering::Acquire);
+    if !chunk.is_null() {
+        let slot_idx = idx & (TK_RT_STR_CHUNK_SIZE - 1);
+        // SAFETY: Single-threaded process (`!TK_RT_MULTITHREADED`) under `str_slab().write()`.
+        unsafe {
+            std::ptr::write(
+                chunk.add(slot_idx),
+                TkRtStrView {
+                    ptr: std::ptr::null(),
+                    len: 0,
+                },
+            );
+        }
+    }
+}
+
+#[inline]
+fn publish_svec_view(idx: usize, ptr: *const i64, len: usize, epoch: u32, alive: u32) {
+    if TK_RT_SVEC_FAST_OK.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let chunk_idx = idx >> TK_RT_SVEC_CHUNK_SHIFT;
+    if chunk_idx >= TK_RT_SVEC_MAX_CHUNKS {
+        return;
+    }
+    let slot_idx = idx & (TK_RT_SVEC_CHUNK_SIZE - 1);
+    let mut chunk = TK_RT_SVEC_CHUNKS[chunk_idx].load(Ordering::Acquire);
+    if chunk.is_null() {
+        let boxed = vec![
+            TkRtSvecView {
+                ptr: std::ptr::null(),
+                len: 0,
+                epoch: 0,
+                alive: 0,
+            };
+            TK_RT_SVEC_CHUNK_SIZE
+        ]
+        .into_boxed_slice();
+        chunk = Box::into_raw(boxed).cast::<TkRtSvecView>();
+        TK_RT_SVEC_CHUNKS[chunk_idx].store(chunk, Ordering::Release);
+    }
+    // SAFETY: Single-threaded fast path (`TK_RT_SVEC_FAST_OK == 1`) serialized by `svec_handle_table().lock()`.
+    unsafe {
+        std::ptr::write(
+            chunk.add(slot_idx),
+            TkRtSvecView {
+                ptr,
+                len,
+                epoch,
+                alive,
+            },
+        );
+    }
+    if idx + 1 > TK_RT_SVEC_LEN.load(Ordering::Relaxed) {
+        TK_RT_SVEC_LEN.store(idx + 1, Ordering::Release);
+    }
+}
+
+#[inline]
+fn empty_str_handle() -> i64 {
+    *EMPTY_STR_HANDLE.get_or_init(|| insert_str_static(String::new()))
+}
+
+const SVEC_HANDLE_TAG: u8 = 5;
+
+#[inline]
+fn svec_handle_table() -> &'static Mutex<SlabTable<Vec<i64>>> {
+    SVEC_HANDLE_TABLE.get_or_init(|| Mutex::new(SlabTable::with_tag(SVEC_HANDLE_TAG)))
+}
+
+#[inline]
+fn is_handle_svec(id: i64) -> bool {
+    ((id as u64) >> 56) as u8 == SVEC_HANDLE_TAG
+}
+
+pub(crate) fn svec_to_vec(id: i64) -> Vec<String> {
+    if is_handle_svec(id) {
+        let handles: Vec<i64> = svec_handle_table()
+            .lock()
+            .ok()
+            .and_then(|t| t.get(&id).cloned())
+            .unwrap_or_default();
+        return handles
+            .into_iter()
+            .map(|h| get_str_cloned(h).unwrap_or_default())
+            .collect();
+    }
+    tektite_runtime_core::coreutils_core::svec_to_vec(id)
+}
 static PIPE_TABLE: OnceLock<Mutex<HashMap<i64, RingPipe>>> = OnceLock::new();
 static NEXT_HANDLE_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
 
@@ -677,6 +862,22 @@ fn fnv1a_mix64(bytes: &[u8]) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_fmt_spec(val: i64, kind: i64, spec_id: i64) -> i64 {
+    let formatted = if kind == 2 {
+        with_str2(val, spec_id, |s, spec| {
+            tektite_runtime_core::coreutils_core::format_with_spec_core(val, kind, Some(s), spec)
+        })
+        .unwrap_or_default()
+    } else {
+        with_str(spec_id, |spec| {
+            tektite_runtime_core::coreutils_core::format_with_spec_core(val, kind, None, spec)
+        })
+        .unwrap_or_default()
+    };
+    insert_str(formatted)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_str_hash_i64(id: i64) -> i64 {
     with_str(id, |s| fnv1a_mix64(s.as_bytes())).unwrap_or_else(|| fnv1a_mix64(b""))
 }
@@ -690,6 +891,7 @@ pub extern "C" fn tk_rt_str_free(id: i64) -> i64 {
         && let Some(slot) = t.get_mut((id - 1) as usize)
         && slot.take().is_some()
     {
+        clear_str_view((id - 1) as usize);
         STR_SLAB_FREE_GEN.fetch_add(1, Ordering::Release);
         return 1;
     }
@@ -746,10 +948,112 @@ pub extern "C" fn tk_rt_rfork_attenuate(parent_bits: i64, child_bits: i64) -> i6
 
 use crate::simd_json::JsonTape;
 
+struct PreparedSqlStmt {
+    db_id: i64,
+    sql: String,
+    params: Vec<rusqlite::types::Value>,
+    col_names: Vec<String>,
+    rows: Vec<Vec<rusqlite::types::Value>>,
+    cursor: usize,
+    executed: bool,
+}
+
 static DB_TABLE: OnceLock<Mutex<HashMap<i64, rusqlite::Connection>>> = OnceLock::new();
+static STMT_TABLE: OnceLock<Mutex<SlabTable<PreparedSqlStmt>>> = OnceLock::new();
 
 fn db_table() -> &'static Mutex<HashMap<i64, rusqlite::Connection>> {
     DB_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn stmt_table() -> &'static Mutex<SlabTable<PreparedSqlStmt>> {
+    STMT_TABLE.get_or_init(|| Mutex::new(SlabTable::with_tag(6)))
+}
+
+fn push_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_sqlite_val_json(out: &mut String, v: rusqlite::types::ValueRef<'_>) {
+    use std::fmt::Write as _;
+    match v {
+        rusqlite::types::ValueRef::Null => out.push_str("null"),
+        rusqlite::types::ValueRef::Integer(i) => {
+            let _ = write!(out, "{i}");
+        }
+        rusqlite::types::ValueRef::Real(f) => {
+            if f.is_finite() {
+                let _ = write!(out, "{f}");
+            } else {
+                out.push_str("null");
+            }
+        }
+        rusqlite::types::ValueRef::Text(t) => {
+            push_json_escaped(out, &String::from_utf8_lossy(t));
+        }
+        rusqlite::types::ValueRef::Blob(b) => {
+            out.push('"');
+            for byte in b {
+                let _ = write!(out, "{byte:02x}");
+            }
+            out.push('"');
+        }
+    }
+}
+
+fn query_stmt_to_json(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &[rusqlite::types::Value],
+) -> String {
+    let Ok(mut stmt) = conn.prepare_cached(sql) else {
+        return "[]".to_string();
+    };
+    let col_count = stmt.column_count();
+    let col_names: Vec<String> = (0..col_count)
+        .map(|i| stmt.column_name(i).unwrap_or("").to_string())
+        .collect();
+    let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params.iter())) else {
+        return "[]".to_string();
+    };
+    let mut out = String::with_capacity(256);
+    out.push('[');
+    let mut first_row = true;
+    while let Ok(Some(row)) = rows.next() {
+        if !first_row {
+            out.push(',');
+        }
+        first_row = false;
+        out.push('{');
+        for (c, cname) in col_names.iter().enumerate() {
+            if c > 0 {
+                out.push(',');
+            }
+            push_json_escaped(&mut out, cname);
+            out.push(':');
+            match row.get_ref(c) {
+                Ok(v) => push_sqlite_val_json(&mut out, v),
+                Err(_) => out.push_str("null"),
+            }
+        }
+        out.push('}');
+    }
+    out.push(']');
+    out
 }
 
 pub(crate) fn get_str_cloned(id: i64) -> Option<String> {
@@ -778,9 +1082,15 @@ pub(crate) fn insert_str(s: String) -> i64 {
 
 fn insert_str_static(s: String) -> i64 {
     if let Ok(mut t) = str_slab().write() {
-        t.push(Some(Arc::new(s)));
+        let arc = Arc::new(s);
+        let ptr = arc.as_ptr();
+        let slen = arc.len();
+        let idx = t.len();
+        t.push(Some(arc));
         let len = t.len();
+        publish_str_view(idx, ptr, slen);
         STR_SLAB_LEN.store(len, Ordering::Release);
+        TK_RT_STR_LEN.store(len, Ordering::Release);
         return len as i64;
     }
     0
@@ -1302,6 +1612,313 @@ pub extern "C" fn tk_rt_fs_mkdir_all(path_id: i64) -> i64 {
         return 0;
     };
     i64::from(std::fs::create_dir_all(p).is_ok())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_query_json(db_id: i64, sql_id: i64) -> i64 {
+    let Some(sql) = get_str_cloned(sql_id) else {
+        return insert_str("[]".to_string());
+    };
+    let Ok(tbl) = db_table().lock() else {
+        return insert_str("[]".to_string());
+    };
+    let Some(conn) = tbl.get(&db_id) else {
+        return insert_str("[]".to_string());
+    };
+    insert_str(query_stmt_to_json(conn, &sql, &[]))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_prepare(db_id: i64, sql_id: i64) -> i64 {
+    let Some(sql) = get_str_cloned(sql_id) else {
+        return -1;
+    };
+    let col_names: Vec<String> = {
+        let Ok(tbl) = db_table().lock() else {
+            return -1;
+        };
+        let Some(conn) = tbl.get(&db_id) else {
+            return -2;
+        };
+        let Ok(stmt) = conn.prepare_cached(&sql) else {
+            return -3;
+        };
+        (0..stmt.column_count())
+            .map(|i| stmt.column_name(i).unwrap_or("").to_string())
+            .collect()
+    };
+    if let Ok(mut st) = stmt_table().lock() {
+        return st.alloc(PreparedSqlStmt {
+            db_id,
+            sql,
+            params: Vec::new(),
+            col_names,
+            rows: Vec::new(),
+            cursor: 0,
+            executed: false,
+        });
+    }
+    -1
+}
+
+fn sqlite_bind_value(stmt_id: i64, idx: i64, val: rusqlite::types::Value) -> i64 {
+    if idx <= 0 {
+        return -1;
+    }
+    let slot = (idx - 1) as usize;
+    if let Ok(mut st) = stmt_table().lock()
+        && let Some(ps) = st.get_mut(&stmt_id)
+    {
+        if ps.params.len() <= slot {
+            ps.params.resize(slot + 1, rusqlite::types::Value::Null);
+        }
+        ps.params[slot] = val;
+        return 0;
+    }
+    -2
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_bind_i64(stmt_id: i64, idx: i64, val: i64) -> i64 {
+    sqlite_bind_value(stmt_id, idx, rusqlite::types::Value::Integer(val))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_bind_f64_bits(stmt_id: i64, idx: i64, bits: i64) -> i64 {
+    sqlite_bind_value(
+        stmt_id,
+        idx,
+        rusqlite::types::Value::Real(f64::from_bits(bits as u64)),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_bind_str(stmt_id: i64, idx: i64, val_id: i64) -> i64 {
+    let s = get_str_cloned(val_id).unwrap_or_default();
+    sqlite_bind_value(stmt_id, idx, rusqlite::types::Value::Text(s))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_bind_null(stmt_id: i64, idx: i64) -> i64 {
+    sqlite_bind_value(stmt_id, idx, rusqlite::types::Value::Null)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_step(stmt_id: i64) -> i64 {
+    let (db_id, sql, params, already_executed) = {
+        let Ok(mut st) = stmt_table().lock() else {
+            return -1;
+        };
+        let Some(ps) = st.get_mut(&stmt_id) else {
+            return -2;
+        };
+        if ps.executed {
+            if ps.cursor + 1 < ps.rows.len() {
+                ps.cursor += 1;
+                return 1;
+            }
+            ps.cursor = ps.rows.len();
+            return 0;
+        }
+        (ps.db_id, ps.sql.clone(), ps.params.clone(), false)
+    };
+    let _ = already_executed;
+    let exec_res: Result<Vec<Vec<rusqlite::types::Value>>, ()> = {
+        let Ok(tbl) = db_table().lock() else {
+            return -1;
+        };
+        let Some(conn) = tbl.get(&db_id) else {
+            return -2;
+        };
+        let Ok(mut stmt) = conn.prepare_cached(&sql) else {
+            return -3;
+        };
+        let col_count = stmt.column_count();
+        if col_count == 0 {
+            if stmt
+                .execute(rusqlite::params_from_iter(params.iter()))
+                .is_ok()
+            {
+                Ok(Vec::new())
+            } else {
+                Err(())
+            }
+        } else {
+            let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params.iter())) else {
+                return -3;
+            };
+            let mut out_rows = Vec::new();
+            while let Ok(Some(row)) = rows.next() {
+                let mut vals = Vec::with_capacity(col_count);
+                for c in 0..col_count {
+                    let v = row
+                        .get::<_, rusqlite::types::Value>(c)
+                        .unwrap_or(rusqlite::types::Value::Null);
+                    vals.push(v);
+                }
+                out_rows.push(vals);
+            }
+            Ok(out_rows)
+        }
+    };
+    let Ok(fetched) = exec_res else {
+        return -3;
+    };
+    let has_row = !fetched.is_empty();
+    if let Ok(mut st) = stmt_table().lock()
+        && let Some(ps) = st.get_mut(&stmt_id)
+    {
+        ps.rows = fetched;
+        ps.cursor = 0;
+        ps.executed = true;
+        return i64::from(has_row);
+    }
+    -2
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_col_count(stmt_id: i64) -> i64 {
+    stmt_table()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&stmt_id).map(|ps| ps.col_names.len() as i64))
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_col_type(stmt_id: i64, col: i64) -> i64 {
+    if col < 0 {
+        return 0;
+    }
+    stmt_table()
+        .lock()
+        .ok()
+        .and_then(|st| {
+            let ps = st.get(&stmt_id)?;
+            let val = ps.rows.get(ps.cursor)?.get(col as usize)?;
+            Some(match val {
+                rusqlite::types::Value::Null => 0,
+                rusqlite::types::Value::Integer(_) => 1,
+                rusqlite::types::Value::Real(_) => 2,
+                rusqlite::types::Value::Text(_) => 3,
+                rusqlite::types::Value::Blob(_) => 4,
+            })
+        })
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_col_i64(stmt_id: i64, col: i64) -> i64 {
+    if col < 0 {
+        return 0;
+    }
+    stmt_table()
+        .lock()
+        .ok()
+        .and_then(|st| {
+            let ps = st.get(&stmt_id)?;
+            let val = ps.rows.get(ps.cursor)?.get(col as usize)?;
+            Some(match val {
+                rusqlite::types::Value::Integer(i) => *i,
+                rusqlite::types::Value::Real(f) => *f as i64,
+                rusqlite::types::Value::Text(s) => s.trim().parse::<i64>().unwrap_or(0),
+                _ => 0,
+            })
+        })
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_col_f64_bits(stmt_id: i64, col: i64) -> i64 {
+    if col < 0 {
+        return 0.0f64.to_bits() as i64;
+    }
+    stmt_table()
+        .lock()
+        .ok()
+        .and_then(|st| {
+            let ps = st.get(&stmt_id)?;
+            let val = ps.rows.get(ps.cursor)?.get(col as usize)?;
+            let f = match val {
+                rusqlite::types::Value::Real(r) => *r,
+                rusqlite::types::Value::Integer(i) => *i as f64,
+                rusqlite::types::Value::Text(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+                _ => 0.0,
+            };
+            Some(f.to_bits() as i64)
+        })
+        .unwrap_or(0.0f64.to_bits() as i64)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_col_str(stmt_id: i64, col: i64) -> i64 {
+    if col < 0 {
+        return empty_str_handle();
+    }
+    let text = stmt_table()
+        .lock()
+        .ok()
+        .and_then(|st| {
+            let ps = st.get(&stmt_id)?;
+            let val = ps.rows.get(ps.cursor)?.get(col as usize)?;
+            Some(match val {
+                rusqlite::types::Value::Null => String::new(),
+                rusqlite::types::Value::Integer(i) => i.to_string(),
+                rusqlite::types::Value::Real(f) => format!("{f}"),
+                rusqlite::types::Value::Text(s) => s.clone(),
+                rusqlite::types::Value::Blob(b) => {
+                    let mut h = String::with_capacity(b.len() * 2);
+                    for byte in b {
+                        use std::fmt::Write as _;
+                        let _ = write!(h, "{byte:02x}");
+                    }
+                    h
+                }
+            })
+        })
+        .unwrap_or_default();
+    insert_str(text)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_reset(stmt_id: i64) -> i64 {
+    if let Ok(mut st) = stmt_table().lock()
+        && let Some(ps) = st.get_mut(&stmt_id)
+    {
+        ps.params.clear();
+        ps.rows.clear();
+        ps.cursor = 0;
+        ps.executed = false;
+        return 0;
+    }
+    -2
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_finalize(stmt_id: i64) -> i64 {
+    i64::from(
+        stmt_table()
+            .lock()
+            .ok()
+            .is_some_and(|mut st| st.remove(&stmt_id).is_some()),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_stmt_query_json(stmt_id: i64) -> i64 {
+    let Some((db_id, sql, params)) = stmt_table().lock().ok().and_then(|st| {
+        st.get(&stmt_id)
+            .map(|ps| (ps.db_id, ps.sql.clone(), ps.params.clone()))
+    }) else {
+        return insert_str("[]".to_string());
+    };
+    let Ok(tbl) = db_table().lock() else {
+        return insert_str("[]".to_string());
+    };
+    let Some(conn) = tbl.get(&db_id) else {
+        return insert_str("[]".to_string());
+    };
+    insert_str(query_stmt_to_json(conn, &sql, &params))
 }
 
 #[unsafe(no_mangle)]
@@ -1873,6 +2490,7 @@ pub unsafe extern "C" fn tk_rt_http_serve_fn(
     max_reqs: i64,
     handler_fn_ptr: i64,
 ) -> i64 {
+    mark_multithreaded();
     // SAFETY: Caller passes compiled Tektite function address from codegen.
     unsafe {
         tektite_runtime_core::http_data_core::http_serve_concurrent(
@@ -1888,6 +2506,7 @@ pub unsafe extern "C" fn tk_rt_http_serve_fn(
 /// `cb_fn_ptr` must be a valid compiled Tektite `fn() -> i64` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tk_rt_bg_interval_start(interval_ms: i64, cb_fn_ptr: i64) -> i64 {
+    mark_multithreaded();
     // SAFETY: Caller passes compiled Tektite function address from codegen.
     unsafe {
         tektite_runtime_core::http_data_core::bg_interval_start(interval_ms, cb_fn_ptr as usize)
@@ -2015,42 +2634,189 @@ pub extern "C" fn tk_rt_sys_signal_name(sig: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_svec_new() -> i64 {
-    tektite_runtime_core::coreutils_core::svec_new()
+    if let Ok(mut t) = svec_handle_table().lock() {
+        let id = t.alloc(Vec::new());
+        if let Some((idx, epoch)) = t.decode(id)
+            && let Some(v) = t.get(&id)
+        {
+            publish_svec_view(idx, v.as_ptr(), v.len(), epoch, 1);
+        }
+        return id;
+    }
+    0
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_svec_push(id: i64, val: i64) -> i64 {
+    if is_handle_svec(id) {
+        if let Ok(mut t) = svec_handle_table().lock()
+            && let Some((idx, epoch)) = t.decode(id)
+            && let Some(v) = t.get_mut(&id)
+        {
+            v.push(val);
+            let ptr = v.as_ptr();
+            let len = v.len();
+            publish_svec_view(idx, ptr, len, epoch, 1);
+            return len as i64;
+        }
+        return -1;
+    }
     tektite_runtime_core::coreutils_core::svec_push(id, get_str_cloned(val).unwrap_or_default())
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_svec_get(id: i64, idx: i64) -> i64 {
+    if is_handle_svec(id) {
+        if idx < 0 {
+            return empty_str_handle();
+        }
+        if let Ok(t) = svec_handle_table().lock()
+            && let Some(v) = t.get(&id)
+            && let Some(&h) = v.get(idx as usize)
+        {
+            return h;
+        }
+        return empty_str_handle();
+    }
     insert_str(tektite_runtime_core::coreutils_core::svec_get(id, idx))
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_svec_set(id: i64, idx: i64, val: i64) -> i64 {
+    if is_handle_svec(id) {
+        if idx < 0 {
+            return 0;
+        }
+        if let Ok(mut t) = svec_handle_table().lock()
+            && let Some(v) = t.get_mut(&id)
+            && let Some(slot) = v.get_mut(idx as usize)
+        {
+            *slot = val;
+            return 1;
+        }
+        return 0;
+    }
     tektite_runtime_core::coreutils_core::svec_set(id, idx, get_str_cloned(val).unwrap_or_default())
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_svec_len(id: i64) -> i64 {
+    if is_handle_svec(id) {
+        if let Ok(t) = svec_handle_table().lock()
+            && let Some(v) = t.get(&id)
+        {
+            return v.len() as i64;
+        }
+        return 0;
+    }
     tektite_runtime_core::coreutils_core::svec_len(id)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_svec_sort(id: i64) -> i64 {
+    if is_handle_svec(id) {
+        let mut handles: Vec<i64> = svec_handle_table()
+            .lock()
+            .ok()
+            .and_then(|t| t.get(&id).cloned())
+            .unwrap_or_default();
+        handles.sort_by(|&a, &b| {
+            with_str2(a, b, |sa, sb| sa.cmp(sb)).unwrap_or_else(|| {
+                get_str_cloned(a)
+                    .unwrap_or_default()
+                    .cmp(&get_str_cloned(b).unwrap_or_default())
+            })
+        });
+        let n = handles.len() as i64;
+        if let Ok(mut t) = svec_handle_table().lock()
+            && let Some((sidx, epoch)) = t.decode(id)
+            && let Some(v) = t.get_mut(&id)
+        {
+            *v = handles;
+            publish_svec_view(sidx, v.as_ptr(), v.len(), epoch, 1);
+        }
+        return n;
+    }
     tektite_runtime_core::coreutils_core::svec_sort(id)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_svec_sort_numeric(id: i64) -> i64 {
+    if is_handle_svec(id) {
+        let mut handles: Vec<i64> = svec_handle_table()
+            .lock()
+            .ok()
+            .and_then(|t| t.get(&id).cloned())
+            .unwrap_or_default();
+        handles.sort_by(|&a, &b| {
+            let ka = with_str(a, |s| s.trim().parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
+            let kb = with_str(b, |s| s.trim().parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
+            ka.total_cmp(&kb)
+        });
+        let n = handles.len() as i64;
+        if let Ok(mut t) = svec_handle_table().lock()
+            && let Some((sidx, epoch)) = t.decode(id)
+            && let Some(v) = t.get_mut(&id)
+        {
+            *v = handles;
+            publish_svec_view(sidx, v.as_ptr(), v.len(), epoch, 1);
+        }
+        return n;
+    }
     tektite_runtime_core::coreutils_core::svec_sort_numeric(id)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_svec_reverse(id: i64) -> i64 {
+    if is_handle_svec(id) {
+        if let Ok(mut t) = svec_handle_table().lock()
+            && let Some(v) = t.get_mut(&id)
+        {
+            v.reverse();
+            return v.len() as i64;
+        }
+        return 0;
+    }
     tektite_runtime_core::coreutils_core::svec_reverse(id)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_svec_dedup(id: i64) -> i64 {
+    if is_handle_svec(id) {
+        let mut handles: Vec<i64> = svec_handle_table()
+            .lock()
+            .ok()
+            .and_then(|t| t.get(&id).cloned())
+            .unwrap_or_default();
+        handles.dedup_by(|a, b| {
+            if *a == *b {
+                true
+            } else {
+                with_str2(*a, *b, |sa, sb| sa == sb).unwrap_or(false)
+            }
+        });
+        let n = handles.len() as i64;
+        if let Ok(mut t) = svec_handle_table().lock()
+            && let Some((sidx, epoch)) = t.decode(id)
+            && let Some(v) = t.get_mut(&id)
+        {
+            *v = handles;
+            publish_svec_view(sidx, v.as_ptr(), v.len(), epoch, 1);
+        }
+        return n;
+    }
     tektite_runtime_core::coreutils_core::svec_dedup(id)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_svec_join(id: i64, sep: i64) -> i64 {
+    if is_handle_svec(id) {
+        let handles: Vec<i64> = svec_handle_table()
+            .lock()
+            .ok()
+            .and_then(|t| t.get(&id).cloned())
+            .unwrap_or_default();
+        let sep_s = get_str_cloned(sep).unwrap_or_default();
+        let mut out = String::new();
+        for (i, h) in handles.into_iter().enumerate() {
+            if i > 0 {
+                out.push_str(&sep_s);
+            }
+            let _ = with_str(h, |s| out.push_str(s));
+        }
+        return insert_str(out);
+    }
     insert_str(tektite_runtime_core::coreutils_core::svec_join(
         id,
         &get_str_cloned(sep).unwrap_or_default(),
@@ -2058,10 +2824,40 @@ pub extern "C" fn tk_rt_svec_join(id: i64, sep: i64) -> i64 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_svec_write_stdout(id: i64) -> i64 {
+    if is_handle_svec(id) {
+        let handles: Vec<i64> = svec_handle_table()
+            .lock()
+            .ok()
+            .and_then(|t| t.get(&id).cloned())
+            .unwrap_or_default();
+        let mut total = 0i64;
+        for h in handles {
+            if let Some(n) = with_str(h, |s| {
+                let a = tektite_runtime_core::coreutils_core::stdout_write(s);
+                let b = tektite_runtime_core::coreutils_core::stdout_write("\n");
+                a.max(0) + b.max(0)
+            }) {
+                total += n;
+            }
+        }
+        return total;
+    }
     tektite_runtime_core::coreutils_core::svec_write_stdout(id)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_svec_free(id: i64) -> i64 {
+    if is_handle_svec(id) {
+        if let Ok(mut t) = svec_handle_table().lock() {
+            let decoded = t.decode(id);
+            if t.remove(&id).is_some() {
+                if let Some((idx, _)) = decoded {
+                    publish_svec_view(idx, std::ptr::null(), 0, 0, 0);
+                }
+                return 1;
+            }
+        }
+        return 0;
+    }
     tektite_runtime_core::coreutils_core::svec_free(id)
 }
 
@@ -2417,10 +3213,44 @@ pub extern "C" fn tk_rt_sbuf_push_html_escape(s: i64) -> i64 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sbuf_push_svec(vec_id: i64, idx: i64) -> i64 {
+    if is_handle_svec(vec_id) {
+        if idx < 0 {
+            return 0;
+        }
+        let h = svec_handle_table()
+            .lock()
+            .ok()
+            .and_then(|t| t.get(&vec_id).and_then(|v| v.get(idx as usize).copied()));
+        if let Some(sh) = h {
+            return with_str(
+                sh,
+                tektite_runtime_core::coreutils_core::sbuf_push_str_slice,
+            )
+            .unwrap_or(0);
+        }
+        return 0;
+    }
     tektite_runtime_core::coreutils_core::sbuf_push_svec(vec_id, idx)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sbuf_push_svec_html(vec_id: i64, idx: i64) -> i64 {
+    if is_handle_svec(vec_id) {
+        if idx < 0 {
+            return 0;
+        }
+        let h = svec_handle_table()
+            .lock()
+            .ok()
+            .and_then(|t| t.get(&vec_id).and_then(|v| v.get(idx as usize).copied()));
+        if let Some(sh) = h {
+            return with_str(
+                sh,
+                tektite_runtime_core::coreutils_core::sbuf_push_html_escape_slice,
+            )
+            .unwrap_or(0);
+        }
+        return 0;
+    }
     tektite_runtime_core::coreutils_core::sbuf_push_svec_html(vec_id, idx)
 }
 #[unsafe(no_mangle)]
@@ -3072,6 +3902,7 @@ pub extern "C" fn tk_rt_str_arena_reset(mark: i64) -> i64 {
                 && let Some(slot) = t.get_mut((id - 1) as usize)
                 && slot.take().is_some()
             {
+                clear_str_view((id - 1) as usize);
                 removed += 1;
             }
         }
@@ -3896,10 +4727,41 @@ pub extern "C" fn tk_rt_buf_push_str(dst_h: i64, str_id: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_buf_push_i64(dst_h: i64, val: i64) -> i64 {
+    const D2: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
     if let Ok(mut t) = buf_table().lock()
         && let Some(dst) = t.get_mut(&dst_h)
     {
-        dst.extend_from_slice(val.to_string().as_bytes());
+        let mut tmp = [0u8; 24];
+        let mut pos = 24usize;
+        let mut uv: u64 = if val < 0 {
+            dst.push(b'-');
+            val.unsigned_abs()
+        } else {
+            val as u64
+        };
+        while uv >= 100 {
+            let idx = ((uv % 100) * 2) as usize;
+            uv /= 100;
+            pos -= 1;
+            tmp[pos] = D2[idx + 1];
+            pos -= 1;
+            tmp[pos] = D2[idx];
+        }
+        if uv >= 10 {
+            let idx = (uv * 2) as usize;
+            pos -= 1;
+            tmp[pos] = D2[idx + 1];
+            pos -= 1;
+            tmp[pos] = D2[idx];
+        } else {
+            pos -= 1;
+            tmp[pos] = b'0' + uv as u8;
+        }
+        dst.extend_from_slice(&tmp[pos..24]);
         return dst.len() as i64;
     }
     0
@@ -5723,6 +6585,7 @@ pub extern "C" fn tk_rt_sync_chan_free(h: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_thread_spawn_closure(cl_h: i64, own_cl: i64) -> i64 {
+    mark_multithreaded();
     let id = NEXT_SYNC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let jh = std::thread::spawn(move || {
         let res = tk_rt_closure_call0(cl_h);
@@ -5739,6 +6602,7 @@ pub extern "C" fn tk_rt_thread_spawn_closure(cl_h: i64, own_cl: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_thread_spawn_fn(fn_ptr: i64, arg: i64) -> i64 {
+    mark_multithreaded();
     let fp = fn_ptr as usize;
     if fp == 0 || !is_registered_callback(fp, CB_SIG_I64_I64) {
         return 0;
@@ -5854,6 +6718,7 @@ pub extern "C" fn tk_rt_task_scope_end(scope_id: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_task_spawn(scope_id: i64, fn_ptr: i64, arg: i64) -> i64 {
+    mark_multithreaded();
     tektite_runtime_core::tasks_core::task_spawn(scope_id, fn_ptr, arg)
 }
 
@@ -5874,6 +6739,7 @@ pub extern "C" fn tk_rt_task_sleep_ms(ms: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_task_race2(fn_a: i64, arg_a: i64, fn_b: i64, arg_b: i64) -> i64 {
+    mark_multithreaded();
     tektite_runtime_core::tasks_core::task_race2(fn_a, arg_a, fn_b, arg_b)
 }
 

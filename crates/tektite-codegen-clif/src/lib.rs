@@ -376,6 +376,10 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_str_hash_i64 as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_str_fmt_spec",
+            tektite_runtime::stdlib_abi::tk_rt_str_fmt_spec as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_str_free",
             tektite_runtime::stdlib_abi::tk_rt_str_free as *const u8,
         );
@@ -1009,6 +1013,66 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_sqlite_query_rows_str",
             tektite_runtime::stdlib_abi::tk_rt_sqlite_query_rows_str as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_query_json",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_query_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_prepare",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_prepare as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_bind_i64",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_bind_i64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_bind_f64_bits",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_bind_f64_bits as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_bind_str",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_bind_str as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_bind_null",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_bind_null as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_step",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_step as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_col_count",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_col_count as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_col_type",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_col_type as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_col_i64",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_col_i64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_col_f64_bits",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_col_f64_bits as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_col_str",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_col_str as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_reset",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_reset as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_finalize",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_finalize as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_stmt_query_json",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_stmt_query_json as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_sys_install_signals",
@@ -4052,6 +4116,11 @@ impl ClifJit {
             ("str_eq", "tk_rt_str_eq", &[types::I64, types::I64]),
             ("str_blake3_i64", "tk_rt_str_blake3_i64", &[types::I64]),
             ("str_hash_i64", "tk_rt_str_hash_i64", &[types::I64]),
+            (
+                "str_fmt_spec",
+                "tk_rt_str_fmt_spec",
+                &[types::I64, types::I64, types::I64],
+            ),
             ("str_free", "tk_rt_str_free", &[types::I64]),
             ("pipe_new", "tk_rt_pipe_new", &[types::I64]),
             (
@@ -4556,6 +4625,65 @@ impl ClifJit {
                 "sqlite_query_rows_str",
                 "tk_rt_sqlite_query_rows_str",
                 &[types::I64, types::I64],
+            ),
+            (
+                "sqlite_query_json",
+                "tk_rt_sqlite_query_json",
+                &[types::I64, types::I64],
+            ),
+            (
+                "sqlite_prepare",
+                "tk_rt_sqlite_prepare",
+                &[types::I64, types::I64],
+            ),
+            (
+                "sqlite_bind_i64",
+                "tk_rt_sqlite_bind_i64",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "sqlite_bind_f64_bits",
+                "tk_rt_sqlite_bind_f64_bits",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "sqlite_bind_str",
+                "tk_rt_sqlite_bind_str",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "sqlite_bind_null",
+                "tk_rt_sqlite_bind_null",
+                &[types::I64, types::I64],
+            ),
+            ("sqlite_step", "tk_rt_sqlite_step", &[types::I64]),
+            ("sqlite_col_count", "tk_rt_sqlite_col_count", &[types::I64]),
+            (
+                "sqlite_col_type",
+                "tk_rt_sqlite_col_type",
+                &[types::I64, types::I64],
+            ),
+            (
+                "sqlite_col_i64",
+                "tk_rt_sqlite_col_i64",
+                &[types::I64, types::I64],
+            ),
+            (
+                "sqlite_col_f64_bits",
+                "tk_rt_sqlite_col_f64_bits",
+                &[types::I64, types::I64],
+            ),
+            (
+                "sqlite_col_str",
+                "tk_rt_sqlite_col_str",
+                &[types::I64, types::I64],
+            ),
+            ("sqlite_reset", "tk_rt_sqlite_reset", &[types::I64]),
+            ("sqlite_finalize", "tk_rt_sqlite_finalize", &[types::I64]),
+            (
+                "sqlite_stmt_query_json",
+                "tk_rt_sqlite_stmt_query_json",
+                &[types::I64],
             ),
             ("sys_install_signals", "tk_rt_sys_install_signals", &[]),
             ("sys_poll_signal", "tk_rt_sys_poll_signal", &[]),

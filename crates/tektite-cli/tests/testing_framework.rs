@@ -1029,3 +1029,641 @@ test "all_gaps_005_to_012_jit" {
         String::from_utf8_lossy(&run_out.stderr)
     );
 }
+
+#[test]
+fn perf_and_usability_030_slicemut_fstr_stdlib_lint_fix_and_profile() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let proj = td.path().join("v030_showcase");
+    std::fs::create_dir_all(proj.join("src")).expect("mkdir src");
+
+    std::fs::write(
+        proj.join("tektite.toml"),
+        "[package]\nname = \"v030_showcase\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"v030_showcase\"\npath = \"src/main.tek\"\n",
+    )
+    .expect("write tektite.toml");
+
+    // 1. E2E feature showcase: SliceMut<i64> / SliceMut<u8>, computed-goto dense const switch,
+    //    f-string format specs, pure-tek std::{arena, utf8, sort, fmt, hash}, and path-sensitive narrowing.
+    std::fs::write(
+        proj.join("src/main.tek"),
+        r#"import std::arena
+import std::fmt
+import std::hash
+import std::sort
+import std::utf8
+
+const OP_0: i64 = 0
+const OP_1: i64 = 1
+const OP_2: i64 = 2
+const OP_3: i64 = 3
+const OP_4: i64 = 4
+const OP_5: i64 = 5
+const OP_6: i64 = 6
+const OP_7: i64 = 7
+const OP_8: i64 = 8
+const OP_9: i64 = 9
+
+fn run_slicemut_vm(code: Slice<i64>, regs: SliceMut<i64>) -> i64 {
+    for pc in 0..code.len() {
+        let op = code[pc]
+        if regs.len() >= 2 {
+            let a = regs[0]
+            let b = regs[1]
+            let out = match op {
+                OP_0 => a + b,
+                OP_1 => a - b,
+                OP_2 => a * 2 + b,
+                OP_3 => a ^ b,
+                OP_4 => a + 5,
+                OP_5 => b + 7,
+                OP_6 => a + b + 1,
+                OP_7 => a - b + 2,
+                OP_8 => (a << 1) ^ b,
+                OP_9 => a + 10,
+                _ => a,
+            }
+            regs[0] = out
+        }
+    }
+    if regs.len() >= 1 {
+        return regs[0]
+    }
+    return 0
+}
+
+fn fill_buf_mut(buf: SliceMut<u8>) -> i64 {
+    for i in 0..buf.len() {
+        buf[i] = 65 + (i % 26)
+    }
+    return buf.len()
+}
+
+pub fn run_all() -> i64 {
+    // SliceMut<i64> + computed-goto dense switch
+    let prog = intarr_new(8)
+    let _ = prog.push(OP_0)
+    let _ = prog.push(OP_2)
+    let _ = prog.push(OP_9)
+    let regs = intarr_new(4)
+    let _ = regs.push(3)
+    let _ = regs.push(4)
+    // step0: 3+4=7, step1: 7*2+4=18, step2: 18+10=28
+    assert_eq(run_slicemut_vm(prog.as_slice(), regs.as_mut_slice()), 28)
+    assert_eq(arr_get(regs, 0), 28)
+
+    // SliceMut<u8> direct byte writes
+    let bb = bytebuf_new(8)
+    let _ = bb.resize(4)
+    assert_eq(fill_buf_mut(bb.as_mut_slice()), 4)
+    assert_str_eq(bb.to_str(0, 4), "ABCD")
+
+    // F-string format specifiers (JIT == C11 AOT parity)
+    let pi: f64 = 3.14159
+    let n: i64 = 255
+    let neg: i64 = -7
+    let tag = "hi"
+    assert_str_eq(f"{pi:.2f}", "3.14")
+    assert_str_eq(f"{n:08x}", "000000ff")
+    assert_str_eq(f"{n:X}", "FF")
+    assert_str_eq(f"{5:04b}", "0101")
+    assert_str_eq(f"{42:05d}", "00042")
+    assert_str_eq(f"{neg:04d}", "-007")
+    assert_str_eq(f"{tag:>6}", "    hi")
+    assert_str_eq(f"{tag:<6}", "hi    ")
+    assert_str_eq(f"pi={pi:.2f} hex=0x{n:04x}", "pi=3.14 hex=0x00ff")
+
+    // Pure-tek std::fmt
+    assert_str_eq(fmt::hex64(255), "00000000000000ff")
+    assert_str_eq(fmt::fixed2(3.5), "3.50")
+    assert_str_eq(fmt::bytes_human(512), "512 B")
+    assert_str_eq(fmt::bytes_human(2048), "2.0 KiB")
+    assert_str_eq(fmt::duration_human_ns(1500000), "1.50 ms")
+
+    // Pure-tek std::arena
+    let ar = arena::new(16)
+    let n0 = arena::alloc3(ar, 10, 20, 30)
+    assert_eq(n0, 0)
+    assert_eq(arena::get(ar, 2), 30)
+    let m = arena::mark(ar)
+    let _ = arena::alloc2(ar, 99, 100)
+    assert_eq(arena::len(ar), 5)
+    let _ = arena::rewind(ar, m)
+    assert_eq(arena::len(ar), 3)
+
+    // Pure-tek std::utf8
+    assert(utf8::is_ascii_str("hello_030"))
+    assert(utf8::is_valid("hello_030".as_bytes()))
+    assert_eq(utf8::count_chars_str("hello_030"), 9)
+
+    // Pure-tek std::sort over SliceMut<i64>
+    let nums = intarr_new(8)
+    let _ = nums.push(42)
+    let _ = nums.push(7)
+    let _ = nums.push(99)
+    let _ = nums.push(-3)
+    let _ = nums.push(15)
+    let _ = nums.push(7)
+    let _ = sort::heapsort(nums.as_mut_slice())
+    assert(sort::is_sorted(nums.as_slice()))
+    assert_eq(arr_get(nums, 0), -3)
+    assert_eq(arr_get(nums, 5), 99)
+    assert_eq(sort::binary_search(nums.as_slice(), 42), 4)
+    assert_eq(sort::binary_search(nums.as_slice(), 1234), -1)
+    let _ = sort::reverse(nums.as_mut_slice())
+    assert_eq(arr_get(nums, 0), 99)
+    let _ = sort::insertion_sort(nums.as_mut_slice())
+    assert(sort::is_sorted(nums.as_slice()))
+
+    // Pure-tek std::hash with path-sensitive `if a.len() != b.len()` narrowing
+    assert(hash::bytes_eq("tektite".as_bytes(), "tektite".as_bytes()))
+    assert(!hash::bytes_eq("tek".as_bytes(), "tektite".as_bytes()))
+    assert_eq(hash::fnv1a_str("tektite"), str_hash_i64("tektite"))
+    return 0
+}
+
+pub fn main() -> i64 {
+    return run_all()
+}
+
+test "v030_all_jit" {
+    assert_eq(run_all(), 0)
+}
+"#,
+    )
+    .expect("write src/main.tek");
+
+    // Verify fmt idempotency on f-string format specs (`f"{pi:.2f}"`, `f"{n:08x}"`, etc.)
+    let fmt1 = Command::new(tektite_bin())
+        .current_dir(&proj)
+        .args(["fmt", "--write", "src/main.tek"])
+        .output()
+        .expect("fmt");
+    assert!(
+        fmt1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fmt1.stderr)
+    );
+    let formatted = std::fs::read_to_string(proj.join("src/main.tek")).expect("read formatted");
+    assert!(
+        formatted.contains("f\"{pi:.2f}\""),
+        "fmt must preserve format specs:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("f\"{n:08x}\""),
+        "fmt must preserve hex format specs:\n{formatted}"
+    );
+
+    // Verify Cranelift JIT `tektite test`
+    let jit_out = Command::new(tektite_bin())
+        .current_dir(&proj)
+        .args(["test", "."])
+        .output()
+        .expect("tektite test");
+    assert!(
+        jit_out.status.success(),
+        "JIT test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&jit_out.stdout),
+        String::from_utf8_lossy(&jit_out.stderr)
+    );
+
+    // Verify C11 `--release` AOT build & execution
+    let bin = td.path().join("v030_bin");
+    let build_out = Command::new(tektite_bin())
+        .current_dir(&proj)
+        .args([
+            "build",
+            "--release",
+            "src/main.tek",
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("tektite build --release");
+    assert!(
+        build_out.status.success(),
+        "AOT build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let run_out = Command::new(&bin).output().expect("run aot");
+    assert!(
+        run_out.status.success(),
+        "AOT run failed: {:?}\nstderr={}",
+        run_out.status,
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    // Verify `tektite profile --json` reports hot functions & calls
+    let prof_out = Command::new(tektite_bin())
+        .current_dir(&proj)
+        .args(["profile", "--json", "src/main.tek"])
+        .output()
+        .expect("tektite profile");
+    assert!(
+        prof_out.status.success(),
+        "profile failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&prof_out.stdout),
+        String::from_utf8_lossy(&prof_out.stderr)
+    );
+    let prof_json: Value = serde_json::from_slice(&prof_out.stdout).expect("valid profile json");
+    let prof_fns = prof_json["functions"].as_array().expect("functions array");
+    assert!(
+        prof_fns
+            .iter()
+            .any(|r| r["function"].as_str() == Some("run_slicemut_vm")
+                && r["calls"].as_u64() == Some(1)),
+        "expected run_slicemut_vm in profile output: {prof_json:#?}"
+    );
+
+    // Verify immutable `Slice<u8>` assignment is rejected with E0303
+    let bad_slice = td.path().join("bad_slice.tek");
+    std::fs::write(
+        &bad_slice,
+        "pub fn bad(s: Slice<u8>) -> i64 {\n    if s.len() > 0 {\n        s[0] = 65\n    }\n    return 0\n}\n",
+    )
+    .expect("write bad_slice.tek");
+    let bad_out = Command::new(tektite_bin())
+        .args(["check", "--error-format=json", bad_slice.to_str().unwrap()])
+        .output()
+        .expect("check bad_slice");
+    assert!(
+        !bad_out.status.success(),
+        "expected immutable Slice store to fail typecheck"
+    );
+    let bad_stdout = String::from_utf8_lossy(&bad_out.stdout);
+    assert!(
+        bad_stdout.contains("E0303"),
+        "expected E0303 on immutable Slice store, got:\n{bad_stdout}"
+    );
+
+    // Verify `tektite lint --fix` auto-fixes W001, W009, W019, W022 down to 0 warnings
+    let fix_proj = td.path().join("fix_proj");
+    std::fs::create_dir_all(&fix_proj).expect("mkdir fix_proj");
+    std::fs::write(
+        fix_proj.join("unused_mod.tek"),
+        "pub fn helper() -> i64 { return 1 }\n",
+    )
+    .expect("write unused_mod");
+    let fix_file = fix_proj.join("dirty.tek");
+    std::fs::write(
+        &fix_file,
+        "import unused_mod\nimport unused_mod\n\npub fn compute(a: i64, b: i64) -> i64 {\n    var k: i64 = a & 15 | b\n    return k\n}\n",
+    )
+    .expect("write dirty.tek");
+    let fix_out = Command::new(tektite_bin())
+        .current_dir(&fix_proj)
+        .args(["lint", "--fix", "--deny-warnings", "dirty.tek"])
+        .output()
+        .expect("lint --fix");
+    assert!(
+        fix_out.status.success(),
+        "lint --fix should clean all mechanical warnings:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&fix_out.stdout),
+        String::from_utf8_lossy(&fix_out.stderr)
+    );
+    let fixed_src = std::fs::read_to_string(&fix_file).expect("read fixed");
+    assert!(
+        !fixed_src.contains("import unused_mod"),
+        "W001/W019 not fixed:\n{fixed_src}"
+    );
+    assert!(
+        fixed_src.contains("let k: i64 ="),
+        "W009 not fixed:\n{fixed_src}"
+    );
+    assert!(
+        fixed_src.contains("(a & 15) | b"),
+        "W022 not fixed:\n{fixed_src}"
+    );
+}
+
+#[test]
+fn realworld_etl_and_wasm_datagrid_10k_and_compiler_regressions() {
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1. Regression test for nested `if`-expression (`else { if ... }` & `else if`),
+    //    nested f-strings calling functions that use f-strings (`sbuf` clobber prevention),
+    //    and pure-`.tek` `std::sort::quicksort` + `std::sort::radix_sort_nonneg`.
+    let reg_src = r#"import std::fmt
+import std::sort
+
+fn inner_fmt(x: i64) -> Str {
+    return f"[{x}]"
+}
+
+fn classify(i: i64) -> i64 {
+    let a = if i == 0 {
+        503
+    } else {
+        if i == 1 {
+            429
+        } else {
+            200
+        }
+    }
+    return a
+}
+
+pub fn main() -> i64
+    needs { Stdout }
+{
+    assert(classify(0) == 503)
+    assert(classify(1) == 429)
+    assert(classify(2) == 200)
+    assert(classify(9) == 200)
+
+    let nested = f"a={inner_fmt(1)} b={inner_fmt(2)} c={fmt.duration_human_ns(250000)}"
+    assert(str_eq(nested, "a=[1] b=[2] c=250.0 us") == 1)
+
+    let qa = intarr_new(100)
+    let ra = intarr_new(100)
+    let _ = arr_resize(qa, 100)
+    let _ = arr_resize(ra, 100)
+    let qs = qa.as_mut_slice()
+    let rs = ra.as_mut_slice()
+    for i in 0..100 {
+        let v = (100 - i) * 37 % 1000
+        if i < qs.len() && i < rs.len() {
+            qs[i] = v
+            rs[i] = v
+        }
+    }
+    let _ = sort.quicksort(qa.as_mut_slice())
+    let _ = sort.radix_sort_nonneg(ra.as_mut_slice())
+    assert(sort.is_sorted(qa.as_slice()))
+    assert(sort.is_sorted(ra.as_slice()))
+    for i in 0..100 {
+        assert(arr_get(qa, i) == arr_get(ra, i))
+    }
+    let _ = str_print("REGRESSION_OK")
+    return 0
+}
+"#;
+    let reg_path = td.path().join("reg.tek");
+    std::fs::write(&reg_path, reg_src).expect("write reg.tek");
+    let reg_run = Command::new(tektite_bin())
+        .args(["run", "--no-cache", reg_path.to_str().unwrap()])
+        .output()
+        .expect("run reg.tek");
+    assert!(
+        reg_run.status.success(),
+        "reg.tek failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&reg_run.stdout),
+        String::from_utf8_lossy(&reg_run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&reg_run.stdout).contains("REGRESSION_OK"));
+
+    // 2. Verify Example 60 (50,000-row DataFrame ETL pipeline) lint + test pass cleanly
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ex60 = repo_root.join("examples/60_dataframe_etl_pipeline.tek");
+    let ex60_lint = Command::new(tektite_bin())
+        .args(["lint", "--deny-warnings", ex60.to_str().unwrap()])
+        .output()
+        .expect("lint ex60");
+    assert!(
+        ex60_lint.status.success(),
+        "ex60 lint failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ex60_lint.stdout),
+        String::from_utf8_lossy(&ex60_lint.stderr)
+    );
+    let ex60_test = Command::new(tektite_bin())
+        .args(["test", ex60.to_str().unwrap()])
+        .output()
+        .expect("test ex60");
+    assert!(
+        ex60_test.status.success(),
+        "ex60 test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ex60_test.stdout),
+        String::from_utf8_lossy(&ex60_test.stderr)
+    );
+
+    // 3. Verify Example 61 (10k-row WASM DataGrid) lint + headless test + WASM emission
+    let ex61 = repo_root.join("examples/61_wasm_datagrid_10k/frontend.tek");
+    let ex61_lint = Command::new(tektite_bin())
+        .args(["lint", "--deny-warnings", ex61.to_str().unwrap()])
+        .output()
+        .expect("lint ex61");
+    assert!(
+        ex61_lint.status.success(),
+        "ex61 lint failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ex61_lint.stdout),
+        String::from_utf8_lossy(&ex61_lint.stderr)
+    );
+    let ex61_test = Command::new(tektite_bin())
+        .args(["test", ex61.to_str().unwrap()])
+        .output()
+        .expect("test ex61");
+    assert!(
+        ex61_test.status.success(),
+        "ex61 test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ex61_test.stdout),
+        String::from_utf8_lossy(&ex61_test.stderr)
+    );
+    let ex61_wasm = td.path().join("ex61.wasm");
+    let ex61_build = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--target",
+            "wasm32-unknown-unknown",
+            "-o",
+            ex61_wasm.to_str().unwrap(),
+            ex61.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build ex61 wasm");
+    assert!(
+        ex61_build.status.success(),
+        "ex61 wasm build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ex61_build.stdout),
+        String::from_utf8_lossy(&ex61_build.stderr)
+    );
+    let wasm_sz = std::fs::metadata(&ex61_wasm).expect("wasm stat").len();
+    assert!(
+        wasm_sz > 1000 && wasm_sz < 65536,
+        "unexpected ex61.wasm size: {wasm_sz} bytes"
+    );
+}
+
+#[test]
+fn snek_upstream_svec_full_str_fast_arr_hoist_and_sqlite_prepared() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let src = r#"fn helper_resize_like(a: IntArr, b: IntArr, k: i64) -> i64 {
+    if k < 0 {
+        let _ = arr_resize(a, 16)
+    }
+    return arr_len(a) + arr_len(b)
+}
+
+fn vm_like_sum(regs: IntArr, code: IntArr) -> i64 {
+    var acc: i64 = 0
+    for j in 0..20 {
+        acc = acc + helper_resize_like(regs, code, j)
+    }
+    for i in 0..1000 {
+        let idx = i & 15
+        let c = arr_get(code, idx)
+        let r = arr_get(regs, idx)
+        let nv = r + c
+        let _ = arr_set(regs, idx, nv)
+        acc = acc + nv
+    }
+    return acc
+}
+
+pub fn main() -> i64
+    needs { Stdout }
+{
+    // 1. Force RuntimeTier::Full via SQLite + test prepared statements & sqlite_query_json
+    let db = sqlite_open_str(":memory:")
+    assert(db > 0)
+    assert(sqlite_exec_str(db, "CREATE TABLE items (id INT, name TEXT, score REAL, note TEXT);") == 0)
+
+    let ins = sqlite_prepare(db, "INSERT INTO items (id, name, score, note) VALUES (?1, ?2, ?3, ?4)")
+    assert(ins > 0)
+    // Test SQL-injection-like quotes/newlines + NULL binding + f64 bits binding
+    let _ = sqlite_bind_i64(ins, 1, 1)
+    let _ = sqlite_bind_str(ins, 2, "O'Reilly\"; DROP TABLE items;--")
+    let _ = sqlite_bind_f64_bits(ins, 3, 4614256656552045848) // ~3.14159...
+    let _ = sqlite_bind_null(ins, 4)
+    assert(sqlite_step(ins) == 0)
+
+    assert(sqlite_reset(ins) == 0)
+    let _ = sqlite_bind_i64(ins, 1, 2)
+    let _ = sqlite_bind_str(ins, 2, "alice")
+    let _ = sqlite_bind_f64_bits(ins, 3, 4621819117588971520) // 10.0
+    let _ = sqlite_bind_str(ins, 4, "line1\nline2")
+    assert(sqlite_step(ins) == 0)
+    assert(sqlite_finalize(ins) == 1)
+
+    let sel = sqlite_prepare(db, "SELECT id, name, score, note FROM items WHERE id >= ?1 ORDER BY id")
+    assert(sel > 0)
+    let _ = sqlite_bind_i64(sel, 1, 1)
+    assert(sqlite_col_count(sel) == 4)
+    assert(sqlite_step(sel) == 1)
+    assert(sqlite_col_i64(sel, 0) == 1)
+    assert(str_eq(sqlite_col_str(sel, 1), "O'Reilly\"; DROP TABLE items;--") == 1)
+    assert(sqlite_col_type(sel, 2) == 2)
+    assert(sqlite_col_type(sel, 3) == 0)
+    assert(sqlite_step(sel) == 1)
+    assert(sqlite_col_i64(sel, 0) == 2)
+    assert(str_eq(sqlite_col_str(sel, 1), "alice") == 1)
+    assert(sqlite_col_f64_bits(sel, 2) == 4621819117588971520)
+    assert(sqlite_col_type(sel, 3) == 3)
+    assert(sqlite_step(sel) == 0)
+
+    let qjson = sqlite_stmt_query_json(sel)
+    assert(str_contains(qjson, "\"name\":\"alice\"") == 1)
+    assert(str_contains(qjson, "\"note\":null") == 1)
+    assert(str_contains(qjson, "\\nline2") == 1)
+    assert(sqlite_finalize(sel) == 1)
+
+    let raw_json = sqlite_query_json(db, "SELECT id, name FROM items WHERE id = 2")
+    assert(str_eq(raw_json, "[{\"id\":2,\"name\":\"alice\"}]") == 1)
+    assert(sqlite_close(db) == 1)
+
+    // 2. Handle-backed SVEC (zero-clone svec_get + sort + dedup + join + sbuf_push_svec)
+    let sv = svec_new()
+    let _ = svec_push(sv, "charlie")
+    let _ = svec_push(sv, "alpha")
+    let _ = svec_push(sv, "alpha")
+    let _ = svec_push(sv, "bravo")
+    assert(svec_len(sv) == 4)
+    let _ = svec_sort(sv)
+    let _ = svec_dedup(sv)
+    assert(svec_len(sv) == 3)
+    assert(str_eq(svec_get(sv, 0), "alpha") == 1)
+    assert(str_eq(svec_get(sv, 1), "bravo") == 1)
+    assert(str_eq(svec_get(sv, 2), "charlie") == 1)
+    assert(str_eq(svec_join(sv, ","), "alpha,bravo,charlie") == 1)
+    let _ = sbuf_begin()
+    let _ = sbuf_push_svec(sv, 1)
+    assert(str_eq(sbuf_finish(), "bravo") == 1)
+    assert(svec_free(sv) == 1)
+
+    // 3. Full-runtime lock-free string fast-path parity (incl. UTF-8 slice, concat, to_i64, buf_push_str)
+    let hay = "GET /api/v1/orders/42 HTTP/1.1"
+    assert(str_len(hay) == 30)
+    assert(str_byte_at(hay, 0) == 71)
+    assert(str_byte_at(hay, 99) == -1)
+    assert(str_starts_with(hay, "GET ") == 1)
+    assert(str_ends_with(hay, "1.1") == 1)
+    assert(str_contains(hay, "/orders/") == 1)
+    assert(str_index_of(hay, "/orders/") == 11)
+    assert(str_index_of(hay, "missing") == -1)
+    assert(str_eq(str_slice(hay, 4, 11), "/api/v1") == 1)
+    assert(str_eq(str_slice(hay, 0, 30), hay) == 1)
+    let utf8_s = "café!"
+    assert(str_eq(str_slice(utf8_s, 0, 4), "caf") == 1)
+    assert(str_eq(str_concat("tektite-", "snek"), "tektite-snek") == 1)
+    assert(str_to_i64("  -12345  ", 0) == -12345)
+    assert(str_to_i64("not_a_num", 99) == 99)
+    let h1 = str_hash_i64(hay)
+    let h2 = str_hash_i64(str_concat("GET /api/v1/", "orders/42 HTTP/1.1"))
+    assert(h1 == h2)
+    let b = bytebuf_new(64)
+    let _ = buf_push_str(b, "hello-")
+    let _ = buf_push_str(b, "world")
+    assert(str_eq(buf_to_str(b, 0, buf_len(b)), "hello-world") == 1)
+
+    // 4. VM-like IntArr hoisting across >16 arr_slot_stable helper calls
+    let regs = intarr_new(16)
+    let code = intarr_new(16)
+    let _ = arr_resize(regs, 16)
+    let _ = arr_resize(code, 16)
+    for i in 0..16 {
+        let _ = arr_set(code, i, i + 1)
+    }
+    let vm_res = vm_like_sum(regs, code)
+    assert(vm_res > 0)
+
+    let _ = str_print(f"SNEK_UPSTREAM_OK:{vm_res}")
+    return 0
+}
+"#;
+    let tek_path = td.path().join("snek_upstream.tek");
+    std::fs::write(&tek_path, src).expect("write snek_upstream.tek");
+
+    // Verify in Cranelift JIT (`tektite run --no-cache`)
+    let jit_out = Command::new(tektite_bin())
+        .args(["run", "--no-cache", tek_path.to_str().unwrap()])
+        .output()
+        .expect("run jit");
+    assert!(
+        jit_out.status.success(),
+        "JIT snek_upstream failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&jit_out.stdout),
+        String::from_utf8_lossy(&jit_out.stderr)
+    );
+    let jit_stdout = String::from_utf8_lossy(&jit_out.stdout);
+    assert!(jit_stdout.contains("SNEK_UPSTREAM_OK:"));
+
+    // Verify in C11 `--release` (exercises TK_FULL_STR_FAST + TK_RT_SVEC_CHUNKS + arr_ptr_shadows!)
+    let rel_bin = td.path().join("snek_upstream_rel");
+    let build_out = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            "-o",
+            rel_bin.to_str().unwrap(),
+            tek_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build release");
+    assert!(
+        build_out.status.success(),
+        "Release build snek_upstream failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let rel_out = Command::new(&rel_bin).output().expect("exec release");
+    assert!(
+        rel_out.status.success(),
+        "Release exec snek_upstream failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rel_out.stdout),
+        String::from_utf8_lossy(&rel_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&rel_out.stdout),
+        jit_stdout,
+        "JIT vs C11 --release output mismatch"
+    );
+}

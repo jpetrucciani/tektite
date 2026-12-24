@@ -406,6 +406,7 @@ pub struct CallArg {
 pub enum FStrPart {
     Literal(String),
     Expr(Box<Expr>),
+    Formatted(Box<Expr>, String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

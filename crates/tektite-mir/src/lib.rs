@@ -1296,46 +1296,18 @@ impl<'a> MirBuilder<'a> {
                 else_block,
                 ..
             } => {
-                if let Some(Stmt {
-                    kind: StmtKind::Expr(e),
-                    ..
-                }) = then_block.stmts.last()
-                {
-                    self.mark_escaped_expr(e);
-                }
-                if let Some(Stmt {
-                    kind: StmtKind::Expr(e),
-                    ..
-                }) = else_block.stmts.last()
-                {
-                    self.mark_escaped_expr(e);
-                }
+                self.mark_escaped_block(then_block);
+                self.mark_escaped_block(else_block);
             }
             ExprKind::Match { arms, .. } => {
                 for a in arms {
                     match &a.body {
                         MatchArmBody::Expr(e) => self.mark_escaped_expr(e),
-                        MatchArmBody::Block(b) => {
-                            if let Some(Stmt {
-                                kind: StmtKind::Expr(e),
-                                ..
-                            }) = b.stmts.last()
-                            {
-                                self.mark_escaped_expr(e);
-                            }
-                        }
+                        MatchArmBody::Block(b) => self.mark_escaped_block(b),
                     }
                 }
             }
-            ExprKind::Block(b) => {
-                if let Some(Stmt {
-                    kind: StmtKind::Expr(e),
-                    ..
-                }) = b.stmts.last()
-                {
-                    self.mark_escaped_expr(e);
-                }
-            }
+            ExprKind::Block(b) => self.mark_escaped_block(b),
             _ => {}
         }
     }
@@ -1492,6 +1464,106 @@ impl<'a> MirBuilder<'a> {
         self.name_to_local = saved_names;
     }
 
+    fn mark_escaped_block(&mut self, b: &Block) {
+        if let Some(last) = b.stmts.last() {
+            self.mark_escaped_stmt(last);
+        }
+    }
+
+    fn mark_escaped_stmt(&mut self, s: &Stmt) {
+        match &s.kind {
+            StmtKind::Expr(e) => self.mark_escaped_expr(e),
+            StmtKind::If {
+                then_block,
+                else_branch,
+                ..
+            } => {
+                self.mark_escaped_block(then_block);
+                if let Some(eb) = else_branch {
+                    match eb.as_ref() {
+                        ElseBranch::Block(b) => self.mark_escaped_block(b),
+                        ElseBranch::If(inner) => self.mark_escaped_stmt(inner),
+                    }
+                }
+            }
+            StmtKind::Match { arms, .. } => {
+                for a in arms {
+                    match &a.body {
+                        MatchArmBody::Expr(e) => self.mark_escaped_expr(e),
+                        MatchArmBody::Block(b) => self.mark_escaped_block(b),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn lower_if_value(
+        &mut self,
+        cond: &Expr,
+        then_block: &Block,
+        else_branch: &ElseBranch,
+    ) -> (VReg, MirType) {
+        let (cv, _) = self.lower_expr(cond);
+        let then_bb = self.new_block();
+        let else_bb = self.new_block();
+        let merge_bb = self.new_block();
+        let res_lid = self.alloc_local("__if_expr", MirType::I64, true, false);
+        self.set_term(Terminator::Branch {
+            cond: cv,
+            then_bb,
+            else_bb,
+        });
+
+        self.cur_bb = then_bb;
+        let (tv, tty) = self.lower_block_value(then_block);
+        if tty != MirType::Void {
+            self.locals[res_lid.0 as usize].ty = tty.clone();
+            self.push_inst(MirInst::StoreLocal(res_lid, tv));
+        }
+        if matches!(
+            self.blocks[self.cur_bb.0 as usize].term,
+            Terminator::Return(None)
+        ) {
+            self.set_term(Terminator::Jump(merge_bb));
+        }
+
+        self.cur_bb = else_bb;
+        let (ev, ety) = match else_branch {
+            ElseBranch::Block(eb) => self.lower_block_value(eb),
+            ElseBranch::If(inner) => match &inner.kind {
+                StmtKind::If {
+                    cond: ic,
+                    then_block: it,
+                    else_branch: Some(ie),
+                } => self.lower_if_value(ic, it, ie),
+                _ => {
+                    self.lower_stmt(inner);
+                    let r = self.new_vreg(MirType::Void);
+                    (r, MirType::Void)
+                }
+            },
+        };
+        if ety != MirType::Void {
+            if tty == MirType::Void {
+                self.locals[res_lid.0 as usize].ty = ety.clone();
+            }
+            self.push_inst(MirInst::StoreLocal(res_lid, ev));
+        }
+        if matches!(
+            self.blocks[self.cur_bb.0 as usize].term,
+            Terminator::Return(None)
+        ) {
+            self.set_term(Terminator::Jump(merge_bb));
+        }
+
+        self.cur_bb = merge_bb;
+        let final_ty = self.locals[res_lid.0 as usize].ty.clone();
+        let out = self.new_vreg(final_ty.clone());
+        self.push_inst(MirInst::LoadLocal(out, res_lid));
+        (out, final_ty)
+    }
+
     fn lower_block_value(&mut self, block: &Block) -> (VReg, MirType) {
         let defer_depth = self.defer_stack.len();
         let saved_names = self.name_to_local.clone();
@@ -1508,6 +1580,20 @@ impl<'a> MirBuilder<'a> {
                 StmtKind::Expr(e) => {
                     let res = self.lower_expr(e);
                     self.mark_escaped_expr(e);
+                    res
+                }
+                StmtKind::If {
+                    cond,
+                    then_block,
+                    else_branch: Some(eb),
+                } => {
+                    let res = self.lower_if_value(cond, then_block, eb);
+                    self.mark_escaped_stmt(&block.stmts[len - 1]);
+                    res
+                }
+                StmtKind::Match { scrutinee, arms } => {
+                    let res = self.lower_match(scrutinee, arms, true);
+                    self.mark_escaped_stmt(&block.stmts[len - 1]);
                     res
                 }
                 _ => {
@@ -2009,28 +2095,41 @@ impl<'a> MirBuilder<'a> {
                     self.mark_escaped_expr(value);
                     let (bv, bty) = self.lower_expr(base);
                     let (iv, _) = self.lower_expr(index);
-                    let (setter, slot_v) = match bty {
-                        MirType::ByteBuf => (Some("buf_set"), v),
-                        MirType::IntArr => (Some("arr_set"), v),
-                        MirType::Vec => (Some("vec_set"), self.bitcast_to_i64_slot(v, &vty)),
-                        MirType::Map => {
-                            let (kty, _) = self.receiver_map_kv_tys(base);
-                            let callee = if kty == MirType::Str {
-                                "skeymap_set"
-                            } else {
-                                "map_set"
-                            };
-                            (Some(callee), self.bitcast_to_i64_slot(v, &vty))
-                        }
-                        _ => (None, v),
-                    };
-                    if let Some(callee) = setter {
-                        let dst = self.new_vreg(MirType::I64);
-                        self.push_inst(MirInst::Call {
-                            dst: Some(dst),
-                            callee: callee.to_string(),
-                            args: vec![bv, iv, slot_v],
+                    if let MirType::Slice(ref elem_ty) = bty
+                        && let ExprKind::Ident(bname) = &base.kind
+                        && let Some(&slice_lid) = self.name_to_local.get(bname)
+                    {
+                        self.push_inst(MirInst::SliceStore {
+                            slice: slice_lid,
+                            idx: iv,
+                            val: v,
+                            elem_ty: (**elem_ty).clone(),
+                            bounds_elided: self.elided_bounds_spans.contains(&target.span),
                         });
+                    } else {
+                        let (setter, slot_v) = match bty {
+                            MirType::ByteBuf => (Some("buf_set"), v),
+                            MirType::IntArr => (Some("arr_set"), v),
+                            MirType::Vec => (Some("vec_set"), self.bitcast_to_i64_slot(v, &vty)),
+                            MirType::Map => {
+                                let (kty, _) = self.receiver_map_kv_tys(base);
+                                let callee = if kty == MirType::Str {
+                                    "skeymap_set"
+                                } else {
+                                    "map_set"
+                                };
+                                (Some(callee), self.bitcast_to_i64_slot(v, &vty))
+                            }
+                            _ => (None, v),
+                        };
+                        if let Some(callee) = setter {
+                            let dst = self.new_vreg(MirType::I64);
+                            self.push_inst(MirInst::Call {
+                                dst: Some(dst),
+                                callee: callee.to_string(),
+                                args: vec![bv, iv, slot_v],
+                            });
+                        }
                     }
                 }
             }
@@ -2974,6 +3073,9 @@ impl<'a> MirBuilder<'a> {
                                 }
                             }
                         }
+                        tektite_syntax::ast::FStrPart::Formatted(e, spec) => {
+                            self.lower_fstr_formatted(e, spec)
+                        }
                     };
                     return (seg_v, MirType::Str);
                 }
@@ -3840,6 +3942,32 @@ impl<'a> MirBuilder<'a> {
                             args: call_args,
                         });
                         return (dst, ty);
+                    }
+                    if fname == "arr_as_mut_slice"
+                        && let Some(arg) = args.first()
+                    {
+                        let (av, _) = self.lower_expr(&arg.value);
+                        let ty = MirType::Slice(Box::new(MirType::I64));
+                        let r = self.new_vreg(ty.clone());
+                        self.push_inst(MirInst::Call {
+                            dst: Some(r),
+                            callee: "arr_as_slice".to_string(),
+                            args: vec![av],
+                        });
+                        return (r, ty);
+                    }
+                    if fname == "buf_as_mut_slice"
+                        && let Some(arg) = args.first()
+                    {
+                        let (av, _) = self.lower_expr(&arg.value);
+                        let ty = MirType::Slice(Box::new(MirType::U8));
+                        let r = self.new_vreg(ty.clone());
+                        self.push_inst(MirInst::Call {
+                            dst: Some(r),
+                            callee: "buf_as_slice".to_string(),
+                            args: vec![av],
+                        });
+                        return (r, ty);
                     }
                     if fname == "f64_to_bits"
                         && let Some(arg) = args.first()
@@ -5182,45 +5310,27 @@ impl<'a> MirBuilder<'a> {
     }
 
     fn lower_fstr_into_sbuf(&mut self, parts: &[tektite_syntax::ast::FStrPart]) {
-        let begin_dst = self.new_vreg(MirType::I64);
-        self.push_inst(MirInst::Call {
-            dst: Some(begin_dst),
-            callee: "sbuf_begin".to_string(),
-            args: Vec::new(),
-        });
+        enum EvalPart {
+            Lit(String),
+            Str(VReg),
+            Bool(VReg),
+            I64(VReg),
+        }
+        // Evaluate ALL interpolation expressions BEFORE `sbuf_begin()` so nested
+        // f-strings inside callee functions never clobber the outer thread-local StrBuf!
+        let mut evaluated: Vec<EvalPart> = Vec::with_capacity(parts.len());
         for part in parts {
             match part {
                 tektite_syntax::ast::FStrPart::Literal(lit) => {
                     if !lit.is_empty() {
-                        let r = self.new_vreg(MirType::Str);
-                        self.push_inst(MirInst::ConstStr(r, lit.clone()));
-                        let d = self.new_vreg(MirType::I64);
-                        self.push_inst(MirInst::Call {
-                            dst: Some(d),
-                            callee: "sbuf_push_str".to_string(),
-                            args: vec![r],
-                        });
+                        evaluated.push(EvalPart::Lit(lit.clone()));
                     }
                 }
                 tektite_syntax::ast::FStrPart::Expr(e) => {
                     let (ev, ety) = self.lower_expr(e);
                     match ety {
-                        MirType::Str => {
-                            let d = self.new_vreg(MirType::I64);
-                            self.push_inst(MirInst::Call {
-                                dst: Some(d),
-                                callee: "sbuf_push_str".to_string(),
-                                args: vec![ev],
-                            });
-                        }
-                        MirType::Bool => {
-                            let d = self.new_vreg(MirType::I64);
-                            self.push_inst(MirInst::Call {
-                                dst: Some(d),
-                                callee: "sbuf_push_bool".to_string(),
-                                args: vec![ev],
-                            });
-                        }
+                        MirType::Str => evaluated.push(EvalPart::Str(ev)),
+                        MirType::Bool => evaluated.push(EvalPart::Bool(ev)),
                         MirType::F64 => {
                             let bits = self.new_vreg(MirType::I64);
                             self.push_inst(MirInst::F64ToBits(bits, ev));
@@ -5230,12 +5340,7 @@ impl<'a> MirBuilder<'a> {
                                 callee: "str_from_f64_bits".to_string(),
                                 args: vec![bits],
                             });
-                            let d = self.new_vreg(MirType::I64);
-                            self.push_inst(MirInst::Call {
-                                dst: Some(d),
-                                callee: "sbuf_push_str".to_string(),
-                                args: vec![s],
-                            });
+                            evaluated.push(EvalPart::Str(s));
                         }
                         MirType::Bytes => {
                             let s = self.new_vreg(MirType::Str);
@@ -5244,25 +5349,95 @@ impl<'a> MirBuilder<'a> {
                                 callee: "bytes_to_str".to_string(),
                                 args: vec![ev],
                             });
-                            let d = self.new_vreg(MirType::I64);
-                            self.push_inst(MirInst::Call {
-                                dst: Some(d),
-                                callee: "sbuf_push_str".to_string(),
-                                args: vec![s],
-                            });
+                            evaluated.push(EvalPart::Str(s));
                         }
-                        _ => {
-                            let d = self.new_vreg(MirType::I64);
-                            self.push_inst(MirInst::Call {
-                                dst: Some(d),
-                                callee: "sbuf_push_i64".to_string(),
-                                args: vec![ev],
-                            });
-                        }
+                        _ => evaluated.push(EvalPart::I64(ev)),
                     }
+                }
+                tektite_syntax::ast::FStrPart::Formatted(e, spec) => {
+                    let s = self.lower_fstr_formatted(e, spec);
+                    evaluated.push(EvalPart::Str(s));
                 }
             }
         }
+        let begin_dst = self.new_vreg(MirType::I64);
+        self.push_inst(MirInst::Call {
+            dst: Some(begin_dst),
+            callee: "sbuf_begin".to_string(),
+            args: Vec::new(),
+        });
+        for part in evaluated {
+            match part {
+                EvalPart::Lit(lit) => {
+                    let r = self.new_vreg(MirType::Str);
+                    self.push_inst(MirInst::ConstStr(r, lit));
+                    let d = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::Call {
+                        dst: Some(d),
+                        callee: "sbuf_push_str".to_string(),
+                        args: vec![r],
+                    });
+                }
+                EvalPart::Str(v) => {
+                    let d = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::Call {
+                        dst: Some(d),
+                        callee: "sbuf_push_str".to_string(),
+                        args: vec![v],
+                    });
+                }
+                EvalPart::Bool(v) => {
+                    let d = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::Call {
+                        dst: Some(d),
+                        callee: "sbuf_push_bool".to_string(),
+                        args: vec![v],
+                    });
+                }
+                EvalPart::I64(v) => {
+                    let d = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::Call {
+                        dst: Some(d),
+                        callee: "sbuf_push_i64".to_string(),
+                        args: vec![v],
+                    });
+                }
+            }
+        }
+    }
+
+    fn lower_fstr_formatted(&mut self, e: &Expr, spec: &str) -> VReg {
+        let (ev, ety) = self.lower_expr(e);
+        let (val_v, kind_code) = match ety {
+            MirType::F64 => {
+                let bits = self.new_vreg(MirType::I64);
+                self.push_inst(MirInst::F64ToBits(bits, ev));
+                (bits, 1i64)
+            }
+            MirType::Str => (ev, 2i64),
+            MirType::Bool => (ev, 3i64),
+            MirType::Bytes => {
+                let s = self.new_vreg(MirType::Str);
+                self.push_inst(MirInst::Call {
+                    dst: Some(s),
+                    callee: "bytes_to_str".to_string(),
+                    args: vec![ev],
+                });
+                (s, 2i64)
+            }
+            _ => (ev, 0i64),
+        };
+        let kv = self.new_vreg(MirType::I64);
+        self.push_inst(MirInst::ConstInt(kv, kind_code));
+        let sv = self.new_vreg(MirType::Str);
+        self.push_inst(MirInst::ConstStr(sv, spec.to_string()));
+        let out = self.new_vreg(MirType::Str);
+        self.push_inst(MirInst::Call {
+            dst: Some(out),
+            callee: "str_fmt_spec".to_string(),
+            args: vec![val_v, kv, sv],
+        });
+        out
     }
 
     fn lower_stdlib_method(
@@ -5801,7 +5976,7 @@ impl<'a> MirBuilder<'a> {
             (MirType::ByteBuf, "crc32") => ("buf_crc32", MirType::I64),
             (MirType::ByteBuf, "crc32_range") => ("buf_crc32_range", MirType::I64),
             (MirType::ByteBuf, "to_str") => ("buf_to_str", MirType::Str),
-            (MirType::ByteBuf, "as_slice") => {
+            (MirType::ByteBuf, "as_slice" | "as_mut_slice") => {
                 ("buf_as_slice", MirType::Slice(Box::new(MirType::U8)))
             }
             (MirType::Slice(inner), "slice") => ("slice_sub", MirType::Slice(inner.clone())),
@@ -5840,7 +6015,7 @@ impl<'a> MirBuilder<'a> {
             (MirType::IntArr, "resize") => ("arr_resize", MirType::I64),
             (MirType::IntArr, "clear") => ("arr_clear", MirType::I64),
             (MirType::IntArr, "sort") => ("arr_sort", MirType::I64),
-            (MirType::IntArr, "as_slice") => {
+            (MirType::IntArr, "as_slice" | "as_mut_slice") => {
                 ("arr_as_slice", MirType::Slice(Box::new(MirType::I64)))
             }
             // Unambiguous handle-method fallbacks when a legacy function returned `i64`

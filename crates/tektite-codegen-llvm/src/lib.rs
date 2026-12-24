@@ -432,6 +432,7 @@ fn infer_llvm_vreg_types(
                 | MirInst::TraceEnd(_)
                 | MirInst::PrintStr(_)
                 | MirInst::PrintInt(_)
+                | MirInst::SliceStore { .. }
                 | MirInst::PrintFloat(_) => {}
             }
         }
@@ -957,6 +958,53 @@ fn emit_function(
                             dst.0
                         );
                         let _ = writeln!(out, "  %v{} = load {ety}, ptr %gep_{}", dst.0, dst.0);
+                    }
+                }
+                MirInst::SliceStore {
+                    slice,
+                    idx,
+                    val,
+                    elem_ty,
+                    bounds_elided,
+                } => {
+                    let (ptr_val, len_val) = load_slice_parts(out, *slice);
+                    let idx_v = coerce(out, *idx, "i64");
+                    if !*bounds_elided {
+                        let t = next_tmp();
+                        let _ = writeln!(out, "  %bc_ok_{t} = icmp ult i64 {idx_v}, {len_val}");
+                        let _ = writeln!(
+                            out,
+                            "  br i1 %bc_ok_{t}, label %bc_pass_{t}, label %bc_trap_{t}"
+                        );
+                        let _ = writeln!(out, "bc_trap_{t}:");
+                        let _ = writeln!(out, "  call void @llvm.trap()");
+                        let _ = writeln!(out, "  unreachable");
+                        let _ = writeln!(out, "bc_pass_{t}:");
+                        cur_bb_label = format!("bc_pass_{t}");
+                    }
+                    let note = if *bounds_elided {
+                        " ; bounds check statically elided"
+                    } else {
+                        ""
+                    };
+                    if matches!(elem_ty, MirType::U8 | MirType::Bool) {
+                        let t0 = next_tmp();
+                        let vv = coerce(out, *val, "i64");
+                        let _ = writeln!(
+                            out,
+                            "  %gep_{t0} = getelementptr inbounds i8, ptr {ptr_val}, i64 {idx_v}{note}"
+                        );
+                        let _ = writeln!(out, "  %b_{t0} = trunc i64 {vv} to i8");
+                        let _ = writeln!(out, "  store i8 %b_{t0}, ptr %gep_{t0}");
+                    } else {
+                        let t0 = next_tmp();
+                        let ety = llvm_type(elem_ty);
+                        let vv = coerce(out, *val, ety);
+                        let _ = writeln!(
+                            out,
+                            "  %gep_{t0} = getelementptr inbounds {ety}, ptr {ptr_val}, i64 {idx_v}{note}"
+                        );
+                        let _ = writeln!(out, "  store {ety} {vv}, ptr %gep_{t0}");
                     }
                 }
                 MirInst::AddrOfLocal(dst, lid) => {

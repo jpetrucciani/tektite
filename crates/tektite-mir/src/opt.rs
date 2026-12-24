@@ -131,6 +131,7 @@ fn is_inlinable_leaf(f: &MirFunction, local_names: &BTreeSet<String>) -> bool {
                 inst,
                 MirInst::SliceLen(..)
                     | MirInst::SliceLoad { .. }
+                    | MirInst::SliceStore { .. }
                     | MirInst::SliceRangeEq { .. }
                     | MirInst::BitStructView { .. }
                     | MirInst::ParquetVwap { .. }
@@ -223,7 +224,9 @@ fn visit_vregs(inst: &MirInst, f: &mut impl FnMut(VReg)) {
             f(*d);
             f(*p);
         }
-        MirInst::StorePtr(a, b) | MirInst::AssertEq { lhs: a, rhs: b, .. } => {
+        MirInst::StorePtr(a, b)
+        | MirInst::SliceStore { idx: a, val: b, .. }
+        | MirInst::AssertEq { lhs: a, rhs: b, .. } => {
             f(*a);
             f(*b);
         }
@@ -363,6 +366,19 @@ fn remap_inst(
             elem_ty: elem_ty.clone(),
             bounds_elided: *bounds_elided,
         },
+        MirInst::SliceStore {
+            slice,
+            idx,
+            val,
+            elem_ty,
+            bounds_elided,
+        } => MirInst::SliceStore {
+            slice: rl(*slice),
+            idx: rv(*idx),
+            val: rv(*val),
+            elem_ty: elem_ty.clone(),
+            bounds_elided: *bounds_elided,
+        },
         MirInst::SliceRangeEq {
             dst,
             haystack,
@@ -426,41 +442,52 @@ fn remap_inst(
 
 fn inline_leaf_functions(module: &mut MirModule) -> bool {
     let local_names: BTreeSet<String> = module.functions.iter().map(|f| f.name.clone()).collect();
-    let mut leaves: BTreeMap<String, MirFunction> = BTreeMap::new();
-    for f in &module.functions {
-        if is_inlinable_leaf(f, &local_names) {
-            leaves.insert(f.name.clone(), f.clone());
-        }
-    }
-    if leaves.is_empty() {
-        return false;
-    }
-
     let mut any_changed = false;
-    for caller in &mut module.functions {
-        // Keep scanning blocks until no more leaf call sites remain in this caller.
-        let mut guard = 0usize;
-        while guard < 128 {
-            guard += 1;
-            let mut found: Option<(usize, usize, String)> = None;
-            'outer: for (bi, bb) in caller.blocks.iter().enumerate() {
-                for (ii, inst) in bb.insts.iter().enumerate() {
-                    if let MirInst::Call { callee, args, .. } = inst
-                        && callee != &caller.name
-                        && let Some(cf) = leaves.get(callee)
-                        && args.len() == cf.params.len()
-                    {
-                        found = Some((bi, ii, callee.clone()));
-                        break 'outer;
+
+    // Multi-level bottom-up inlining (up to 3 rounds): e.g. `mix64` -> `fnv1a_bytes` -> `fnv1a_str` -> caller.
+    // Because each round only inlines functions with `!has_local_call`, recursion is impossible.
+    for _round in 0..3 {
+        let mut leaves: BTreeMap<String, MirFunction> = BTreeMap::new();
+        for f in &module.functions {
+            if is_inlinable_leaf(f, &local_names) {
+                leaves.insert(f.name.clone(), f.clone());
+            }
+        }
+        if leaves.is_empty() {
+            break;
+        }
+
+        let mut round_changed = false;
+        for caller in &mut module.functions {
+            let mut guard = 0usize;
+            while guard < 128 {
+                guard += 1;
+                let caller_insts = count_insts(caller);
+                let mut found: Option<(usize, usize, String)> = None;
+                'outer: for (bi, bb) in caller.blocks.iter().enumerate() {
+                    for (ii, inst) in bb.insts.iter().enumerate() {
+                        if let MirInst::Call { callee, args, .. } = inst
+                            && callee != &caller.name
+                            && let Some(cf) = leaves.get(callee)
+                            && args.len() == cf.params.len()
+                            && caller_insts + count_insts(cf) <= 640
+                        {
+                            found = Some((bi, ii, callee.clone()));
+                            break 'outer;
+                        }
                     }
                 }
+                let Some((bi, ii, callee_name)) = found else {
+                    break;
+                };
+                let callee = &leaves[&callee_name];
+                inline_call_site(caller, bi, ii, callee);
+                round_changed = true;
+                any_changed = true;
             }
-            let Some((bi, ii, callee_name)) = found else {
-                break;
-            };
-            let callee = &leaves[&callee_name];
-            inline_call_site(caller, bi, ii, callee);
-            any_changed = true;
+        }
+        if !round_changed {
+            break;
         }
     }
     any_changed

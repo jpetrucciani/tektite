@@ -2603,6 +2603,8 @@ impl<'a> Parser<'a> {
                             span,
                         ));
                     } else if !expr_src.trim().is_empty() {
+                        // Split optional Python/Rust format spec (`{expr:spec}`), ignoring `::` paths and nested brackets/strings.
+                        let (expr_part, fmt_spec) = split_fstr_format_spec(&expr_src);
                         // Approximate base offset inside the enclosing f-string literal (`f"` = 2 bytes)
                         let base_off = span
                             .start
@@ -2610,14 +2612,14 @@ impl<'a> Parser<'a> {
                             .saturating_add(expr_char_start as u32)
                             .min(span.end);
                         let mut sub_diags = DiagBag::new();
-                        let mut lexed = lex(self.file, &expr_src, &mut sub_diags);
+                        let mut lexed = lex(self.file, expr_part, &mut sub_diags);
                         for tok in &mut lexed.tokens {
                             tok.span.start = tok.span.start.saturating_add(base_off).min(span.end);
                             tok.span.end = tok.span.end.saturating_add(base_off).min(span.end);
                         }
                         let mut sub = Parser {
                             file: self.file,
-                            src: &expr_src,
+                            src: expr_part,
                             tokens: lexed.tokens,
                             pos: 0,
                             diags: &mut sub_diags,
@@ -2638,7 +2640,11 @@ impl<'a> Parser<'a> {
                             }
                             self.diags.push(d);
                         }
-                        parts.push(FStrPart::Expr(Box::new(e)));
+                        if let Some(spec) = fmt_spec {
+                            parts.push(FStrPart::Formatted(Box::new(e), spec.to_string()));
+                        } else {
+                            parts.push(FStrPart::Expr(Box::new(e)));
+                        }
                     }
                 }
                 c => {
@@ -2652,6 +2658,54 @@ impl<'a> Parser<'a> {
         }
         parts
     }
+}
+
+fn split_fstr_format_spec(raw: &str) -> (&str, Option<&str>) {
+    let bytes = raw.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b':' if paren == 0 && bracket == 0 && brace == 0 => {
+                // Skip `::` module/enum path separators!
+                if i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                    i += 2;
+                    continue;
+                }
+                let lhs = raw[..i].trim_end();
+                let rhs = &raw[i + 1..];
+                if !lhs.is_empty() && !rhs.is_empty() {
+                    return (lhs, Some(rhs));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (raw, None)
 }
 
 fn pattern_span(pat: &Pattern) -> Span {

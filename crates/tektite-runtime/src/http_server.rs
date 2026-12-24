@@ -62,6 +62,7 @@ pub fn spawn_server(bind_addr: &str, db_path: &Path) -> Result<ServerHandle, Ser
     let addr = listener.local_addr()?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let sh_clone = Arc::clone(&shutdown);
+    crate::stdlib_abi::mark_multithreaded();
     std::thread::spawn(move || {
         let _ = accept_loop(listener, shared_db, sh_clone);
     });

@@ -59,7 +59,7 @@ impl MirType {
             Ty::Enum(e) => Self::Enum(e.clone()),
             Ty::Option(_) => Self::Enum("Option".to_string()),
             Ty::Result(_, _) => Self::Enum("Result".to_string()),
-            Ty::Slice(inner) => {
+            Ty::Slice(inner) | Ty::SliceMut(inner) => {
                 let elem = match inner.as_ref() {
                     Ty::U8 | Ty::I8 => Self::U8,
                     Ty::U16 | Ty::I16 => Self::U16,
@@ -239,6 +239,14 @@ pub enum MirInst {
         dst: VReg,
         slice: LocalId,
         idx: VReg,
+        elem_ty: MirType,
+        bounds_elided: bool,
+    },
+    /// Direct mutable slice element store (`SliceMut<T>`): zero handle-table lookup, optional refinement bounds elision.
+    SliceStore {
+        slice: LocalId,
+        idx: VReg,
+        val: VReg,
         elem_ty: MirType,
         bounds_elided: bool,
     },

@@ -1,0 +1,68 @@
+pub fn new(cap: i64) -> IntArr {
+    return intarr_new(cap)
+}
+
+pub fn alloc1(a: IntArr, v0: i64) -> i64 {
+    let idx = arr_len(a)
+    let _ = arr_push(a, v0)
+    return idx
+}
+
+pub fn alloc2(a: IntArr, v0: i64, v1: i64) -> i64 {
+    let idx = arr_len(a)
+    let _ = arr_push(a, v0)
+    let _ = arr_push(a, v1)
+    return idx
+}
+
+pub fn alloc3(a: IntArr, v0: i64, v1: i64, v2: i64) -> i64 {
+    let idx = arr_len(a)
+    let _ = arr_push(a, v0)
+    let _ = arr_push(a, v1)
+    let _ = arr_push(a, v2)
+    return idx
+}
+
+pub fn alloc4(a: IntArr, v0: i64, v1: i64, v2: i64, v3: i64) -> i64 {
+    let idx = arr_len(a)
+    let _ = arr_push(a, v0)
+    let _ = arr_push(a, v1)
+    let _ = arr_push(a, v2)
+    let _ = arr_push(a, v3)
+    return idx
+}
+
+pub fn get(a: IntArr, idx: i64) -> i64 {
+    return arr_get(a, idx)
+}
+
+pub fn set(a: IntArr, idx: i64, val: i64) -> i64 {
+    return arr_set(a, idx, val)
+}
+
+pub fn mark(a: IntArr) -> i64 {
+    return arr_len(a)
+}
+
+pub fn rewind(a: IntArr, saved: i64) -> i64 {
+    if saved <= 0 {
+        return arr_clear(a)
+    }
+    return arr_resize(a, saved)
+}
+
+pub fn reset(a: IntArr) -> i64 {
+    return arr_clear(a)
+}
+
+pub fn len(a: IntArr) -> i64 {
+    return arr_len(a)
+}
+
+pub fn as_slice(a: IntArr) -> Slice<i64> {
+    return arr_as_slice(a)
+}
+
+pub fn as_mut_slice(a: IntArr) -> SliceMut<i64> {
+    return arr_as_mut_slice(a)
+}

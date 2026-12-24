@@ -199,6 +199,9 @@ pub(crate) fn builtin_return_mir_type(fname: &str) -> MirType {
         | "stdin_read_line"
         | "sqlite_query_str"
         | "sqlite_query_rows_str"
+        | "sqlite_query_json"
+        | "sqlite_stmt_query_json"
+        | "sqlite_col_str"
         | "test_tempdir"
         | "test_path_join"
         | "test_proc_stdout"
@@ -481,7 +484,9 @@ fn scan_str_arena_expr(
         ExprKind::FStr(parts) => {
             *allocates = true;
             for p in parts {
-                if let tektite_syntax::ast::FStrPart::Expr(inner) = p {
+                if let tektite_syntax::ast::FStrPart::Expr(inner)
+                | tektite_syntax::ast::FStrPart::Formatted(inner, _) = p
+                {
                     scan_str_arena_expr(inner, allocates, unsafe_escape, outer_locals, outer_names);
                 }
             }
@@ -778,7 +783,9 @@ pub(crate) fn collect_free_idents_expr(
         }
         ExprKind::FStr(parts) => {
             for p in parts {
-                if let tektite_syntax::ast::FStrPart::Expr(e) = p {
+                if let tektite_syntax::ast::FStrPart::Expr(e)
+                | tektite_syntax::ast::FStrPart::Formatted(e, _) = p
+                {
                     collect_free_idents_expr(e, bound, outer, seen, out);
                 }
             }

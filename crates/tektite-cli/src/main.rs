@@ -325,7 +325,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Run Tektite's built-in static linter (`W001`-`W007`: unelided bounds, naming, dead code, SysRaw/trusted audit)
+    /// Run Tektite's built-in static linter (`W001`-`W022`: unelided bounds, naming, dead code, leaks, SysRaw audit)
     Lint {
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -337,6 +337,25 @@ enum Commands {
         /// Flag bare `trusted { ... }` blocks that lack a `requires(...)` contract (`W007`)
         #[arg(long)]
         strict_trusted: bool,
+        /// Automatically apply safe mechanical fixes (`W001`, `W009`, `W019`, `W022`) in-place
+        #[arg(long)]
+        fix: bool,
+    },
+    /// Profile a Tektite program's per-function CPU time and heap allocation hotspots
+    Profile {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Emit structured machine-readable JSON hotspot table
+        #[arg(long)]
+        json: bool,
+        /// Maximum number of functions to display (default: 25)
+        #[arg(long, default_value_t = 25)]
+        top: usize,
+        /// Dependency path overrides (`name=path`) for Nix/offline runs
+        #[arg(long = "dep")]
+        deps: Vec<String>,
+        #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
+        error_format: ErrorFormat,
     },
     /// Render a `.tek` file to stdout with compiler-accurate ANSI syntax highlighting
     Highlight { path: PathBuf },
@@ -1817,6 +1836,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             json: as_json,
             deny_warnings,
             strict_trusted,
+            fix,
         } => {
             let files = if path.is_dir() {
                 let discovered = discover_tek_files(&path)?;
@@ -1834,9 +1854,10 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             let dep_opts = ResolveOptions::from_env_and_args(&[]);
             let mut all_warnings: Vec<lint::LintWarning> = Vec::new();
             let mut any_error = false;
+            let mut total_fixed = 0usize;
             for file in &files {
                 let (_, mut policy) = resolve_entry_and_policy(file)?;
-                let src = std::fs::read_to_string(file)
+                let mut src = std::fs::read_to_string(file)
                     .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
                 let mut sources = SourceMap::new();
                 let fid = sources.add_path(file, src.clone());
@@ -1859,6 +1880,37 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                 }
                 let mut warnings =
                     lint::lint_module_with_opts(&sources, &ast, &hir, &rep, strict_trusted);
+                if fix && !warnings.is_empty() {
+                    let (fixed_src, n_fixed) = lint::apply_lint_fixes(&src, &warnings);
+                    if n_fixed > 0 && fixed_src != src {
+                        std::fs::write(file, &fixed_src)
+                            .map_err(|e| format!("failed to write {}: {e}", file.display()))?;
+                        total_fixed += n_fixed;
+                        src = fixed_src;
+                        let mut re_sources = SourceMap::new();
+                        let re_fid = re_sources.add_path(file, src.clone());
+                        let mut re_diags = DiagBag::new();
+                        let mut re_ast = parse(re_fid, &src, &mut re_diags);
+                        let mut re_policy = policy.clone();
+                        inject_transparent_schemas(
+                            file,
+                            &dep_opts,
+                            &mut re_policy,
+                            &mut re_sources,
+                            &mut re_ast,
+                            &mut re_diags,
+                        )?;
+                        let re_hir = lower(&mod_name, &re_ast, &mut re_diags);
+                        let (_re_env, re_rep) = check_module(&re_hir, &re_policy, &mut re_diags);
+                        warnings = lint::lint_module_with_opts(
+                            &re_sources,
+                            &re_ast,
+                            &re_hir,
+                            &re_rep,
+                            strict_trusted,
+                        );
+                    }
+                }
                 for w in &mut warnings {
                     w.file = Some(file.display().to_string());
                 }
@@ -1872,7 +1924,12 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                         .unwrap_or_else(|_| "[]".to_string())
                 );
             } else if all_warnings.is_empty() && !any_error {
-                if is_dir_lint {
+                if total_fixed > 0 {
+                    println!(
+                        "lint --fix: applied {total_fixed} fix(es); `{}` now clean (0 warnings)",
+                        path.display()
+                    );
+                } else if is_dir_lint {
                     println!(
                         "lint ok: `{}` ({} files, 0 warnings)",
                         path.display(),
@@ -1882,6 +1939,9 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                     println!("lint ok: `{}` (0 warnings)", files[0].display());
                 }
             } else {
+                if total_fixed > 0 {
+                    println!("lint --fix: applied {total_fixed} fix(es)");
+                }
                 for w in &all_warnings {
                     let fdisp = w.file.as_deref().unwrap_or("<unknown>");
                     println!(
@@ -1898,6 +1958,91 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             } else {
                 Ok(ExitCode::SUCCESS)
             }
+        }
+
+        Commands::Profile {
+            path,
+            json: as_json,
+            top,
+            deps,
+            error_format,
+        } => {
+            let (entry, mut policy) = resolve_entry_and_policy(&path)?;
+            let dep_pairs: Vec<(String, PathBuf)> = deps
+                .iter()
+                .filter_map(|s| {
+                    s.split_once('=')
+                        .map(|(k, v)| (k.to_string(), PathBuf::from(v)))
+                })
+                .collect();
+            let dep_opts = ResolveOptions::from_env_and_args(&dep_pairs);
+            let src = std::fs::read_to_string(&entry)
+                .map_err(|e| format!("failed to read {}: {e}", entry.display()))?;
+            let mut sources = SourceMap::new();
+            let fid = sources.add_path(&entry, src.clone());
+            let mut diags = DiagBag::new();
+            let mut ast = parse(fid, &src, &mut diags);
+            inject_transparent_schemas(
+                &entry,
+                &dep_opts,
+                &mut policy,
+                &mut sources,
+                &mut ast,
+                &mut diags,
+            )?;
+            let mod_name = module_name_from_path(&entry);
+            let hir = lower(&mod_name, &ast, &mut diags);
+            let (env, rep) = check_module(&hir, &policy, &mut diags);
+            if diags.has_errors() {
+                emit_diagnostics(&diags, &sources, error_format);
+                return Ok(ExitCode::FAILURE);
+            }
+            let mir = tektite_mir::lower_to_mir_instrumented(&hir, &env, &rep);
+            let jit = ClifJit::compile(&mir, false)
+                .map_err(|e| format!("profile JIT compile error: {e}"))?;
+            tektite_runtime::composite::begin_profile_session();
+            let wall_t0 = Instant::now();
+            let exit_val = jit.call_i64_0("main").unwrap_or(0);
+            let wall_ns = wall_t0.elapsed().as_nanos() as u64;
+            let rows = tektite_runtime::composite::end_profile_session();
+            let total_self_ns: u64 = rows.iter().map(|r| r.self_ns).sum::<u64>().max(1);
+            let shown: Vec<_> = rows.into_iter().take(top).collect();
+            if as_json {
+                let payload = serde_json::json!({
+                    "file": entry.display().to_string(),
+                    "exit_code": exit_val,
+                    "wall_ns": wall_ns,
+                    "functions": shown,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!(
+                    "tektite profile `{}` (wall: {:.2} ms, exit: {exit_val})",
+                    entry.display(),
+                    wall_ns as f64 / 1_000_000.0
+                );
+                println!(
+                    "{:<32} {:>10} {:>11} {:>8} {:>11} {:>10}",
+                    "Function", "Calls", "Self (ms)", "Self %", "Total (ms)", "Allocs"
+                );
+                println!("{}", "-".repeat(86));
+                for r in &shown {
+                    let pct = (r.self_ns as f64 * 100.0) / total_self_ns as f64;
+                    println!(
+                        "{:<32} {:>10} {:>11.3} {:>7.1}% {:>11.3} {:>10}",
+                        r.function,
+                        r.calls,
+                        r.self_ns as f64 / 1_000_000.0,
+                        pct,
+                        r.total_ns as f64 / 1_000_000.0,
+                        r.self_allocs,
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
         }
 
         Commands::Highlight { path } => {
@@ -2983,6 +3128,7 @@ fn find_std_module(base_dir: &Path, sub_path: &str) -> Option<PathBuf> {
 
 fn embedded_std_module(sub_path: &str) -> Option<&'static str> {
     match sub_path {
+        "arena" => Some(include_str!("../../../std/arena.tek")),
         "audio" => Some(include_str!("../../../std/audio.tek")),
         "bytes" => Some(include_str!("../../../std/bytes.tek")),
         "cbor" => Some(include_str!("../../../std/cbor.tek")),
@@ -2990,6 +3136,7 @@ fn embedded_std_module(sub_path: &str) -> Option<&'static str> {
         "dom" => Some(include_str!("../../../std/dom.tek")),
         "dom_charts" => Some(include_str!("../../../std/dom_charts.tek")),
         "dom_ui" => Some(include_str!("../../../std/dom_ui.tek")),
+        "fmt" => Some(include_str!("../../../std/fmt.tek")),
         "fs" => Some(include_str!("../../../std/fs.tek")),
         "git" => Some(include_str!("../../../std/git.tek")),
         "hash" => Some(include_str!("../../../std/hash.tek")),
@@ -2998,11 +3145,13 @@ fn embedded_std_module(sub_path: &str) -> Option<&'static str> {
         "md" => Some(include_str!("../../../std/md.tek")),
         "msgpack" => Some(include_str!("../../../std/msgpack.tek")),
         "net" => Some(include_str!("../../../std/net.tek")),
+        "sort" => Some(include_str!("../../../std/sort.tek")),
         "svg" => Some(include_str!("../../../std/svg.tek")),
         "sys_raw" => Some(include_str!("../../../std/sys_raw.tek")),
         "tasks" => Some(include_str!("../../../std/tasks.tek")),
         "tui" => Some(include_str!("../../../std/tui.tek")),
         "ui" => Some(include_str!("../../../std/ui.tek")),
+        "utf8" => Some(include_str!("../../../std/utf8.tek")),
         "web_http" => Some(include_str!("../../../std/web_http.tek")),
         "web_router" => Some(include_str!("../../../std/web_router.tek")),
         "yaml" => Some(include_str!("../../../std/yaml.tek")),
@@ -3506,7 +3655,7 @@ fn rewrite_expr_module_refs(
         }
         ExprKind::FStr(parts) => {
             for p in parts {
-                if let FStrPart::Expr(e) = p {
+                if let FStrPart::Expr(e) | FStrPart::Formatted(e, _) = p {
                     rewrite_expr_module_refs(e, module_aliases, selective_rewrites);
                 }
             }
@@ -3685,7 +3834,7 @@ fn rewrite_expr_idents(
         }
         ExprKind::FStr(parts) => {
             for p in parts {
-                if let FStrPart::Expr(e) = p {
+                if let FStrPart::Expr(e) | FStrPart::Formatted(e, _) = p {
                     rewrite_expr_idents(e, map);
                 }
             }

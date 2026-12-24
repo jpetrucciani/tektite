@@ -168,6 +168,7 @@ fn rewrite_inst_uses(inst: &mut MirInst, repl: &BTreeMap<VReg, VReg>) {
         | MirInst::PrintInt(s)
         | MirInst::PrintFloat(s) => sub(s),
         MirInst::StorePtr(a, b)
+        | MirInst::SliceStore { idx: a, val: b, .. }
         | MirInst::BinOp(_, _, a, b)
         | MirInst::SimdBinOp(_, _, a, b)
         | MirInst::SliceRangeEq {
@@ -1247,6 +1248,19 @@ fn clone_inst_fresh_vregs(
             dst: rv(*dst),
             slice: *slice,
             idx: rv(*idx),
+            elem_ty: elem_ty.clone(),
+            bounds_elided: *bounds_elided,
+        },
+        MirInst::SliceStore {
+            slice,
+            idx,
+            val,
+            elem_ty,
+            bounds_elided,
+        } => MirInst::SliceStore {
+            slice: *slice,
+            idx: rv(*idx),
+            val: rv(*val),
             elem_ty: elem_ty.clone(),
             bounds_elided: *bounds_elided,
         },

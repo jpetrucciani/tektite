@@ -28,6 +28,71 @@ pub struct LintWarning {
     pub hint: Option<String>,
 }
 
+/// Apply safe mechanical auto-fixes (`W001`, `W009`, `W019`, `W022`) to `src`.
+/// Returns `(updated_source, fixes_applied)`.
+#[must_use]
+pub fn apply_lint_fixes(src: &str, warnings: &[LintWarning]) -> (String, usize) {
+    let mut lines: Vec<String> = src.lines().map(ToOwned::to_owned).collect();
+    let had_trailing_nl = src.ends_with('\n');
+    let mut drop_lines: BTreeSet<usize> = BTreeSet::new();
+    let mut fixes = 0usize;
+    let mut has_w022 = false;
+
+    for w in warnings {
+        let lidx = w.line.saturating_sub(1) as usize;
+        if lidx >= lines.len() {
+            continue;
+        }
+        match w.code {
+            "W001" | "W019" => {
+                if lines[lidx].trim_start().starts_with("import ") && drop_lines.insert(lidx) {
+                    fixes += 1;
+                }
+            }
+            "W009" => {
+                let line = &lines[lidx];
+                let trimmed = line.trim_start();
+                if let Some(rest) = trimmed.strip_prefix("var ") {
+                    let indent = &line[..line.len() - trimmed.len()];
+                    lines[lidx] = format!("{indent}let {rest}");
+                    fixes += 1;
+                }
+            }
+            "W022" => {
+                has_w022 = true;
+            }
+            _ => {}
+        }
+    }
+
+    let mut out_lines = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.into_iter().enumerate() {
+        if !drop_lines.contains(&idx) {
+            out_lines.push(line);
+        }
+    }
+    let mut out = out_lines.join("\n");
+    if had_trailing_nl && !out.is_empty() {
+        out.push('\n');
+    }
+
+    if has_w022 {
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file("<fix>", out.clone());
+        let mut diags = DiagBag::new();
+        let ast = tektite_syntax::parse(fid, &out, &mut diags);
+        if !diags.has_errors() {
+            let formatted = tektite_syntax::fmt::format_program(&ast);
+            if formatted != out {
+                out = formatted;
+                fixes += warnings.iter().filter(|w| w.code == "W022").count();
+            }
+        }
+    }
+
+    (out, fixes)
+}
+
 /// Run Tektite's built-in static linter (`W001`–`W022`) over an already-parsed & checked module.
 #[must_use]
 pub fn lint_module(
@@ -978,7 +1043,7 @@ impl BodyLinter<'_> {
             ExprKind::Ident(n) => self.mark_used(n),
             ExprKind::FStr(parts) => {
                 for p in parts {
-                    if let FStrPart::Expr(e) = p {
+                    if let FStrPart::Expr(e) | FStrPart::Formatted(e, _) = p {
                         self.walk_expr(e);
                     }
                 }
@@ -1401,7 +1466,7 @@ fn is_handle_non_escaping_fn(name: &str) -> bool {
 fn is_self_string_concat(lhs_name: &str, rhs: &Expr) -> bool {
     match &rhs.kind {
         ExprKind::FStr(parts) => parts.iter().any(|p| {
-            matches!(p, FStrPart::Expr(e) if matches!(&e.kind, ExprKind::Ident(n) if n == lhs_name))
+            matches!(p, FStrPart::Expr(e) | FStrPart::Formatted(e, _) if matches!(&e.kind, ExprKind::Ident(n) if n == lhs_name))
         }),
         ExprKind::Call { callee, args, .. } => {
             matches!(&callee.kind, ExprKind::Ident(f) if f == "str_concat")
@@ -1488,7 +1553,7 @@ fn is_tainted_dom_expr(expr: &Expr, tainted: &BTreeSet<String>) -> bool {
         }
         ExprKind::FStr(parts) => parts
             .iter()
-            .any(|p| matches!(p, FStrPart::Expr(e) if is_tainted_dom_expr(e, tainted))),
+            .any(|p| matches!(p, FStrPart::Expr(e) | FStrPart::Formatted(e, _) if is_tainted_dom_expr(e, tainted))),
         _ => false,
     }
 }
@@ -1501,7 +1566,7 @@ fn find_unescaped_tainted_var(expr: &Expr, tainted: &BTreeSet<String>) -> Option
         ExprKind::Ident(n) if tainted.contains(n) => Some(n.clone()),
         ExprKind::FStr(parts) => {
             for p in parts {
-                if let FStrPart::Expr(e) = p
+                if let FStrPart::Expr(e) | FStrPart::Formatted(e, _) = p
                     && let Some(hit) = find_unescaped_tainted_var(e, tainted)
                 {
                     return Some(hit);
@@ -1656,7 +1721,7 @@ fn collect_expr_idents(expr: &Expr, out: &mut BTreeSet<String>) {
         }
         ExprKind::FStr(parts) => {
             for p in parts {
-                if let FStrPart::Expr(e) = p {
+                if let FStrPart::Expr(e) | FStrPart::Formatted(e, _) = p {
                     collect_expr_idents(e, out);
                 }
             }

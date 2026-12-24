@@ -512,6 +512,22 @@ fn fnv1a_mix64(bytes: &[u8]) -> i64 {
     h as i64
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_fmt_spec(val: i64, kind: i64, spec_id: i64) -> i64 {
+    let formatted = if kind == 2 {
+        with_str2(val, spec_id, |s, spec| {
+            crate::coreutils_core::format_with_spec_core(val, kind, Some(s), spec)
+        })
+        .unwrap_or_default()
+    } else {
+        with_str(spec_id, |spec| {
+            crate::coreutils_core::format_with_spec_core(val, kind, None, spec)
+        })
+        .unwrap_or_default()
+    };
+    insert_str(formatted)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_str_hash_i64(id: i64) -> i64 {
     with_str(id, |s| fnv1a_mix64(s.as_bytes())).unwrap_or_else(|| fnv1a_mix64(b""))
 }

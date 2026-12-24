@@ -51,10 +51,80 @@ pub(crate) fn get_bytes_cloned(id: i64) -> Option<Vec<u8>> {
     bytes_table().lock().ok()?.get(&id).cloned()
 }
 
-// ---------- Thread-local `.tek` call stack for readable backtraces ----------
+// ---------- Thread-local `.tek` call stack & lightweight function profiler ----------
+
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+static PROFILER_ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProfileRow {
+    pub function: String,
+    pub calls: u64,
+    pub self_ns: u64,
+    pub total_ns: u64,
+    pub self_allocs: u64,
+    pub total_allocs: u64,
+}
+
+struct ProfFrame {
+    name: String,
+    entered: Instant,
+    allocs_at_enter: u64,
+    child_ns: u64,
+    child_allocs: u64,
+}
+
+#[derive(Default)]
+struct ProfAccum {
+    calls: u64,
+    self_ns: u64,
+    total_ns: u64,
+    self_allocs: u64,
+    total_allocs: u64,
+}
 
 thread_local! {
     static CALL_STACK: RefCell<Vec<(String, i64)>> = const { RefCell::new(Vec::new()) };
+    static PROF_STACK: RefCell<Vec<ProfFrame>> = const { RefCell::new(Vec::new()) };
+    static PROF_STATS: RefCell<HashMap<String, ProfAccum>> = RefCell::new(HashMap::new());
+}
+
+pub fn begin_profile_session() {
+    clear_call_stack();
+    tektite_runtime_core::tasks_core::reset_alloc_count();
+    PROF_STACK.with(|s| s.borrow_mut().clear());
+    PROF_STATS.with(|s| s.borrow_mut().clear());
+    PROFILER_ENABLED.store(true, Ordering::Release);
+}
+
+#[must_use]
+pub fn end_profile_session() -> Vec<ProfileRow> {
+    PROFILER_ENABLED.store(false, Ordering::Release);
+    // Drain any unpopped frames cleanly
+    while PROF_STACK.with(|s| !s.borrow().is_empty()) {
+        let _ = tk_rt_frame_pop();
+    }
+    let mut rows: Vec<ProfileRow> = PROF_STATS.with(|st| {
+        st.borrow()
+            .iter()
+            .map(|(function, acc)| ProfileRow {
+                function: function.clone(),
+                calls: acc.calls,
+                self_ns: acc.self_ns,
+                total_ns: acc.total_ns,
+                self_allocs: acc.self_allocs,
+                total_allocs: acc.total_allocs,
+            })
+            .collect()
+    });
+    rows.sort_by(|a, b| {
+        b.self_ns
+            .cmp(&a.self_ns)
+            .then_with(|| b.total_ns.cmp(&a.total_ns))
+    });
+    rows
 }
 
 pub fn clear_call_stack() {
@@ -81,6 +151,19 @@ pub fn snapshot_call_stack() -> Vec<String> {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_frame_push(name_id: i64, line: i64) -> i64 {
     let name = get_str_cloned(name_id).unwrap_or_else(|| "<fn>".to_string());
+    if PROFILER_ENABLED.load(Ordering::Relaxed) {
+        let allocs_at_enter = tektite_runtime_core::tasks_core::alloc_count();
+        let entered = Instant::now();
+        PROF_STACK.with(|ps| {
+            ps.borrow_mut().push(ProfFrame {
+                name: name.clone(),
+                entered,
+                allocs_at_enter,
+                child_ns: 0,
+                child_allocs: 0,
+            });
+        });
+    }
     CALL_STACK.with(|s| {
         let mut stack = s.borrow_mut();
         if stack.len() < 256 {
@@ -92,6 +175,32 @@ pub extern "C" fn tk_rt_frame_push(name_id: i64, line: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_frame_pop() -> i64 {
+    if PROFILER_ENABLED.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        let allocs_now = tektite_runtime_core::tasks_core::alloc_count();
+        PROF_STACK.with(|ps| {
+            let mut stack = ps.borrow_mut();
+            if let Some(frame) = stack.pop() {
+                let total_ns = now.saturating_duration_since(frame.entered).as_nanos() as u64;
+                let self_ns = total_ns.saturating_sub(frame.child_ns);
+                let total_allocs = allocs_now.saturating_sub(frame.allocs_at_enter);
+                let self_allocs = total_allocs.saturating_sub(frame.child_allocs);
+                if let Some(parent) = stack.last_mut() {
+                    parent.child_ns = parent.child_ns.saturating_add(total_ns);
+                    parent.child_allocs = parent.child_allocs.saturating_add(total_allocs);
+                }
+                PROF_STATS.with(|st| {
+                    let mut map = st.borrow_mut();
+                    let acc = map.entry(frame.name).or_default();
+                    acc.calls += 1;
+                    acc.self_ns = acc.self_ns.saturating_add(self_ns);
+                    acc.total_ns = acc.total_ns.saturating_add(total_ns);
+                    acc.self_allocs = acc.self_allocs.saturating_add(self_allocs);
+                    acc.total_allocs = acc.total_allocs.saturating_add(total_allocs);
+                });
+            }
+        });
+    }
     CALL_STACK.with(|s| {
         s.borrow_mut().pop();
     });

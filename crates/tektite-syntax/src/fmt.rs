@@ -716,6 +716,22 @@ impl Formatter {
                             }
                             self.out.push('}');
                         }
+                        FStrPart::Formatted(e, spec) => {
+                            let mut sub = Formatter {
+                                out: String::new(),
+                                indent: self.indent,
+                            };
+                            sub.fmt_expr(e);
+                            self.out.push('{');
+                            for ch in sub.out.chars() {
+                                self.push_tek_escaped_char(ch);
+                            }
+                            self.out.push(':');
+                            for ch in spec.chars() {
+                                self.push_tek_escaped_char(ch);
+                            }
+                            self.out.push('}');
+                        }
                     }
                 }
                 self.out.push('"');
@@ -941,7 +957,18 @@ impl Formatter {
                 self.out.push(' ');
                 self.fmt_block(then_block);
                 self.out.push_str(" else ");
-                self.fmt_block(else_block);
+                if else_block.stmts.len() == 1
+                    && let StmtKind::Expr(
+                        inner @ Expr {
+                            kind: ExprKind::If { .. },
+                            ..
+                        },
+                    ) = &else_block.stmts[0].kind
+                {
+                    self.fmt_expr(inner);
+                } else {
+                    self.fmt_block(else_block);
+                }
             }
             ExprKind::Match { scrutinee, arms } => {
                 self.out.push_str("match ");

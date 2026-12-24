@@ -27,6 +27,7 @@ pub enum Ty {
     Str,
     Path,
     Slice(Box<Ty>),
+    SliceMut(Box<Ty>),
     ConstArray(Box<Ty>, usize),
     Vec(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
@@ -92,7 +93,7 @@ impl Ty {
             Self::I16 | Self::U16 => Some((2, 2)),
             Self::I32 | Self::U32 | Self::F32 => Some((4, 4)),
             Self::I64 | Self::U64 | Self::Isize | Self::Usize | Self::F64 => Some((8, 8)),
-            Self::Slice(_) => Some((16, 8)), // { ptr, len }
+            Self::Slice(_) | Self::SliceMut(_) => Some((16, 8)), // { ptr, len }
             Self::Str | Self::Path => Some((16, 8)),
             _ => None,
         }
@@ -103,6 +104,7 @@ impl Ty {
         match self {
             Self::TypeParam(name) => map.get(name).cloned().unwrap_or_else(|| self.clone()),
             Self::Slice(inner) => Self::Slice(Box::new(inner.substitute(map))),
+            Self::SliceMut(inner) => Self::SliceMut(Box::new(inner.substitute(map))),
             Self::ConstArray(inner, n) => Self::ConstArray(Box::new(inner.substitute(map)), *n),
             Self::Vec(inner) => Self::Vec(Box::new(inner.substitute(map))),
             Self::Map(k, v) => Self::Map(Box::new(k.substitute(map)), Box::new(v.substitute(map))),
@@ -125,7 +127,8 @@ impl Ty {
             (Self::TypeParam(name), concrete) => {
                 map.entry(name.clone()).or_insert_with(|| concrete.clone());
             }
-            (Self::Slice(a), Self::Slice(b))
+            (Self::Slice(a), Self::Slice(b) | Self::SliceMut(b))
+            | (Self::SliceMut(a), Self::SliceMut(b))
             | (Self::Vec(a), Self::Vec(b))
             | (Self::Option(a), Self::Option(b))
             | (Self::Nullable(a), Self::Nullable(b))
@@ -160,6 +163,7 @@ impl fmt::Display for Ty {
             Self::Str => write!(f, "Str"),
             Self::Path => write!(f, "Path"),
             Self::Slice(inner) => write!(f, "Slice<{inner}>"),
+            Self::SliceMut(inner) => write!(f, "SliceMut<{inner}>"),
             Self::ConstArray(inner, len) => write!(f, "[{inner}; {len}]"),
             Self::Vec(inner) => write!(f, "Vec<{inner}>"),
             Self::Map(k, v) => write!(f, "Map<{k}, {v}>"),
@@ -348,6 +352,9 @@ impl TypeEnv {
                     "ByteBuf" => Ty::Struct("ByteBuf".to_string()),
                     "IntArr" => Ty::Struct("IntArr".to_string()),
                     "Slice" => Ty::Slice(Box::new(args.first().map_or(Ty::Unknown, |a| {
+                        self.resolve_type_with_generics(a, generics)
+                    }))),
+                    "SliceMut" => Ty::SliceMut(Box::new(args.first().map_or(Ty::Unknown, |a| {
                         self.resolve_type_with_generics(a, generics)
                     }))),
                     "Vec" => Ty::Vec(Box::new(args.first().map_or(Ty::Unknown, |a| {

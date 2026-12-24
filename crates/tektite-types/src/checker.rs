@@ -745,7 +745,7 @@ fn check_fn(
             },
         );
         // Register non-negative length for slices/vecs/strings
-        if matches!(pty, Ty::Slice(_) | Ty::Vec(_) | Ty::Str) {
+        if matches!(pty, Ty::Slice(_) | Ty::SliceMut(_) | Ty::Vec(_) | Ty::Str) {
             checker
                 .solver
                 .register_non_negative(&format!("{pname}.len"));
@@ -767,7 +767,7 @@ fn check_fn(
             checker
                 .solver
                 .add_diff_eq(&format!("__old_{pname}"), pname, 0);
-            if matches!(pty, Ty::Slice(_) | Ty::Vec(_) | Ty::Str) {
+            if matches!(pty, Ty::Slice(_) | Ty::SliceMut(_) | Ty::Vec(_) | Ty::Str) {
                 checker.solver.add_diff_eq(
                     &format!("__old_{pname}.len"),
                     &format!("{pname}.len"),
@@ -1124,7 +1124,10 @@ impl<'a> FnChecker<'a> {
                 self.invalidate_solver_var(name);
                 self.solver.assume_let_binding(name, value);
                 self.assume_call_result_ensures(value, Some(name));
-                if matches!(bound_ty, Ty::Slice(_) | Ty::Vec(_) | Ty::Str) {
+                if matches!(
+                    bound_ty,
+                    Ty::Slice(_) | Ty::SliceMut(_) | Ty::Vec(_) | Ty::Str
+                ) {
                     self.solver.register_non_negative(&format!("{name}.len"));
                 }
                 if matches!(bound_ty, Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Usize) {
@@ -1158,7 +1161,10 @@ impl<'a> FnChecker<'a> {
                 self.invalidate_solver_var(name);
                 self.solver.assume_let_binding(name, value);
                 self.assume_call_result_ensures(value, Some(name));
-                if matches!(bound_ty, Ty::Slice(_) | Ty::Vec(_) | Ty::Str) {
+                if matches!(
+                    bound_ty,
+                    Ty::Slice(_) | Ty::SliceMut(_) | Ty::Vec(_) | Ty::Str
+                ) {
                     self.solver.register_non_negative(&format!("{name}.len"));
                 }
                 if matches!(bound_ty, Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Usize) {
@@ -1355,7 +1361,10 @@ impl<'a> FnChecker<'a> {
                     Ty::Str
                 } else {
                     match iter_ty {
-                        Ty::Range(inner) | Ty::Slice(inner) | Ty::Vec(inner) => *inner,
+                        Ty::Range(inner)
+                        | Ty::Slice(inner)
+                        | Ty::SliceMut(inner)
+                        | Ty::Vec(inner) => *inner,
                         Ty::Struct(ref s) if s == "StrVec" => Ty::Str,
                         Ty::ConstArray(ref inner, _) => (**inner).clone(),
                         Ty::Struct(ref s) if s == "ByteBuf" || s == "IntArr" => Ty::I64,
@@ -1632,12 +1641,18 @@ impl<'a> FnChecker<'a> {
                                 BinaryOp::Ge => Some(BinaryOp::Lt),
                                 BinaryOp::Lt => Some(BinaryOp::Ge),
                                 BinaryOp::Le => Some(BinaryOp::Gt),
+                                BinaryOp::Ne => Some(BinaryOp::Eq),
                                 // If `x == 0` early-returns and `x` is proven non-negative
-                                // (unsigned local or `.len` field), then after the `if`, `x > 0`!
+                                // (unsigned local or `.len` / `.len()`), then after the `if`, `x > 0`!
                                 BinaryOp::Eq if matches!(rhs.kind, ExprKind::Int(0)) => {
                                     let lhs_nonneg = self.solver.is_provably_non_negative(lhs)
                                         || match &lhs.kind {
                                             ExprKind::Field { field, .. } if field == "len" => true,
+                                            ExprKind::MethodCall { method, args, .. }
+                                                if method == "len" && args.is_empty() =>
+                                            {
+                                                true
+                                            }
                                             ExprKind::Ident(v) => {
                                                 self.locals.get(v).is_some_and(|b| {
                                                     matches!(
@@ -1799,6 +1814,23 @@ impl<'a> FnChecker<'a> {
                         ),
                     );
                 }
+                if let ExprKind::Index { base, .. } = &target.kind
+                    && let ExprKind::Ident(bvar) = &base.kind
+                    && let Some(binding) = self.locals.get(bvar)
+                    && matches!(binding.ty, Ty::Slice(_))
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0303",
+                            Category::Ownership,
+                            format!(
+                                "cannot assign through immutable `Slice` `{bvar}`; use `SliceMut` via `.as_mut_slice()`"
+                            ),
+                            target.span,
+                        )
+                        .with_secondary(binding.def_span, "immutable slice bound here"),
+                    );
+                }
                 let lhs_ty = self.check_expr(target);
                 let rhs_ty = self.check_expr(value);
                 self.check_assignable(&lhs_ty, &rhs_ty, value.span);
@@ -1825,7 +1857,9 @@ impl<'a> FnChecker<'a> {
             ExprKind::Str(_) => Ty::Str,
             ExprKind::FStr(parts) => {
                 for p in parts {
-                    if let tektite_syntax::ast::FStrPart::Expr(e) = p {
+                    if let tektite_syntax::ast::FStrPart::Expr(e)
+                    | tektite_syntax::ast::FStrPart::Formatted(e, _) = p
+                    {
                         self.check_expr(e);
                     }
                 }
@@ -2068,7 +2102,10 @@ impl<'a> FnChecker<'a> {
                     return base_ty;
                 }
                 match base_ty {
-                    Ty::Slice(inner) | Ty::Vec(inner) | Ty::ConstArray(inner, _) => *inner,
+                    Ty::Slice(inner)
+                    | Ty::SliceMut(inner)
+                    | Ty::Vec(inner)
+                    | Ty::ConstArray(inner, _) => *inner,
                     Ty::Map(_, val) => *val,
                     Ty::Struct(s) if s == "ByteBuf" || s == "IntArr" => Ty::I64,
                     _ => Ty::Unknown,
@@ -2103,7 +2140,11 @@ impl<'a> FnChecker<'a> {
                 }
                 let bty = self.check_expr(base);
                 match bty {
-                    Ty::Slice(_) | Ty::Vec(_) | Ty::Str | Ty::ConstArray(_, _)
+                    Ty::Slice(_)
+                    | Ty::SliceMut(_)
+                    | Ty::Vec(_)
+                    | Ty::Str
+                    | Ty::ConstArray(_, _)
                         if field == "len" =>
                     {
                         Ty::Usize
@@ -2231,7 +2272,9 @@ impl<'a> FnChecker<'a> {
                         "buf_as_slice" | "slice_sub" | "str_as_bytes" => {
                             return Ty::Slice(Box::new(Ty::U8));
                         }
+                        "buf_as_mut_slice" => return Ty::SliceMut(Box::new(Ty::U8)),
                         "arr_as_slice" => return Ty::Slice(Box::new(Ty::I64)),
+                        "arr_as_mut_slice" => return Ty::SliceMut(Box::new(Ty::I64)),
                         "generate_synthetic_trades" => return Ty::Table(BTreeMap::new()),
                         "buf_crc32" | "buf_crc32_range" | "f64_to_bits" | "arr_ptr" | "str_ptr"
                         | "str_hash_i64" => return Ty::I64,
@@ -2398,6 +2441,9 @@ impl<'a> FnChecker<'a> {
                         | "stdin_read_line"
                         | "sqlite_query_str"
                         | "sqlite_query_rows_str"
+                        | "sqlite_query_json"
+                        | "sqlite_stmt_query_json"
+                        | "sqlite_col_str"
                         | "test_tempdir"
                         | "test_path_join"
                         | "test_proc_stdout"
@@ -2510,6 +2556,18 @@ impl<'a> FnChecker<'a> {
                         | "sqlite_exec_str"
                         | "sqlite_query_i64_str"
                         | "sqlite_close"
+                        | "sqlite_prepare"
+                        | "sqlite_bind_i64"
+                        | "sqlite_bind_f64_bits"
+                        | "sqlite_bind_str"
+                        | "sqlite_bind_null"
+                        | "sqlite_step"
+                        | "sqlite_col_count"
+                        | "sqlite_col_type"
+                        | "sqlite_col_i64"
+                        | "sqlite_col_f64_bits"
+                        | "sqlite_reset"
+                        | "sqlite_finalize"
                         | "ns_write_str"
                         | "json_get_i64"
                         | "http_get_status"
@@ -3651,14 +3709,21 @@ impl<'a> FnChecker<'a> {
                     (Ty::Struct(s), "as_slice") if s == "MappedFile" || s == "ByteBuf" => {
                         Ty::Slice(Box::new(Ty::U8))
                     }
+                    (Ty::Struct(s), "as_mut_slice") if s == "ByteBuf" => {
+                        Ty::SliceMut(Box::new(Ty::U8))
+                    }
                     (Ty::Struct(s), "as_slice") if s == "IntArr" => Ty::Slice(Box::new(Ty::I64)),
+                    (Ty::Struct(s), "as_mut_slice") if s == "IntArr" => {
+                        Ty::SliceMut(Box::new(Ty::I64))
+                    }
                     (Ty::Slice(inner), "slice") => Ty::Slice(inner.clone()),
+                    (Ty::SliceMut(inner), "slice") => Ty::SliceMut(inner.clone()),
                     (
-                        Ty::Slice(_),
+                        Ty::Slice(_) | Ty::SliceMut(_),
                         "len" | "eq_str" | "starts_with_str" | "find_byte" | "find_any3"
                         | "parse_i64" | "crc32",
                     ) => Ty::I64,
-                    (Ty::Slice(_), "to_str") => Ty::Str,
+                    (Ty::Slice(_) | Ty::SliceMut(_), "to_str") => Ty::Str,
                     (Ty::F64, "sqrt" | "abs") => Ty::F64,
                     (Ty::Table(cols), "filter" | "sort_by" | "group_by" | "collect") => {
                         Ty::Table(cols.clone())
@@ -3895,6 +3960,43 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    fn check_stmt_value(&mut self, stmt: &Stmt) -> Ty {
+        match &stmt.kind {
+            StmtKind::Expr(e) => self.check_expr(e),
+            StmtKind::If {
+                cond,
+                then_block,
+                else_branch: Some(eb),
+            } => {
+                self.check_expr(cond);
+                let t_ty = self.check_block_value(then_block);
+                let e_ty = match eb.as_ref() {
+                    ElseBranch::Block(b) => self.check_block_value(b),
+                    ElseBranch::If(inner) => self.check_stmt_value(inner),
+                };
+                if t_ty != Ty::Unknown && t_ty != Ty::Never && t_ty != Ty::Unit {
+                    t_ty
+                } else {
+                    e_ty
+                }
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                let synth = Expr {
+                    kind: ExprKind::Match {
+                        scrutinee: Box::new(scrutinee.clone()),
+                        arms: arms.clone(),
+                    },
+                    span: stmt.span,
+                };
+                self.check_expr(&synth)
+            }
+            _ => {
+                self.check_stmt(stmt);
+                Ty::Unit
+            }
+        }
+    }
+
     fn check_block_value(&mut self, block: &Block) -> Ty {
         let len = block.stmts.len();
         if len == 0 {
@@ -3904,13 +4006,7 @@ impl<'a> FnChecker<'a> {
         for stmt in &block.stmts[..len - 1] {
             self.check_stmt(stmt);
         }
-        let res = match &block.stmts[len - 1].kind {
-            StmtKind::Expr(e) => self.check_expr(e),
-            _ => {
-                self.check_stmt(&block.stmts[len - 1]);
-                Ty::Unit
-            }
-        };
+        let res = self.check_stmt_value(&block.stmts[len - 1]);
         self.restore_scoped_locals(saved);
         res
     }
@@ -4548,6 +4644,12 @@ impl<'a> FnChecker<'a> {
             return;
         }
         if let (Ty::Vec(a), Ty::Vec(b)) = (expected, actual) {
+            self.check_assignable(a, b, span);
+            return;
+        }
+        if let (Ty::Slice(a), Ty::Slice(b) | Ty::SliceMut(b)) | (Ty::SliceMut(a), Ty::SliceMut(b)) =
+            (expected, actual)
+        {
             self.check_assignable(a, b, span);
             return;
         }

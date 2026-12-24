@@ -273,6 +273,7 @@ impl ProcScope {
         F: FnOnce(&mut ProcScope) -> Result<T, RforkError> + Send + 'static,
     {
         let mut child = self.rfork(flags, child_caps)?;
+        crate::stdlib_abi::mark_multithreaded();
         let handle = std::thread::spawn(move || f(&mut child));
         handle.join().map_err(|_| RforkError::WorkerPanicked)?
     }

@@ -1,0 +1,246 @@
+//! Example 60: 50,000-Row Columnar DataFrame ETL & Multi-Format Export Pipeline
+//!
+//! Real-world columnar analytics workload in pure Tektite:
+//! 1. Generates 50,000 telemetry/order rows into contiguous `IntArr` columns (`SliceMut<i64>`).
+//! 2. Runs zero-copy columnar filter, derived notional & SLO-breach transforms, and latency bucketing.
+//! 3. Computes per-service grouped aggregations + exact p50/p95/p99 via pure-`.tek` `std::sort::radix_sort_nonneg`.
+//! 4. Exports to CSV (50,000 rows), JSON, YAML, CBOR, MessagePack, LZ4, and a multi-file PKZIP bundle.
+import std::cbor
+import std::fmt
+import std::lz4
+import std::msgpack
+import std::sort
+import std::yaml
+import std::zip
+
+const NUM_SERVICES: i64 = 8
+
+const ROW_COUNT: i64 = 50000
+
+fn service_name(id: i64) -> Str {
+    return match id {
+        0 => "api",
+        1 => "auth",
+        2 => "billing",
+        3 => "edge",
+        4 => "ingest",
+        5 => "ml",
+        6 => "search",
+        7 => "storage",
+        _ => "other",
+    }
+}
+
+fn generate_columns(n: i64, svc: SliceMut<i64>, region: SliceMut<i64>, price: SliceMut<i64>, qty: SliceMut<i64>, latency: SliceMut<i64>, status: SliceMut<i64>) -> i64 {
+    var seed: i64 = 123456789
+    for i in 0..n {
+        seed = seed * 1103515245 + 12345 & 2147483647
+        let s_id = (seed >> 16) & 7
+        seed = seed * 1103515245 + 12345 & 2147483647
+        let r_id = (seed >> 16) & 3
+        seed = seed * 1103515245 + 12345 & 2147483647
+        let p = 500 + (seed >> 8) % 25000
+        seed = seed * 1103515245 + 12345 & 2147483647
+        let q = 1 + (seed >> 12) % 50
+        seed = seed * 1103515245 + 12345 & 2147483647
+        let base_lat = 250 + (seed >> 8) % 12000
+        let lat = if i & 63 == 0 {
+            base_lat * 4
+        } else {
+            base_lat
+        }
+        let code = if i & 127 == 0 {
+            503
+        } else {
+            if i & 31 == 0 {
+                429
+            } else {
+                200
+            }
+        }
+        if i < svc.len() && i < region.len() && i < price.len() && i < qty.len() && i < latency.len() && i < status.len() {
+            svc[i] = s_id
+            region[i] = r_id
+            price[i] = p
+            qty[i] = q
+            latency[i] = lat
+            status[i] = code
+        }
+    }
+    return n
+}
+
+fn transform_and_aggregate(svc: Slice<i64>, price: Slice<i64>, qty: Slice<i64>, latency: Slice<i64>, status: Slice<i64>, notional_out: SliceMut<i64>, agg: SliceMut<i64>) -> i64 {
+    var breach_count: i64 = 0
+    let n = svc.len()
+    for i in 0..n {
+        if i < price.len() && i < qty.len() && i < latency.len() && i < status.len() && i < notional_out.len() {
+            let sid = svc[i]
+            let notl = price[i] * qty[i]
+            let lat = latency[i]
+            let st = status[i]
+            notional_out[i] = notl
+            let is_err = st >= 500 || lat > 15000
+            if is_err {
+                breach_count = breach_count + 1
+            }
+            let base = sid * 5
+            if base >= 0 && base + 4 < agg.len() {
+                agg[base] = agg[base] + 1
+                agg[base + 1] = agg[base + 1] + notl
+                agg[base + 2] = agg[base + 2] + lat
+                if lat > agg[base + 3] {
+                    agg[base + 3] = lat
+                }
+                if is_err {
+                    agg[base + 4] = agg[base + 4] + 1
+                }
+            }
+        }
+    }
+    return breach_count
+}
+
+fn export_csv_50k(svc: Slice<i64>, region: Slice<i64>, notional: Slice<i64>, latency: Slice<i64>, status: Slice<i64>) -> ByteBuf {
+    let n = svc.len()
+    let out = bytebuf_new(n * 36)
+    let _ = buf_push_str(out, "row,service,region,notional_cents,latency_us,status\n")
+    for i in 0..n {
+        if i < region.len() && i < notional.len() && i < latency.len() && i < status.len() {
+            let _ = buf_push_i64(out, i)
+            let _ = buf_push(out, 44)
+            let _ = buf_push_i64(out, svc[i])
+            let _ = buf_push(out, 44)
+            let _ = buf_push_i64(out, region[i])
+            let _ = buf_push(out, 44)
+            let _ = buf_push_i64(out, notional[i])
+            let _ = buf_push(out, 44)
+            let _ = buf_push_i64(out, latency[i])
+            let _ = buf_push(out, 44)
+            let _ = buf_push_i64(out, status[i])
+            let _ = buf_push(out, 10)
+        }
+    }
+    return out
+}
+
+fn build_summary_json(n: i64, breaches: i64, p50: i64, p95: i64, p99: i64, agg: Slice<i64>) -> Str {
+    let _ = sbuf_begin()
+    let breach_pct = f64(breaches) * 100.0 / f64(n)
+    let _ = sbuf_push_str(f"{{\"rows\":{n},\"breaches\":{breaches},\"breach_pct\":{breach_pct:.2f},\"p50_us\":{p50},\"p95_us\":{p95},\"p99_us\":{p99},\"services\":[")
+    for sid in 0..NUM_SERVICES {
+        if sid > 0 {
+            let _ = sbuf_push_str(",")
+        }
+        let base = sid * 5
+        if base >= 0 && base + 4 < agg.len() {
+            let cnt = agg[base]
+            let sum_notl = agg[base + 1]
+            let avg_lat = if cnt > 0 {
+                f64(agg[base + 2]) / f64(cnt)
+            } else {
+                0.0
+            }
+            let max_lat = agg[base + 3]
+            let errs = agg[base + 4]
+            let name = service_name(sid)
+            let _ = sbuf_push_str(f"{{\"name\":\"{name}\",\"count\":{cnt},\"notional_cents\":{sum_notl},\"avg_lat_us\":{avg_lat:.1f},\"max_lat_us\":{max_lat},\"breaches\":{errs}}}")
+        }
+    }
+    let _ = sbuf_push_str("]}")
+    return sbuf_finish()
+}
+
+pub fn run_etl_pipeline(n: i64, print_stats: bool) -> i64
+    needs { Stdout, Clock }
+{
+    let t0 = Clock.now_ns()
+    let svc = intarr_new(n)
+    let region = intarr_new(n)
+    let price = intarr_new(n)
+    let qty = intarr_new(n)
+    let latency = intarr_new(n)
+    let status = intarr_new(n)
+    let notional = intarr_new(n)
+    let lat_sorted = intarr_new(n)
+    let agg = intarr_new(NUM_SERVICES * 5)
+    let _ = arr_resize(svc, n)
+    let _ = arr_resize(region, n)
+    let _ = arr_resize(price, n)
+    let _ = arr_resize(qty, n)
+    let _ = arr_resize(latency, n)
+    let _ = arr_resize(status, n)
+    let _ = arr_resize(notional, n)
+    let _ = arr_resize(lat_sorted, n)
+    let _ = arr_resize(agg, NUM_SERVICES * 5)
+    let _ = generate_columns(n, svc.as_mut_slice(), region.as_mut_slice(), price.as_mut_slice(), qty.as_mut_slice(), latency.as_mut_slice(), status.as_mut_slice())
+    let t1 = Clock.now_ns()
+    let breaches = transform_and_aggregate(svc.as_slice(), price.as_slice(), qty.as_slice(), latency.as_slice(), status.as_slice(), notional.as_mut_slice(), agg.as_mut_slice())
+    let t2 = Clock.now_ns()
+    let lat_src = latency.as_slice()
+    let lat_dst = lat_sorted.as_mut_slice()
+    for i in 0..lat_src.len() {
+        if i < lat_dst.len() {
+            lat_dst[i] = lat_src[i]
+        }
+    }
+    let _ = sort.radix_sort_nonneg(lat_sorted.as_mut_slice())
+    assert(sort.is_sorted(lat_sorted.as_slice()))
+    let p50 = arr_get(lat_sorted, n / 2)
+    let p95 = arr_get(lat_sorted, n * 95 / 100)
+    let p99 = arr_get(lat_sorted, n * 99 / 100)
+    let t3 = Clock.now_ns()
+    let csv_buf = export_csv_50k(svc.as_slice(), region.as_slice(), notional.as_slice(), latency.as_slice(), status.as_slice())
+    let csv_len = buf_len(csv_buf)
+    let t4 = Clock.now_ns()
+    let summary_json = build_summary_json(n, breaches, p50, p95, p99, agg.as_slice())
+    let summary_yaml = json_to_yaml(summary_json)
+    let summary_cbor = cbor_encode_json(summary_json)
+    let summary_mp = msgpack_encode_json(summary_json)
+    let csv_str = buf_to_str(csv_buf, 0, csv_len)
+    let csv_bytes = bytes_from_str(csv_str)
+    let csv_lz4 = lz4_compress(csv_bytes)
+    let z = zip_new()
+    let _ = zip_add_str(z, "summary.json", summary_json)
+    let _ = zip_add_str(z, "summary.yaml", summary_yaml)
+    let _ = zip_add_bytes(z, "summary.cbor", summary_cbor)
+    let _ = zip_add_bytes(z, "summary.msgpack", summary_mp)
+    let _ = zip_add_bytes(z, "trades.csv.lz4", csv_lz4)
+    let archive = zip_finish(z)
+    let t5 = Clock.now_ns()
+    let cbor_roundtrip = cbor_decode_json(summary_cbor)
+    let mp_roundtrip = msgpack_decode_json(summary_mp)
+    assert(str_eq(cbor_roundtrip, mp_roundtrip) == 1)
+    assert(str_contains(cbor_roundtrip, f"\"rows\":{n}") == 1)
+    assert(str_eq(zip_read_str(archive, "summary.json"), summary_json) == 1)
+    let ratio = f64(csv_len) / f64(bytes_len(csv_lz4))
+    if print_stats {
+        let gen_s = fmt.duration_human_ns(t1 - t0)
+        let agg_s = fmt.duration_human_ns(t2 - t1)
+        let sort_s = fmt.duration_human_ns(t3 - t2)
+        let csv_s = fmt.duration_human_ns(t4 - t3)
+        let export_s = fmt.duration_human_ns(t5 - t4)
+        let tot_s = fmt.duration_human_ns(t5 - t0)
+        let csv_sz = fmt.bytes_human(csv_len)
+        let lz4_sz = fmt.bytes_human(bytes_len(csv_lz4))
+        let zip_sz = fmt.bytes_human(bytes_len(archive))
+        let _ = str_print(f"DataFrame ETL ({n} rows): total={tot_s}")
+        let _ = str_print(f"  1. generate={gen_s} | 2. transform+agg={agg_s} | 3. radix_sort+pct={sort_s}")
+        let _ = str_print(f"  4. csv_50k={csv_s} ({csv_sz}) | 5. yaml+cbor+msgpack+lz4+zip={export_s} (lz4={lz4_sz}, {ratio:.2f}x, zip={zip_sz})")
+        let _ = str_print(f"  p50={p50}us p95={p95}us p99={p99}us breaches={breaches}")
+    }
+    return bytes_len(archive)
+}
+
+test "50k dataframe etl pipeline transforms and multi-format export" {
+    let zip_sz = run_etl_pipeline(2000, false)
+    assert(zip_sz > 1000)
+}
+
+pub fn main() -> i64
+    needs { Stdout, Clock }
+{
+    let zip_sz = run_etl_pipeline(ROW_COUNT, true)
+    assert(zip_sz > 10000)
+    return 0
+}

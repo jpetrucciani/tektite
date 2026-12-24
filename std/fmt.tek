@@ -1,0 +1,51 @@
+pub fn hex(n: i64) -> Str {
+    return f"{n:x}"
+}
+
+pub fn hex_upper(n: i64) -> Str {
+    return f"{n:X}"
+}
+
+pub fn hex64(n: i64) -> Str {
+    return f"{n:016x}"
+}
+
+pub fn fixed2(x: f64) -> Str {
+    return f"{x:.2f}"
+}
+
+pub fn fixed4(x: f64) -> Str {
+    return f"{x:.4f}"
+}
+
+pub fn bytes_human(n: i64) -> Str {
+    if n < 1024 {
+        return f"{n} B"
+    }
+    let kib = f64(n) / 1024.0
+    if kib < 1024.0 {
+        return f"{kib:.1f} KiB"
+    }
+    let mib = kib / 1024.0
+    if mib < 1024.0 {
+        return f"{mib:.2f} MiB"
+    }
+    let gib = mib / 1024.0
+    return f"{gib:.2f} GiB"
+}
+
+pub fn duration_human_ns(ns: i64) -> Str {
+    if ns < 1000 {
+        return f"{ns} ns"
+    }
+    if ns < 1000000 {
+        let us = f64(ns) / 1000.0
+        return f"{us:.1f} us"
+    }
+    if ns < 1000000000 {
+        let ms = f64(ns) / 1000000.0
+        return f"{ms:.2f} ms"
+    }
+    let s = f64(ns) / 1000000000.0
+    return f"{s:.3f} s"
+}

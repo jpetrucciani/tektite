@@ -170,6 +170,7 @@ pub fn can_emit_standalone_elf(mir: &MirModule) -> Result<(), String> {
                     | MirInst::SimdReduceAddI64(_, _)
                     | MirInst::SliceLen(_, _)
                     | MirInst::SliceLoad { .. }
+                    | MirInst::SliceStore { .. }
                     | MirInst::SliceRangeEq { .. }
                     | MirInst::BitStructView { .. }
                     | MirInst::BitStructFieldLoad { .. }

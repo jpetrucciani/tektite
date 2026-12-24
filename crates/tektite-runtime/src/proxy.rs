@@ -96,6 +96,7 @@ pub fn spawn_proxy(
     let shutdown = Arc::new(AtomicBool::new(false));
     let sh = Arc::clone(&shutdown);
     let up = upstream_addr.to_string();
+    crate::stdlib_abi::mark_multithreaded();
     std::thread::spawn(move || {
         let _ = proxy_accept_loop(
             listener,

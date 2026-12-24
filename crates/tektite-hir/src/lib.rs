@@ -824,6 +824,11 @@ fn hash_expr(h: &mut blake3::Hasher, expr: &Expr) {
                         h.update(&[1]);
                         hash_expr(h, e);
                     }
+                    tektite_syntax::ast::FStrPart::Formatted(e, spec) => {
+                        h.update(&[2]);
+                        hash_expr(h, e);
+                        hash_str_len(h, spec);
+                    }
                 }
             }
         }
@@ -1424,7 +1429,9 @@ fn collect_expr_deps(
         }
         ExprKind::FStr(parts) => {
             for p in parts {
-                if let tektite_syntax::ast::FStrPart::Expr(e) = p {
+                if let tektite_syntax::ast::FStrPart::Expr(e)
+                | tektite_syntax::ast::FStrPart::Formatted(e, _) = p
+                {
                     collect_expr_deps(e, symbols, self_name, out);
                 }
             }

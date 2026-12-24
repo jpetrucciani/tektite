@@ -485,6 +485,26 @@ static TK_NOINLINE int64_t tk_buf_push_str(int64_t dst_h, int64_t str_id) {
     dst->len += n;
     return dst->len;
 }
+#elif defined(TK_FULL_STR_FAST)
+static inline int64_t tk_buf_push_str(int64_t dst_h, int64_t str_id) {
+    TkBuf* dst = tk_buf_lookup(dst_h);
+    if (!dst) return 0;
+    int64_t n = 0;
+    const uint8_t* p = tk_fstr_lookup(str_id, &n);
+    if (__builtin_expect(p != NULL, 1)) {
+        if (n <= 0) return dst->len;
+        if (__builtin_expect(n > dst->cap - dst->len, 0)) tk_buf_grow(dst, dst->len + n);
+        memcpy(dst->ptr + dst->len, p, (size_t)n);
+        dst->len += n;
+        return dst->len;
+    }
+    n = tk_rt_str_copy_to_buf(str_id, NULL, 0);
+    if (n <= 0) return dst->len;
+    if (__builtin_expect(n > dst->cap - dst->len, 0)) tk_buf_grow(dst, dst->len + n);
+    tk_rt_str_copy_to_buf(str_id, dst->ptr + dst->len, n);
+    dst->len += n;
+    return dst->len;
+}
 #elif defined(TK_HAS_RT_DROP)
 static TK_NOINLINE int64_t tk_buf_push_str(int64_t dst_h, int64_t str_id) {
     TkBuf* dst = tk_buf_lookup(dst_h);
@@ -498,7 +518,7 @@ static TK_NOINLINE int64_t tk_buf_push_str(int64_t dst_h, int64_t str_id) {
 }
 #endif
 
-static TK_NOINLINE int64_t tk_buf_push_i64(int64_t dst_h, int64_t v) {
+static inline int64_t tk_buf_push_i64(int64_t dst_h, int64_t v) {
     static const char D2[201] =
         "0001020304050607080910111213141516171819"
         "2021222324252627282930313233343536373839"

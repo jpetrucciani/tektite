@@ -297,6 +297,99 @@ static inline int64_t tk_cstr_hash_i64(int64_t id) {
     return (int64_t)h;
 }
 
+static inline int64_t tk_cstr_fmt_spec(int64_t val, int64_t kind, int64_t spec_id) {
+    int64_t slen = 0;
+    const uint8_t* sp = tk_cstr_ptr(spec_id, &slen);
+    size_t i = 0, n = (sp && slen > 0) ? (size_t)slen : 0;
+    char fill = ' ';
+    char align = 0;
+    if (n >= 2 && (sp[1] == '<' || sp[1] == '>' || sp[1] == '^')) {
+        fill = (char)sp[0]; align = (char)sp[1]; i = 2;
+    } else if (n >= 1 && (sp[0] == '<' || sp[0] == '>' || sp[0] == '^')) {
+        align = (char)sp[0]; i = 1;
+    }
+    int zero_pad = 0;
+    if (i < n && sp[i] == '0' && align == 0) { zero_pad = 1; fill = '0'; i++; }
+    size_t width = 0;
+    while (i < n && sp[i] >= '0' && sp[i] <= '9') {
+        width = width * 10 + (size_t)(sp[i] - '0');
+        if (width > 256) width = 256;
+        i++;
+    }
+    int has_prec = 0;
+    int prec = 6;
+    if (i < n && sp[i] == '.') {
+        has_prec = 1; prec = 0; i++;
+        while (i < n && sp[i] >= '0' && sp[i] <= '9') {
+            prec = prec * 10 + (int)(sp[i] - '0');
+            if (prec > 15) prec = 15;
+            i++;
+        }
+    }
+    uint8_t ty = (i < n) ? sp[i] : 0;
+    char body[320];
+    size_t blen = 0;
+    const uint8_t* str_p = NULL;
+    int64_t str_n = 0;
+    if (ty == 'f' || ty == 'F') {
+        double d = 0.0;
+        if (kind == 1) memcpy(&d, &val, 8); else d = (double)val;
+        int w = snprintf(body, sizeof(body), "%.*f", prec, d);
+        blen = (w > 0 && (size_t)w < sizeof(body)) ? (size_t)w : 0;
+    } else if (ty == 'x' || ty == 'X') {
+        int w = snprintf(body, sizeof(body), (ty == 'x') ? "%llx" : "%llX", (unsigned long long)(uint64_t)val);
+        blen = (w > 0 && (size_t)w < sizeof(body)) ? (size_t)w : 0;
+    } else if (ty == 'b') {
+        uint64_t u = (uint64_t)val;
+        if (u == 0) { body[0] = '0'; blen = 1; }
+        else {
+            char rev[65]; size_t r = 0;
+            while (u > 0) { rev[r++] = (char)('0' + (u & 1ULL)); u >>= 1; }
+            for (size_t k = 0; k < r; k++) body[k] = rev[r - 1 - k];
+            blen = r;
+        }
+    } else if (ty == 'd') {
+        blen = tk_fmt_i64((uint8_t*)body, val);
+    } else if (kind == 1) {
+        double d = 0.0; memcpy(&d, &val, 8);
+        int w = has_prec ? snprintf(body, sizeof(body), "%.*f", prec, d) : snprintf(body, sizeof(body), "%.15g", d);
+        blen = (w > 0 && (size_t)w < sizeof(body)) ? (size_t)w : 0;
+    } else if (kind == 2) {
+        str_p = tk_cstr_ptr(val, &str_n);
+        blen = (str_p && str_n > 0) ? (size_t)str_n : 0;
+    } else if (kind == 3) {
+        const char* bs = val ? "true" : "false";
+        blen = val ? 4 : 5;
+        memcpy(body, bs, blen);
+    } else {
+        blen = tk_fmt_i64((uint8_t*)body, val);
+    }
+    const uint8_t* src_p = (kind == 2 && ty == 0) ? (str_p ? str_p : (const uint8_t*)"") : (const uint8_t*)body;
+    if (width <= blen) return tk_cstr_new_utf8(src_p, (int64_t)blen);
+    size_t pad = width - blen;
+    char eff_align = align ? align : ((kind == 2 && ty == 0) ? '<' : '>');
+    uint8_t out_buf[640];
+    size_t total = blen + pad;
+    if (total > sizeof(out_buf)) return tk_cstr_new_utf8(src_p, (int64_t)blen);
+    if (zero_pad && eff_align == '>' && blen > 0 && src_p[0] == '-') {
+        out_buf[0] = '-';
+        memset(out_buf + 1, '0', pad);
+        memcpy(out_buf + 1 + pad, src_p + 1, blen - 1);
+    } else if (eff_align == '<') {
+        memcpy(out_buf, src_p, blen);
+        memset(out_buf + blen, (unsigned char)fill, pad);
+    } else if (eff_align == '^') {
+        size_t left = pad / 2, right = pad - left;
+        memset(out_buf, (unsigned char)fill, left);
+        memcpy(out_buf + left, src_p, blen);
+        memset(out_buf + left + blen, (unsigned char)fill, right);
+    } else {
+        memset(out_buf, (unsigned char)fill, pad);
+        memcpy(out_buf + pad, src_p, blen);
+    }
+    return tk_cstr_new_utf8(out_buf, (int64_t)total);
+}
+
 TK_INLINE int64_t tk_cstr_from_bool(int64_t b) {
     return b ? tk_cstr_new_utf8((const uint8_t*)"true", 4) : tk_cstr_new_utf8((const uint8_t*)"false", 5);
 }
@@ -384,6 +477,7 @@ static inline int64_t tk_csbuf_write_stdout(void) {
 #define tk_rt_str_from_f64_bits tk_cstr_from_f64_bits
 #define tk_rt_str_to_f64_bits tk_cstr_to_f64_bits
 #define tk_rt_str_hash_i64 tk_cstr_hash_i64
+#define tk_rt_str_fmt_spec tk_cstr_fmt_spec
 #define tk_rt_str_from_bool tk_cstr_from_bool
 #define tk_rt_str_parse_i64 tk_cstr_parse_i64
 #define tk_rt_str_print tk_cstr_print

@@ -772,6 +772,21 @@ impl RefinementSolver {
                 }
                 None
             }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if method == "len" && args.is_empty() => {
+                if let ExprKind::Ident(b) = &receiver.kind {
+                    let key = format!("{b}.len");
+                    if let Some(&c) = self.constants.get(&key) {
+                        return Some(LinearTerm::Const(c));
+                    }
+                    return Some(LinearTerm::VarOffset(key, 0));
+                }
+                None
+            }
             ExprKind::Unary {
                 op: UnaryOp::Neg,
                 expr: inner,

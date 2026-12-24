@@ -550,6 +550,7 @@ pub fn spawn_ninep_l_server(provider: Arc<dyn NinePLProvider>) -> io::Result<Nin
     let addr = listener.local_addr()?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let sh = Arc::clone(&shutdown);
+    crate::stdlib_abi::mark_multithreaded();
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             if sh.load(Ordering::SeqCst) {

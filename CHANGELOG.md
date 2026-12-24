@@ -6,6 +6,45 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-24
+
+### Added
+
+- **Mutable Zero-Copy Slices `SliceMut<T>` (`crates/tektite-types`, `tektite-mir`, `tektite-codegen-clif`, `tektite-codegen-llvm`)**:
+  - Added first-class `SliceMut<i64>` / `SliceMut<u8>` via `a.as_mut_slice()` / `arr_as_mut_slice` and `b.as_mut_slice()` / `buf_as_mut_slice`, lowered to `MirInst::SliceStore` across Cranelift JIT (**66.3×** faster register writes), zero-C Standalone Cranelift, LLVM IR, and C11 `--release` (`__restrict` pointers + static bounds-check elision); writing through immutable `Slice<T>` is rejected at compile time with `E0303`.
+- **F-String Format Specifiers (`crates/tektite-syntax`, `tektite-mir`, `tektite-runtime-core`, `tektite-codegen-clif`)**:
+  - Added full format specifiers inside `f"..."` strings (`f"{x:.2f}"`, `f"{n:08x}"`, `f"{n:X}"`, `f"{n:04b}"`, `f"{s:>12}"`, `f"{s:<10}"`, `f"{s:^10}"`) with `tektite fmt` round-trip idempotency across Cranelift JIT, `tektite-runtime-core`, `tektite-runtime`, and inline C11 `str_intern.h`.
+- **4 New Pure-`.tek` Embedded Standard Library Modules (`std/{arena,utf8,sort,fmt}.tek`)**:
+  - Added `std::arena` (slab/bump arena helpers), `std::utf8` (pure-`.tek` UTF-8 decoder/validator), `std::sort` (`is_sorted`, `reverse`, `insertion_sort`, `heapsort`, `quicksort`, linear-time `radix_sort_nonneg`, and `binary_search` — 100% bounds-check elided, sorting 50,000 integers in **199 µs** in C11 `--release`), and `std::fmt` (`duration_human_ns`, `bytes_human`, hex/padding helpers). All 61 embedded `std/` files pass `tektite lint --deny-warnings` with 0 warnings.
+- **SQLite Prepared Statements & Native JSON-Rows Queries (`crates/tektite-runtime`, `tektite-types`, `tektite-mir`, `tektite-codegen-clif`)**:
+  - Added `sqlite_prepare`, `sqlite_bind_i64`, `sqlite_bind_f64_bits`, `sqlite_bind_str`, `sqlite_bind_null`, `sqlite_step`, `sqlite_col_count`, `sqlite_col_type`, `sqlite_col_i64`, `sqlite_col_f64_bits`, `sqlite_col_str`, `sqlite_reset`, `sqlite_finalize`, `sqlite_query_json`, and `sqlite_stmt_query_json` backed by `rusqlite::Connection::prepare_cached` for SQL-injection-safe bound parameters and zero-escaping JSON row serialization.
+- **Developer Tooling: `tektite lint --fix` & `tektite profile` (`crates/tektite-cli/src/{lint,main}.rs`)**:
+  - Added `tektite lint --fix` for safe mechanical auto-fixes (`W001`, `W009`, `W019`, `W022`) and `tektite profile <file> [--json] [--top N]` for zero-setup per-function inclusive/self latency & allocation profiling.
+- **Flagship Real-World Workload Examples (`examples/60_dataframe_etl_pipeline.tek`, `examples/61_wasm_datagrid_10k/`)**:
+  - Added Example 60 (50,000-row columnar DataFrame ETL + exact percentiles + CSV/JSON/YAML/CBOR/MessagePack/LZ4/PKZIP export in **7.51 ms** C11 `--release` / **12.19 ms** JIT) and Example 61 (31.4 KB pure-`.tek` WASM 10,000-row virtual DataGrid + Query DSL + multi-column sort + SVG sparklines + V8 benchmark harness with exact `0 B` arena leak).
+
+### Performance
+
+- **Multi-Level Bottom-Up MIR Inliner & Computed-Goto Jump Tables (`crates/tektite-mir/src/opt.rs`, `crates/tektite-codegen-clif/src/c_release.rs`)**:
+  - Upgraded MIR inliner to 3 bottom-up rounds (cap 640 insts), making pure-`.tek` `std::hash::fnv1a_str` (`7.71 ms`) beat inline C `tk_cstr_hash_i64` (`7.97 ms`), and added GCC/Clang computed-goto dispatch tables for dense `SwitchInt` (`>= 8` cases, range `<= 256`) with portable `switch` fallback.
+- **Zero-Clone Handle-Backed `SVEC` & Lock-Free C11 String Fast Path for Full-Runtime Binaries (`crates/tektite-runtime/src/stdlib_abi.rs`, `crates/tektite-codegen-clif/src/c_runtime/full_str_fast.h`, `c_release.rs`)**:
+  - Replaced string-cloning `SVEC` for `svec_new()` with a generational handle-backed `SVEC_HANDLE_TABLE` (`SlabTable<Vec<i64>>`, tag `5`) + C11 `TK_RT_SVEC_CHUNKS` fast path, cutting `200k svec_get + str_eq` from **12.79 ms → 668 µs** (**19.1×** faster, `3.3 ns/op`).
+  - Exported chunked `TK_RT_STR_CHUNKS` views with `Release`/`Acquire` atomics and TSan-safe `mark_multithreaded()` guards so `RuntimeTier::Full` C11 `--release` binaries inline `str_len`, `str_byte_at`, `str_eq`, `str_hash_i64`, `str_index_of`, `str_contains`, `str_starts_with`, `str_ends_with`, `str_slice`, `str_concat`, `str_to_i64`, and `buf_push_str` directly at `-O3` with zero FFI / `RwLock` overhead (**1.73×** faster mixed string loop).
+- **`c_release.rs` `TkArr*` Hoisting & Dead Local Pruning (`crates/tektite-codegen-clif/src/c_release.rs`)**:
+  - Added interprocedural `arr_slot_stable_fns` analysis, demoted dropped `arr_shadows` to `arr_ptr_shadows` (`TkArr*`), added per-basic-block `TkArr*` caching for struct-field/reassigned arrays, and pruned dead MIR local slots (**2.14×** faster VM-style `arr_get`/`arr_set` loops across >16 helper calls).
+- **Compression, Archive & 10,000-Row WASM DataGrid Speedups (`crates/tektite-runtime-core/src/{media_formats,dom_core}.rs`, `crates/tektite-runtime/src/stdlib_abi.rs`)**:
+  - Added slicing-by-8 `crc32_ieee`, precomputed fixed-Huffman + `as_chunks::<8>()` `u64` match-extension `deflate_raw`, L1-resident `lz4_compress`, smart ZIP Store for pre-compressed files (**17.6×** faster `zip_finish`: `8.31 ms → 472 µs`), and zero-alloc stack `tk_rt_buf_push_i64`.
+  - Optimized `dom_boot_js` for 10,000-row DataGrids: lazy `JSON.stringify` + 100k cap (`14.02 ms → 9.66 ms`), zero-`Map`-rebuild `Int32Array` index sort (`10.97 ms → 3.43 ms` numeric, `12.69 ms → 4.74 ms` string), cached lowercase search haystack `sText` (`9.68 ms → 2.14 ms`, **4.5×**), cached `Uint8Array` view, and fast-path `escH` (`0.84 ms` per 40-row virtual scroll frame). Rebuilt `docs/public/studio/{app.wasm,boot.js}`.
+
+### Fixed
+
+- **Nested `if`-Expression Value Preservation & Formatter Parity (`crates/tektite-mir/src/lib.rs`, `crates/tektite-types/src/checker.rs`, `crates/tektite-syntax/src/fmt.rs`)**:
+  - Fixed `lower_block_value` and `check_block_value` dropping trailing `StmtKind::If` / `StmtKind::Match` values inside nested `else { if ... }` blocks, and updated `tektite fmt` to preserve clean `} else if ...` chains.
+- **Nested F-String `sbuf` Clobber Prevention (`crates/tektite-mir/src/lib.rs`)**:
+  - Evaluated all f-string interpolation expressions before calling `sbuf_begin()` so calling helper functions that format their own f-strings inside an outer `f"..."` never clobbers the outer string buffer.
+- **Refinement `.len()` & `!=` Early-Return Narrowing (`crates/tektite-types/src/{checker,refinement}.rs`)**:
+  - Unified `.len()` method calls with length refinements and propagated `if a.len() != b.len() { return ... }` equality facts to eliminate redundant slice bounds checks.
+
 ## [0.2.2] - 2026-12-24
 
 ### Added
@@ -180,7 +219,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - 9 TLA+ formal models verified exhaustively with `everystate` and paired with 10 mutation-kill configs (`RforkNursery`, `WalCrashRecovery`, `Back9MuxFlowControl`, `EpollWorkerBalancer`, `RcuCacheCoherence`, `AuthSessionSecurity`, `Http11Parser`, `GenerationalHandleRaii`, `SyncMpmcChannel`), live `qemu-aarch64` differential tests + `everystate conform` trace conformance (`TEKTITE_REQUIRE_DEEP_VERIFY=1`), documented in `docs/VERIFICATION.md`.
   - 49 runnable examples (`examples/01`–`49`), including verified contracts & termination (`49_verified_contracts.tek`), the pure-`.tek` Bubbletea Elm-Architecture TUI (`std/tui.tek`, `examples/45_bubbletea_tui.tek`, cross-platform termios + `SIGWINCH` resize + SGR 1006 mouse + bracketed paste + DEC 2026 synchronized line-diff rendering + Lipgloss layout & Bubbles widgets), multi-package/multi-`[[bin]]` systems workspace (`46_workspace_multibin/`), multi-module pure-`.tek` multi-call static CLI toolkit (`47_static_toolkit_cli/`), post-quantum OpenSSH `mlkem768x25519-sha256` & mTLS showcase (`48_pq_ssh_kex_and_mtls.tek`), `42_htmx_todo_webapp.tek`, `43_teknews_hn.tek`, `44_pure_tek_web_server.tek`, agent coding skill (`skills/tektite/SKILL.md`), and cross-language benchmark suites (`benches/compare/`).
 
-[Unreleased]: https://github.com/jpetrucciani/tektite/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jpetrucciani/tektite/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/jpetrucciani/tektite/compare/v0.2.2...v0.3.0
+[0.2.2]: https://github.com/jpetrucciani/tektite/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/jpetrucciani/tektite/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jpetrucciani/tektite/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/jpetrucciani/tektite/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/jpetrucciani/tektite/compare/v0.1.0...v0.1.1

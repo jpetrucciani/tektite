@@ -1,0 +1,364 @@
+pub fn is_sorted(data: Slice<i64>) -> bool {
+    if data.len() <= 1 {
+        return true
+    }
+    var prev: i64 = 0
+    var started: bool = false
+    for i in 0..data.len() {
+        let cur = data[i]
+        if started && cur < prev {
+            return false
+        }
+        prev = cur
+        started = true
+    }
+    return true
+}
+
+pub fn reverse(data: SliceMut<i64>) -> i64 {
+    let n = data.len()
+    let half = n / 2
+    for i in 0..half {
+        let j = n - 1 - i
+        if i >= 0 && i < n && j >= 0 && j < n {
+            let tmp = data[i]
+            data[i] = data[j]
+            data[j] = tmp
+        }
+    }
+    return n
+}
+
+pub fn insertion_sort(data: SliceMut<i64>) -> i64 {
+    let n = data.len()
+    for i in 0..n {
+        if i > 0 {
+            let key = data[i]
+            var j = i - 1
+            while j >= 0 && j < n && data[j] > key {
+                let next = j + 1
+                if next < n {
+                    data[next] = data[j]
+                }
+                j = j - 1
+            }
+            let pos = j + 1
+            if pos >= 0 && pos < n {
+                data[pos] = key
+            }
+        }
+    }
+    return n
+}
+
+pub fn heapsort(data: SliceMut<i64>) -> i64 {
+    let n = data.len()
+    if n <= 1 {
+        return n
+    }
+    var start = n / 2 - 1
+    while start >= 0 {
+        var root = start
+        while root * 2 + 1 < n {
+            var child = root * 2 + 1
+            let right = child + 1
+            if child >= 0 && child < n && right >= 0 && right < n {
+                if data[child] < data[right] {
+                    child = right
+                }
+            }
+            if root >= 0 && root < n && child >= 0 && child < n {
+                if data[root] < data[child] {
+                    let tmp = data[root]
+                    data[root] = data[child]
+                    data[child] = tmp
+                    root = child
+                } else {
+                    root = n
+                }
+            } else {
+                root = n
+            }
+        }
+        start = start - 1
+    }
+    var end = n - 1
+    while end > 0 {
+        let z: i64 = 0
+        if z < n && end >= 0 && end < n {
+            let tmp = data[z]
+            data[z] = data[end]
+            data[end] = tmp
+        }
+        var root: i64 = 0
+        while root * 2 + 1 < end {
+            var child = root * 2 + 1
+            let right = child + 1
+            if child >= 0 && child < n && right >= 0 && right < end && right < n {
+                if data[child] < data[right] {
+                    child = right
+                }
+            }
+            if root >= 0 && root < n && child >= 0 && child < n {
+                if data[root] < data[child] {
+                    let tmp = data[root]
+                    data[root] = data[child]
+                    data[child] = tmp
+                    root = child
+                } else {
+                    root = end
+                }
+            } else {
+                root = end
+            }
+        }
+        end = end - 1
+    }
+    return n
+}
+
+pub fn binary_search(data: Slice<i64>, target: i64) -> i64 {
+    var lo: i64 = 0
+    var hi = data.len() - 1
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2
+        if mid >= 0 && mid < data.len() {
+            let v = data[mid]
+            if v == target {
+                return mid
+            } else if v < target {
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        } else {
+            return -1
+        }
+    }
+    return -1
+}
+
+pub fn quicksort(data: SliceMut<i64>) -> i64 {
+    let n = data.len()
+    if n <= 1 {
+        return n
+    }
+    let stk = intarr_new(128)
+    let _ = arr_resize(stk, 128)
+    let st = stk.as_mut_slice()
+    let slen = st.len()
+    var sp: i64 = 0
+    if slen >= 2 {
+        let z0: i64 = 0
+        let z1: i64 = 1
+        if z0 >= 0 && z0 < slen && z1 >= 0 && z1 < slen {
+            st[z0] = 0
+            st[z1] = n - 1
+            sp = 2
+        }
+    }
+    while sp >= 2 {
+        sp = sp - 2
+        let sp1 = sp + 1
+        if sp >= 0 && sp < slen && sp1 >= 0 && sp1 < slen {
+            var lo = st[sp]
+            var hi = st[sp1]
+            while hi - lo > 24 {
+                let mid = lo + (hi - lo) / 2
+                if lo >= 0 && lo < n && mid >= 0 && mid < n && hi >= 0 && hi < n {
+                    if data[mid] < data[lo] {
+                        let t = data[lo]
+                        data[lo] = data[mid]
+                        data[mid] = t
+                    }
+                    if data[hi] < data[lo] {
+                        let t = data[lo]
+                        data[lo] = data[hi]
+                        data[hi] = t
+                    }
+                    if data[hi] < data[mid] {
+                        let t = data[mid]
+                        data[mid] = data[hi]
+                        data[hi] = t
+                    }
+                    let pivot = data[mid]
+                    var i = lo
+                    var j = hi
+                    var partitioning = true
+                    while partitioning {
+                        var scan_l = true
+                        while scan_l && i >= 0 && i < n {
+                            if data[i] < pivot {
+                                i = i + 1
+                            } else {
+                                scan_l = false
+                            }
+                        }
+                        var scan_r = true
+                        while scan_r && j >= 0 && j < n {
+                            if data[j] > pivot {
+                                j = j - 1
+                            } else {
+                                scan_r = false
+                            }
+                        }
+                        if i <= j {
+                            if i >= 0 && i < n && j >= 0 && j < n {
+                                let tmp = data[i]
+                                data[i] = data[j]
+                                data[j] = tmp
+                            }
+                            i = i + 1
+                            j = j - 1
+                        } else {
+                            partitioning = false
+                        }
+                    }
+                    let left_sz = j - lo
+                    let right_sz = hi - i
+                    let wsp1 = sp + 1
+                    if left_sz > right_sz {
+                        if lo < j && sp >= 0 && sp < slen && wsp1 >= 0 && wsp1 < slen {
+                            st[sp] = lo
+                            st[wsp1] = j
+                            sp = sp + 2
+                        }
+                        lo = i
+                    } else {
+                        if i < hi && sp >= 0 && sp < slen && wsp1 >= 0 && wsp1 < slen {
+                            st[sp] = i
+                            st[wsp1] = hi
+                            sp = sp + 2
+                        }
+                        hi = j
+                    }
+                } else {
+                    hi = lo
+                }
+            }
+            var k = lo + 1
+            while k <= hi && k < n {
+                if k >= 0 {
+                    let key = data[k]
+                    var m = k - 1
+                    var shifting = true
+                    while shifting && m >= lo && m >= 0 && m < n {
+                        if data[m] > key {
+                            let nxt = m + 1
+                            if nxt >= 0 && nxt < n {
+                                data[nxt] = data[m]
+                            }
+                            m = m - 1
+                        } else {
+                            shifting = false
+                        }
+                    }
+                    let pos = m + 1
+                    if pos >= 0 && pos < n {
+                        data[pos] = key
+                    }
+                }
+                k = k + 1
+            }
+        }
+    }
+    return n
+}
+
+pub fn radix_sort_nonneg(data: SliceMut<i64>) -> i64 {
+    let n = data.len()
+    if n <= 32 {
+        return insertion_sort(data)
+    }
+    var max_v: i64 = 0
+    for i in 0..n {
+        let v = data[i]
+        if v < 0 {
+            return quicksort(data)
+        }
+        if v > max_v {
+            max_v = v
+        }
+    }
+    if max_v == 0 {
+        return n
+    }
+    let tmp_arr = intarr_new(n)
+    let _ = arr_resize(tmp_arr, n)
+    let tmp = tmp_arr.as_mut_slice()
+    let cnt_arr = intarr_new(256)
+    let _ = arr_resize(cnt_arr, 256)
+    let cnt = cnt_arr.as_mut_slice()
+    var shift: i64 = 0
+    var in_tmp = false
+    while shift < 64 && max_v >> shift > 0 {
+        for b in 0..256 {
+            if b < cnt.len() {
+                cnt[b] = 0
+            }
+        }
+        if !in_tmp {
+            for i in 0..n {
+                let bucket = (data[i] >> shift) & 255
+                if bucket >= 0 && bucket < cnt.len() {
+                    cnt[bucket] = cnt[bucket] + 1
+                }
+            }
+        } else {
+            for i in 0..n {
+                if i < tmp.len() {
+                    let bucket = (tmp[i] >> shift) & 255
+                    if bucket >= 0 && bucket < cnt.len() {
+                        cnt[bucket] = cnt[bucket] + 1
+                    }
+                }
+            }
+        }
+        var sum: i64 = 0
+        for b in 0..256 {
+            if b < cnt.len() {
+                let c = cnt[b]
+                cnt[b] = sum
+                sum = sum + c
+            }
+        }
+        if !in_tmp {
+            for i in 0..n {
+                let v = data[i]
+                let bucket = (v >> shift) & 255
+                if bucket >= 0 && bucket < cnt.len() {
+                    let dst = cnt[bucket]
+                    cnt[bucket] = dst + 1
+                    if dst >= 0 && dst < tmp.len() {
+                        tmp[dst] = v
+                    }
+                }
+            }
+            in_tmp = true
+        } else {
+            for i in 0..n {
+                if i < tmp.len() {
+                    let v = tmp[i]
+                    let bucket = (v >> shift) & 255
+                    if bucket >= 0 && bucket < cnt.len() {
+                        let dst = cnt[bucket]
+                        cnt[bucket] = dst + 1
+                        if dst >= 0 && dst < n {
+                            data[dst] = v
+                        }
+                    }
+                }
+            }
+            in_tmp = false
+        }
+        shift = shift + 8
+    }
+    if in_tmp {
+        for i in 0..n {
+            if i < tmp.len() {
+                data[i] = tmp[i]
+            }
+        }
+    }
+    return n
+}

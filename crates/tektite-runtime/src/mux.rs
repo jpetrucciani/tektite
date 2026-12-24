@@ -574,6 +574,7 @@ pub extern "C" fn tk_rt_mux_serve_tcp(bind_port: i64) -> i64 {
     let _ = listener.set_nonblocking(true);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
+    crate::stdlib_abi::mark_multithreaded();
 
     let handle = std::thread::spawn(move || {
         while !stop_bg.load(Ordering::Relaxed) {

@@ -250,6 +250,7 @@ pub extern "C" fn tk_rt_l3_udp_echo_roundtrip(payload_str_id: i64) -> i64 {
         return insert_str(String::new());
     };
     let _ = echo.set_read_timeout(Some(Duration::from_secs(2)));
+    crate::stdlib_abi::mark_multithreaded();
     let handle = std::thread::spawn(move || {
         let mut buf = [0u8; 2048];
         if let Ok((n, peer)) = echo.recv_from(&mut buf) {

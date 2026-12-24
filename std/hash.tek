@@ -39,22 +39,16 @@ pub fn fnv1a_i64_slice(data: Slice<i64>) -> i64 {
     return mix64(h)
 }
 
-fn bytes_eq_same_len(a: Slice<u8>, b: Slice<u8>) -> bool
-    where a.len == b.len
-{
-    for i in 0..a.len {
+pub fn bytes_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
         if a[i] != b[i] {
             return false
         }
     }
     return true
-}
-
-pub fn bytes_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
-    if a.len == b.len {
-        return bytes_eq_same_len(a, b)
-    }
-    return false
 }
 
 pub fn bytes_count(data: Slice<u8>, needle: i64) -> i64 {

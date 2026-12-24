@@ -2527,6 +2527,125 @@ pub fn env_list() -> i64 {
 // ============================================================================
 
 #[must_use]
+/// Shared deterministic format-specifier renderer (`f"{x:.2f}"`, `f"{n:08x}"`, `f"{s:>12}"`).
+pub fn format_with_spec_core(val: i64, kind: i64, str_val: Option<&str>, spec: &str) -> String {
+    let bytes = spec.as_bytes();
+    let mut i = 0usize;
+    let mut fill = ' ';
+    let mut align: u8 = 0; // 0=default, b'<', b'>', b'^'
+    if bytes.len() >= 2 && matches!(bytes[1], b'<' | b'>' | b'^') {
+        fill = bytes[0] as char;
+        align = bytes[1];
+        i = 2;
+    } else if !bytes.is_empty() && matches!(bytes[0], b'<' | b'>' | b'^') {
+        align = bytes[0];
+        i = 1;
+    }
+    let mut zero_pad = false;
+    if i < bytes.len() && bytes[i] == b'0' && align == 0 {
+        zero_pad = true;
+        fill = '0';
+        i += 1;
+    }
+    let mut width = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        width = width
+            .saturating_mul(10)
+            .saturating_add((bytes[i] - b'0') as usize)
+            .min(256);
+        i += 1;
+    }
+    let mut prec: Option<usize> = None;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let mut p = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            p = p
+                .saturating_mul(10)
+                .saturating_add((bytes[i] - b'0') as usize)
+                .min(15);
+            i += 1;
+        }
+        prec = Some(p);
+    }
+    let ty = bytes.get(i).copied().unwrap_or(0);
+    let body = match ty {
+        b'f' | b'F' => {
+            let f = if kind == 1 {
+                f64::from_bits(val as u64)
+            } else {
+                val as f64
+            };
+            let p = prec.unwrap_or(6);
+            format!("{f:.p$}")
+        }
+        b'x' => format!("{:x}", val as u64),
+        b'X' => format!("{:X}", val as u64),
+        b'b' => format!("{:b}", val as u64),
+        b'd' => format!("{val}"),
+        _ => match kind {
+            1 => {
+                let f = f64::from_bits(val as u64);
+                if let Some(p) = prec {
+                    format!("{f:.p$}")
+                } else {
+                    format!("{f}")
+                }
+            }
+            2 => str_val.unwrap_or("").to_string(),
+            3 => if val != 0 { "true" } else { "false" }.to_string(),
+            _ => format!("{val}"),
+        },
+    };
+    if width <= body.len() {
+        return body;
+    }
+    let pad = width - body.len();
+    let eff_align = if align != 0 {
+        align
+    } else if kind == 2 && ty == 0 {
+        b'<'
+    } else {
+        b'>'
+    };
+    if zero_pad && eff_align == b'>' && body.starts_with('-') {
+        let mut out = String::with_capacity(width);
+        out.push('-');
+        for _ in 0..pad {
+            out.push('0');
+        }
+        out.push_str(&body[1..]);
+        return out;
+    }
+    let mut out = String::with_capacity(width);
+    match eff_align {
+        b'<' => {
+            out.push_str(&body);
+            for _ in 0..pad {
+                out.push(fill);
+            }
+        }
+        b'^' => {
+            let left = pad / 2;
+            let right = pad - left;
+            for _ in 0..left {
+                out.push(fill);
+            }
+            out.push_str(&body);
+            for _ in 0..right {
+                out.push(fill);
+            }
+        }
+        _ => {
+            for _ in 0..pad {
+                out.push(fill);
+            }
+            out.push_str(&body);
+        }
+    }
+    out
+}
+
 pub fn str_pad_left(s: &str, width: usize) -> String {
     if s.len() >= width {
         s.to_string()

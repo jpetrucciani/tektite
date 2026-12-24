@@ -298,6 +298,7 @@ pub fn inst_def(inst: &MirInst) -> Option<VReg> {
         MirInst::Call { dst, .. } => *dst,
         MirInst::StoreLocal(_, _)
         | MirInst::StorePtr(_, _)
+        | MirInst::SliceStore { .. }
         | MirInst::Assume(_)
         | MirInst::Assert { .. }
         | MirInst::AssertEq { .. }
@@ -336,6 +337,7 @@ pub fn visit_inst_uses(inst: &MirInst, f: &mut impl FnMut(VReg)) {
         | MirInst::PrintInt(s)
         | MirInst::PrintFloat(s) => f(*s),
         MirInst::StorePtr(a, b)
+        | MirInst::SliceStore { idx: a, val: b, .. }
         | MirInst::BinOp(_, _, a, b)
         | MirInst::SimdBinOp(_, _, a, b)
         | MirInst::SliceRangeEq {
@@ -390,6 +392,7 @@ pub fn visit_inst_locals(inst: &MirInst, f: &mut impl FnMut(LocalId)) {
         | MirInst::AddrOfLocal(_, l)
         | MirInst::SliceLen(_, l)
         | MirInst::SliceLoad { slice: l, .. }
+        | MirInst::SliceStore { slice: l, .. }
         | MirInst::SimdLoadF64x2 { slice: l, .. }
         | MirInst::SimdLoadI64x2 { slice: l, .. }
         | MirInst::BitStructView { slice: l, .. } => f(*l),

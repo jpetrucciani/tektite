@@ -941,6 +941,73 @@ pub(crate) fn lower_mir_fn_to_clif_with_sink(
                         }
                     }
                 }
+                MirInst::SliceStore {
+                    slice,
+                    idx,
+                    val,
+                    elem_ty,
+                    bounds_elided,
+                } => {
+                    if let Some(&ptr_var) = local_vars.get(slice) {
+                        let base_ptr = fb.use_var(ptr_var);
+                        let i = vregs
+                            .get(idx)
+                            .copied()
+                            .unwrap_or_else(|| fb.ins().iconst(types::I64, 0));
+                        let v = vregs
+                            .get(val)
+                            .copied()
+                            .unwrap_or_else(|| fb.ins().iconst(types::I64, 0));
+                        let emit_store = |fb: &mut FunctionBuilder<'_>| {
+                            let stride_bytes: i64 = match elem_ty {
+                                MirType::U8 | MirType::Bool => 1,
+                                MirType::U16 => 2,
+                                MirType::I32 | MirType::U32 | MirType::F32 => 4,
+                                _ => 8,
+                            };
+                            let addr = if stride_bytes == 1 {
+                                fb.ins().iadd(base_ptr, i)
+                            } else {
+                                let stride = fb.ins().iconst(types::I64, stride_bytes);
+                                let byte_off = fb.ins().imul(i, stride);
+                                fb.ins().iadd(base_ptr, byte_off)
+                            };
+                            match elem_ty {
+                                MirType::U8 | MirType::Bool => {
+                                    fb.ins().istore8(MemFlags::trusted(), v, addr, 0);
+                                }
+                                MirType::U16 => {
+                                    fb.ins().istore16(MemFlags::trusted(), v, addr, 0);
+                                }
+                                MirType::I32 | MirType::U32 => {
+                                    fb.ins().istore32(MemFlags::trusted(), v, addr, 0);
+                                }
+                                MirType::F32 => {
+                                    let v32 = fb.ins().fdemote(types::F32, v);
+                                    fb.ins().store(MemFlags::trusted(), v32, addr, 0);
+                                }
+                                _ => {
+                                    fb.ins().store(MemFlags::trusted(), v, addr, 0);
+                                }
+                            }
+                        };
+                        if *bounds_elided {
+                            emit_store(&mut fb);
+                        } else if let Some(&len_var) = slice_len_vars.get(slice) {
+                            let len_v = fb.use_var(len_var);
+                            let in_bounds = fb.ins().icmp(IntCC::UnsignedLessThan, i, len_v);
+                            let store_bb = fb.create_block();
+                            let join_bb = fb.create_block();
+                            fb.ins().brif(in_bounds, store_bb, &[], join_bb, &[]);
+                            fb.switch_to_block(store_bb);
+                            emit_store(&mut fb);
+                            fb.ins().jump(join_bb, &[]);
+                            fb.switch_to_block(join_bb);
+                        } else {
+                            emit_store(&mut fb);
+                        }
+                    }
+                }
                 MirInst::SliceRangeEq {
                     dst,
                     haystack,
