@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-23
+
+### Added
+
+- **15 New Static Linter Rules (`W008`–`W022`) (`crates/tektite-cli/src/lint.rs`)**:
+  - Added unused local bindings (`W008`), redundant `var` never reassigned/mutated (`W009`), unused function parameters (`W010`), nested-scope variable shadowing (`W011`), identical binary operands / identical `if`–`else` branches (`W012`), unused private helper functions (`W013`), empty `if`/`else`/`while` blocks (`W014`), duplicate or unreachable `match` arms (`W015`), raw handle leak detection (`W016`), quadratic string concatenation in loops (`W017`), unpaired `sbuf_begin()` / `dom::html_begin()` (`W018`), unused local/package imports (`W019`), taint-tracked unescaped HTML XSS sink warnings (`W020`), constant boolean conditions (`W021`), and unparenthesized bitwise/shift precedence traps (`W022`), plus recursive `W005` unreachable-statement detection inside nested blocks (22 built-in lint rules total).
+
+### Fixed
+
+- **Strict Unresolved Imports (`E0219`) & Undefined Function Calls (`E0220`) (`crates/tektite-cli/src/main.rs`, `crates/tektite-types/src/{checker.rs,ty.rs}`)**:
+  - `tektite check`, `tektite test`, `tektite run`, `tektite build`, and `tektite lint` now emit structured `E0219` (`Category::Name`) diagnostics for missing local/package/dependency/`std::*` imports and `E0220` (`Category::Name`) diagnostics for undefined bare or qualified module function calls instead of silently passing check and returning `0`/`""` at runtime.
+- **External `tests/` Importing Package `src/` Modules (`crates/tektite-cli/src/main.rs`)**:
+  - Extended `resolve_local_imports` so external tests under `tests/` and `tests/unit/` (and nested modules) resolve package modules in `src/` via `import cli`, `import frontend::lexer`, `import src::cli`, `import <pkg>::cli`, and `mod.tek` sub-modules.
+- **Recursive Directory Support for `tektite fmt` and `tektite lint` (`crates/tektite-cli/src/{main.rs,lint.rs}`)**:
+  - `tektite fmt --check <dir>` / `--write <dir>` and `tektite lint <dir>` now recursively walk all `.tek` files under the directory (skipping build/hidden dirs) instead of failing with `Is a directory` or only linting the `[[bin]]` entrypoint; `lint_module_with_opts` filters to `ast.span.file` so imported items are never double-reported.
+- **Stdlib & Example Leaks / Quadratic Loops / CI Race Fixes (`std/{web_http,web_router,dom_ui,tui}.tek`, `examples/37_epimetheus.tek`, `crates/tektite-cli/tests/v04_app_platform.rs`)**:
+  - Fixed per-request `svec_new()` handle leak in `std::web_http::http11_client_ip` (`defer svec_free(xffs)`) and per-scrape `smap_new()` leak in `examples/37_epimetheus.tek` (`defer smap_free(dedup)`).
+  - Replaced quadratic loop string concatenation with $O(n)$ `sbuf_*` builders in `std::dom_ui::pager_rich` (rebuilt `docs/public/studio/app.wasm`) and `std::web_router::tek_router_match`, cleaned up redundant `var`s in `std/tui.tek` and `std/web_http.tek` (`std/` passes all 22 lint rules with 0 warnings across 56 files), and fixed a Unix domain stream-socket short-read race in `pq_ssh_kex_unix_socket_and_streaming_mtls_e2e`.
+
 ## [0.2.0] - 2026-12-23
 
 > Major milestone release introducing **100% pure-`.tek` full-stack WebAssembly webapps** (`55+` native Obsidian & Crimson UI components, pure-WASM SVG charts, Power-User DataGrid with Query DSL & 50k-row VirtualScroller), a **non-blocking O(ready) `epoll` SSE Pub/Sub Hub** with zero-dep **Redis & PostgreSQL multi-replica bridges**, a **zero-dependency 3-OS Native Desktop GUI (`std::ui`: 22 widgets, Split/Tabs/KPI/Sparkline/DataTable/Toast, up to 3,169 FPS)**, **10 zero-dep media/archive/format stdlib modules**, **qualified module namespaces (`mod::fn` & `mod::CONST`)**, **modern language ergonomics (`??`, `is`, `let-else`, trailing closures, scoped `with` handlers, `task_race2`, `budget`)**, **VS Code / Zed / Tree-sitter / Forge highlighters**, and **17 TLA+ specs + 24 mutation kills**.
