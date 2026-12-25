@@ -25,7 +25,11 @@ test "posix_signal_callbacks_sighup_and_sigusr1" {
         assert_eq(sys_kill(pid, "SIGHUP"), 1)
         assert_eq(sys_kill(pid, "SIGUSR1"), 1)
     }
-    let _ = time_sleep_ms(80)
+    var waits: i64 = 0
+    while waits < 50 && (st.get_i64("SIGHUP") < 1 || st.get_i64("SIGUSR1") < 1) {
+        let _ = time_sleep_ms(10)
+        waits = waits + 1
+    }
 
     assert_eq(st.get_i64("SIGHUP"), 1)
     assert_eq(st.get_i64("SIGUSR1"), 1)
