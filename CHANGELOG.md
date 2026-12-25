@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-24
+
+### Performance
+
+- **Direct-Threaded VM Dispatch, Stack-Array Promotion, & Zero-Lookup Array Copy Propagation (`crates/tektite-codegen-clif/src/c_release.rs`)**:
+  - Tail-duplicated canonical VM dispatch tails (`latch` + `hdr` + `goto *tk_jt[op]`) into every dense computed-goto `SwitchInt` arm so every opcode gets its own CPU indirect branch predictor slot.
+  - Promoted small fixed-cap non-escaping `IntArr`/`Vec` locals (`<= 64` elements with statically bounded pushes) to C stack arrays `int64_t l_N_stk[K]` with zero heap allocation, zero handle lookup, and 100% bounds-check elision.
+  - Propagated `TkArr*` shadows across reassigned `var` array copies (`l_4_arr = l_2_arr`) eliminating `tk_arr_lookup` calls in hot dispatch loops — pushing 5M-step full-runtime Bytecode VM dispatch to **3.59 ms** (**1.39B steps/sec**, beating fat-LTO Rust `3.62 ms`, Go `3.90 ms`, and **133×** faster than Python `3.14`).
+- **Adaptive Low-Latency `MSG_DONTWAIT` TCP Read Fast-Path & Pure-`.tek` Zero-Alloc `RespKv` (`crates/tektite-codegen-clif/src/c_runtime/buf_arr.h`, `examples/64_mini_redis_resp_server.tek`)**:
+  - Added a bounded (≤ 40 µs) thread-local-hot `MSG_DONTWAIT` adaptive poll fast-path before kernel blocking `read()` in `tk_net_read_buf` (TSan clean, 0.0% idle CPU, full `SO_RCVTIMEO` fallback), eliminating cross-CCX C-state sleep wakeups on active TCP/RPC bursts.
+  - Replaced `StrMap` FFI in `examples/64_mini_redis_resp_server.tek` with a pure-`.tek` open-addressing byte-arena `RespKv` hash table (zero `String` allocation per command, in-place value/INCR overwrites), reaching **10.48M cmds/s** in-process and **7.64M cmds/s** (`8.38 ms` for 64k cmds) over real Linux loopback TCP (**10.24×** faster than Rust `85.86 ms` and **1.10×** faster than Go `9.21 ms` — completing a **6 / 6** real-world + **16 / 16** pure-compute sweep!).
+
 ## [0.3.1] - 2026-12-24
 
 ### Added

@@ -31,9 +31,9 @@
 
 ## Benchmarks
 
-Measured on `x86_64-linux` (AMD Ryzen Threadripper 9960X, `tektite 0.3.1` vs `rustc 1.102.0-nightly`, `go 1.27.4`, `Python 3.14.10` / `Polars 1.42.1` / `NumPy 2.5.4`) — every workload asserts identical output across all languages:
+Measured on `x86_64-linux` (AMD Ryzen Threadripper 9960X, `tektite 0.3.2` vs `rustc 1.102.0-nightly`, `go 1.27.4`, `Python 3.14.10` / `Polars 1.42.1` / `NumPy 2.5.4`) — every workload asserts identical output across all languages:
 
-| Workload                                          |          **Tektite (`v0.3.1`)** | Rust (`-O` / `--release`) | Go (`1.27`) |      Python (`3.14`) | Tektite Advantage                                     |
+| Workload                                          |          **Tektite (`v0.3.2`)** | Rust (`-O` / `--release`) | Go (`1.27`) |      Python (`3.14`) | Tektite Advantage                                     |
 | :------------------------------------------------ | -------------------------------: | ------------------------: | ----------: | -------------------: | :---------------------------------------------------- |
 | Hybrid Vector Search (50k × 128d, 20q, IVF-Flat)  |                      **0.72 ms** |                  14.30 ms |           — |   33.02 ms _(NumPy)_ | **19.9×** vs Rust / **45.9×** vs NumPy                |
 | Hybrid Vector Search (50k × 128d, 20q, Exact)     |                      **5.69 ms** |                  14.30 ms |           — |   33.02 ms _(NumPy)_ | **2.51×** vs Rust / **5.80×** vs NumPy                |
@@ -52,12 +52,13 @@ Measured on `x86_64-linux` (AMD Ryzen Threadripper 9960X, `tektite 0.3.1` vs `ru
 | PKZIP 200 × 4-file DEFLATE + Extract (`std::zip`) |                      **1.80 ms** |                         — |     6.35 ms |             13.54 ms | **3.53×** vs Go `archive/zip` / **7.52×** vs Python   |
 | Incremental Check (`tektite check` vs `cargo`)    |                      **1.59 ms** |                  43.67 ms |           — |                    — | **27.5×** faster (`1.7–2.4×` faster than Blood 0.0.19)|
 | Minimal Standalone Native ELF Size                |                      **14.1 KB** |                4,413.4 KB |  2,299.9 KB |                    — | **11.5×** smaller than Blood / **163×** vs Go / **313×** vs Rust |
-| Bytecode VM 5M Steps (`Full` RT, `const` switch)  |                      **3.78 ms** |                   3.53 ms |     3.79 ms |            487.67 ms | **1.00×** vs Go / **0.93×** of fat-LTO Rust / **129×** vs Python |
-| 1M-Row 4-Thread Parallel Transform + GroupBy      |                      **0.97 ms** |                   1.51 ms |     1.57 ms |   11.62 ms _(Polars)_| **1.55×** vs Rust Rayon / **1.61×** vs Go / **11.9×** vs Polars |
-| 1M-Row Exact Sort + P50/P95/P99 (`std::sort`)     |                      **3.42 ms** |                   7.99 ms |    41.14 ms |    5.26 ms _(Polars)_| **1.54×** vs Polars / **2.34×** vs Rust / **12.0×** vs Go |
-| Full-Runtime String + Linear Regex (50k lines)    |                      **8.91 ms** |                   9.17 ms |    24.87 ms |             34.60 ms | **1.03×** vs Rust `regex` / **2.79×** vs Go / **3.89×** vs Python |
-| SQLite WAL 10k Prepared + 100 JSON Queries        |                      **7.32 ms** |                   7.91 ms |           — |             16.59 ms | **1.08×** vs Rust `rusqlite` / **2.26×** vs Python `sqlite3` |
-| Pure Compute & Systems Micro-Suite (16 workloads) |                 **16 / 16 wins** |                    0 / 16 |      0 / 16 |                    — | **1.11×–10.25×** vs Rust / **1.35×–22.15×** vs Go     |
+| Bytecode VM 5M Steps (`Full` RT, `const` switch)  |                      **3.59 ms** |                   3.62 ms |     3.90 ms |            478.20 ms | **1.01×** vs Rust / **1.09×** vs Go / **133×** vs Python |
+| Mini-Redis Loopback TCP RESP2 (64k cmds, pipe=64) |                      **8.38 ms** |                  85.86 ms |     9.21 ms |                    — | **10.24×** vs Rust / **1.10×** vs Go (`7.64M cmds/s`) |
+| 1M-Row 4-Thread Parallel Transform + GroupBy      |                      **1.07 ms** |                   1.65 ms |     1.51 ms |   11.67 ms _(Polars)_| **1.54×** vs Rust Rayon / **1.41×** vs Go / **10.9×** vs Polars |
+| 1M-Row Exact Sort + P50/P95/P99 (`std::sort`)     |                      **2.93 ms** |                   8.26 ms |    41.03 ms |    6.14 ms _(Polars)_| **2.10×** vs Polars / **2.82×** vs Rust / **14.0×** vs Go |
+| Full-Runtime String + Linear Regex (50k lines)    |                      **8.86 ms** |                   9.27 ms |    25.53 ms |             33.50 ms | **1.05×** vs Rust `regex` / **2.88×** vs Go / **3.78×** vs Python |
+| SQLite WAL 10k Prepared + 100 JSON Queries        |                      **7.44 ms** |                   8.29 ms |           — |             16.12 ms | **1.11×** vs Rust `rusqlite` / **2.17×** vs Python `sqlite3` |
+| Pure Compute & Systems Micro-Suite (16 workloads) |                 **16 / 16 wins** |                    0 / 16 |      0 / 16 |                    — | **1.11×–10.24×** vs Rust / **1.35×–23.16×** vs Go     |
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for all 10 benchmark tables — including the new real-world full-runtime & multi-threaded suite (`bench_realworld_full.py`), the 16-workload pure-compute sweep, the GUI/media/archive/format suite, the **5-way Tektite vs Blood `0.0.19` vs Rust vs Go vs Python** head-to-head table, and the Python `abi3` wheel suite.
 

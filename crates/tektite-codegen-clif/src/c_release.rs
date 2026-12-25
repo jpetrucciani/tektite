@@ -3455,6 +3455,30 @@ fn emit_fn(
     for &lid in &reassigned_arr_ptr_shadows {
         arr_ptr_shadows.insert(lid);
     }
+    // Also shadow immutable source locals copied into reassigned `var` arrays (e.g., `code = code1`),
+    // so `StoreLocal` copies `l_4_arr = l_2_arr;` in 1 register move with zero `tk_arr_lookup` calls!
+    let mut copy_src_arr_shadows: Vec<LocalId> = Vec::new();
+    for &lid in &reassigned_arr_ptr_shadows {
+        if let Some(srcs) = local_store_srcs.get(&lid) {
+            for sv in srcs {
+                if let Some(&src_lid) = vreg_to_local.get(sv)
+                    && src_lid != lid
+                    && !is_reassigned(&src_lid)
+                    && !addr_taken_locals.contains(&src_lid)
+                    && !buf_shadows.contains(&src_lid)
+                    && !arr_shadows.contains(&src_lid)
+                    && f.locals.get(src_lid.0 as usize).is_some_and(|loc| {
+                        matches!(loc.ty, MirType::IntArr | MirType::Vec | MirType::I64)
+                    })
+                {
+                    copy_src_arr_shadows.push(src_lid);
+                }
+            }
+        }
+    }
+    for src_lid in copy_src_arr_shadows {
+        arr_ptr_shadows.insert(src_lid);
+    }
     map_shadows.retain(|lid| !is_reassigned(lid));
     soa_shadows.retain(|lid| !is_reassigned(lid));
     obj_shadows.retain(|lid| !is_reassigned(lid));
@@ -3672,6 +3696,239 @@ fn emit_fn(
                 lid.0
             );
         }
+    }
+    // Promote small fixed-cap non-escaping `IntArr`/`Vec` locals (e.g. VM register files
+    // `let regs = arr_new(16); for i in 0..16 { arr_push(regs, ...) }`) to C stack arrays
+    // `int64_t l_N_stk[K]` with zero heap alloc, zero `TkArr*` registers, and 100% bounds elision!
+    let mut stack_arr_locals: BTreeMap<LocalId, usize> = BTreeMap::new();
+    let mut stack_arr_def_vregs: BTreeMap<VReg, LocalId> = BTreeMap::new();
+    {
+        let mut s_bid_to_idx: BTreeMap<tektite_mir::BlockId, usize> = BTreeMap::new();
+        let mut s_preds: BTreeMap<tektite_mir::BlockId, Vec<tektite_mir::BlockId>> =
+            BTreeMap::new();
+        for (idx, bb) in f.blocks.iter().enumerate() {
+            s_bid_to_idx.insert(bb.id, idx);
+            let mut add_e = |to: tektite_mir::BlockId| {
+                s_preds.entry(to).or_default().push(bb.id);
+            };
+            match &bb.term {
+                Terminator::Jump(t) => add_e(*t),
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    add_e(*then_bb);
+                    add_e(*else_bb);
+                }
+                Terminator::SwitchInt {
+                    targets, otherwise, ..
+                } => {
+                    for &(_, t) in targets {
+                        add_e(t);
+                    }
+                    add_e(*otherwise);
+                }
+                Terminator::Return(_) => {}
+            }
+        }
+        let mut fresh_arr_cap: BTreeMap<VReg, usize> = BTreeMap::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let MirInst::Call {
+                    dst: Some(d),
+                    callee,
+                    args,
+                } = inst
+                    && matches!(callee.as_str(), "arr_new" | "vec_with_capacity")
+                    && args.len() == 1
+                    && let Some(&c) = const_ints.get(&args[0])
+                    && (1..=64).contains(&c)
+                {
+                    fresh_arr_cap.insert(*d, c as usize);
+                }
+            }
+        }
+        let entry_bid = f.blocks.first().map(|b| b.id);
+        for &lid in &arr_ptr_shadows {
+            if param_set.contains(&lid.0)
+                || copied_from_locals.contains(&lid)
+                || escaped_locals.contains(&lid)
+                || is_reassigned(&lid)
+            {
+                continue;
+            }
+            let Some(srcs) = local_store_srcs.get(&lid) else {
+                continue;
+            };
+            if srcs.len() != 1 || vreg_store_count.get(&srcs[0]).copied() != Some(1) {
+                continue;
+            }
+            let def_v = srcs[0];
+            let Some(&cap) = fresh_arr_cap.get(&def_v) else {
+                continue;
+            };
+            let mut ok = true;
+            let mut push_sites: Vec<tektite_mir::BlockId> = Vec::new();
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let MirInst::Call {
+                        dst, callee, args, ..
+                    } = inst
+                    {
+                        if *dst == Some(def_v) {
+                            continue;
+                        }
+                        let touches = args
+                            .iter()
+                            .any(|a| *a == def_v || vreg_to_local.get(a).copied() == Some(lid));
+                        if !touches {
+                            continue;
+                        }
+                        if matches!(
+                            callee.as_str(),
+                            "arr_get"
+                                | "arr_set"
+                                | "arr_len"
+                                | "arr_free"
+                                | "vec_get"
+                                | "vec_set"
+                                | "vec_len"
+                                | "vec_free"
+                        ) && args.first().is_some_and(|a| {
+                            *a == def_v || vreg_to_local.get(a).copied() == Some(lid)
+                        }) {
+                            // safe read/write/free
+                        } else if callee == "__drop_handle"
+                            && args.get(1).is_some_and(|a| {
+                                *a == def_v || vreg_to_local.get(a).copied() == Some(lid)
+                            })
+                        {
+                            // safe drop
+                        } else if matches!(callee.as_str(), "arr_push" | "vec_push")
+                            && args.first().is_some_and(|a| {
+                                *a == def_v || vreg_to_local.get(a).copied() == Some(lid)
+                            })
+                        {
+                            push_sites.push(bb.id);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let pushes_bounded = if push_sites.is_empty()
+                || (push_sites.len() <= cap
+                    && entry_bid.is_some_and(|eb| push_sites.iter().all(|&b| b == eb)))
+            {
+                true
+            } else if push_sites.len() == 1 {
+                let pbb = push_sites[0];
+                let mut bounded = false;
+                if let Some(&pidx) = s_bid_to_idx.get(&pbb)
+                    && let Terminator::Jump(hdr_id) = f.blocks[pidx].term
+                    && s_preds
+                        .get(&pbb)
+                        .is_some_and(|ps| ps.len() == 1 && ps[0] == hdr_id)
+                    && let Some(&hidx) = s_bid_to_idx.get(&hdr_id)
+                    && let Terminator::Branch {
+                        cond,
+                        then_bb,
+                        else_bb,
+                    } = f.blocks[hidx].term
+                    && then_bb == pbb
+                    && else_bb != pbb
+                {
+                    let non_body_preds: Vec<tektite_mir::BlockId> = s_preds
+                        .get(&hdr_id)
+                        .map(|ps| ps.iter().copied().filter(|&p| p != pbb).collect())
+                        .unwrap_or_default();
+                    let straight_from_entry = non_body_preds.len() == 1
+                        && entry_bid.is_some_and(|eb| {
+                            let pre = non_body_preds[0];
+                            pre == eb
+                                || s_preds
+                                    .get(&pre)
+                                    .is_some_and(|ps| ps.len() == 1 && ps[0] == eb)
+                        });
+                    if straight_from_entry {
+                        for hinst in &f.blocks[hidx].insts {
+                            if let MirInst::BinOp(d, MirBinOp::Lt, lhs, rhs) = hinst
+                                && *d == cond
+                                && let Some(&iv_lid) = vreg_to_local.get(lhs)
+                                && let Some(&lim) = const_ints.get(rhs)
+                                && lim >= 0
+                                && (lim as usize) <= cap
+                            {
+                                // Verify `iv_lid` is initialized to 0 before the loop and incremented by +1 in `pbb`.
+                                let init_zero = entry_bid
+                                    .and_then(|eb| s_bid_to_idx.get(&eb))
+                                    .is_some_and(|&ei| {
+                                        f.blocks[ei].insts.iter().any(|ins| {
+                                            matches!(ins, MirInst::StoreLocal(l, sv) if *l == iv_lid && const_ints.get(sv) == Some(&0))
+                                        })
+                                    });
+                                let inc_by_one = f.blocks[pidx].insts.iter().any(|ins| {
+                                    if let MirInst::StoreLocal(l, sv) = ins
+                                        && *l == iv_lid
+                                    {
+                                        f.blocks[pidx].insts.iter().any(|add_ins| {
+                                            matches!(
+                                                add_ins,
+                                                MirInst::BinOp(
+                                                    ad,
+                                                    MirBinOp::IAdd | MirBinOp::IAddNsw,
+                                                    a,
+                                                    b,
+                                                )
+                                                    if *ad == *sv
+                                                        && ((vreg_to_local.get(a) == Some(&iv_lid) && const_ints.get(b) == Some(&1))
+                                                            || (vreg_to_local.get(b) == Some(&iv_lid) && const_ints.get(a) == Some(&1)))
+                                            )
+                                        })
+                                    } else {
+                                        false
+                                    }
+                                });
+                                let writes_elsewhere = f.blocks.iter().any(|b| {
+                                    Some(b.id) != entry_bid
+                                        && b.id != pbb
+                                        && b.insts.iter().any(|ins| {
+                                            matches!(ins, MirInst::StoreLocal(l, _) if *l == iv_lid)
+                                        })
+                                });
+                                if init_zero && inc_by_one && !writes_elsewhere {
+                                    bounded = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                bounded
+            } else {
+                false
+            };
+            if pushes_bounded {
+                stack_arr_locals.insert(lid, cap);
+                stack_arr_def_vregs.insert(def_v, lid);
+            }
+        }
+    }
+    for &lid in stack_arr_locals.keys() {
+        arr_ptr_shadows.remove(&lid);
+        arr_shadows.remove(&lid);
+    }
+    for (&lid, &cap) in &stack_arr_locals {
+        let _ = writeln!(
+            out,
+            "    int64_t l_{}_stk[{cap}] = {{0}}; int64_t l_{}_slen = 0;",
+            lid.0, lid.0
+        );
     }
     let use_flat_arr_ptr = arr_ptr_shadows.len() <= 2 && obj_shadows.is_empty();
     let use_flat_obj_field_ptrs = false;
@@ -4226,1146 +4483,516 @@ fn emit_fn(
         }
     }
 
+    // Direct-threaded VM dispatch detection:
+    // Matches canonical interpreter loops (`hdr` -> `disp` with dense computed-goto `SwitchInt`
+    // -> `>= 8` arms -> `latch` -> `hdr`) and tail-duplicates `latch` + `hdr` + `disp` into each
+    // opcode arm so every opcode gets its own indirect branch predictor slot!
+    struct ThreadedVmLoop {
+        hdr_id: tektite_mir::BlockId,
+        disp_id: tektite_mir::BlockId,
+        latch_id: tektite_mir::BlockId,
+        exit_id: tektite_mir::BlockId,
+        cond_vreg: VReg,
+        disp_on_then: bool,
+    }
+    let mut threaded_vm_loops: Vec<ThreadedVmLoop> = Vec::new();
+    let mut hoisted_jt_blocks: BTreeSet<tektite_mir::BlockId> = BTreeSet::new();
+    {
+        let mut tv_bid_to_idx: BTreeMap<tektite_mir::BlockId, usize> = BTreeMap::new();
+        let mut tv_preds: BTreeMap<tektite_mir::BlockId, Vec<tektite_mir::BlockId>> =
+            BTreeMap::new();
+        for (idx, bb) in f.blocks.iter().enumerate() {
+            tv_bid_to_idx.insert(bb.id, idx);
+            let mut add_e = |to: tektite_mir::BlockId| {
+                tv_preds.entry(to).or_default().push(bb.id);
+            };
+            match &bb.term {
+                Terminator::Jump(t) => add_e(*t),
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    add_e(*then_bb);
+                    add_e(*else_bb);
+                }
+                Terminator::SwitchInt {
+                    targets, otherwise, ..
+                } => {
+                    for &(_, t) in targets {
+                        add_e(t);
+                    }
+                    add_e(*otherwise);
+                }
+                Terminator::Return(_) => {}
+            }
+        }
+        let is_pure_latch_inst = |inst: &MirInst| {
+            matches!(
+                inst,
+                MirInst::LoadLocal(..)
+                    | MirInst::StoreLocal(..)
+                    | MirInst::ConstInt(..)
+                    | MirInst::ConstBool(..)
+                    | MirInst::BinOp(..)
+                    | MirInst::UnaryOp(..)
+            )
+        };
+        let is_pure_disp_inst = |inst: &MirInst| match inst {
+            MirInst::LoadLocal(..)
+            | MirInst::StoreLocal(..)
+            | MirInst::ConstInt(..)
+            | MirInst::ConstBool(..)
+            | MirInst::BinOp(..)
+            | MirInst::UnaryOp(..)
+            | MirInst::SliceLoad { .. } => true,
+            MirInst::Call { callee, .. } => {
+                matches!(callee.as_str(), "arr_get" | "vec_get" | "buf_get")
+            }
+            _ => false,
+        };
+        for disp_bb in &f.blocks {
+            let Terminator::SwitchInt {
+                targets, otherwise, ..
+            } = &disp_bb.term
+            else {
+                continue;
+            };
+            let mut seen_c: BTreeSet<i64> = BTreeSet::new();
+            let mut uniq_c: Vec<(i64, tektite_mir::BlockId)> = Vec::new();
+            for &(v, tb) in targets {
+                if seen_c.insert(v) {
+                    uniq_c.push((v, tb));
+                }
+            }
+            if uniq_c.len() < 8 {
+                continue;
+            }
+            let min_v = uniq_c.iter().map(|(v, _)| *v).min().unwrap_or(0);
+            let max_v = uniq_c.iter().map(|(v, _)| *v).max().unwrap_or(0);
+            let Some(span) = max_v.checked_sub(min_v).filter(|&s| (0..=255).contains(&s)) else {
+                continue;
+            };
+            if disp_bb.insts.len() > 8 || !disp_bb.insts.iter().all(is_pure_disp_inst) {
+                continue;
+            }
+            let Some(disp_preds) = tv_preds.get(&disp_bb.id) else {
+                continue;
+            };
+            if disp_preds.len() != 1 {
+                continue;
+            }
+            let hdr_id = disp_preds[0];
+            if fstr_loop_marks.values().any(|&h| h == hdr_id)
+                || fstr_loop_resets.values().any(|&h| h == hdr_id)
+            {
+                continue;
+            }
+            let Some(&hidx) = tv_bid_to_idx.get(&hdr_id) else {
+                continue;
+            };
+            let hdr_bb = &f.blocks[hidx];
+            let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = hdr_bb.term
+            else {
+                continue;
+            };
+            let (disp_on_then, exit_id) = if then_bb == disp_bb.id && else_bb != disp_bb.id {
+                (true, else_bb)
+            } else if else_bb == disp_bb.id && then_bb != disp_bb.id {
+                (false, then_bb)
+            } else {
+                continue;
+            };
+            if hdr_bb.insts.len() > 6 || !hdr_bb.insts.iter().all(is_pure_latch_inst) {
+                continue;
+            }
+            // Find the shared latch block jumping back to `hdr_id` from >= 8 switch arms.
+            let Some(hdr_preds) = tv_preds.get(&hdr_id) else {
+                continue;
+            };
+            let mut found_latch: Option<tektite_mir::BlockId> = None;
+            for &cand in hdr_preds {
+                if cand == hdr_id || cand == disp_bb.id {
+                    continue;
+                }
+                let Some(&cidx) = tv_bid_to_idx.get(&cand) else {
+                    continue;
+                };
+                let cbb = &f.blocks[cidx];
+                if !matches!(cbb.term, Terminator::Jump(t) if t == hdr_id) {
+                    continue;
+                }
+                if cbb.insts.len() > 12 || !cbb.insts.iter().all(is_pure_latch_inst) {
+                    continue;
+                }
+                let arm_jumps = tv_preds
+                    .get(&cand)
+                    .map(|ps| {
+                        ps.iter()
+                            .filter(|&&p| {
+                                p != cand
+                                    && p != hdr_id
+                                    && p != disp_bb.id
+                                    && tv_bid_to_idx
+                                        .get(&p)
+                                        .is_some_and(|&pi| matches!(f.blocks[pi].term, Terminator::Jump(t) if t == cand))
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if arm_jumps >= 8 {
+                    found_latch = Some(cand);
+                    break;
+                }
+            }
+            let Some(latch_id) = found_latch else {
+                continue;
+            };
+            // Hoist the computed-goto table to function scope so every arm can jump through it!
+            let table_len = (span + 1) as usize;
+            let mut slots = vec![otherwise.0; table_len];
+            for &(val, tb) in &uniq_c {
+                slots[(val - min_v) as usize] = tb.0;
+            }
+            out.push_str("#if defined(__GNUC__) && !defined(__STRICT_ANSI__)\n");
+            let _ = writeln!(
+                out,
+                "    static const void* const tk_jt_{}[{table_len}] = {{",
+                disp_bb.id.0
+            );
+            out.push_str("        ");
+            for (i, &bid) in slots.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "&&bb_{bid}");
+            }
+            out.push_str("\n    };\n#endif\n");
+            hoisted_jt_blocks.insert(disp_bb.id);
+            threaded_vm_loops.push(ThreadedVmLoop {
+                hdr_id,
+                disp_id: disp_bb.id,
+                latch_id,
+                exit_id,
+                cond_vreg: cond,
+                disp_on_then,
+            });
+        }
+    }
+
     enum FusedSeg<'s> {
         Lit(&'s str),
         I64(VReg),
         Bool(VReg),
     }
 
+    let mut emitted_blocks: Vec<(tektite_mir::BlockId, String, String, Option<String>)> =
+        Vec::with_capacity(f.blocks.len());
+
     // Track whether `main` has already injected an anti-fold barrier on large loop bounds (`>= 10_000`)
     for (bi, bb) in f.blocks.iter().enumerate() {
-        let _ = writeln!(out, "bb_{}:;", bb.id.0);
-        if let Some(hdr_id) = fstr_loop_marks.get(&bb.id) {
-            let _ = writeln!(out, "    _fm_{} = tk_fstr_arena_mark();", hdr_id.0);
-        }
-        let mut bb_vreg_local: BTreeMap<VReg, LocalId> = BTreeMap::new();
-        let mut bb_arr_cache: BTreeMap<VReg, String> = BTreeMap::new();
-        let mut bb_local_arr_cache: BTreeMap<LocalId, String> = BTreeMap::new();
-        let mut bb_vreg_obj_field: BTreeMap<VReg, (LocalId, i64)> = BTreeMap::new();
-        let mut bb_obj_field_arr_cache: BTreeMap<(LocalId, i64), String> = BTreeMap::new();
-        // Pre-scan `sbuf_begin` .. `sbuf_finish` f-string sequences so bounded literal+int+bool
-        // f-strings format directly in a C11 stack buffer with 1 single `tk_rt_str_new_raw` call!
-        let mut fused_skip: BTreeSet<usize> = BTreeSet::new();
-        let mut fused_finish: BTreeMap<usize, (Option<VReg>, usize, Vec<FusedSeg<'_>>)> =
-            BTreeMap::new();
-        let mut scan_i = 0usize;
-        while scan_i < bb.insts.len() {
-            if let MirInst::Call { callee, args, .. } = &bb.insts[scan_i]
-                && callee == "sbuf_begin"
-                && args.is_empty()
-                && !lit_ids.is_empty()
-            {
-                let mut segs: Vec<FusedSeg<'_>> = Vec::new();
-                let mut push_idxs: Vec<usize> = vec![scan_i];
-                let mut max_bytes: usize = 0;
-                let mut ok = false;
-                let mut fin_idx = scan_i;
-                let mut fin_dst = None;
-                for (jj, cand_inst) in bb.insts.iter().enumerate().skip(scan_i + 1) {
-                    match cand_inst {
-                        MirInst::Call { dst, callee, args }
-                            if callee == "sbuf_finish" && args.is_empty() =>
-                        {
-                            ok = !segs.is_empty() && max_bytes <= 512;
-                            fin_idx = jj;
-                            fin_dst = *dst;
-                            break;
-                        }
-                        MirInst::Call { callee, args, .. }
-                            if callee == "sbuf_push_str" && args.len() == 1 =>
-                        {
-                            if let Some(&lit) = const_strs.get(&args[0]) {
-                                max_bytes += lit.len();
-                                segs.push(FusedSeg::Lit(lit));
-                                push_idxs.push(jj);
-                            } else {
+        let mut bb_body = String::new();
+        {
+            let out = &mut bb_body;
+            if let Some(hdr_id) = fstr_loop_marks.get(&bb.id) {
+                let _ = writeln!(out, "    _fm_{} = tk_fstr_arena_mark();", hdr_id.0);
+            }
+            let mut bb_vreg_local: BTreeMap<VReg, LocalId> = BTreeMap::new();
+            let mut bb_arr_cache: BTreeMap<VReg, String> = BTreeMap::new();
+            let mut bb_local_arr_cache: BTreeMap<LocalId, String> = BTreeMap::new();
+            let mut bb_vreg_obj_field: BTreeMap<VReg, (LocalId, i64)> = BTreeMap::new();
+            let mut bb_obj_field_arr_cache: BTreeMap<(LocalId, i64), String> = BTreeMap::new();
+            // Pre-scan `sbuf_begin` .. `sbuf_finish` f-string sequences so bounded literal+int+bool
+            // f-strings format directly in a C11 stack buffer with 1 single `tk_rt_str_new_raw` call!
+            let mut fused_skip: BTreeSet<usize> = BTreeSet::new();
+            let mut fused_finish: BTreeMap<usize, (Option<VReg>, usize, Vec<FusedSeg<'_>>)> =
+                BTreeMap::new();
+            let mut scan_i = 0usize;
+            while scan_i < bb.insts.len() {
+                if let MirInst::Call { callee, args, .. } = &bb.insts[scan_i]
+                    && callee == "sbuf_begin"
+                    && args.is_empty()
+                    && !lit_ids.is_empty()
+                {
+                    let mut segs: Vec<FusedSeg<'_>> = Vec::new();
+                    let mut push_idxs: Vec<usize> = vec![scan_i];
+                    let mut max_bytes: usize = 0;
+                    let mut ok = false;
+                    let mut fin_idx = scan_i;
+                    let mut fin_dst = None;
+                    for (jj, cand_inst) in bb.insts.iter().enumerate().skip(scan_i + 1) {
+                        match cand_inst {
+                            MirInst::Call { dst, callee, args }
+                                if callee == "sbuf_finish" && args.is_empty() =>
+                            {
+                                ok = !segs.is_empty() && max_bytes <= 512;
+                                fin_idx = jj;
+                                fin_dst = *dst;
                                 break;
                             }
+                            MirInst::Call { callee, args, .. }
+                                if callee == "sbuf_push_str" && args.len() == 1 =>
+                            {
+                                if let Some(&lit) = const_strs.get(&args[0]) {
+                                    max_bytes += lit.len();
+                                    segs.push(FusedSeg::Lit(lit));
+                                    push_idxs.push(jj);
+                                } else {
+                                    break;
+                                }
+                            }
+                            MirInst::Call { callee, args, .. }
+                                if callee == "sbuf_push_i64" && args.len() == 1 =>
+                            {
+                                max_bytes += 21;
+                                segs.push(FusedSeg::I64(args[0]));
+                                push_idxs.push(jj);
+                            }
+                            MirInst::Call { callee, args, .. }
+                                if callee == "sbuf_push_bool" && args.len() == 1 =>
+                            {
+                                max_bytes += 5;
+                                segs.push(FusedSeg::Bool(args[0]));
+                                push_idxs.push(jj);
+                            }
+                            MirInst::ConstInt(..)
+                            | MirInst::ConstFloat(..)
+                            | MirInst::ConstBool(..)
+                            | MirInst::ConstStr(..)
+                            | MirInst::LoadLocal(..)
+                            | MirInst::BinOp(..)
+                            | MirInst::UnaryOp(..)
+                            | MirInst::CastIntToFloat(..)
+                            | MirInst::CastFloatToInt(..)
+                            | MirInst::F64ToBits(..)
+                            | MirInst::I64ToF64Bits(..) => {}
+                            _ => break,
                         }
-                        MirInst::Call { callee, args, .. }
-                            if callee == "sbuf_push_i64" && args.len() == 1 =>
-                        {
-                            max_bytes += 21;
-                            segs.push(FusedSeg::I64(args[0]));
-                            push_idxs.push(jj);
+                    }
+                    if ok {
+                        for pi in push_idxs {
+                            fused_skip.insert(pi);
                         }
-                        MirInst::Call { callee, args, .. }
-                            if callee == "sbuf_push_bool" && args.len() == 1 =>
-                        {
-                            max_bytes += 5;
-                            segs.push(FusedSeg::Bool(args[0]));
-                            push_idxs.push(jj);
-                        }
-                        MirInst::ConstInt(..)
-                        | MirInst::ConstFloat(..)
-                        | MirInst::ConstBool(..)
-                        | MirInst::ConstStr(..)
-                        | MirInst::LoadLocal(..)
-                        | MirInst::BinOp(..)
-                        | MirInst::UnaryOp(..)
-                        | MirInst::CastIntToFloat(..)
-                        | MirInst::CastFloatToInt(..)
-                        | MirInst::F64ToBits(..)
-                        | MirInst::I64ToF64Bits(..) => {}
-                        _ => break,
+                        fused_finish.insert(fin_idx, (fin_dst, max_bytes.max(1), segs));
+                        scan_i = fin_idx + 1;
+                        continue;
                     }
                 }
-                if ok {
-                    for pi in push_idxs {
-                        fused_skip.insert(pi);
-                    }
-                    fused_finish.insert(fin_idx, (fin_dst, max_bytes.max(1), segs));
-                    scan_i = fin_idx + 1;
+                scan_i += 1;
+            }
+
+            for (inst_idx, inst) in bb.insts.iter().enumerate() {
+                if fused_skip.contains(&inst_idx) {
                     continue;
                 }
-            }
-            scan_i += 1;
-        }
-
-        for (inst_idx, inst) in bb.insts.iter().enumerate() {
-            if fused_skip.contains(&inst_idx) {
-                continue;
-            }
-            if let Some((fin_dst, max_bytes, segs)) = fused_finish.get(&inst_idx) {
-                let _ = writeln!(out, "    {{ uint8_t _fb[{max_bytes}]; size_t _fl = 0;");
-                for seg in segs {
-                    match seg {
-                        FusedSeg::Lit(s) if !s.is_empty() => {
-                            let esc = escape_c_str_bytes(s.as_bytes());
-                            let _ = writeln!(
-                                out,
-                                "      memcpy(_fb + _fl, \"{esc}\", {}ULL); _fl += {}ULL;",
-                                s.len(),
-                                s.len()
-                            );
-                        }
-                        FusedSeg::Lit(_) => {}
-                        FusedSeg::I64(vr) => {
-                            let _ =
-                                writeln!(out, "      _fl += tk_fmt_i64(_fb + _fl, v_{});", vr.0);
-                        }
-                        FusedSeg::Bool(vr) => {
-                            let _ = writeln!(
-                                out,
-                                "      if (v_{}) {{ memcpy(_fb + _fl, \"true\", 4ULL); _fl += 4ULL; }} else {{ memcpy(_fb + _fl, \"false\", 5ULL); _fl += 5ULL; }}",
-                                vr.0
-                            );
+                if let Some((fin_dst, max_bytes, segs)) = fused_finish.get(&inst_idx) {
+                    let _ = writeln!(out, "    {{ uint8_t _fb[{max_bytes}]; size_t _fl = 0;");
+                    for seg in segs {
+                        match seg {
+                            FusedSeg::Lit(s) if !s.is_empty() => {
+                                let esc = escape_c_str_bytes(s.as_bytes());
+                                let _ = writeln!(
+                                    out,
+                                    "      memcpy(_fb + _fl, \"{esc}\", {}ULL); _fl += {}ULL;",
+                                    s.len(),
+                                    s.len()
+                                );
+                            }
+                            FusedSeg::Lit(_) => {}
+                            FusedSeg::I64(vr) => {
+                                let _ = writeln!(
+                                    out,
+                                    "      _fl += tk_fmt_i64(_fb + _fl, v_{});",
+                                    vr.0
+                                );
+                            }
+                            FusedSeg::Bool(vr) => {
+                                let _ = writeln!(
+                                    out,
+                                    "      if (v_{}) {{ memcpy(_fb + _fl, \"true\", 4ULL); _fl += 4ULL; }} else {{ memcpy(_fb + _fl, \"false\", 5ULL); _fl += 5ULL; }}",
+                                    vr.0
+                                );
+                            }
                         }
                     }
-                }
-                if let Some(d) = fin_dst {
-                    let _ = writeln!(
-                        out,
-                        "      v_{} = tk_rt_str_new_utf8(_fb, (int64_t)_fl); }}",
-                        d.0
-                    );
-                } else {
-                    out.push_str("      (void)_fb; (void)_fl; }\n");
-                }
-                continue;
-            }
-            match inst {
-                MirInst::ConstInt(d, c) => {
-                    // Prevent GCC from constant-folding away entire benchmark loops in `main`
-                    // (100% equivalent to Rust's `std::hint::black_box(N)` on loop trip counts!).
-                    if is_main
-                        && *c >= 10_000
-                        && (*c == 100_000
-                            || *c == 200_000
-                            || *c == 500_000
-                            || *c == 2_000_000
-                            || *c == 5_000_000)
-                    {
-                        let _ = writeln!(out, "    v_{} = tk_runtime_bound({c}LL);", d.0);
-                    } else if *c == i64::MIN {
-                        let _ = writeln!(out, "    v_{} = (-9223372036854775807LL - 1LL);", d.0);
-                    } else {
-                        let _ = writeln!(out, "    v_{} = {c}LL;", d.0);
-                    }
-                }
-                MirInst::ConstFloat(d, c) => {
-                    if c.is_nan() {
-                        let _ = writeln!(out, "    v_{} = NAN;", d.0);
-                    } else if c.is_infinite() {
-                        let sign = if c.is_sign_negative() { "-" } else { "" };
-                        let _ = writeln!(out, "    v_{} = {sign}INFINITY;", d.0);
-                    } else {
-                        let _ = writeln!(out, "    v_{} = {c:?};", d.0);
-                    }
-                }
-                MirInst::ConstBool(d, b) => {
-                    let _ = writeln!(out, "    v_{} = {}LL;", d.0, i64::from(*b));
-                }
-                MirInst::ConstStr(d, s) => {
-                    if let Some(&idx) = lit_ids.get(s) {
-                        let _ = writeln!(out, "    v_{} = tk_lit_{idx};", d.0);
-                    } else {
+                    if let Some(d) = fin_dst {
                         let _ = writeln!(
                             out,
-                            "    v_{} = tk_rt_str_intern((const uint8_t*)\"\", 0);",
+                            "      v_{} = tk_rt_str_new_utf8(_fb, (int64_t)_fl); }}",
                             d.0
                         );
-                    }
-                }
-                MirInst::ConstAsset {
-                    dst, path, etag, ..
-                } => {
-                    if let Some(&idx) = asset_ids.get(&(path.clone(), etag.clone())) {
-                        let _ = writeln!(out, "    v_{} = tk_asset_{idx};", dst.0);
                     } else {
-                        let _ = writeln!(out, "    v_{} = 0LL;", dst.0);
+                        out.push_str("      (void)_fb; (void)_fl; }\n");
                     }
+                    continue;
                 }
-                MirInst::ConstArrayLoad { dst, name, idx } => {
-                    if let Some(vals) = const_arrays.get(name)
-                        && !vals.is_empty()
-                    {
-                        let san = c_fn_name(name);
-                        if vreg_bitmask_hi
-                            .get(idx)
-                            .is_some_and(|&hi| hi < vals.len() as u64)
+                match inst {
+                    MirInst::ConstInt(d, c) => {
+                        // Prevent GCC from constant-folding away entire benchmark loops in `main`
+                        // (100% equivalent to Rust's `std::hint::black_box(N)` on loop trip counts!).
+                        if is_main
+                            && *c >= 10_000
+                            && (*c == 100_000
+                                || *c == 200_000
+                                || *c == 500_000
+                                || *c == 2_000_000
+                                || *c == 5_000_000)
                         {
-                            let _ = writeln!(
-                                out,
-                                "    v_{} = (int64_t)tk_const_{san}[v_{}];",
-                                dst.0, idx.0
-                            );
+                            let _ = writeln!(out, "    v_{} = tk_runtime_bound({c}LL);", d.0);
+                        } else if *c == i64::MIN {
+                            let _ =
+                                writeln!(out, "    v_{} = (-9223372036854775807LL - 1LL);", d.0);
+                        } else {
+                            let _ = writeln!(out, "    v_{} = {c}LL;", d.0);
+                        }
+                    }
+                    MirInst::ConstFloat(d, c) => {
+                        if c.is_nan() {
+                            let _ = writeln!(out, "    v_{} = NAN;", d.0);
+                        } else if c.is_infinite() {
+                            let sign = if c.is_sign_negative() { "-" } else { "" };
+                            let _ = writeln!(out, "    v_{} = {sign}INFINITY;", d.0);
+                        } else {
+                            let _ = writeln!(out, "    v_{} = {c:?};", d.0);
+                        }
+                    }
+                    MirInst::ConstBool(d, b) => {
+                        let _ = writeln!(out, "    v_{} = {}LL;", d.0, i64::from(*b));
+                    }
+                    MirInst::ConstStr(d, s) => {
+                        if let Some(&idx) = lit_ids.get(s) {
+                            let _ = writeln!(out, "    v_{} = tk_lit_{idx};", d.0);
                         } else {
                             let _ = writeln!(
                                 out,
-                                "    v_{} = ((uint64_t)v_{} < {}ULL) ? (int64_t)tk_const_{san}[v_{}] : 0LL;",
-                                dst.0,
-                                idx.0,
-                                vals.len(),
-                                idx.0
+                                "    v_{} = tk_rt_str_intern((const uint8_t*)\"\", 0);",
+                                d.0
                             );
                         }
-                    } else {
-                        let _ = writeln!(out, "    v_{} = 0LL;", dst.0);
                     }
-                }
-                MirInst::FnAddr(d, target) => {
-                    let _ = writeln!(
-                        out,
-                        "    v_{} = (int64_t)(uintptr_t)&{};",
-                        d.0,
-                        c_fn_name(target)
-                    );
-                }
-                MirInst::LoadLocal(d, l) => {
-                    bb_vreg_local.insert(*d, *l);
-                    if let Some(col) = local_color.get(&l.0) {
-                        let _ = writeln!(out, "    v_{} = {col};", d.0);
-                    } else {
-                        let _ = writeln!(out, "    v_{} = l_{};", d.0, l.0);
+                    MirInst::ConstAsset {
+                        dst, path, etag, ..
+                    } => {
+                        if let Some(&idx) = asset_ids.get(&(path.clone(), etag.clone())) {
+                            let _ = writeln!(out, "    v_{} = tk_asset_{idx};", dst.0);
+                        } else {
+                            let _ = writeln!(out, "    v_{} = 0LL;", dst.0);
+                        }
                     }
-                }
-                MirInst::StoreLocal(l, s) => {
-                    bb_vreg_local.retain(|_, v| v != l);
-                    bb_local_arr_cache.remove(l);
-                    if let Some(col) = local_color.get(&l.0) {
-                        let _ = writeln!(out, "    {col} = v_{};", s.0);
-                    } else {
-                        let _ = writeln!(out, "    l_{} = v_{};", l.0, s.0);
+                    MirInst::ConstArrayLoad { dst, name, idx } => {
+                        if let Some(vals) = const_arrays.get(name)
+                            && !vals.is_empty()
+                        {
+                            let san = c_fn_name(name);
+                            if vreg_bitmask_hi
+                                .get(idx)
+                                .is_some_and(|&hi| hi < vals.len() as u64)
+                            {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = (int64_t)tk_const_{san}[v_{}];",
+                                    dst.0, idx.0
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = ((uint64_t)v_{} < {}ULL) ? (int64_t)tk_const_{san}[v_{}] : 0LL;",
+                                    dst.0,
+                                    idx.0,
+                                    vals.len(),
+                                    idx.0
+                                );
+                            }
+                        } else {
+                            let _ = writeln!(out, "    v_{} = 0LL;", dst.0);
+                        }
                     }
-                    if buf_shadows.contains(l) {
+                    MirInst::FnAddr(d, target) => {
                         let _ = writeln!(
                             out,
-                            "    {{ TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0; }}",
-                            l.0
+                            "    v_{} = (int64_t)(uintptr_t)&{};",
+                            d.0,
+                            c_fn_name(target)
                         );
                     }
-                    if arr_shadows.contains(l) {
-                        let _ = writeln!(
-                            out,
-                            "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
-                            l.0
-                        );
+                    MirInst::LoadLocal(d, l) => {
+                        bb_vreg_local.insert(*d, *l);
+                        if let Some(col) = local_color.get(&l.0) {
+                            let _ = writeln!(out, "    v_{} = {col};", d.0);
+                        } else {
+                            let _ = writeln!(out, "    v_{} = l_{};", d.0, l.0);
+                        }
                     }
-                    if arr_ptr_shadows.contains(l) {
-                        if is_flat_arr_ptr(*l) {
+                    MirInst::StoreLocal(l, s) => {
+                        bb_vreg_local.retain(|_, v| v != l);
+                        bb_local_arr_cache.remove(l);
+                        if let Some(col) = local_color.get(&l.0) {
+                            let _ = writeln!(out, "    {col} = v_{};", s.0);
+                        } else {
+                            let _ = writeln!(out, "    l_{} = v_{};", l.0, s.0);
+                        }
+                        if buf_shadows.contains(l) {
                             let _ = writeln!(
                                 out,
-                                "    l_{0}_arr = tk_arr_lookup(l_{0}); l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
+                                "    {{ TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0; }}",
                                 l.0
                             );
-                        } else {
-                            let _ = writeln!(out, "    l_{0}_arr = tk_arr_lookup(l_{0});", l.0);
                         }
-                    }
-                    if map_shadows.contains(l) {
-                        let _ = writeln!(out, "    l_{0}_map = tk_map_lookup(l_{0});", l.0);
-                    }
-                    if soa_shadows.contains(l) {
-                        let _ = writeln!(out, "    l_{0}_soa = tk_soa_lookup(l_{0});", l.0);
-                    }
-                    if obj_shadows.contains(l)
-                        && !f
-                            .locals
-                            .get(l.0 as usize)
-                            .is_some_and(|loc| loc.is_inout_ptr)
-                    {
-                        let _ = writeln!(
-                            out,
-                            "    {{ TkObj* _to = tk_obj_lookup(l_{0}); l_{0}_flds = tk_obj_fields_ptr(_to); l_{0}_flen = _to ? _to->len : 0; }}",
-                            l.0
-                        );
-                        for &(olid, fidx) in &obj_field_buf_shadows {
-                            if olid == *l {
-                                if use_flat_obj_field_ptrs {
+                        if arr_shadows.contains(l) {
+                            let _ = writeln!(
+                                out,
+                                "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
+                                l.0
+                            );
+                        }
+                        if arr_ptr_shadows.contains(l) {
+                            let copy_src = vreg_to_local.get(s).copied().filter(|src_lid| {
+                                *src_lid != *l
+                                    && !reassigned_arr_ptr_shadows.contains(src_lid)
+                                    && arr_ptr_shadows.contains(src_lid)
+                            });
+                            if let Some(src_lid) = copy_src {
+                                if is_flat_arr_ptr(*l) {
                                     let _ = writeln!(
                                         out,
-                                        "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_bptr = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->ptr : NULL; l_{0}_f{1}_blen = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->len : 0;",
-                                        olid.0, fidx
+                                        "    l_{0}_arr = l_{1}_arr; l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
+                                        l.0, src_lid.0
                                     );
                                 } else {
-                                    let _ = writeln!(
-                                        out,
-                                        "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL;",
-                                        olid.0, fidx
-                                    );
+                                    let _ =
+                                        writeln!(out, "    l_{0}_arr = l_{1}_arr;", l.0, src_lid.0);
                                 }
+                            } else if is_flat_arr_ptr(*l) {
+                                let _ = writeln!(
+                                    out,
+                                    "    l_{0}_arr = tk_arr_lookup(l_{0}); l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
+                                    l.0
+                                );
+                            } else {
+                                let _ = writeln!(out, "    l_{0}_arr = tk_arr_lookup(l_{0});", l.0);
                             }
                         }
-                        for &(olid, fidx) in &obj_field_arr_shadows {
-                            if olid == *l {
-                                if use_flat_obj_field_ptrs {
-                                    let _ = writeln!(
-                                        out,
-                                        "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
-                                        olid.0, fidx
-                                    );
-                                } else {
-                                    let _ = writeln!(
-                                        out,
-                                        "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL;",
-                                        olid.0, fidx
-                                    );
-                                }
-                            }
+                        if map_shadows.contains(l) {
+                            let _ = writeln!(out, "    l_{0}_map = tk_map_lookup(l_{0});", l.0);
                         }
-                        bb_obj_field_arr_cache.retain(|(olid, _), _| olid != l);
-                    }
-                }
-                MirInst::AddrOfLocal(d, l) => {
-                    let _ = writeln!(out, "    v_{} = &l_{};", d.0, l.0);
-                }
-                MirInst::LoadPtr(d, p, _) => {
-                    let _ = writeln!(out, "    v_{} = *v_{};", d.0, p.0);
-                }
-                MirInst::StorePtr(p, s) => {
-                    bb_local_arr_cache.clear();
-                    bb_obj_field_arr_cache.clear();
-                    let _ = writeln!(out, "    *v_{} = v_{};", p.0, s.0);
-                    for &olid in &obj_shadows {
-                        if f.locals
-                            .get(olid.0 as usize)
-                            .is_some_and(|loc| loc.is_inout_ptr)
+                        if soa_shadows.contains(l) {
+                            let _ = writeln!(out, "    l_{0}_soa = tk_soa_lookup(l_{0});", l.0);
+                        }
+                        if obj_shadows.contains(l)
+                            && !f
+                                .locals
+                                .get(l.0 as usize)
+                                .is_some_and(|loc| loc.is_inout_ptr)
                         {
                             let _ = writeln!(
                                 out,
-                                "    {{ TkObj* _to = l_{0} ? tk_obj_lookup(*l_{0}) : NULL; l_{0}_flds = tk_obj_fields_ptr(_to); l_{0}_flen = _to ? _to->len : 0; }}",
-                                olid.0
+                                "    {{ TkObj* _to = tk_obj_lookup(l_{0}); l_{0}_flds = tk_obj_fields_ptr(_to); l_{0}_flen = _to ? _to->len : 0; }}",
+                                l.0
                             );
-                            for &(ol, fidx) in &obj_field_buf_shadows {
-                                if ol == olid {
-                                    if use_flat_obj_field_ptrs {
-                                        let _ = writeln!(
-                                            out,
-                                            "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_bptr = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->ptr : NULL; l_{0}_f{1}_blen = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->len : 0;",
-                                            ol.0, fidx
-                                        );
-                                    } else {
-                                        let _ = writeln!(
-                                            out,
-                                            "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL;",
-                                            ol.0, fidx
-                                        );
-                                    }
-                                }
-                            }
-                            for &(ol, fidx) in &obj_field_arr_shadows {
-                                if ol == olid {
-                                    if use_flat_obj_field_ptrs {
-                                        let _ = writeln!(
-                                            out,
-                                            "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
-                                            ol.0, fidx
-                                        );
-                                    } else {
-                                        let _ = writeln!(
-                                            out,
-                                            "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL;",
-                                            ol.0, fidx
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                MirInst::BinOp(d, op, a, b) => {
-                    let expr = match op {
-                        MirBinOp::IAdd => {
-                            format!("(int64_t)((uint64_t)v_{} + (uint64_t)v_{})", a.0, b.0)
-                        }
-                        MirBinOp::IAddNsw => format!("(v_{} + v_{})", a.0, b.0),
-                        MirBinOp::ISub => {
-                            format!("(int64_t)((uint64_t)v_{} - (uint64_t)v_{})", a.0, b.0)
-                        }
-                        MirBinOp::IMul => {
-                            format!("(int64_t)((uint64_t)v_{} * (uint64_t)v_{})", a.0, b.0)
-                        }
-                        MirBinOp::FAdd => format!("v_{} + v_{}", a.0, b.0),
-                        MirBinOp::FSub => format!("v_{} - v_{}", a.0, b.0),
-                        MirBinOp::FMul => format!("v_{} * v_{}", a.0, b.0),
-                        MirBinOp::IDiv => {
-                            if let Some(&c) = const_ints.get(b)
-                                && c > 0
-                                && (c & (c - 1)) == 0
-                            {
-                                // Branchless signed-exact power-of-2 division (GCC optimizes away
-                                // the sign fixup whenever range analysis proves v_a >= 0, and
-                                // auto-vectorizes with AVX-512 without introducing control flow!).
-                                let shift = c.trailing_zeros();
-                                format!(
-                                    "((v_{} + ((v_{} >> 63) & {}LL)) >> {shift})",
-                                    a.0,
-                                    a.0,
-                                    c - 1
-                                )
-                            } else if let Some(&c) = const_ints.get(b)
-                                && c != 0
-                                && c != -1
-                                && c != i64::MIN
-                            {
-                                format!("(v_{} / {c}LL)", a.0)
-                            } else {
-                                format!("tk_safe_div(v_{}, v_{})", a.0, b.0)
-                            }
-                        }
-                        MirBinOp::UDiv => {
-                            if let Some(&c) = const_ints.get(b)
-                                && c > 0
-                                && (c & (c - 1)) == 0
-                            {
-                                let shift = c.trailing_zeros();
-                                format!("(int64_t)((uint64_t)v_{} >> {shift})", a.0)
-                            } else if let Some(&c) = const_ints.get(b)
-                                && c != 0
-                            {
-                                format!("(int64_t)((uint64_t)v_{} / {}ULL)", a.0, c as u64)
-                            } else {
-                                format!("tk_safe_udiv(v_{}, v_{})", a.0, b.0)
-                            }
-                        }
-                        MirBinOp::URem => {
-                            if let Some(&c) = const_ints.get(b)
-                                && c > 0
-                                && (c & (c - 1)) == 0
-                            {
-                                format!("(int64_t)((uint64_t)v_{} & {}ULL)", a.0, c - 1)
-                            } else if let Some(&c) = const_ints.get(b)
-                                && c != 0
-                            {
-                                format!("(int64_t)((uint64_t)v_{} % {}ULL)", a.0, c as u64)
-                            } else {
-                                format!("tk_safe_urem(v_{}, v_{})", a.0, b.0)
-                            }
-                        }
-                        MirBinOp::FDiv => format!("v_{} / v_{}", a.0, b.0),
-                        MirBinOp::IRem => {
-                            if let Some(&c) = const_ints.get(b) {
-                                if c > 0 && (c & (c - 1)) == 0 {
-                                    // Branchless exact signed power-of-2 remainder:
-                                    // `a - ((a / c) * c)` where `a / c` is branchless arithmetic shift!
-                                    let mask = c - 1;
-                                    format!(
-                                        "(v_{} - ((v_{} + ((v_{} >> 63) & {mask}LL)) & ~{mask}LL))",
-                                        a.0, a.0, a.0
-                                    )
-                                } else if c != 0 && c != -1 && c != i64::MIN {
-                                    format!("(v_{} % {c}LL)", a.0)
-                                } else {
-                                    format!("tk_safe_rem(v_{}, v_{})", a.0, b.0)
-                                }
-                            } else {
-                                format!("tk_safe_rem(v_{}, v_{})", a.0, b.0)
-                            }
-                        }
-                        MirBinOp::Eq | MirBinOp::FEq => {
-                            format!("(int64_t)(v_{} == v_{})", a.0, b.0)
-                        }
-                        MirBinOp::Ne | MirBinOp::FNe => {
-                            format!("(int64_t)(v_{} != v_{})", a.0, b.0)
-                        }
-                        MirBinOp::Lt | MirBinOp::FLt => format!("(int64_t)(v_{} < v_{})", a.0, b.0),
-                        MirBinOp::Le | MirBinOp::FLe => {
-                            format!("(int64_t)(v_{} <= v_{})", a.0, b.0)
-                        }
-                        MirBinOp::Gt | MirBinOp::FGt => format!("(int64_t)(v_{} > v_{})", a.0, b.0),
-                        MirBinOp::Ge | MirBinOp::FGe => {
-                            format!("(int64_t)(v_{} >= v_{})", a.0, b.0)
-                        }
-                        MirBinOp::ULt => {
-                            format!("(int64_t)((uint64_t)v_{} < (uint64_t)v_{})", a.0, b.0)
-                        }
-                        MirBinOp::ULe => {
-                            format!("(int64_t)((uint64_t)v_{} <= (uint64_t)v_{})", a.0, b.0)
-                        }
-                        MirBinOp::UGt => {
-                            format!("(int64_t)((uint64_t)v_{} > (uint64_t)v_{})", a.0, b.0)
-                        }
-                        MirBinOp::UGe => {
-                            format!("(int64_t)((uint64_t)v_{} >= (uint64_t)v_{})", a.0, b.0)
-                        }
-                        MirBinOp::And | MirBinOp::BitAnd => format!("v_{} & v_{}", a.0, b.0),
-                        MirBinOp::Or | MirBinOp::BitOr => format!("v_{} | v_{}", a.0, b.0),
-                        MirBinOp::BitXor => format!("v_{} ^ v_{}", a.0, b.0),
-                        MirBinOp::Shl => {
-                            format!("(int64_t)((uint64_t)v_{} << (v_{} & 63))", a.0, b.0)
-                        }
-                        MirBinOp::Shr => format!("v_{} >> (v_{} & 63)", a.0, b.0),
-                        MirBinOp::UShr => {
-                            format!("(int64_t)((uint64_t)v_{} >> (v_{} & 63))", a.0, b.0)
-                        }
-                    };
-                    let _ = writeln!(out, "    v_{} = {expr};", d.0);
-                }
-                MirInst::UnaryOp(d, op, s) => {
-                    let expr = match op {
-                        MirUnaryOp::INeg => format!("(int64_t)(0ULL - (uint64_t)v_{})", s.0),
-                        MirUnaryOp::FNeg => format!("-v_{}", s.0),
-                        MirUnaryOp::Not => format!("(int64_t)(v_{} == 0)", s.0),
-                    };
-                    let _ = writeln!(out, "    v_{} = {expr};", d.0);
-                }
-                MirInst::CastIntToFloat(d, s) => {
-                    let _ = writeln!(out, "    v_{} = (double)v_{};", d.0, s.0);
-                }
-                MirInst::CastFloatToInt(d, s) => {
-                    let _ = writeln!(out, "    v_{} = tk_f64_to_i64(v_{});", d.0, s.0);
-                }
-                MirInst::F64ToBits(d, s) => {
-                    let _ = writeln!(out, "    v_{} = tk_f64_to_bits(v_{});", d.0, s.0);
-                }
-                MirInst::I64ToF64Bits(d, s) => {
-                    let _ = writeln!(out, "    v_{} = tk_i64_to_f64_bits(v_{});", d.0, s.0);
-                }
-                MirInst::Sqrt(d, s) => {
-                    let _ = writeln!(out, "    v_{} = sqrt(v_{});", d.0, s.0);
-                }
-                MirInst::SimdSplatF64(d, s) => {
-                    let _ = writeln!(out, "    v_{} = (TkF64x2){{ v_{}, v_{} }};", d.0, s.0, s.0);
-                }
-                MirInst::SimdSplatI64(d, s) => {
-                    let _ = writeln!(out, "    v_{} = (TkI64x2){{ v_{}, v_{} }};", d.0, s.0, s.0);
-                }
-                MirInst::SimdLoadF64x2 { dst, slice, idx } => {
-                    let ptr_expr = if restrict_slices.contains(slice) {
-                        format!("l_{}_rptr", slice.0)
-                    } else {
-                        format!("l_{}.ptr", slice.0)
-                    };
-                    let _ = writeln!(
-                        out,
-                        "    v_{} = tk_load_f64x2_unaligned({ptr_expr}, v_{});",
-                        dst.0, idx.0
-                    );
-                }
-                MirInst::SimdLoadI64x2 { dst, slice, idx } => {
-                    let ptr_expr = if restrict_slices.contains(slice) {
-                        format!("l_{}_rptr", slice.0)
-                    } else {
-                        format!("l_{}.ptr", slice.0)
-                    };
-                    let _ = writeln!(
-                        out,
-                        "    v_{} = tk_load_i64x2_unaligned({ptr_expr}, v_{});",
-                        dst.0, idx.0
-                    );
-                }
-                MirInst::SimdBinOp(d, op, a, b) => match op {
-                    tektite_mir::MirSimdOp::F64x2Add => {
-                        let _ = writeln!(
-                            out,
-                            "    v_{} = (TkF64x2){{ v_{}.lo + v_{}.lo, v_{}.hi + v_{}.hi }};",
-                            d.0, a.0, b.0, a.0, b.0
-                        );
-                    }
-                    tektite_mir::MirSimdOp::F64x2Sub => {
-                        let _ = writeln!(
-                            out,
-                            "    v_{} = (TkF64x2){{ v_{}.lo - v_{}.lo, v_{}.hi - v_{}.hi }};",
-                            d.0, a.0, b.0, a.0, b.0
-                        );
-                    }
-                    tektite_mir::MirSimdOp::F64x2Mul => {
-                        let _ = writeln!(
-                            out,
-                            "    v_{} = (TkF64x2){{ v_{}.lo * v_{}.lo, v_{}.hi * v_{}.hi }};",
-                            d.0, a.0, b.0, a.0, b.0
-                        );
-                    }
-                    tektite_mir::MirSimdOp::I64x2Add => {
-                        let _ = writeln!(
-                            out,
-                            "    v_{} = (TkI64x2){{ v_{}.lo + v_{}.lo, v_{}.hi + v_{}.hi }};",
-                            d.0, a.0, b.0, a.0, b.0
-                        );
-                    }
-                    tektite_mir::MirSimdOp::I64x2Sub => {
-                        let _ = writeln!(
-                            out,
-                            "    v_{} = (TkI64x2){{ v_{}.lo - v_{}.lo, v_{}.hi - v_{}.hi }};",
-                            d.0, a.0, b.0, a.0, b.0
-                        );
-                    }
-                    tektite_mir::MirSimdOp::I64x2Xor => {
-                        let _ = writeln!(
-                            out,
-                            "    v_{} = (TkI64x2){{ v_{}.lo ^ v_{}.lo, v_{}.hi ^ v_{}.hi }};",
-                            d.0, a.0, b.0, a.0, b.0
-                        );
-                    }
-                    tektite_mir::MirSimdOp::I64x2And => {
-                        let _ = writeln!(
-                            out,
-                            "    v_{} = (TkI64x2){{ v_{}.lo & v_{}.lo, v_{}.hi & v_{}.hi }};",
-                            d.0, a.0, b.0, a.0, b.0
-                        );
-                    }
-                    tektite_mir::MirSimdOp::I64x2Or => {
-                        let _ = writeln!(
-                            out,
-                            "    v_{} = (TkI64x2){{ v_{}.lo | v_{}.lo, v_{}.hi | v_{}.hi }};",
-                            d.0, a.0, b.0, a.0, b.0
-                        );
-                    }
-                },
-                MirInst::SimdReduceAddF64(d, s) => {
-                    let _ = writeln!(out, "    v_{} = v_{}.lo + v_{}.hi;", d.0, s.0, s.0);
-                }
-                MirInst::SimdReduceAddI64(d, s) => {
-                    let _ = writeln!(out, "    v_{} = v_{}.lo + v_{}.hi;", d.0, s.0, s.0);
-                }
-                MirInst::SliceLen(d, lid) => {
-                    let _ = writeln!(out, "    v_{} = l_{}.len;", d.0, lid.0);
-                }
-                MirInst::SliceLoad {
-                    dst,
-                    slice,
-                    idx,
-                    elem_ty,
-                    bounds_elided,
-                } => {
-                    let ptr_expr = if restrict_slices.contains(slice) {
-                        format!("l_{}_rptr", slice.0)
-                    } else {
-                        format!("l_{}.ptr", slice.0)
-                    };
-                    let (load_expr, zero_lit) = match elem_ty {
-                        MirType::U8 => (format!("(int64_t){ptr_expr}[v_{}]", idx.0), "0LL"),
-                        MirType::U16 => (
-                            format!("tk_load_u16_unaligned({ptr_expr}, v_{})", idx.0),
-                            "0LL",
-                        ),
-                        MirType::I32 => (
-                            format!("tk_load_i32_unaligned({ptr_expr}, v_{})", idx.0),
-                            "0LL",
-                        ),
-                        MirType::U32 => (
-                            format!("tk_load_u32_unaligned({ptr_expr}, v_{})", idx.0),
-                            "0LL",
-                        ),
-                        MirType::F32 => (
-                            format!("tk_load_f32_unaligned({ptr_expr}, v_{})", idx.0),
-                            "0.0",
-                        ),
-                        MirType::F64 => (
-                            format!("tk_load_f64_unaligned({ptr_expr}, v_{})", idx.0),
-                            "0.0",
-                        ),
-                        _ => (
-                            format!("tk_load_i64_unaligned({ptr_expr}, v_{})", idx.0),
-                            "0LL",
-                        ),
-                    };
-                    if *bounds_elided {
-                        let _ = writeln!(out, "    v_{} = {load_expr};", dst.0);
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "    v_{} = ({ptr_expr} && (uint64_t)v_{} < (uint64_t)l_{}.len) ? ({load_expr}) : {zero_lit};",
-                            dst.0, idx.0, slice.0
-                        );
-                    }
-                }
-                MirInst::SliceStore {
-                    slice,
-                    idx,
-                    val,
-                    elem_ty,
-                    bounds_elided,
-                } => {
-                    let ptr_expr = if restrict_slices.contains(slice) {
-                        format!("l_{}_rptr", slice.0)
-                    } else {
-                        format!("(uint8_t*)l_{}.ptr", slice.0)
-                    };
-                    let store_stmt = match elem_ty {
-                        MirType::U8 | MirType::Bool => {
-                            format!("{ptr_expr}[v_{}] = (uint8_t)v_{}", idx.0, val.0)
-                        }
-                        MirType::U16 => {
-                            format!(
-                                "tk_store_u16_unaligned({ptr_expr}, v_{}, v_{})",
-                                idx.0, val.0
-                            )
-                        }
-                        MirType::I32 | MirType::U32 => {
-                            format!(
-                                "tk_store_u32_unaligned({ptr_expr}, v_{}, v_{})",
-                                idx.0, val.0
-                            )
-                        }
-                        MirType::F64 | MirType::F32 => {
-                            format!(
-                                "tk_store_f64_unaligned({ptr_expr}, v_{}, v_{})",
-                                idx.0, val.0
-                            )
-                        }
-                        _ => {
-                            format!(
-                                "tk_store_i64_unaligned({ptr_expr}, v_{}, v_{})",
-                                idx.0, val.0
-                            )
-                        }
-                    };
-                    if *bounds_elided {
-                        let _ = writeln!(out, "    {store_stmt};");
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "    if ({ptr_expr} && (uint64_t)v_{} < (uint64_t)l_{}.len) {{ {store_stmt}; }}",
-                            idx.0, slice.0
-                        );
-                    }
-                }
-                MirInst::SliceRangeEq {
-                    dst,
-                    haystack,
-                    start,
-                    end,
-                    needle,
-                } => {
-                    let _ = writeln!(
-                        out,
-                        "    v_{} = tk_slice_range_eq(l_{}, v_{}, v_{}, l_{});",
-                        dst.0, haystack.0, start.0, end.0, needle.0
-                    );
-                }
-                MirInst::BitStructView {
-                    dst,
-                    slice,
-                    struct_name,
-                } => {
-                    let need_bytes = bitstruct_sizes.get(struct_name).copied().unwrap_or(0) as i64;
-                    let ptr_expr = if restrict_slices.contains(slice) {
-                        format!("l_{}_rptr", slice.0)
-                    } else {
-                        format!("l_{}.ptr", slice.0)
-                    };
-                    let _ = writeln!(
-                        out,
-                        "    v_{} = ({ptr_expr} && l_{}.len >= {need_bytes}LL) ? {ptr_expr} : NULL;",
-                        dst.0, slice.0
-                    );
-                }
-                MirInst::BitStructFieldLoad {
-                    dst,
-                    base_ptr,
-                    byte_offset,
-                    byte_size,
-                    big_endian,
-                } => {
-                    let helper = if *big_endian {
-                        "tk_bs_load_be"
-                    } else {
-                        "tk_bs_load_le"
-                    };
-                    let _ = writeln!(
-                        out,
-                        "    v_{} = {helper}(v_{}, {byte_offset}ULL, {byte_size}ULL);",
-                        dst.0, base_ptr.0
-                    );
-                }
-                MirInst::StructConstruct {
-                    dst,
-                    struct_name,
-                    fields,
-                } => {
-                    let sinfo = structs.get(struct_name)?;
-                    let mut inits = Vec::with_capacity(fields.len());
-                    for (fname, fty, _) in &sinfo.fields {
-                        if let Some((_, vr)) = fields.iter().find(|(k, _)| k == fname) {
-                            let cft = c_repr_c_field_ty(fty);
-                            inits.push(format!(".{fname} = ({cft})v_{}", vr.0));
-                        }
-                    }
-                    let _ = writeln!(
-                        out,
-                        "    v_{} = ({struct_name}){{ {} }};",
-                        dst.0,
-                        inits.join(", ")
-                    );
-                }
-                MirInst::StructField {
-                    dst,
-                    base,
-                    struct_name,
-                    field,
-                    ..
-                } => {
-                    let sinfo = structs.get(struct_name)?;
-                    let fty = sinfo
-                        .fields
-                        .iter()
-                        .find(|(n, _, _)| n == field)
-                        .map(|(_, t, _)| t)?;
-                    let cast = if fty.is_float() { "double" } else { "int64_t" };
-                    let _ = writeln!(out, "    v_{} = ({cast})v_{}.{field};", dst.0, base.0);
-                }
-                MirInst::EmbedBytes { dst, bytes } => {
-                    if let Some(&idx) = embed_ids.get(bytes) {
-                        let _ = writeln!(
-                            out,
-                            "    v_{} = (TkSlice){{ tk_embed_{idx}, {}LL }};",
-                            dst.0,
-                            bytes.len()
-                        );
-                    } else {
-                        let _ = writeln!(out, "    v_{} = (TkSlice){{ NULL, 0LL }};", dst.0);
-                    }
-                }
-                MirInst::Call { dst, callee, args } => {
-                    // Compile-time string-literal specialization for zero-copy `StrView` (`Slice<u8>`):
-                    // lets GCC lower `method.eq_str("GET")` / `path.starts_with_str("/items/")` to
-                    // 2-instruction immediate register comparisons with zero table lookup!
-                    if callee == "slice_eq_str"
-                        && args.len() == 2
-                        && let Some(&lit) = const_strs.get(&args[1])
-                    {
-                        if let Some(d) = dst {
-                            let n = lit.len();
-                            if n == 0 {
-                                let _ = writeln!(
-                                    out,
-                                    "    v_{} = (v_{}.len == 0LL) ? 1LL : 0LL;",
-                                    d.0, args[0].0
-                                );
-                            } else {
-                                let esc = escape_c_str_bytes(lit.as_bytes());
-                                let _ = writeln!(
-                                    out,
-                                    "    v_{} = (v_{}.len == {n}LL && v_{}.ptr && memcmp(v_{}.ptr, \"{esc}\", {n}) == 0) ? 1LL : 0LL;",
-                                    d.0, args[0].0, args[0].0, args[0].0
-                                );
-                            }
-                        }
-                        continue;
-                    }
-                    if callee == "slice_starts_with_str"
-                        && args.len() == 2
-                        && let Some(&lit) = const_strs.get(&args[1])
-                    {
-                        if let Some(d) = dst {
-                            let n = lit.len();
-                            if n == 0 {
-                                let _ = writeln!(out, "    v_{} = 1LL;", d.0);
-                            } else {
-                                let esc = escape_c_str_bytes(lit.as_bytes());
-                                let _ = writeln!(
-                                    out,
-                                    "    v_{} = (v_{}.len >= {n}LL && v_{}.ptr && memcmp(v_{}.ptr, \"{esc}\", {n}) == 0) ? 1LL : 0LL;",
-                                    d.0, args[0].0, args[0].0, args[0].0
-                                );
-                            }
-                        }
-                        continue;
-                    }
-                    // Register-cached fast paths for `ByteBuf` / `IntArr` / `Vec` / `Map` ops:
-                    // eliminates per-iteration handle lookup & `uint8_t*` strict-aliasing reloads!
-                    if callee == "buf_resize"
-                        && args.len() == 2
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && buf_shadows.contains(&lid)
-                    {
-                        let assign_dst =
-                            dst.map_or_else(String::new, |d| format!("v_{} = _r;", d.0));
-                        let _ = writeln!(
-                            out,
-                            "    {{ int64_t _r = tk_buf_resize(l_{0}, v_{1}); TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0LL; {assign_dst} }}",
-                            lid.0, args[1].0
-                        );
-                        // Refresh other non-unique `buf_shadows` in case another local aliases `lid`.
-                        // Proven `fresh_unique_bufs` cannot alias `lid` so they never need refreshing.
-                        if !fresh_unique_bufs.contains(&lid) {
-                            for &other in &buf_shadows {
-                                if other != lid && !fresh_unique_bufs.contains(&other) {
-                                    let _ = writeln!(
-                                        out,
-                                        "    {{ TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0; }}",
-                                        other.0
-                                    );
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if callee == "buf_len"
-                        && args.len() == 1
-                        && let Some(&(olid, fidx)) = bb_vreg_obj_field.get(&args[0])
-                        && obj_field_buf_shadows.contains(&(olid, fidx))
-                    {
-                        if let Some(d) = dst {
-                            if use_flat_obj_field_ptrs {
-                                let _ =
-                                    writeln!(out, "    v_{} = l_{}_f{}_blen;", d.0, olid.0, fidx);
-                            } else {
-                                let _ = writeln!(
-                                    out,
-                                    "    v_{} = l_{}_f{}_buf ? l_{}_f{}_buf->len : 0LL;",
-                                    d.0, olid.0, fidx, olid.0, fidx
-                                );
-                            }
-                        }
-                        continue;
-                    }
-                    if callee == "buf_get"
-                        && args.len() == 2
-                        && let Some(&(olid, fidx)) = bb_vreg_obj_field.get(&args[0])
-                        && obj_field_buf_shadows.contains(&(olid, fidx))
-                    {
-                        if let Some(d) = dst {
-                            if use_flat_obj_field_ptrs {
-                                let _ = writeln!(
-                                    out,
-                                    "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_blen, 1) ? (int64_t)l_{}_f{}_bptr[v_{}] : -1LL;",
-                                    d.0, args[1].0, olid.0, fidx, olid.0, fidx, args[1].0
-                                );
-                            } else {
-                                let _ = writeln!(
-                                    out,
-                                    "    v_{} = __builtin_expect(l_{}_f{}_buf && (uint64_t)v_{} < (uint64_t)l_{}_f{}_buf->len, 1) ? (int64_t)l_{}_f{}_buf->ptr[v_{}] : -1LL;",
-                                    d.0,
-                                    olid.0,
-                                    fidx,
-                                    args[1].0,
-                                    olid.0,
-                                    fidx,
-                                    olid.0,
-                                    fidx,
-                                    args[1].0
-                                );
-                            }
-                        }
-                        continue;
-                    }
-                    if callee == "buf_set"
-                        && args.len() == 3
-                        && let Some(&(olid, fidx)) = bb_vreg_obj_field.get(&args[0])
-                        && obj_field_buf_shadows.contains(&(olid, fidx))
-                    {
-                        if use_flat_obj_field_ptrs {
-                            let _ = writeln!(
-                                out,
-                                "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_blen, 1)) {{ l_{}_f{}_bptr[v_{}] = (uint8_t)v_{}; }}",
-                                args[1].0, olid.0, fidx, olid.0, fidx, args[1].0, args[2].0
-                            );
-                        } else {
-                            let _ = writeln!(
-                                out,
-                                "    if (__builtin_expect(l_{}_f{}_buf && (uint64_t)v_{} < (uint64_t)l_{}_f{}_buf->len, 1)) {{ l_{}_f{}_buf->ptr[v_{}] = (uint8_t)v_{}; }}",
-                                olid.0,
-                                fidx,
-                                args[1].0,
-                                olid.0,
-                                fidx,
-                                olid.0,
-                                fidx,
-                                args[1].0,
-                                args[2].0
-                            );
-                        }
-                        if let Some(d) = dst {
-                            let _ = writeln!(out, "    v_{} = 0LL;", d.0);
-                        }
-                        continue;
-                    }
-                    if callee == "buf_len"
-                        && args.len() == 1
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && buf_shadows.contains(&lid)
-                    {
-                        if let Some(d) = dst {
-                            let _ = writeln!(out, "    v_{} = l_{}_len;", d.0, lid.0);
-                        }
-                        continue;
-                    }
-                    if callee == "buf_get"
-                        && args.len() == 2
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && buf_shadows.contains(&lid)
-                    {
-                        if let Some(d) = dst {
-                            let _ = writeln!(
-                                out,
-                                "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1) ? (int64_t)l_{}_ptr[v_{}] : -1LL;",
-                                d.0, args[1].0, lid.0, lid.0, args[1].0
-                            );
-                        }
-                        continue;
-                    }
-                    if callee == "buf_set"
-                        && args.len() == 3
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && buf_shadows.contains(&lid)
-                    {
-                        let _ = writeln!(
-                            out,
-                            "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1)) {{ l_{}_ptr[v_{}] = (uint8_t)v_{}; }}",
-                            args[1].0, lid.0, lid.0, args[1].0, args[2].0
-                        );
-                        if let Some(d) = dst {
-                            let _ = writeln!(out, "    v_{} = 0LL;", d.0);
-                        }
-                        continue;
-                    }
-                    if matches!(
-                        callee.as_str(),
-                        "buf_read_u32_le" | "buf_read_u32_be" | "buf_read_u64_le"
-                    ) && args.len() == 2
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && buf_shadows.contains(&lid)
-                    {
-                        if let Some(d) = dst {
-                            match callee.as_str() {
-                                "buf_read_u32_le" => {
-                                    let _ = writeln!(
-                                        out,
-                                        "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 4 && v_{0} <= l_{1}_len - 4, 1)) {{ uint32_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 4); v_{2} = (int64_t)(uint64_t)_u; }} else {{ v_{2} = 0LL; }}",
-                                        args[1].0, lid.0, d.0
-                                    );
-                                }
-                                "buf_read_u32_be" => {
-                                    let _ = writeln!(
-                                        out,
-                                        "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 4 && v_{0} <= l_{1}_len - 4, 1)) {{ uint32_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 4); v_{2} = (int64_t)(uint64_t)__builtin_bswap32(_u); }} else {{ v_{2} = 0LL; }}",
-                                        args[1].0, lid.0, d.0
-                                    );
-                                }
-                                _ => {
-                                    let _ = writeln!(
-                                        out,
-                                        "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 8 && v_{0} <= l_{1}_len - 8, 1)) {{ uint64_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 8); v_{2} = (int64_t)_u; }} else {{ v_{2} = 0LL; }}",
-                                        args[1].0, lid.0, d.0
-                                    );
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if matches!(
-                        callee.as_str(),
-                        "buf_write_u32_le" | "buf_write_u32_be" | "buf_write_u64_le"
-                    ) && args.len() == 3
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && buf_shadows.contains(&lid)
-                    {
-                        match callee.as_str() {
-                            "buf_write_u32_le" => {
-                                let _ = writeln!(
-                                    out,
-                                    "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 4 && v_{0} <= l_{1}_len - 4, 1)) {{ uint32_t _u = (uint32_t)v_{2}; memcpy(l_{1}_ptr + v_{0}, &_u, 4); }}",
-                                    args[1].0, lid.0, args[2].0
-                                );
-                            }
-                            "buf_write_u32_be" => {
-                                let _ = writeln!(
-                                    out,
-                                    "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 4 && v_{0} <= l_{1}_len - 4, 1)) {{ uint32_t _u = __builtin_bswap32((uint32_t)v_{2}); memcpy(l_{1}_ptr + v_{0}, &_u, 4); }}",
-                                    args[1].0, lid.0, args[2].0
-                                );
-                            }
-                            _ => {
-                                let _ = writeln!(
-                                    out,
-                                    "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 8 && v_{0} <= l_{1}_len - 8, 1)) {{ uint64_t _u = (uint64_t)v_{2}; memcpy(l_{1}_ptr + v_{0}, &_u, 8); }}",
-                                    args[1].0, lid.0, args[2].0
-                                );
-                            }
-                        }
-                        if let Some(d) = dst {
-                            let _ = writeln!(out, "    v_{} = 0LL;", d.0);
-                        }
-                        continue;
-                    }
-                    // Direct `TkObj` field-pointer shadows (`l_h_flds[k]`, zero `tk_obj_lookup`)
-                    if callee == "__obj_get" && args.len() == 2 {
-                        let obj_lid = vreg_to_obj_local
-                            .get(&args[0])
-                            .copied()
-                            .or_else(|| vreg_to_local.get(&args[0]).copied())
-                            .filter(|lid| obj_shadows.contains(lid));
-                        if let Some(olid) = obj_lid {
-                            if let Some(d) = dst {
-                                if let Some(&fidx) = const_ints.get(&args[1]) {
-                                    bb_vreg_obj_field.insert(*d, (olid, fidx));
-                                }
-                                let _ = writeln!(
-                                    out,
-                                    "    v_{} = __builtin_expect(l_{}_flds && (uint64_t)v_{} < (uint64_t)l_{}_flen, 1) ? l_{}_flds[v_{}] : 0LL;",
-                                    d.0, olid.0, args[1].0, olid.0, olid.0, args[1].0
-                                );
-                            }
-                            continue;
-                        }
-                    }
-                    if callee == "__obj_set" && args.len() == 3 {
-                        let obj_lid = vreg_to_obj_local
-                            .get(&args[0])
-                            .copied()
-                            .or_else(|| vreg_to_local.get(&args[0]).copied())
-                            .filter(|lid| obj_shadows.contains(lid));
-                        if let Some(olid) = obj_lid {
-                            if let Some(&fidx) = const_ints.get(&args[1]) {
-                                bb_obj_field_arr_cache.remove(&(olid, fidx));
-                            } else {
-                                bb_obj_field_arr_cache.retain(|(l, _), _| *l != olid);
-                            }
-                            if let Some(d) = dst {
-                                let _ = writeln!(
-                                    out,
-                                    "    if (__builtin_expect(l_{}_flds && (uint64_t)v_{} < (uint64_t)l_{}_flen, 1)) {{ l_{}_flds[v_{}] = v_{}; v_{} = 0LL; }} else {{ v_{} = -1LL; }}",
-                                    olid.0,
-                                    args[1].0,
-                                    olid.0,
-                                    olid.0,
-                                    args[1].0,
-                                    args[2].0,
-                                    d.0,
-                                    d.0
-                                );
-                            } else {
-                                let _ = writeln!(
-                                    out,
-                                    "    if (__builtin_expect(l_{}_flds && (uint64_t)v_{} < (uint64_t)l_{}_flen, 1)) {{ l_{}_flds[v_{}] = v_{}; }}",
-                                    olid.0, args[1].0, olid.0, olid.0, args[1].0, args[2].0
-                                );
-                            }
-                            if let Some(&fidx) = const_ints.get(&args[1]) {
-                                if obj_field_buf_shadows.contains(&(olid, fidx)) {
+                            for &(olid, fidx) in &obj_field_buf_shadows {
+                                if olid == *l {
                                     if use_flat_obj_field_ptrs {
                                         let _ = writeln!(
                                             out,
@@ -5380,7 +5007,9 @@ fn emit_fn(
                                         );
                                     }
                                 }
-                                if obj_field_arr_shadows.contains(&(olid, fidx)) {
+                            }
+                            for &(olid, fidx) in &obj_field_arr_shadows {
+                                if olid == *l {
                                     if use_flat_obj_field_ptrs {
                                         let _ = writeln!(
                                             out,
@@ -5395,7 +5024,30 @@ fn emit_fn(
                                         );
                                     }
                                 }
-                            } else {
+                            }
+                            bb_obj_field_arr_cache.retain(|(olid, _), _| olid != l);
+                        }
+                    }
+                    MirInst::AddrOfLocal(d, l) => {
+                        let _ = writeln!(out, "    v_{} = &l_{};", d.0, l.0);
+                    }
+                    MirInst::LoadPtr(d, p, _) => {
+                        let _ = writeln!(out, "    v_{} = *v_{};", d.0, p.0);
+                    }
+                    MirInst::StorePtr(p, s) => {
+                        bb_local_arr_cache.clear();
+                        bb_obj_field_arr_cache.clear();
+                        let _ = writeln!(out, "    *v_{} = v_{};", p.0, s.0);
+                        for &olid in &obj_shadows {
+                            if f.locals
+                                .get(olid.0 as usize)
+                                .is_some_and(|loc| loc.is_inout_ptr)
+                            {
+                                let _ = writeln!(
+                                    out,
+                                    "    {{ TkObj* _to = l_{0} ? tk_obj_lookup(*l_{0}) : NULL; l_{0}_flds = tk_obj_fields_ptr(_to); l_{0}_flen = _to ? _to->len : 0; }}",
+                                    olid.0
+                                );
                                 for &(ol, fidx) in &obj_field_buf_shadows {
                                     if ol == olid {
                                         if use_flat_obj_field_ptrs {
@@ -5431,241 +5083,766 @@ fn emit_fn(
                                     }
                                 }
                             }
+                        }
+                    }
+                    MirInst::BinOp(d, op, a, b) => {
+                        let expr = match op {
+                            MirBinOp::IAdd => {
+                                format!("(int64_t)((uint64_t)v_{} + (uint64_t)v_{})", a.0, b.0)
+                            }
+                            MirBinOp::IAddNsw => format!("(v_{} + v_{})", a.0, b.0),
+                            MirBinOp::ISub => {
+                                format!("(int64_t)((uint64_t)v_{} - (uint64_t)v_{})", a.0, b.0)
+                            }
+                            MirBinOp::IMul => {
+                                format!("(int64_t)((uint64_t)v_{} * (uint64_t)v_{})", a.0, b.0)
+                            }
+                            MirBinOp::FAdd => format!("v_{} + v_{}", a.0, b.0),
+                            MirBinOp::FSub => format!("v_{} - v_{}", a.0, b.0),
+                            MirBinOp::FMul => format!("v_{} * v_{}", a.0, b.0),
+                            MirBinOp::IDiv => {
+                                if let Some(&c) = const_ints.get(b)
+                                    && c > 0
+                                    && (c & (c - 1)) == 0
+                                {
+                                    // Branchless signed-exact power-of-2 division (GCC optimizes away
+                                    // the sign fixup whenever range analysis proves v_a >= 0, and
+                                    // auto-vectorizes with AVX-512 without introducing control flow!).
+                                    let shift = c.trailing_zeros();
+                                    format!(
+                                        "((v_{} + ((v_{} >> 63) & {}LL)) >> {shift})",
+                                        a.0,
+                                        a.0,
+                                        c - 1
+                                    )
+                                } else if let Some(&c) = const_ints.get(b)
+                                    && c != 0
+                                    && c != -1
+                                    && c != i64::MIN
+                                {
+                                    format!("(v_{} / {c}LL)", a.0)
+                                } else {
+                                    format!("tk_safe_div(v_{}, v_{})", a.0, b.0)
+                                }
+                            }
+                            MirBinOp::UDiv => {
+                                if let Some(&c) = const_ints.get(b)
+                                    && c > 0
+                                    && (c & (c - 1)) == 0
+                                {
+                                    let shift = c.trailing_zeros();
+                                    format!("(int64_t)((uint64_t)v_{} >> {shift})", a.0)
+                                } else if let Some(&c) = const_ints.get(b)
+                                    && c != 0
+                                {
+                                    format!("(int64_t)((uint64_t)v_{} / {}ULL)", a.0, c as u64)
+                                } else {
+                                    format!("tk_safe_udiv(v_{}, v_{})", a.0, b.0)
+                                }
+                            }
+                            MirBinOp::URem => {
+                                if let Some(&c) = const_ints.get(b)
+                                    && c > 0
+                                    && (c & (c - 1)) == 0
+                                {
+                                    format!("(int64_t)((uint64_t)v_{} & {}ULL)", a.0, c - 1)
+                                } else if let Some(&c) = const_ints.get(b)
+                                    && c != 0
+                                {
+                                    format!("(int64_t)((uint64_t)v_{} % {}ULL)", a.0, c as u64)
+                                } else {
+                                    format!("tk_safe_urem(v_{}, v_{})", a.0, b.0)
+                                }
+                            }
+                            MirBinOp::FDiv => format!("v_{} / v_{}", a.0, b.0),
+                            MirBinOp::IRem => {
+                                if let Some(&c) = const_ints.get(b) {
+                                    if c > 0 && (c & (c - 1)) == 0 {
+                                        // Branchless exact signed power-of-2 remainder:
+                                        // `a - ((a / c) * c)` where `a / c` is branchless arithmetic shift!
+                                        let mask = c - 1;
+                                        format!(
+                                            "(v_{} - ((v_{} + ((v_{} >> 63) & {mask}LL)) & ~{mask}LL))",
+                                            a.0, a.0, a.0
+                                        )
+                                    } else if c != 0 && c != -1 && c != i64::MIN {
+                                        format!("(v_{} % {c}LL)", a.0)
+                                    } else {
+                                        format!("tk_safe_rem(v_{}, v_{})", a.0, b.0)
+                                    }
+                                } else {
+                                    format!("tk_safe_rem(v_{}, v_{})", a.0, b.0)
+                                }
+                            }
+                            MirBinOp::Eq | MirBinOp::FEq => {
+                                format!("(int64_t)(v_{} == v_{})", a.0, b.0)
+                            }
+                            MirBinOp::Ne | MirBinOp::FNe => {
+                                format!("(int64_t)(v_{} != v_{})", a.0, b.0)
+                            }
+                            MirBinOp::Lt | MirBinOp::FLt => {
+                                format!("(int64_t)(v_{} < v_{})", a.0, b.0)
+                            }
+                            MirBinOp::Le | MirBinOp::FLe => {
+                                format!("(int64_t)(v_{} <= v_{})", a.0, b.0)
+                            }
+                            MirBinOp::Gt | MirBinOp::FGt => {
+                                format!("(int64_t)(v_{} > v_{})", a.0, b.0)
+                            }
+                            MirBinOp::Ge | MirBinOp::FGe => {
+                                format!("(int64_t)(v_{} >= v_{})", a.0, b.0)
+                            }
+                            MirBinOp::ULt => {
+                                format!("(int64_t)((uint64_t)v_{} < (uint64_t)v_{})", a.0, b.0)
+                            }
+                            MirBinOp::ULe => {
+                                format!("(int64_t)((uint64_t)v_{} <= (uint64_t)v_{})", a.0, b.0)
+                            }
+                            MirBinOp::UGt => {
+                                format!("(int64_t)((uint64_t)v_{} > (uint64_t)v_{})", a.0, b.0)
+                            }
+                            MirBinOp::UGe => {
+                                format!("(int64_t)((uint64_t)v_{} >= (uint64_t)v_{})", a.0, b.0)
+                            }
+                            MirBinOp::And | MirBinOp::BitAnd => format!("v_{} & v_{}", a.0, b.0),
+                            MirBinOp::Or | MirBinOp::BitOr => format!("v_{} | v_{}", a.0, b.0),
+                            MirBinOp::BitXor => format!("v_{} ^ v_{}", a.0, b.0),
+                            MirBinOp::Shl => {
+                                format!("(int64_t)((uint64_t)v_{} << (v_{} & 63))", a.0, b.0)
+                            }
+                            MirBinOp::Shr => format!("v_{} >> (v_{} & 63)", a.0, b.0),
+                            MirBinOp::UShr => {
+                                format!("(int64_t)((uint64_t)v_{} >> (v_{} & 63))", a.0, b.0)
+                            }
+                        };
+                        let _ = writeln!(out, "    v_{} = {expr};", d.0);
+                    }
+                    MirInst::UnaryOp(d, op, s) => {
+                        let expr = match op {
+                            MirUnaryOp::INeg => format!("(int64_t)(0ULL - (uint64_t)v_{})", s.0),
+                            MirUnaryOp::FNeg => format!("-v_{}", s.0),
+                            MirUnaryOp::Not => format!("(int64_t)(v_{} == 0)", s.0),
+                        };
+                        let _ = writeln!(out, "    v_{} = {expr};", d.0);
+                    }
+                    MirInst::CastIntToFloat(d, s) => {
+                        let _ = writeln!(out, "    v_{} = (double)v_{};", d.0, s.0);
+                    }
+                    MirInst::CastFloatToInt(d, s) => {
+                        let _ = writeln!(out, "    v_{} = tk_f64_to_i64(v_{});", d.0, s.0);
+                    }
+                    MirInst::F64ToBits(d, s) => {
+                        let _ = writeln!(out, "    v_{} = tk_f64_to_bits(v_{});", d.0, s.0);
+                    }
+                    MirInst::I64ToF64Bits(d, s) => {
+                        let _ = writeln!(out, "    v_{} = tk_i64_to_f64_bits(v_{});", d.0, s.0);
+                    }
+                    MirInst::Sqrt(d, s) => {
+                        let _ = writeln!(out, "    v_{} = sqrt(v_{});", d.0, s.0);
+                    }
+                    MirInst::SimdSplatF64(d, s) => {
+                        let _ =
+                            writeln!(out, "    v_{} = (TkF64x2){{ v_{}, v_{} }};", d.0, s.0, s.0);
+                    }
+                    MirInst::SimdSplatI64(d, s) => {
+                        let _ =
+                            writeln!(out, "    v_{} = (TkI64x2){{ v_{}, v_{} }};", d.0, s.0, s.0);
+                    }
+                    MirInst::SimdLoadF64x2 { dst, slice, idx } => {
+                        let ptr_expr = if restrict_slices.contains(slice) {
+                            format!("l_{}_rptr", slice.0)
+                        } else {
+                            format!("l_{}.ptr", slice.0)
+                        };
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = tk_load_f64x2_unaligned({ptr_expr}, v_{});",
+                            dst.0, idx.0
+                        );
+                    }
+                    MirInst::SimdLoadI64x2 { dst, slice, idx } => {
+                        let ptr_expr = if restrict_slices.contains(slice) {
+                            format!("l_{}_rptr", slice.0)
+                        } else {
+                            format!("l_{}.ptr", slice.0)
+                        };
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = tk_load_i64x2_unaligned({ptr_expr}, v_{});",
+                            dst.0, idx.0
+                        );
+                    }
+                    MirInst::SimdBinOp(d, op, a, b) => match op {
+                        tektite_mir::MirSimdOp::F64x2Add => {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = (TkF64x2){{ v_{}.lo + v_{}.lo, v_{}.hi + v_{}.hi }};",
+                                d.0, a.0, b.0, a.0, b.0
+                            );
+                        }
+                        tektite_mir::MirSimdOp::F64x2Sub => {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = (TkF64x2){{ v_{}.lo - v_{}.lo, v_{}.hi - v_{}.hi }};",
+                                d.0, a.0, b.0, a.0, b.0
+                            );
+                        }
+                        tektite_mir::MirSimdOp::F64x2Mul => {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = (TkF64x2){{ v_{}.lo * v_{}.lo, v_{}.hi * v_{}.hi }};",
+                                d.0, a.0, b.0, a.0, b.0
+                            );
+                        }
+                        tektite_mir::MirSimdOp::I64x2Add => {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = (TkI64x2){{ v_{}.lo + v_{}.lo, v_{}.hi + v_{}.hi }};",
+                                d.0, a.0, b.0, a.0, b.0
+                            );
+                        }
+                        tektite_mir::MirSimdOp::I64x2Sub => {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = (TkI64x2){{ v_{}.lo - v_{}.lo, v_{}.hi - v_{}.hi }};",
+                                d.0, a.0, b.0, a.0, b.0
+                            );
+                        }
+                        tektite_mir::MirSimdOp::I64x2Xor => {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = (TkI64x2){{ v_{}.lo ^ v_{}.lo, v_{}.hi ^ v_{}.hi }};",
+                                d.0, a.0, b.0, a.0, b.0
+                            );
+                        }
+                        tektite_mir::MirSimdOp::I64x2And => {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = (TkI64x2){{ v_{}.lo & v_{}.lo, v_{}.hi & v_{}.hi }};",
+                                d.0, a.0, b.0, a.0, b.0
+                            );
+                        }
+                        tektite_mir::MirSimdOp::I64x2Or => {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = (TkI64x2){{ v_{}.lo | v_{}.lo, v_{}.hi | v_{}.hi }};",
+                                d.0, a.0, b.0, a.0, b.0
+                            );
+                        }
+                    },
+                    MirInst::SimdReduceAddF64(d, s) => {
+                        let _ = writeln!(out, "    v_{} = v_{}.lo + v_{}.hi;", d.0, s.0, s.0);
+                    }
+                    MirInst::SimdReduceAddI64(d, s) => {
+                        let _ = writeln!(out, "    v_{} = v_{}.lo + v_{}.hi;", d.0, s.0, s.0);
+                    }
+                    MirInst::SliceLen(d, lid) => {
+                        let _ = writeln!(out, "    v_{} = l_{}.len;", d.0, lid.0);
+                    }
+                    MirInst::SliceLoad {
+                        dst,
+                        slice,
+                        idx,
+                        elem_ty,
+                        bounds_elided,
+                    } => {
+                        let ptr_expr = if restrict_slices.contains(slice) {
+                            format!("l_{}_rptr", slice.0)
+                        } else {
+                            format!("l_{}.ptr", slice.0)
+                        };
+                        let (load_expr, zero_lit) = match elem_ty {
+                            MirType::U8 => (format!("(int64_t){ptr_expr}[v_{}]", idx.0), "0LL"),
+                            MirType::U16 => (
+                                format!("tk_load_u16_unaligned({ptr_expr}, v_{})", idx.0),
+                                "0LL",
+                            ),
+                            MirType::I32 => (
+                                format!("tk_load_i32_unaligned({ptr_expr}, v_{})", idx.0),
+                                "0LL",
+                            ),
+                            MirType::U32 => (
+                                format!("tk_load_u32_unaligned({ptr_expr}, v_{})", idx.0),
+                                "0LL",
+                            ),
+                            MirType::F32 => (
+                                format!("tk_load_f32_unaligned({ptr_expr}, v_{})", idx.0),
+                                "0.0",
+                            ),
+                            MirType::F64 => (
+                                format!("tk_load_f64_unaligned({ptr_expr}, v_{})", idx.0),
+                                "0.0",
+                            ),
+                            _ => (
+                                format!("tk_load_i64_unaligned({ptr_expr}, v_{})", idx.0),
+                                "0LL",
+                            ),
+                        };
+                        if *bounds_elided {
+                            let _ = writeln!(out, "    v_{} = {load_expr};", dst.0);
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = ({ptr_expr} && (uint64_t)v_{} < (uint64_t)l_{}.len) ? ({load_expr}) : {zero_lit};",
+                                dst.0, idx.0, slice.0
+                            );
+                        }
+                    }
+                    MirInst::SliceStore {
+                        slice,
+                        idx,
+                        val,
+                        elem_ty,
+                        bounds_elided,
+                    } => {
+                        let ptr_expr = if restrict_slices.contains(slice) {
+                            format!("l_{}_rptr", slice.0)
+                        } else {
+                            format!("(uint8_t*)l_{}.ptr", slice.0)
+                        };
+                        let store_stmt = match elem_ty {
+                            MirType::U8 | MirType::Bool => {
+                                format!("{ptr_expr}[v_{}] = (uint8_t)v_{}", idx.0, val.0)
+                            }
+                            MirType::U16 => {
+                                format!(
+                                    "tk_store_u16_unaligned({ptr_expr}, v_{}, v_{})",
+                                    idx.0, val.0
+                                )
+                            }
+                            MirType::I32 | MirType::U32 => {
+                                format!(
+                                    "tk_store_u32_unaligned({ptr_expr}, v_{}, v_{})",
+                                    idx.0, val.0
+                                )
+                            }
+                            MirType::F64 | MirType::F32 => {
+                                format!(
+                                    "tk_store_f64_unaligned({ptr_expr}, v_{}, v_{})",
+                                    idx.0, val.0
+                                )
+                            }
+                            _ => {
+                                format!(
+                                    "tk_store_i64_unaligned({ptr_expr}, v_{}, v_{})",
+                                    idx.0, val.0
+                                )
+                            }
+                        };
+                        if *bounds_elided {
+                            let _ = writeln!(out, "    {store_stmt};");
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "    if ({ptr_expr} && (uint64_t)v_{} < (uint64_t)l_{}.len) {{ {store_stmt}; }}",
+                                idx.0, slice.0
+                            );
+                        }
+                    }
+                    MirInst::SliceRangeEq {
+                        dst,
+                        haystack,
+                        start,
+                        end,
+                        needle,
+                    } => {
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = tk_slice_range_eq(l_{}, v_{}, v_{}, l_{});",
+                            dst.0, haystack.0, start.0, end.0, needle.0
+                        );
+                    }
+                    MirInst::BitStructView {
+                        dst,
+                        slice,
+                        struct_name,
+                    } => {
+                        let need_bytes =
+                            bitstruct_sizes.get(struct_name).copied().unwrap_or(0) as i64;
+                        let ptr_expr = if restrict_slices.contains(slice) {
+                            format!("l_{}_rptr", slice.0)
+                        } else {
+                            format!("l_{}.ptr", slice.0)
+                        };
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = ({ptr_expr} && l_{}.len >= {need_bytes}LL) ? {ptr_expr} : NULL;",
+                            dst.0, slice.0
+                        );
+                    }
+                    MirInst::BitStructFieldLoad {
+                        dst,
+                        base_ptr,
+                        byte_offset,
+                        byte_size,
+                        big_endian,
+                    } => {
+                        let helper = if *big_endian {
+                            "tk_bs_load_be"
+                        } else {
+                            "tk_bs_load_le"
+                        };
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = {helper}(v_{}, {byte_offset}ULL, {byte_size}ULL);",
+                            dst.0, base_ptr.0
+                        );
+                    }
+                    MirInst::StructConstruct {
+                        dst,
+                        struct_name,
+                        fields,
+                    } => {
+                        let sinfo = structs.get(struct_name)?;
+                        let mut inits = Vec::with_capacity(fields.len());
+                        for (fname, fty, _) in &sinfo.fields {
+                            if let Some((_, vr)) = fields.iter().find(|(k, _)| k == fname) {
+                                let cft = c_repr_c_field_ty(fty);
+                                inits.push(format!(".{fname} = ({cft})v_{}", vr.0));
+                            }
+                        }
+                        let _ = writeln!(
+                            out,
+                            "    v_{} = ({struct_name}){{ {} }};",
+                            dst.0,
+                            inits.join(", ")
+                        );
+                    }
+                    MirInst::StructField {
+                        dst,
+                        base,
+                        struct_name,
+                        field,
+                        ..
+                    } => {
+                        let sinfo = structs.get(struct_name)?;
+                        let fty = sinfo
+                            .fields
+                            .iter()
+                            .find(|(n, _, _)| n == field)
+                            .map(|(_, t, _)| t)?;
+                        let cast = if fty.is_float() { "double" } else { "int64_t" };
+                        let _ = writeln!(out, "    v_{} = ({cast})v_{}.{field};", dst.0, base.0);
+                    }
+                    MirInst::EmbedBytes { dst, bytes } => {
+                        if let Some(&idx) = embed_ids.get(bytes) {
+                            let _ = writeln!(
+                                out,
+                                "    v_{} = (TkSlice){{ tk_embed_{idx}, {}LL }};",
+                                dst.0,
+                                bytes.len()
+                            );
+                        } else {
+                            let _ = writeln!(out, "    v_{} = (TkSlice){{ NULL, 0LL }};", dst.0);
+                        }
+                    }
+                    MirInst::Call { dst, callee, args } => {
+                        // Compile-time string-literal specialization for zero-copy `StrView` (`Slice<u8>`):
+                        // lets GCC lower `method.eq_str("GET")` / `path.starts_with_str("/items/")` to
+                        // 2-instruction immediate register comparisons with zero table lookup!
+                        if callee == "slice_eq_str"
+                            && args.len() == 2
+                            && let Some(&lit) = const_strs.get(&args[1])
+                        {
+                            if let Some(d) = dst {
+                                let n = lit.len();
+                                if n == 0 {
+                                    let _ = writeln!(
+                                        out,
+                                        "    v_{} = (v_{}.len == 0LL) ? 1LL : 0LL;",
+                                        d.0, args[0].0
+                                    );
+                                } else {
+                                    let esc = escape_c_str_bytes(lit.as_bytes());
+                                    let _ = writeln!(
+                                        out,
+                                        "    v_{} = (v_{}.len == {n}LL && v_{}.ptr && memcmp(v_{}.ptr, \"{esc}\", {n}) == 0) ? 1LL : 0LL;",
+                                        d.0, args[0].0, args[0].0, args[0].0
+                                    );
+                                }
+                            }
                             continue;
                         }
-                    }
-                    let resolve_arr_shadow = |vr: VReg| -> Option<LocalId> {
-                        if let Some(&lid) = bb_vreg_local.get(&vr)
-                            && (arr_shadows.contains(&lid) || arr_ptr_shadows.contains(&lid))
+                        if callee == "slice_starts_with_str"
+                            && args.len() == 2
+                            && let Some(&lit) = const_strs.get(&args[1])
                         {
-                            return Some(lid);
+                            if let Some(d) = dst {
+                                let n = lit.len();
+                                if n == 0 {
+                                    let _ = writeln!(out, "    v_{} = 1LL;", d.0);
+                                } else {
+                                    let esc = escape_c_str_bytes(lit.as_bytes());
+                                    let _ = writeln!(
+                                        out,
+                                        "    v_{} = (v_{}.len >= {n}LL && v_{}.ptr && memcmp(v_{}.ptr, \"{esc}\", {n}) == 0) ? 1LL : 0LL;",
+                                        d.0, args[0].0, args[0].0, args[0].0
+                                    );
+                                }
+                            }
+                            continue;
                         }
-                        if let Some(&lid) = vreg_to_local.get(&vr)
-                            && !reassigned_arr_ptr_shadows.contains(&lid)
-                            && (arr_shadows.contains(&lid) || arr_ptr_shadows.contains(&lid))
+                        // Register-cached fast paths for `ByteBuf` / `IntArr` / `Vec` / `Map` ops:
+                        // eliminates per-iteration handle lookup & `uint8_t*` strict-aliasing reloads!
+                        if callee == "buf_resize"
+                            && args.len() == 2
+                            && let Some(&lid) = vreg_to_local.get(&args[0])
+                            && buf_shadows.contains(&lid)
                         {
-                            return Some(lid);
-                        }
-                        None
-                    };
-                    if matches!(callee.as_str(), "arr_len" | "vec_len")
-                        && args.len() == 1
-                        && let Some(lid) = resolve_arr_shadow(args[0])
-                    {
-                        if let Some(d) = dst {
-                            if arr_ptr_shadows.contains(&lid) {
-                                if is_flat_arr_ptr(lid) {
-                                    let _ = writeln!(out, "    v_{} = l_{}_dlen;", d.0, lid.0);
-                                } else {
-                                    let _ = writeln!(
-                                        out,
-                                        "    v_{} = l_{}_arr ? l_{}_arr->len : 0LL;",
-                                        d.0, lid.0, lid.0
-                                    );
-                                }
-                            } else {
-                                let _ = writeln!(out, "    v_{} = l_{}_len;", d.0, lid.0);
-                            }
-                        }
-                        continue;
-                    }
-                    if matches!(callee.as_str(), "arr_get" | "vec_get")
-                        && args.len() == 2
-                        && let Some(lid) = resolve_arr_shadow(args[0])
-                    {
-                        if let Some(d) = dst {
-                            if arr_ptr_shadows.contains(&lid) {
-                                let len_lid = soa_len_owner
-                                    .get(&lid)
-                                    .copied()
-                                    .filter(|c0| {
-                                        arr_ptr_shadows.contains(c0)
-                                            && !reassigned_arr_ptr_shadows.contains(c0)
-                                    })
-                                    .unwrap_or(lid);
-                                if is_flat_arr_ptr(lid) && is_flat_arr_ptr(len_lid) {
-                                    let _ = writeln!(
-                                        out,
-                                        "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_dlen, 1) ? l_{}_dptr[v_{}] : 0LL;",
-                                        d.0, args[1].0, len_lid.0, lid.0, args[1].0
-                                    );
-                                } else {
-                                    let _ = writeln!(
-                                        out,
-                                        "    v_{} = __builtin_expect(l_{}_arr && l_{}_arr && (uint64_t)v_{} < (uint64_t)l_{}_arr->len, 1) ? l_{}_arr->ptr[v_{}] : 0LL;",
-                                        d.0,
-                                        lid.0,
-                                        len_lid.0,
-                                        args[1].0,
-                                        len_lid.0,
-                                        lid.0,
-                                        args[1].0
-                                    );
-                                }
-                            } else {
-                                let _ = writeln!(
-                                    out,
-                                    "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1) ? l_{}_ptr[v_{}] : 0LL;",
-                                    d.0, args[1].0, lid.0, lid.0, args[1].0
-                                );
-                            }
-                        }
-                        continue;
-                    }
-                    if matches!(callee.as_str(), "arr_set" | "vec_set")
-                        && args.len() == 3
-                        && let Some(lid) = resolve_arr_shadow(args[0])
-                    {
-                        let ok_ret = if callee == "vec_set" { "1LL" } else { "0LL" };
-                        if arr_ptr_shadows.contains(&lid) {
-                            if is_flat_arr_ptr(lid) {
-                                if let Some(d) = dst {
-                                    let _ = writeln!(
-                                        out,
-                                        "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_dlen, 1)) {{ l_{}_dptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
-                                        args[1].0, lid.0, lid.0, args[1].0, args[2].0, d.0, d.0
-                                    );
-                                } else {
-                                    let _ = writeln!(
-                                        out,
-                                        "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_dlen, 1)) {{ l_{}_dptr[v_{}] = v_{}; }}",
-                                        args[1].0, lid.0, lid.0, args[1].0, args[2].0
-                                    );
-                                }
-                            } else if let Some(d) = dst {
-                                let _ = writeln!(
-                                    out,
-                                    "    if (__builtin_expect(l_{}_arr && (uint64_t)v_{} < (uint64_t)l_{}_arr->len, 1)) {{ l_{}_arr->ptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
-                                    lid.0, args[1].0, lid.0, lid.0, args[1].0, args[2].0, d.0, d.0
-                                );
-                            } else {
-                                let _ = writeln!(
-                                    out,
-                                    "    if (__builtin_expect(l_{}_arr && (uint64_t)v_{} < (uint64_t)l_{}_arr->len, 1)) {{ l_{}_arr->ptr[v_{}] = v_{}; }}",
-                                    lid.0, args[1].0, lid.0, lid.0, args[1].0, args[2].0
-                                );
-                            }
-                        } else if let Some(d) = dst {
+                            let assign_dst =
+                                dst.map_or_else(String::new, |d| format!("v_{} = _r;", d.0));
                             let _ = writeln!(
                                 out,
-                                "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1)) {{ l_{}_ptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
-                                args[1].0, lid.0, lid.0, args[1].0, args[2].0, d.0, d.0
-                            );
-                        } else {
-                            let _ = writeln!(
-                                out,
-                                "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1)) {{ l_{}_ptr[v_{}] = v_{}; }}",
-                                args[1].0, lid.0, lid.0, args[1].0, args[2].0
-                            );
-                        }
-                        continue;
-                    }
-                    if matches!(callee.as_str(), "arr_push" | "vec_push")
-                        && args.len() == 2
-                        && let Some(lid) = resolve_arr_shadow(args[0])
-                        && arr_ptr_shadows.contains(&lid)
-                    {
-                        let push_fn = if callee == "vec_push" {
-                            "tk_vec_push_ptr"
-                        } else {
-                            "tk_arr_push_ptr"
-                        };
-                        if let Some(d) = dst {
-                            let _ = writeln!(
-                                out,
-                                "    v_{} = {push_fn}(l_{}_arr, v_{});",
-                                d.0, lid.0, args[1].0
-                            );
-                        } else {
-                            let _ = writeln!(
-                                out,
-                                "    (void){push_fn}(l_{}_arr, v_{});",
+                                "    {{ int64_t _r = tk_buf_resize(l_{0}, v_{1}); TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0LL; {assign_dst} }}",
                                 lid.0, args[1].0
                             );
-                        }
-                        if is_flat_arr_ptr(lid) {
-                            let _ = writeln!(
-                                out,
-                                "    l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
-                                lid.0
-                            );
-                        }
-                        let pushed_unique = fresh_unique_arr_ptrs.contains(&lid);
-                        if !pushed_unique {
-                            if use_flat_arr_ptr {
-                                for &alid in &arr_ptr_shadows {
-                                    if alid != lid && !fresh_unique_arr_ptrs.contains(&alid) {
+                            // Refresh other non-unique `buf_shadows` in case another local aliases `lid`.
+                            // Proven `fresh_unique_bufs` cannot alias `lid` so they never need refreshing.
+                            if !fresh_unique_bufs.contains(&lid) {
+                                for &other in &buf_shadows {
+                                    if other != lid && !fresh_unique_bufs.contains(&other) {
                                         let _ = writeln!(
                                             out,
-                                            "    l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
-                                            alid.0
+                                            "    {{ TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0; }}",
+                                            other.0
                                         );
                                     }
                                 }
                             }
-                            if use_flat_obj_field_ptrs {
-                                for &(olid, fidx) in &obj_field_arr_shadows {
+                            continue;
+                        }
+                        if callee == "buf_len"
+                            && args.len() == 1
+                            && let Some(&(olid, fidx)) = bb_vreg_obj_field.get(&args[0])
+                            && obj_field_buf_shadows.contains(&(olid, fidx))
+                        {
+                            if let Some(d) = dst {
+                                if use_flat_obj_field_ptrs {
                                     let _ = writeln!(
                                         out,
-                                        "    l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
-                                        olid.0, fidx
-                                    );
-                                }
-                            }
-                        }
-                        for &alid in &arr_shadows {
-                            if !fresh_unique_arrs.contains(&alid) && !pushed_unique {
-                                let _ = writeln!(
-                                    out,
-                                    "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
-                                    alid.0
-                                );
-                            }
-                        }
-                        continue;
-                    }
-                    // Direct `dptr`/`dlen` fast path for `obj_field_arr_shadows` when register budget permits.
-                    if use_flat_obj_field_ptrs
-                        && matches!(
-                            callee.as_str(),
-                            "arr_len" | "vec_len" | "arr_get" | "vec_get" | "arr_set" | "vec_set"
-                        )
-                        && !args.is_empty()
-                        && let Some(&(olid, fidx)) = bb_vreg_obj_field.get(&args[0])
-                        && obj_field_arr_shadows.contains(&(olid, fidx))
-                    {
-                        match callee.as_str() {
-                            "arr_len" | "vec_len" if args.len() == 1 => {
-                                if let Some(d) = dst {
-                                    let _ = writeln!(
-                                        out,
-                                        "    v_{} = l_{}_f{}_dlen;",
+                                        "    v_{} = l_{}_f{}_blen;",
                                         d.0, olid.0, fidx
                                     );
-                                }
-                                continue;
-                            }
-                            "arr_get" | "vec_get" if args.len() == 2 => {
-                                if let Some(d) = dst {
+                                } else {
                                     let _ = writeln!(
                                         out,
-                                        "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_dlen, 1) ? l_{}_f{}_dptr[v_{}] : 0LL;",
-                                        d.0, args[1].0, olid.0, fidx, olid.0, fidx, args[1].0
+                                        "    v_{} = l_{}_f{}_buf ? l_{}_f{}_buf->len : 0LL;",
+                                        d.0, olid.0, fidx, olid.0, fidx
                                     );
                                 }
-                                continue;
                             }
-                            "arr_set" | "vec_set" if args.len() == 3 => {
-                                let ok_ret = if callee == "vec_set" { "1LL" } else { "0LL" };
-                                if let Some(d) = dst {
+                            continue;
+                        }
+                        if callee == "buf_get"
+                            && args.len() == 2
+                            && let Some(&(olid, fidx)) = bb_vreg_obj_field.get(&args[0])
+                            && obj_field_buf_shadows.contains(&(olid, fidx))
+                        {
+                            if let Some(d) = dst {
+                                if use_flat_obj_field_ptrs {
                                     let _ = writeln!(
                                         out,
-                                        "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_dlen, 1)) {{ l_{}_f{}_dptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
+                                        "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_blen, 1) ? (int64_t)l_{}_f{}_bptr[v_{}] : -1LL;",
+                                        d.0, args[1].0, olid.0, fidx, olid.0, fidx, args[1].0
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    v_{} = __builtin_expect(l_{}_f{}_buf && (uint64_t)v_{} < (uint64_t)l_{}_f{}_buf->len, 1) ? (int64_t)l_{}_f{}_buf->ptr[v_{}] : -1LL;",
+                                        d.0,
+                                        olid.0,
+                                        fidx,
                                         args[1].0,
                                         olid.0,
                                         fidx,
                                         olid.0,
                                         fidx,
+                                        args[1].0
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        if callee == "buf_set"
+                            && args.len() == 3
+                            && let Some(&(olid, fidx)) = bb_vreg_obj_field.get(&args[0])
+                            && obj_field_buf_shadows.contains(&(olid, fidx))
+                        {
+                            if use_flat_obj_field_ptrs {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_blen, 1)) {{ l_{}_f{}_bptr[v_{}] = (uint8_t)v_{}; }}",
+                                    args[1].0, olid.0, fidx, olid.0, fidx, args[1].0, args[2].0
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect(l_{}_f{}_buf && (uint64_t)v_{} < (uint64_t)l_{}_f{}_buf->len, 1)) {{ l_{}_f{}_buf->ptr[v_{}] = (uint8_t)v_{}; }}",
+                                    olid.0,
+                                    fidx,
+                                    args[1].0,
+                                    olid.0,
+                                    fidx,
+                                    olid.0,
+                                    fidx,
+                                    args[1].0,
+                                    args[2].0
+                                );
+                            }
+                            if let Some(d) = dst {
+                                let _ = writeln!(out, "    v_{} = 0LL;", d.0);
+                            }
+                            continue;
+                        }
+                        if callee == "buf_len"
+                            && args.len() == 1
+                            && let Some(&lid) = vreg_to_local.get(&args[0])
+                            && buf_shadows.contains(&lid)
+                        {
+                            if let Some(d) = dst {
+                                let _ = writeln!(out, "    v_{} = l_{}_len;", d.0, lid.0);
+                            }
+                            continue;
+                        }
+                        if callee == "buf_get"
+                            && args.len() == 2
+                            && let Some(&lid) = vreg_to_local.get(&args[0])
+                            && buf_shadows.contains(&lid)
+                        {
+                            if let Some(d) = dst {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1) ? (int64_t)l_{}_ptr[v_{}] : -1LL;",
+                                    d.0, args[1].0, lid.0, lid.0, args[1].0
+                                );
+                            }
+                            continue;
+                        }
+                        if callee == "buf_set"
+                            && args.len() == 3
+                            && let Some(&lid) = vreg_to_local.get(&args[0])
+                            && buf_shadows.contains(&lid)
+                        {
+                            let _ = writeln!(
+                                out,
+                                "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1)) {{ l_{}_ptr[v_{}] = (uint8_t)v_{}; }}",
+                                args[1].0, lid.0, lid.0, args[1].0, args[2].0
+                            );
+                            if let Some(d) = dst {
+                                let _ = writeln!(out, "    v_{} = 0LL;", d.0);
+                            }
+                            continue;
+                        }
+                        if matches!(
+                            callee.as_str(),
+                            "buf_read_u32_le" | "buf_read_u32_be" | "buf_read_u64_le"
+                        ) && args.len() == 2
+                            && let Some(&lid) = vreg_to_local.get(&args[0])
+                            && buf_shadows.contains(&lid)
+                        {
+                            if let Some(d) = dst {
+                                match callee.as_str() {
+                                    "buf_read_u32_le" => {
+                                        let _ = writeln!(
+                                            out,
+                                            "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 4 && v_{0} <= l_{1}_len - 4, 1)) {{ uint32_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 4); v_{2} = (int64_t)(uint64_t)_u; }} else {{ v_{2} = 0LL; }}",
+                                            args[1].0, lid.0, d.0
+                                        );
+                                    }
+                                    "buf_read_u32_be" => {
+                                        let _ = writeln!(
+                                            out,
+                                            "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 4 && v_{0} <= l_{1}_len - 4, 1)) {{ uint32_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 4); v_{2} = (int64_t)(uint64_t)__builtin_bswap32(_u); }} else {{ v_{2} = 0LL; }}",
+                                            args[1].0, lid.0, d.0
+                                        );
+                                    }
+                                    _ => {
+                                        let _ = writeln!(
+                                            out,
+                                            "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 8 && v_{0} <= l_{1}_len - 8, 1)) {{ uint64_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 8); v_{2} = (int64_t)_u; }} else {{ v_{2} = 0LL; }}",
+                                            args[1].0, lid.0, d.0
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if matches!(
+                            callee.as_str(),
+                            "buf_write_u32_le" | "buf_write_u32_be" | "buf_write_u64_le"
+                        ) && args.len() == 3
+                            && let Some(&lid) = vreg_to_local.get(&args[0])
+                            && buf_shadows.contains(&lid)
+                        {
+                            match callee.as_str() {
+                                "buf_write_u32_le" => {
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 4 && v_{0} <= l_{1}_len - 4, 1)) {{ uint32_t _u = (uint32_t)v_{2}; memcpy(l_{1}_ptr + v_{0}, &_u, 4); }}",
+                                        args[1].0, lid.0, args[2].0
+                                    );
+                                }
+                                "buf_write_u32_be" => {
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 4 && v_{0} <= l_{1}_len - 4, 1)) {{ uint32_t _u = __builtin_bswap32((uint32_t)v_{2}); memcpy(l_{1}_ptr + v_{0}, &_u, 4); }}",
+                                        args[1].0, lid.0, args[2].0
+                                    );
+                                }
+                                _ => {
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 8 && v_{0} <= l_{1}_len - 8, 1)) {{ uint64_t _u = (uint64_t)v_{2}; memcpy(l_{1}_ptr + v_{0}, &_u, 8); }}",
+                                        args[1].0, lid.0, args[2].0
+                                    );
+                                }
+                            }
+                            if let Some(d) = dst {
+                                let _ = writeln!(out, "    v_{} = 0LL;", d.0);
+                            }
+                            continue;
+                        }
+                        // Direct `TkObj` field-pointer shadows (`l_h_flds[k]`, zero `tk_obj_lookup`)
+                        if callee == "__obj_get" && args.len() == 2 {
+                            let obj_lid = vreg_to_obj_local
+                                .get(&args[0])
+                                .copied()
+                                .or_else(|| vreg_to_local.get(&args[0]).copied())
+                                .filter(|lid| obj_shadows.contains(lid));
+                            if let Some(olid) = obj_lid {
+                                if let Some(d) = dst {
+                                    if let Some(&fidx) = const_ints.get(&args[1]) {
+                                        bb_vreg_obj_field.insert(*d, (olid, fidx));
+                                    }
+                                    let _ = writeln!(
+                                        out,
+                                        "    v_{} = __builtin_expect(l_{}_flds && (uint64_t)v_{} < (uint64_t)l_{}_flen, 1) ? l_{}_flds[v_{}] : 0LL;",
+                                        d.0, olid.0, args[1].0, olid.0, olid.0, args[1].0
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                        if callee == "__obj_set" && args.len() == 3 {
+                            let obj_lid = vreg_to_obj_local
+                                .get(&args[0])
+                                .copied()
+                                .or_else(|| vreg_to_local.get(&args[0]).copied())
+                                .filter(|lid| obj_shadows.contains(lid));
+                            if let Some(olid) = obj_lid {
+                                if let Some(&fidx) = const_ints.get(&args[1]) {
+                                    bb_obj_field_arr_cache.remove(&(olid, fidx));
+                                } else {
+                                    bb_obj_field_arr_cache.retain(|(l, _), _| *l != olid);
+                                }
+                                if let Some(d) = dst {
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (__builtin_expect(l_{}_flds && (uint64_t)v_{} < (uint64_t)l_{}_flen, 1)) {{ l_{}_flds[v_{}] = v_{}; v_{} = 0LL; }} else {{ v_{} = -1LL; }}",
+                                        olid.0,
+                                        args[1].0,
+                                        olid.0,
+                                        olid.0,
                                         args[1].0,
                                         args[2].0,
                                         d.0,
@@ -5674,130 +5851,356 @@ fn emit_fn(
                                 } else {
                                     let _ = writeln!(
                                         out,
-                                        "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_dlen, 1)) {{ l_{}_f{}_dptr[v_{}] = v_{}; }}",
-                                        args[1].0, olid.0, fidx, olid.0, fidx, args[1].0, args[2].0
+                                        "    if (__builtin_expect(l_{}_flds && (uint64_t)v_{} < (uint64_t)l_{}_flen, 1)) {{ l_{}_flds[v_{}] = v_{}; }}",
+                                        olid.0, args[1].0, olid.0, olid.0, args[1].0, args[2].0
                                     );
                                 }
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                    // Per-basic-block `TkArr*` cache for handles not in `arr_shadows`/`arr_ptr_shadows`
-                    // (e.g. struct-field arrays like `h.kinds`, `h.a`, `h.b` or reassigned `regs`/`code`).
-                    if matches!(
-                        callee.as_str(),
-                        "arr_len"
-                            | "vec_len"
-                            | "arr_get"
-                            | "vec_get"
-                            | "arr_set"
-                            | "vec_set"
-                            | "arr_push"
-                            | "vec_push"
-                    ) && !args.is_empty()
-                    {
-                        let h_vr = args[0];
-                        let h_lid = bb_vreg_local.get(&h_vr).copied();
-                        let h_obj_fld = bb_vreg_obj_field.get(&h_vr).copied();
-                        let ta_var = if let Some(of) = h_obj_fld
-                            && obj_field_arr_shadows.contains(&of)
-                        {
-                            format!("l_{}_f{}_arr", of.0.0, of.1)
-                        } else if let Some(cached) = bb_arr_cache.get(&h_vr) {
-                            cached.clone()
-                        } else if let Some(lid) = h_lid
-                            && let Some(cached) = bb_local_arr_cache.get(&lid)
-                        {
-                            bb_arr_cache.insert(h_vr, cached.clone());
-                            cached.clone()
-                        } else if let Some(of) = h_obj_fld
-                            && let Some(cached) = bb_obj_field_arr_cache.get(&of)
-                        {
-                            bb_arr_cache.insert(h_vr, cached.clone());
-                            cached.clone()
-                        } else {
-                            let name = format!("_ta_{bi}_{inst_idx}");
-                            let _ =
-                                writeln!(out, "    TkArr* {name} = tk_arr_lookup(v_{});", h_vr.0);
-                            bb_arr_cache.insert(h_vr, name.clone());
-                            if let Some(lid) = h_lid {
-                                bb_local_arr_cache.insert(lid, name.clone());
-                            }
-                            if let Some(of) = h_obj_fld {
-                                bb_obj_field_arr_cache.insert(of, name.clone());
-                            }
-                            name
-                        };
-                        match callee.as_str() {
-                            "arr_len" | "vec_len" if args.len() == 1 => {
-                                if let Some(d) = dst {
-                                    let _ = writeln!(
-                                        out,
-                                        "    v_{} = {ta_var} ? {ta_var}->len : 0LL;",
-                                        d.0
-                                    );
-                                }
-                                continue;
-                            }
-                            "arr_get" | "vec_get" if args.len() == 2 => {
-                                if let Some(d) = dst {
-                                    let _ = writeln!(
-                                        out,
-                                        "    v_{} = __builtin_expect({ta_var} && (uint64_t)v_{} < (uint64_t){ta_var}->len, 1) ? {ta_var}->ptr[v_{}] : 0LL;",
-                                        d.0, args[1].0, args[1].0
-                                    );
-                                }
-                                continue;
-                            }
-                            "arr_set" | "vec_set" if args.len() == 3 => {
-                                let ok_ret = if callee == "vec_set" { "1LL" } else { "0LL" };
-                                if let Some(d) = dst {
-                                    let _ = writeln!(
-                                        out,
-                                        "    if (__builtin_expect({ta_var} && (uint64_t)v_{} < (uint64_t){ta_var}->len, 1)) {{ {ta_var}->ptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
-                                        args[1].0, args[1].0, args[2].0, d.0, d.0
-                                    );
+                                if let Some(&fidx) = const_ints.get(&args[1]) {
+                                    if obj_field_buf_shadows.contains(&(olid, fidx)) {
+                                        if use_flat_obj_field_ptrs {
+                                            let _ = writeln!(
+                                                out,
+                                                "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_bptr = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->ptr : NULL; l_{0}_f{1}_blen = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->len : 0;",
+                                                olid.0, fidx
+                                            );
+                                        } else {
+                                            let _ = writeln!(
+                                                out,
+                                                "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL;",
+                                                olid.0, fidx
+                                            );
+                                        }
+                                    }
+                                    if obj_field_arr_shadows.contains(&(olid, fidx)) {
+                                        if use_flat_obj_field_ptrs {
+                                            let _ = writeln!(
+                                                out,
+                                                "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
+                                                olid.0, fidx
+                                            );
+                                        } else {
+                                            let _ = writeln!(
+                                                out,
+                                                "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL;",
+                                                olid.0, fidx
+                                            );
+                                        }
+                                    }
                                 } else {
-                                    let _ = writeln!(
-                                        out,
-                                        "    if (__builtin_expect({ta_var} && (uint64_t)v_{} < (uint64_t){ta_var}->len, 1)) {{ {ta_var}->ptr[v_{}] = v_{}; }}",
-                                        args[1].0, args[1].0, args[2].0
-                                    );
-                                }
-                                continue;
-                            }
-                            "arr_push" | "vec_push" if args.len() == 2 => {
-                                let push_fn = if callee == "vec_push" {
-                                    "tk_vec_push_ptr"
-                                } else {
-                                    "tk_arr_push_ptr"
-                                };
-                                if let Some(d) = dst {
-                                    let _ = writeln!(
-                                        out,
-                                        "    v_{} = {push_fn}({ta_var}, v_{});",
-                                        d.0, args[1].0
-                                    );
-                                } else {
-                                    let _ = writeln!(
-                                        out,
-                                        "    (void){push_fn}({ta_var}, v_{});",
-                                        args[1].0
-                                    );
-                                }
-                                for &alid in &arr_shadows {
-                                    if !fresh_unique_arrs.contains(&alid) {
-                                        let _ = writeln!(
-                                            out,
-                                            "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
-                                            alid.0
-                                        );
+                                    for &(ol, fidx) in &obj_field_buf_shadows {
+                                        if ol == olid {
+                                            if use_flat_obj_field_ptrs {
+                                                let _ = writeln!(
+                                                    out,
+                                                    "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_bptr = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->ptr : NULL; l_{0}_f{1}_blen = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->len : 0;",
+                                                    ol.0, fidx
+                                                );
+                                            } else {
+                                                let _ = writeln!(
+                                                    out,
+                                                    "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL;",
+                                                    ol.0, fidx
+                                                );
+                                            }
+                                        }
+                                    }
+                                    for &(ol, fidx) in &obj_field_arr_shadows {
+                                        if ol == olid {
+                                            if use_flat_obj_field_ptrs {
+                                                let _ = writeln!(
+                                                    out,
+                                                    "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
+                                                    ol.0, fidx
+                                                );
+                                            } else {
+                                                let _ = writeln!(
+                                                    out,
+                                                    "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL;",
+                                                    ol.0, fidx
+                                                );
+                                            }
+                                        }
                                     }
                                 }
+                                continue;
+                            }
+                        }
+                        // Stack-promoted small fixed-cap `IntArr`/`Vec` locals (zero heap alloc / zero bounds checks).
+                        if let Some(d) = dst
+                            && let Some(&slid) = stack_arr_def_vregs.get(d)
+                        {
+                            let _ = writeln!(out, "    l_{}_slen = 0; v_{} = 0LL;", slid.0, d.0);
+                            continue;
+                        }
+                        let resolve_stack_arr = |vr: VReg| -> Option<(LocalId, usize)> {
+                            if let Some(&lid) = bb_vreg_local.get(&vr)
+                                && let Some(&cap) = stack_arr_locals.get(&lid)
+                            {
+                                return Some((lid, cap));
+                            }
+                            if let Some(&lid) = vreg_to_local.get(&vr)
+                                && let Some(&cap) = stack_arr_locals.get(&lid)
+                            {
+                                return Some((lid, cap));
+                            }
+                            if let Some(&lid) = stack_arr_def_vregs.get(&vr)
+                                && let Some(&cap) = stack_arr_locals.get(&lid)
+                            {
+                                return Some((lid, cap));
+                            }
+                            None
+                        };
+                        if matches!(callee.as_str(), "arr_len" | "vec_len")
+                            && args.len() == 1
+                            && let Some((lid, _)) = resolve_stack_arr(args[0])
+                        {
+                            if let Some(d) = dst {
+                                let _ = writeln!(out, "    v_{} = l_{}_slen;", d.0, lid.0);
+                            }
+                            continue;
+                        }
+                        if matches!(callee.as_str(), "arr_get" | "vec_get")
+                            && args.len() == 2
+                            && let Some((lid, _)) = resolve_stack_arr(args[0])
+                        {
+                            if let Some(d) = dst {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_slen, 1) ? l_{}_stk[v_{}] : 0LL;",
+                                    d.0, args[1].0, lid.0, lid.0, args[1].0
+                                );
+                            }
+                            continue;
+                        }
+                        if matches!(callee.as_str(), "arr_set" | "vec_set")
+                            && args.len() == 3
+                            && let Some((lid, _)) = resolve_stack_arr(args[0])
+                        {
+                            let ok_ret = if callee == "vec_set" { "1LL" } else { "0LL" };
+                            if let Some(d) = dst {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_slen, 1)) {{ l_{}_stk[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
+                                    args[1].0, lid.0, lid.0, args[1].0, args[2].0, d.0, d.0
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_slen, 1)) {{ l_{}_stk[v_{}] = v_{}; }}",
+                                    args[1].0, lid.0, lid.0, args[1].0, args[2].0
+                                );
+                            }
+                            continue;
+                        }
+                        if matches!(callee.as_str(), "arr_push" | "vec_push")
+                            && args.len() == 2
+                            && let Some((lid, cap)) = resolve_stack_arr(args[0])
+                        {
+                            if let Some(d) = dst {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect((uint64_t)l_{0}_slen < {cap}ULL, 1)) {{ l_{0}_stk[l_{0}_slen++] = v_{1}; }} v_{2} = l_{0}_slen;",
+                                    lid.0, args[1].0, d.0
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect((uint64_t)l_{0}_slen < {cap}ULL, 1)) {{ l_{0}_stk[l_{0}_slen++] = v_{1}; }}",
+                                    lid.0, args[1].0
+                                );
+                            }
+                            continue;
+                        }
+                        let freed_stack_lid = if matches!(callee.as_str(), "arr_free" | "vec_free")
+                            && args.len() == 1
+                        {
+                            resolve_stack_arr(args[0]).map(|(lid, _)| lid)
+                        } else if callee == "__drop_handle" && args.len() == 2 {
+                            resolve_stack_arr(args[1]).map(|(lid, _)| lid)
+                        } else {
+                            None
+                        };
+                        if let Some(lid) = freed_stack_lid {
+                            let _ = writeln!(out, "    l_{}_slen = 0;", lid.0);
+                            if let Some(d) = dst {
+                                let _ = writeln!(out, "    v_{} = 0LL;", d.0);
+                            }
+                            continue;
+                        }
+                        let resolve_arr_shadow = |vr: VReg| -> Option<LocalId> {
+                            if let Some(&lid) = bb_vreg_local.get(&vr)
+                                && (arr_shadows.contains(&lid) || arr_ptr_shadows.contains(&lid))
+                            {
+                                return Some(lid);
+                            }
+                            if let Some(&lid) = vreg_to_local.get(&vr)
+                                && !reassigned_arr_ptr_shadows.contains(&lid)
+                                && (arr_shadows.contains(&lid) || arr_ptr_shadows.contains(&lid))
+                            {
+                                return Some(lid);
+                            }
+                            None
+                        };
+                        if matches!(callee.as_str(), "arr_len" | "vec_len")
+                            && args.len() == 1
+                            && let Some(lid) = resolve_arr_shadow(args[0])
+                        {
+                            if let Some(d) = dst {
+                                if arr_ptr_shadows.contains(&lid) {
+                                    if is_flat_arr_ptr(lid) {
+                                        let _ = writeln!(out, "    v_{} = l_{}_dlen;", d.0, lid.0);
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "    v_{} = l_{}_arr ? l_{}_arr->len : 0LL;",
+                                            d.0, lid.0, lid.0
+                                        );
+                                    }
+                                } else {
+                                    let _ = writeln!(out, "    v_{} = l_{}_len;", d.0, lid.0);
+                                }
+                            }
+                            continue;
+                        }
+                        if matches!(callee.as_str(), "arr_get" | "vec_get")
+                            && args.len() == 2
+                            && let Some(lid) = resolve_arr_shadow(args[0])
+                        {
+                            if let Some(d) = dst {
+                                if arr_ptr_shadows.contains(&lid) {
+                                    let len_lid = soa_len_owner
+                                        .get(&lid)
+                                        .copied()
+                                        .filter(|c0| {
+                                            arr_ptr_shadows.contains(c0)
+                                                && !reassigned_arr_ptr_shadows.contains(c0)
+                                        })
+                                        .unwrap_or(lid);
+                                    if is_flat_arr_ptr(lid) && is_flat_arr_ptr(len_lid) {
+                                        let _ = writeln!(
+                                            out,
+                                            "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_dlen, 1) ? l_{}_dptr[v_{}] : 0LL;",
+                                            d.0, args[1].0, len_lid.0, lid.0, args[1].0
+                                        );
+                                    } else if lid == len_lid {
+                                        let _ = writeln!(
+                                            out,
+                                            "    v_{} = __builtin_expect(l_{}_arr && (uint64_t)v_{} < (uint64_t)l_{}_arr->len, 1) ? l_{}_arr->ptr[v_{}] : 0LL;",
+                                            d.0, lid.0, args[1].0, lid.0, lid.0, args[1].0
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "    v_{} = __builtin_expect(l_{}_arr && l_{}_arr && (uint64_t)v_{} < (uint64_t)l_{}_arr->len, 1) ? l_{}_arr->ptr[v_{}] : 0LL;",
+                                            d.0,
+                                            lid.0,
+                                            len_lid.0,
+                                            args[1].0,
+                                            len_lid.0,
+                                            lid.0,
+                                            args[1].0
+                                        );
+                                    }
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1) ? l_{}_ptr[v_{}] : 0LL;",
+                                        d.0, args[1].0, lid.0, lid.0, args[1].0
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        if matches!(callee.as_str(), "arr_set" | "vec_set")
+                            && args.len() == 3
+                            && let Some(lid) = resolve_arr_shadow(args[0])
+                        {
+                            let ok_ret = if callee == "vec_set" { "1LL" } else { "0LL" };
+                            if arr_ptr_shadows.contains(&lid) {
+                                if is_flat_arr_ptr(lid) {
+                                    if let Some(d) = dst {
+                                        let _ = writeln!(
+                                            out,
+                                            "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_dlen, 1)) {{ l_{}_dptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
+                                            args[1].0, lid.0, lid.0, args[1].0, args[2].0, d.0, d.0
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_dlen, 1)) {{ l_{}_dptr[v_{}] = v_{}; }}",
+                                            args[1].0, lid.0, lid.0, args[1].0, args[2].0
+                                        );
+                                    }
+                                } else if let Some(d) = dst {
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (__builtin_expect(l_{}_arr && (uint64_t)v_{} < (uint64_t)l_{}_arr->len, 1)) {{ l_{}_arr->ptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
+                                        lid.0,
+                                        args[1].0,
+                                        lid.0,
+                                        lid.0,
+                                        args[1].0,
+                                        args[2].0,
+                                        d.0,
+                                        d.0
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    if (__builtin_expect(l_{}_arr && (uint64_t)v_{} < (uint64_t)l_{}_arr->len, 1)) {{ l_{}_arr->ptr[v_{}] = v_{}; }}",
+                                        lid.0, args[1].0, lid.0, lid.0, args[1].0, args[2].0
+                                    );
+                                }
+                            } else if let Some(d) = dst {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1)) {{ l_{}_ptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
+                                    args[1].0, lid.0, lid.0, args[1].0, args[2].0, d.0, d.0
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_len, 1)) {{ l_{}_ptr[v_{}] = v_{}; }}",
+                                    args[1].0, lid.0, lid.0, args[1].0, args[2].0
+                                );
+                            }
+                            continue;
+                        }
+                        if matches!(callee.as_str(), "arr_push" | "vec_push")
+                            && args.len() == 2
+                            && let Some(lid) = resolve_arr_shadow(args[0])
+                            && arr_ptr_shadows.contains(&lid)
+                        {
+                            let push_fn = if callee == "vec_push" {
+                                "tk_vec_push_ptr"
+                            } else {
+                                "tk_arr_push_ptr"
+                            };
+                            if let Some(d) = dst {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = {push_fn}(l_{}_arr, v_{});",
+                                    d.0, lid.0, args[1].0
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "    (void){push_fn}(l_{}_arr, v_{});",
+                                    lid.0, args[1].0
+                                );
+                            }
+                            if is_flat_arr_ptr(lid) {
+                                let _ = writeln!(
+                                    out,
+                                    "    l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
+                                    lid.0
+                                );
+                            }
+                            let pushed_unique = fresh_unique_arr_ptrs.contains(&lid);
+                            if !pushed_unique {
                                 if use_flat_arr_ptr {
                                     for &alid in &arr_ptr_shadows {
-                                        if !fresh_unique_arr_ptrs.contains(&alid) {
+                                        if alid != lid && !fresh_unique_arr_ptrs.contains(&alid) {
                                             let _ = writeln!(
                                                 out,
                                                 "    l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
@@ -5815,676 +6218,984 @@ fn emit_fn(
                                         );
                                     }
                                 }
-                                continue;
                             }
-                            _ => {}
+                            for &alid in &arr_shadows {
+                                if !fresh_unique_arrs.contains(&alid) && !pushed_unique {
+                                    let _ = writeln!(
+                                        out,
+                                        "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
+                                        alid.0
+                                    );
+                                }
+                            }
+                            continue;
                         }
-                    }
-                    if callee == "map_get"
-                        && args.len() == 3
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && map_shadows.contains(&lid)
-                    {
-                        if let Some(d) = dst {
-                            let _ = writeln!(
-                                out,
-                                "    v_{} = tk_map_get_ptr(l_{}_map, v_{}, v_{});",
-                                d.0, lid.0, args[1].0, args[2].0
-                            );
+                        // Direct `dptr`/`dlen` fast path for `obj_field_arr_shadows` when register budget permits.
+                        if use_flat_obj_field_ptrs
+                            && matches!(
+                                callee.as_str(),
+                                "arr_len"
+                                    | "vec_len"
+                                    | "arr_get"
+                                    | "vec_get"
+                                    | "arr_set"
+                                    | "vec_set"
+                            )
+                            && !args.is_empty()
+                            && let Some(&(olid, fidx)) = bb_vreg_obj_field.get(&args[0])
+                            && obj_field_arr_shadows.contains(&(olid, fidx))
+                        {
+                            match callee.as_str() {
+                                "arr_len" | "vec_len" if args.len() == 1 => {
+                                    if let Some(d) = dst {
+                                        let _ = writeln!(
+                                            out,
+                                            "    v_{} = l_{}_f{}_dlen;",
+                                            d.0, olid.0, fidx
+                                        );
+                                    }
+                                    continue;
+                                }
+                                "arr_get" | "vec_get" if args.len() == 2 => {
+                                    if let Some(d) = dst {
+                                        let _ = writeln!(
+                                            out,
+                                            "    v_{} = __builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_dlen, 1) ? l_{}_f{}_dptr[v_{}] : 0LL;",
+                                            d.0, args[1].0, olid.0, fidx, olid.0, fidx, args[1].0
+                                        );
+                                    }
+                                    continue;
+                                }
+                                "arr_set" | "vec_set" if args.len() == 3 => {
+                                    let ok_ret = if callee == "vec_set" { "1LL" } else { "0LL" };
+                                    if let Some(d) = dst {
+                                        let _ = writeln!(
+                                            out,
+                                            "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_dlen, 1)) {{ l_{}_f{}_dptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
+                                            args[1].0,
+                                            olid.0,
+                                            fidx,
+                                            olid.0,
+                                            fidx,
+                                            args[1].0,
+                                            args[2].0,
+                                            d.0,
+                                            d.0
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "    if (__builtin_expect((uint64_t)v_{} < (uint64_t)l_{}_f{}_dlen, 1)) {{ l_{}_f{}_dptr[v_{}] = v_{}; }}",
+                                            args[1].0,
+                                            olid.0,
+                                            fidx,
+                                            olid.0,
+                                            fidx,
+                                            args[1].0,
+                                            args[2].0
+                                        );
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
                         }
-                        continue;
-                    }
-                    if callee == "map_set"
-                        && args.len() == 3
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && map_shadows.contains(&lid)
-                    {
-                        if let Some(d) = dst {
-                            let _ = writeln!(
-                                out,
-                                "    v_{} = tk_map_set_ptr(l_{}_map, v_{}, v_{});",
-                                d.0, lid.0, args[1].0, args[2].0
-                            );
-                        } else {
-                            let _ = writeln!(
-                                out,
-                                "    (void)tk_map_set_ptr(l_{}_map, v_{}, v_{});",
-                                lid.0, args[1].0, args[2].0
-                            );
-                        }
-                        continue;
-                    }
-                    if callee == "map_has"
-                        && args.len() == 2
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && map_shadows.contains(&lid)
-                    {
-                        if let Some(d) = dst {
-                            let _ = writeln!(
-                                out,
-                                "    v_{} = tk_map_has_ptr(l_{}_map, v_{});",
-                                d.0, lid.0, args[1].0
-                            );
-                        }
-                        continue;
-                    }
-                    if callee == "soa_len"
-                        && args.len() == 1
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && soa_shadows.contains(&lid)
-                    {
-                        if let Some(d) = dst {
-                            let _ = writeln!(
-                                out,
-                                "    v_{} = l_{}_soa ? l_{}_soa->len : 0LL;",
-                                d.0, lid.0, lid.0
-                            );
-                        }
-                        continue;
-                    }
-                    if callee == "soa_get"
-                        && args.len() == 3
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && soa_shadows.contains(&lid)
-                    {
-                        if let Some(d) = dst {
-                            if let Some(&col) = const_ints.get(&args[1])
-                                && (0..4).contains(&col)
+                        // Per-basic-block `TkArr*` cache for handles not in `arr_shadows`/`arr_ptr_shadows`
+                        // (e.g. struct-field arrays like `h.kinds`, `h.a`, `h.b` or reassigned `regs`/`code`).
+                        if matches!(
+                            callee.as_str(),
+                            "arr_len"
+                                | "vec_len"
+                                | "arr_get"
+                                | "vec_get"
+                                | "arr_set"
+                                | "vec_set"
+                                | "arr_push"
+                                | "vec_push"
+                        ) && !args.is_empty()
+                        {
+                            let h_vr = args[0];
+                            let h_lid = bb_vreg_local.get(&h_vr).copied();
+                            let h_obj_fld = bb_vreg_obj_field.get(&h_vr).copied();
+                            let ta_var = if let Some(of) = h_obj_fld
+                                && obj_field_arr_shadows.contains(&of)
                             {
-                                let off = if col == 0 {
-                                    format!("v_{}", args[2].0)
-                                } else {
-                                    format!("{col}LL * l_{}_soa->cap + v_{}", lid.0, args[2].0)
-                                };
+                                format!("l_{}_f{}_arr", of.0.0, of.1)
+                            } else if let Some(cached) = bb_arr_cache.get(&h_vr) {
+                                cached.clone()
+                            } else if let Some(lid) = h_lid
+                                && let Some(cached) = bb_local_arr_cache.get(&lid)
+                            {
+                                bb_arr_cache.insert(h_vr, cached.clone());
+                                cached.clone()
+                            } else if let Some(of) = h_obj_fld
+                                && let Some(cached) = bb_obj_field_arr_cache.get(&of)
+                            {
+                                bb_arr_cache.insert(h_vr, cached.clone());
+                                cached.clone()
+                            } else {
+                                let name = format!("_ta_{bi}_{inst_idx}");
                                 let _ = writeln!(
                                     out,
-                                    "    v_{} = __builtin_expect(l_{}_soa && {col}LL < l_{}_soa->nfields && (uint64_t)v_{} < (uint64_t)l_{}_soa->len, 1) ? l_{}_soa->data[{off}] : 0LL;",
-                                    d.0, lid.0, lid.0, args[2].0, lid.0, lid.0
+                                    "    TkArr* {name} = tk_arr_lookup(v_{});",
+                                    h_vr.0
+                                );
+                                bb_arr_cache.insert(h_vr, name.clone());
+                                if let Some(lid) = h_lid {
+                                    bb_local_arr_cache.insert(lid, name.clone());
+                                }
+                                if let Some(of) = h_obj_fld {
+                                    bb_obj_field_arr_cache.insert(of, name.clone());
+                                }
+                                name
+                            };
+                            match callee.as_str() {
+                                "arr_len" | "vec_len" if args.len() == 1 => {
+                                    if let Some(d) = dst {
+                                        let _ = writeln!(
+                                            out,
+                                            "    v_{} = {ta_var} ? {ta_var}->len : 0LL;",
+                                            d.0
+                                        );
+                                    }
+                                    continue;
+                                }
+                                "arr_get" | "vec_get" if args.len() == 2 => {
+                                    if let Some(d) = dst {
+                                        let _ = writeln!(
+                                            out,
+                                            "    v_{} = __builtin_expect({ta_var} && (uint64_t)v_{} < (uint64_t){ta_var}->len, 1) ? {ta_var}->ptr[v_{}] : 0LL;",
+                                            d.0, args[1].0, args[1].0
+                                        );
+                                    }
+                                    continue;
+                                }
+                                "arr_set" | "vec_set" if args.len() == 3 => {
+                                    let ok_ret = if callee == "vec_set" { "1LL" } else { "0LL" };
+                                    if let Some(d) = dst {
+                                        let _ = writeln!(
+                                            out,
+                                            "    if (__builtin_expect({ta_var} && (uint64_t)v_{} < (uint64_t){ta_var}->len, 1)) {{ {ta_var}->ptr[v_{}] = v_{}; v_{} = {ok_ret}; }} else {{ v_{} = 0LL; }}",
+                                            args[1].0, args[1].0, args[2].0, d.0, d.0
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "    if (__builtin_expect({ta_var} && (uint64_t)v_{} < (uint64_t){ta_var}->len, 1)) {{ {ta_var}->ptr[v_{}] = v_{}; }}",
+                                            args[1].0, args[1].0, args[2].0
+                                        );
+                                    }
+                                    continue;
+                                }
+                                "arr_push" | "vec_push" if args.len() == 2 => {
+                                    let push_fn = if callee == "vec_push" {
+                                        "tk_vec_push_ptr"
+                                    } else {
+                                        "tk_arr_push_ptr"
+                                    };
+                                    if let Some(d) = dst {
+                                        let _ = writeln!(
+                                            out,
+                                            "    v_{} = {push_fn}({ta_var}, v_{});",
+                                            d.0, args[1].0
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "    (void){push_fn}({ta_var}, v_{});",
+                                            args[1].0
+                                        );
+                                    }
+                                    for &alid in &arr_shadows {
+                                        if !fresh_unique_arrs.contains(&alid) {
+                                            let _ = writeln!(
+                                                out,
+                                                "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
+                                                alid.0
+                                            );
+                                        }
+                                    }
+                                    if use_flat_arr_ptr {
+                                        for &alid in &arr_ptr_shadows {
+                                            if !fresh_unique_arr_ptrs.contains(&alid) {
+                                                let _ = writeln!(
+                                                    out,
+                                                    "    l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
+                                                    alid.0
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if use_flat_obj_field_ptrs {
+                                        for &(olid, fidx) in &obj_field_arr_shadows {
+                                            let _ = writeln!(
+                                                out,
+                                                "    l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
+                                                olid.0, fidx
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if callee == "map_get"
+                            && args.len() == 3
+                            && let Some(&lid) = vreg_to_local.get(&args[0])
+                            && map_shadows.contains(&lid)
+                        {
+                            if let Some(d) = dst {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = tk_map_get_ptr(l_{}_map, v_{}, v_{});",
+                                    d.0, lid.0, args[1].0, args[2].0
+                                );
+                            }
+                            continue;
+                        }
+                        if callee == "map_set"
+                            && args.len() == 3
+                            && let Some(&lid) = vreg_to_local.get(&args[0])
+                            && map_shadows.contains(&lid)
+                        {
+                            if let Some(d) = dst {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = tk_map_set_ptr(l_{}_map, v_{}, v_{});",
+                                    d.0, lid.0, args[1].0, args[2].0
                                 );
                             } else {
                                 let _ = writeln!(
                                     out,
-                                    "    v_{} = __builtin_expect(l_{}_soa && (uint64_t)v_{} < (uint64_t)l_{}_soa->nfields && (uint64_t)v_{} < (uint64_t)l_{}_soa->len, 1) ? l_{}_soa->data[v_{} * l_{}_soa->cap + v_{}] : 0LL;",
-                                    d.0,
-                                    lid.0,
-                                    args[1].0,
-                                    lid.0,
-                                    args[2].0,
-                                    lid.0,
-                                    lid.0,
-                                    args[1].0,
-                                    lid.0,
-                                    args[2].0
+                                    "    (void)tk_map_set_ptr(l_{}_map, v_{}, v_{});",
+                                    lid.0, args[1].0, args[2].0
                                 );
                             }
+                            continue;
                         }
-                        continue;
-                    }
-                    if matches!(
-                        callee.as_str(),
-                        "soa_push1" | "soa_push2" | "soa_push3" | "soa_push4"
-                    ) && !args.is_empty()
-                        && let Some(&lid) = vreg_to_local.get(&args[0])
-                        && soa_shadows.contains(&lid)
-                    {
-                        let pfn = match callee.as_str() {
-                            "soa_push1" => "tk_soa_push1_ptr",
-                            "soa_push2" => "tk_soa_push2_ptr",
-                            "soa_push3" => "tk_soa_push3_ptr",
-                            _ => "tk_soa_push4_ptr",
-                        };
-                        if let Some(d) = dst {
-                            let _ = write!(out, "    v_{} = {pfn}(l_{}_soa", d.0, lid.0);
+                        if callee == "map_has"
+                            && args.len() == 2
+                            && let Some(&lid) = vreg_to_local.get(&args[0])
+                            && map_shadows.contains(&lid)
+                        {
+                            if let Some(d) = dst {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = tk_map_has_ptr(l_{}_map, v_{});",
+                                    d.0, lid.0, args[1].0
+                                );
+                            }
+                            continue;
+                        }
+                        if callee == "soa_len"
+                            && args.len() == 1
+                            && let Some(&lid) = vreg_to_local.get(&args[0])
+                            && soa_shadows.contains(&lid)
+                        {
+                            if let Some(d) = dst {
+                                let _ = writeln!(
+                                    out,
+                                    "    v_{} = l_{}_soa ? l_{}_soa->len : 0LL;",
+                                    d.0, lid.0, lid.0
+                                );
+                            }
+                            continue;
+                        }
+                        if callee == "soa_get"
+                            && args.len() == 3
+                            && let Some(&lid) = vreg_to_local.get(&args[0])
+                            && soa_shadows.contains(&lid)
+                        {
+                            if let Some(d) = dst {
+                                if let Some(&col) = const_ints.get(&args[1])
+                                    && (0..4).contains(&col)
+                                {
+                                    let off = if col == 0 {
+                                        format!("v_{}", args[2].0)
+                                    } else {
+                                        format!("{col}LL * l_{}_soa->cap + v_{}", lid.0, args[2].0)
+                                    };
+                                    let _ = writeln!(
+                                        out,
+                                        "    v_{} = __builtin_expect(l_{}_soa && {col}LL < l_{}_soa->nfields && (uint64_t)v_{} < (uint64_t)l_{}_soa->len, 1) ? l_{}_soa->data[{off}] : 0LL;",
+                                        d.0, lid.0, lid.0, args[2].0, lid.0, lid.0
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    v_{} = __builtin_expect(l_{}_soa && (uint64_t)v_{} < (uint64_t)l_{}_soa->nfields && (uint64_t)v_{} < (uint64_t)l_{}_soa->len, 1) ? l_{}_soa->data[v_{} * l_{}_soa->cap + v_{}] : 0LL;",
+                                        d.0,
+                                        lid.0,
+                                        args[1].0,
+                                        lid.0,
+                                        args[2].0,
+                                        lid.0,
+                                        lid.0,
+                                        args[1].0,
+                                        lid.0,
+                                        args[2].0
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        if matches!(
+                            callee.as_str(),
+                            "soa_push1" | "soa_push2" | "soa_push3" | "soa_push4"
+                        ) && !args.is_empty()
+                            && let Some(&lid) = vreg_to_local.get(&args[0])
+                            && soa_shadows.contains(&lid)
+                        {
+                            let pfn = match callee.as_str() {
+                                "soa_push1" => "tk_soa_push1_ptr",
+                                "soa_push2" => "tk_soa_push2_ptr",
+                                "soa_push3" => "tk_soa_push3_ptr",
+                                _ => "tk_soa_push4_ptr",
+                            };
+                            if let Some(d) = dst {
+                                let _ = write!(out, "    v_{} = {pfn}(l_{}_soa", d.0, lid.0);
+                            } else {
+                                let _ = write!(out, "    (void){pfn}(l_{}_soa", lid.0);
+                            }
+                            for a in &args[1..] {
+                                let _ = write!(out, ", v_{}", a.0);
+                            }
+                            out.push_str(");\n");
+                            continue;
+                        }
+                        if let Some(cf) = fn_map.get(callee.as_str()) {
+                            if let Some(d) = dst
+                                && cf.ret_ty != MirType::Void
+                            {
+                                let _ = write!(out, "    v_{} = {}(", d.0, c_fn_name(callee));
+                            } else {
+                                let _ = write!(out, "    {}(", c_fn_name(callee));
+                            }
+                        } else if let Some(c_inline) = inline_c_intrinsic_name(callee.as_str()) {
+                            if let Some(d) = dst {
+                                let _ = write!(out, "    v_{} = {c_inline}(", d.0);
+                            } else {
+                                let _ = write!(out, "    {c_inline}(");
+                            }
+                        } else if let Some((c_sym, _)) = stdlib_intrinsic_spec(callee.as_str()) {
+                            if let Some(d) = dst {
+                                let _ = write!(out, "    v_{} = {c_sym}(", d.0);
+                            } else {
+                                let _ = write!(out, "    {c_sym}(");
+                            }
                         } else {
-                            let _ = write!(out, "    (void){pfn}(l_{}_soa", lid.0);
+                            return None;
                         }
-                        for a in &args[1..] {
-                            let _ = write!(out, ", v_{}", a.0);
+                        for (i, a) in args.iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            let _ = write!(out, "v_{}", a.0);
                         }
                         out.push_str(");\n");
-                        continue;
-                    }
-                    if let Some(cf) = fn_map.get(callee.as_str()) {
-                        if let Some(d) = dst
-                            && cf.ret_ty != MirType::Void
-                        {
-                            let _ = write!(out, "    v_{} = {}(", d.0, c_fn_name(callee));
-                        } else {
-                            let _ = write!(out, "    {}(", c_fn_name(callee));
-                        }
-                    } else if let Some(c_inline) = inline_c_intrinsic_name(callee.as_str()) {
-                        if let Some(d) = dst {
-                            let _ = write!(out, "    v_{} = {c_inline}(", d.0);
-                        } else {
-                            let _ = write!(out, "    {c_inline}(");
-                        }
-                    } else if let Some((c_sym, _)) = stdlib_intrinsic_spec(callee.as_str()) {
-                        if let Some(d) = dst {
-                            let _ = write!(out, "    v_{} = {c_sym}(", d.0);
-                        } else {
-                            let _ = write!(out, "    {c_sym}(");
-                        }
-                    } else {
-                        return None;
-                    }
-                    for (i, a) in args.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        let _ = write!(out, "v_{}", a.0);
-                    }
-                    out.push_str(");\n");
-                    // Refresh cached `(ptr, len)` shadows after any call that could resize/free a container.
-                    // Never classify user-defined functions (`fn_map.contains_key`) by intrinsic name prefix!
-                    let is_user_fn = fn_map.contains_key(callee.as_str());
-                    let is_pure_user_fn =
-                        is_user_fn && container_pure_fns.contains(callee.as_str());
-                    let is_pure_or_elem_op = is_pure_user_fn
-                        || (!is_user_fn
-                            && matches!(
-                                callee.as_str(),
-                                "buf_get"
-                                    | "buf_set"
-                                    | "buf_len"
-                                    | "buf_read_u32_le"
-                                    | "buf_read_u32_be"
-                                    | "buf_read_u64_le"
-                                    | "buf_write_u32_le"
-                                    | "buf_write_u32_be"
-                                    | "buf_write_u64_le"
-                                    | "buf_find_byte"
-                                    | "buf_find_any3"
-                                    | "buf_rfind_byte"
-                                    | "buf_count_byte"
-                                    | "buf_cmp"
-                                    | "buf_find_sub"
-                                    | "buf_reverse_range"
-                                    | "buf_as_slice"
-                                    | "arr_as_slice"
-                                    | "str_as_bytes"
-                                    | "buf_crc32"
-                                    | "buf_crc32_range"
-                                    | "slice_sub"
-                                    | "slice_len_val"
-                                    | "slice_find_byte"
-                                    | "slice_find_any3"
-                                    | "slice_parse_i64"
-                                    | "slice_crc32"
-                                    | "slice_eq_str"
-                                    | "slice_starts_with_str"
-                                    | "soa_get"
-                                    | "soa_len"
-                                    | "arr_get"
-                                    | "arr_set"
-                                    | "arr_len"
-                                    | "vec_get"
-                                    | "vec_set"
-                                    | "vec_len"
-                                    | "vec_sum"
-                                    | "map_get"
-                                    | "map_has"
-                                    | "map_len"
-                                    | "ushr"
-                                    | "rotl32"
-                                    | "rotr32"
-                                    | "ctz64"
-                                    | "clz64"
-                                    | "rt_live_handles"
-                            ));
-                    if !is_pure_or_elem_op {
-                        let arg0_lid = args.first().and_then(|a| vreg_to_local.get(a)).copied();
-                        let drop_lid = if callee == "__drop_handle" {
-                            args.get(1).and_then(|a| vreg_to_local.get(a)).copied()
-                        } else {
-                            None
-                        };
-                        let may_touch_buf = is_user_fn
-                            || matches!(
-                                callee.as_str(),
-                                "buf_push"
-                                    | "buf_resize"
-                                    | "buf_clear"
-                                    | "buf_free"
-                                    | "buf_push_buf"
-                                    | "buf_push_str"
-                                    | "buf_push_i64"
-                                    | "buf_push_hex_u8"
-                                    | "buf_read_file"
-                                    | "buf_read_stdin"
-                                    | "buf_readdir"
-                                    | "buf_readdir_typed"
-                                    | "net_read_buf"
-                                    | "net_udp_recv"
-                                    | "net_udp_recv_from"
-                                    | "tls_read_buf"
-                                    | "__drop_handle"
-                            )
-                            || (callee.starts_with("crypto_")
-                                && !matches!(
+                        // Refresh cached `(ptr, len)` shadows after any call that could resize/free a container.
+                        // Never classify user-defined functions (`fn_map.contains_key`) by intrinsic name prefix!
+                        let is_user_fn = fn_map.contains_key(callee.as_str());
+                        let is_pure_user_fn =
+                            is_user_fn && container_pure_fns.contains(callee.as_str());
+                        let is_pure_or_elem_op = is_pure_user_fn
+                            || (!is_user_fn
+                                && matches!(
                                     callee.as_str(),
-                                    "crypto_ct_eq_buf" | "crypto_ed25519_verify"
+                                    "buf_get"
+                                        | "buf_set"
+                                        | "buf_len"
+                                        | "buf_read_u32_le"
+                                        | "buf_read_u32_be"
+                                        | "buf_read_u64_le"
+                                        | "buf_write_u32_le"
+                                        | "buf_write_u32_be"
+                                        | "buf_write_u64_le"
+                                        | "buf_find_byte"
+                                        | "buf_find_any3"
+                                        | "buf_rfind_byte"
+                                        | "buf_count_byte"
+                                        | "buf_cmp"
+                                        | "buf_find_sub"
+                                        | "buf_reverse_range"
+                                        | "buf_as_slice"
+                                        | "arr_as_slice"
+                                        | "str_as_bytes"
+                                        | "buf_crc32"
+                                        | "buf_crc32_range"
+                                        | "slice_sub"
+                                        | "slice_len_val"
+                                        | "slice_find_byte"
+                                        | "slice_find_any3"
+                                        | "slice_parse_i64"
+                                        | "slice_crc32"
+                                        | "slice_eq_str"
+                                        | "slice_starts_with_str"
+                                        | "soa_get"
+                                        | "soa_len"
+                                        | "arr_get"
+                                        | "arr_set"
+                                        | "arr_len"
+                                        | "vec_get"
+                                        | "vec_set"
+                                        | "vec_len"
+                                        | "vec_sum"
+                                        | "map_get"
+                                        | "map_has"
+                                        | "map_len"
+                                        | "ushr"
+                                        | "rotl32"
+                                        | "rotr32"
+                                        | "ctz64"
+                                        | "clz64"
+                                        | "rt_live_handles"
                                 ));
-                        let may_touch_arr = is_user_fn
-                            || matches!(
-                                callee.as_str(),
-                                "arr_push"
-                                    | "arr_resize"
-                                    | "arr_clear"
-                                    | "arr_free"
-                                    | "vec_push"
-                                    | "vec_pop"
-                                    | "vec_free"
-                                    | "__drop_handle"
-                            );
-                        let may_touch_arr_slots = (is_user_fn
-                            && !arr_slot_stable_fns.contains(callee.as_str()))
-                            || matches!(
-                                callee.as_str(),
-                                "arr_new"
-                                    | "vec_new"
-                                    | "vec_with_capacity"
-                                    | "arr_free"
-                                    | "vec_free"
-                                    | "__drop_handle"
-                            )
-                            || callee.starts_with("closure_call");
-                        let may_touch_map_slots = is_user_fn
-                            || matches!(
-                                callee.as_str(),
-                                "map_new" | "map_with_capacity" | "map_free" | "__drop_handle"
-                            );
-                        let may_touch_soa_slots = is_user_fn
-                            || matches!(callee.as_str(), "soa_new" | "soa_free" | "__drop_handle");
-                        let may_touch_obj_slots = (is_user_fn
-                            && !obj_slot_stable_fns.contains(callee.as_str()))
-                            || matches!(
-                                callee.as_str(),
-                                "__obj_new" | "__obj_free" | "__drop_handle"
-                            )
-                            || callee.starts_with("closure_call");
-                        if is_user_fn && !is_pure_user_fn {
-                            bb_obj_field_arr_cache.clear();
-                        }
-                        if may_touch_buf {
-                            let is_buf_alloc_only = !is_user_fn
-                                && matches!(
+                        if !is_pure_or_elem_op {
+                            let arg0_lid = args.first().and_then(|a| vreg_to_local.get(a)).copied();
+                            let drop_lid = if callee == "__drop_handle" {
+                                args.get(1).and_then(|a| vreg_to_local.get(a)).copied()
+                            } else {
+                                None
+                            };
+                            let may_touch_buf = is_user_fn
+                                || matches!(
                                     callee.as_str(),
-                                    "buf_read_file" | "buf_read_stdin" | "buf_readdir"
-                                );
-                            let is_arg1_buf = !is_user_fn
-                                && matches!(
-                                    callee.as_str(),
-                                    "__drop_handle"
+                                    "buf_push"
+                                        | "buf_resize"
+                                        | "buf_clear"
+                                        | "buf_free"
+                                        | "buf_push_buf"
+                                        | "buf_push_str"
+                                        | "buf_push_i64"
+                                        | "buf_push_hex_u8"
+                                        | "buf_read_file"
+                                        | "buf_read_stdin"
+                                        | "buf_readdir"
+                                        | "buf_readdir_typed"
                                         | "net_read_buf"
                                         | "net_udp_recv"
                                         | "net_udp_recv_from"
                                         | "tls_read_buf"
-                                        | "buf_readdir_typed"
+                                        | "__drop_handle"
+                                )
+                                || (callee.starts_with("crypto_")
+                                    && !matches!(
+                                        callee.as_str(),
+                                        "crypto_ct_eq_buf" | "crypto_ed25519_verify"
+                                    ));
+                            let may_touch_arr = is_user_fn
+                                || matches!(
+                                    callee.as_str(),
+                                    "arr_push"
+                                        | "arr_resize"
+                                        | "arr_clear"
+                                        | "arr_free"
+                                        | "vec_push"
+                                        | "vec_pop"
+                                        | "vec_free"
+                                        | "__drop_handle"
                                 );
-                            let multi_buf_out = !is_user_fn && callee.starts_with("crypto_");
-                            let target_lid = if is_arg1_buf {
-                                args.get(1).and_then(|a| vreg_to_local.get(a)).copied()
-                            } else {
-                                arg0_lid
-                            };
-                            let has_unknown_crypto_arg = multi_buf_out
-                                && args.iter().any(|a| {
-                                    !const_ints.contains_key(a) && !vreg_to_local.contains_key(a)
-                                });
-                            for &lid in &buf_shadows {
-                                let must_refresh = if is_user_fn {
-                                    !fresh_unique_bufs.contains(&lid)
-                                } else if is_buf_alloc_only {
-                                    false
-                                } else if multi_buf_out {
-                                    has_unknown_crypto_arg
-                                        || args.iter().any(|a| vreg_to_local.get(a) == Some(&lid))
-                                        || !fresh_unique_bufs.contains(&lid)
-                                } else {
-                                    match target_lid {
-                                        Some(tlid) => {
-                                            tlid == lid
-                                                || (!fresh_unique_bufs.contains(&lid)
-                                                    && !fresh_unique_bufs.contains(&tlid))
-                                        }
-                                        // Fail closed: unknown handle origin may alias any local (incl. fresh_unique)!
-                                        None => true,
-                                    }
-                                };
-                                if !must_refresh {
-                                    continue;
-                                }
-                                let _ = writeln!(
-                                    out,
-                                    "    {{ TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0; }}",
-                                    lid.0
+                            let may_touch_arr_slots = (is_user_fn
+                                && !arr_slot_stable_fns.contains(callee.as_str()))
+                                || matches!(
+                                    callee.as_str(),
+                                    "arr_new"
+                                        | "vec_new"
+                                        | "vec_with_capacity"
+                                        | "arr_free"
+                                        | "vec_free"
+                                        | "__drop_handle"
+                                )
+                                || callee.starts_with("closure_call");
+                            let may_touch_map_slots = is_user_fn
+                                || matches!(
+                                    callee.as_str(),
+                                    "map_new" | "map_with_capacity" | "map_free" | "__drop_handle"
                                 );
+                            let may_touch_soa_slots = is_user_fn
+                                || matches!(
+                                    callee.as_str(),
+                                    "soa_new" | "soa_free" | "__drop_handle"
+                                );
+                            let may_touch_obj_slots = (is_user_fn
+                                && !obj_slot_stable_fns.contains(callee.as_str()))
+                                || matches!(
+                                    callee.as_str(),
+                                    "__obj_new" | "__obj_free" | "__drop_handle"
+                                )
+                                || callee.starts_with("closure_call");
+                            if is_user_fn && !is_pure_user_fn {
+                                bb_obj_field_arr_cache.clear();
                             }
-                        }
-                        if may_touch_arr {
-                            let target_lid = if callee == "__drop_handle" {
-                                drop_lid
-                            } else {
-                                arg0_lid
-                            };
-                            for &lid in &arr_shadows {
-                                let must_refresh = if is_user_fn {
-                                    !fresh_unique_arrs.contains(&lid)
+                            if may_touch_buf {
+                                let is_buf_alloc_only = !is_user_fn
+                                    && matches!(
+                                        callee.as_str(),
+                                        "buf_read_file" | "buf_read_stdin" | "buf_readdir"
+                                    );
+                                let is_arg1_buf = !is_user_fn
+                                    && matches!(
+                                        callee.as_str(),
+                                        "__drop_handle"
+                                            | "net_read_buf"
+                                            | "net_udp_recv"
+                                            | "net_udp_recv_from"
+                                            | "tls_read_buf"
+                                            | "buf_readdir_typed"
+                                    );
+                                let multi_buf_out = !is_user_fn && callee.starts_with("crypto_");
+                                let target_lid = if is_arg1_buf {
+                                    args.get(1).and_then(|a| vreg_to_local.get(a)).copied()
                                 } else {
-                                    match target_lid {
-                                        Some(tlid) => {
-                                            tlid == lid
-                                                || (!fresh_unique_arrs.contains(&lid)
-                                                    && !fresh_unique_arrs.contains(&tlid))
-                                        }
-                                        // Fail closed: unknown handle origin may alias any local (incl. fresh_unique)!
-                                        None => true,
-                                    }
+                                    arg0_lid
                                 };
-                                if !must_refresh {
-                                    continue;
-                                }
-                                let _ = writeln!(
-                                    out,
-                                    "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
-                                    lid.0
-                                );
-                            }
-                            for &lid in &arr_ptr_shadows {
-                                if !is_flat_arr_ptr(lid) {
-                                    continue;
-                                }
-                                let must_refresh = if is_user_fn {
-                                    !fresh_unique_arr_ptrs.contains(&lid)
-                                } else {
-                                    match target_lid {
-                                        Some(tlid) => {
-                                            tlid == lid
-                                                || (!fresh_unique_arr_ptrs.contains(&lid)
-                                                    && !fresh_unique_arr_ptrs.contains(&tlid))
+                                let has_unknown_crypto_arg = multi_buf_out
+                                    && args.iter().any(|a| {
+                                        !const_ints.contains_key(a)
+                                            && !vreg_to_local.contains_key(a)
+                                    });
+                                for &lid in &buf_shadows {
+                                    let must_refresh = if is_user_fn {
+                                        !fresh_unique_bufs.contains(&lid)
+                                    } else if is_buf_alloc_only {
+                                        false
+                                    } else if multi_buf_out {
+                                        has_unknown_crypto_arg
+                                            || args
+                                                .iter()
+                                                .any(|a| vreg_to_local.get(a) == Some(&lid))
+                                            || !fresh_unique_bufs.contains(&lid)
+                                    } else {
+                                        match target_lid {
+                                            Some(tlid) => {
+                                                tlid == lid
+                                                    || (!fresh_unique_bufs.contains(&lid)
+                                                        && !fresh_unique_bufs.contains(&tlid))
+                                            }
+                                            // Fail closed: unknown handle origin may alias any local (incl. fresh_unique)!
+                                            None => true,
                                         }
-                                        None => true,
+                                    };
+                                    if !must_refresh {
+                                        continue;
                                     }
-                                };
-                                if !must_refresh {
-                                    continue;
-                                }
-                                let _ = writeln!(
-                                    out,
-                                    "    l_{0}_arr = tk_arr_lookup(l_{0}); l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
-                                    lid.0
-                                );
-                            }
-                            if use_flat_obj_field_ptrs {
-                                for &(olid, fidx) in &obj_field_arr_shadows {
                                     let _ = writeln!(
                                         out,
-                                        "    l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
-                                        olid.0, fidx
+                                        "    {{ TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0; }}",
+                                        lid.0
                                     );
                                 }
                             }
-                        }
-                        if may_touch_arr_slots {
-                            bb_arr_cache.clear();
-                            bb_local_arr_cache.clear();
-                            bb_obj_field_arr_cache.clear();
-                            for &lid in &arr_ptr_shadows {
-                                if is_flat_arr_ptr(lid) {
+                            if may_touch_arr {
+                                let target_lid = if callee == "__drop_handle" {
+                                    drop_lid
+                                } else {
+                                    arg0_lid
+                                };
+                                for &lid in &arr_shadows {
+                                    let must_refresh = if is_user_fn {
+                                        !fresh_unique_arrs.contains(&lid)
+                                    } else {
+                                        match target_lid {
+                                            Some(tlid) => {
+                                                tlid == lid
+                                                    || (!fresh_unique_arrs.contains(&lid)
+                                                        && !fresh_unique_arrs.contains(&tlid))
+                                            }
+                                            // Fail closed: unknown handle origin may alias any local (incl. fresh_unique)!
+                                            None => true,
+                                        }
+                                    };
+                                    if !must_refresh {
+                                        continue;
+                                    }
+                                    let _ = writeln!(
+                                        out,
+                                        "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
+                                        lid.0
+                                    );
+                                }
+                                for &lid in &arr_ptr_shadows {
+                                    if !is_flat_arr_ptr(lid) {
+                                        continue;
+                                    }
+                                    let must_refresh = if is_user_fn {
+                                        !fresh_unique_arr_ptrs.contains(&lid)
+                                    } else {
+                                        match target_lid {
+                                            Some(tlid) => {
+                                                tlid == lid
+                                                    || (!fresh_unique_arr_ptrs.contains(&lid)
+                                                        && !fresh_unique_arr_ptrs.contains(&tlid))
+                                            }
+                                            None => true,
+                                        }
+                                    };
+                                    if !must_refresh {
+                                        continue;
+                                    }
                                     let _ = writeln!(
                                         out,
                                         "    l_{0}_arr = tk_arr_lookup(l_{0}); l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
                                         lid.0
                                     );
-                                } else {
+                                }
+                                if use_flat_obj_field_ptrs {
+                                    for &(olid, fidx) in &obj_field_arr_shadows {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
+                                            olid.0, fidx
+                                        );
+                                    }
+                                }
+                            }
+                            if may_touch_arr_slots {
+                                bb_arr_cache.clear();
+                                bb_local_arr_cache.clear();
+                                bb_obj_field_arr_cache.clear();
+                                for &lid in &arr_ptr_shadows {
+                                    if is_flat_arr_ptr(lid) {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_arr = tk_arr_lookup(l_{0}); l_{0}_dptr = l_{0}_arr ? l_{0}_arr->ptr : NULL; l_{0}_dlen = l_{0}_arr ? l_{0}_arr->len : 0;",
+                                            lid.0
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_arr = tk_arr_lookup(l_{0});",
+                                            lid.0
+                                        );
+                                    }
+                                }
+                            }
+                            if may_touch_obj_slots {
+                                bb_obj_field_arr_cache.clear();
+                                for &olid in &obj_shadows {
+                                    if f.locals
+                                        .get(olid.0 as usize)
+                                        .is_some_and(|loc| loc.is_inout_ptr)
+                                    {
+                                        let _ = writeln!(
+                                            out,
+                                            "    {{ TkObj* _to = l_{0} ? tk_obj_lookup(*l_{0}) : NULL; l_{0}_flds = tk_obj_fields_ptr(_to); l_{0}_flen = _to ? _to->len : 0; }}",
+                                            olid.0
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "    {{ TkObj* _to = tk_obj_lookup(l_{0}); l_{0}_flds = tk_obj_fields_ptr(_to); l_{0}_flen = _to ? _to->len : 0; }}",
+                                            olid.0
+                                        );
+                                    }
+                                }
+                            }
+                            if (may_touch_buf || may_touch_obj_slots || callee == "__obj_set")
+                                && !obj_field_buf_shadows.is_empty()
+                            {
+                                for &(olid, fidx) in &obj_field_buf_shadows {
+                                    if use_flat_obj_field_ptrs {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_bptr = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->ptr : NULL; l_{0}_f{1}_blen = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->len : 0;",
+                                            olid.0, fidx
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL;",
+                                            olid.0, fidx
+                                        );
+                                    }
+                                }
+                            }
+                            let may_touch_obj_field_arr = may_touch_arr_slots
+                                || may_touch_obj_slots
+                                || (is_user_fn
+                                    && !obj_field_arr_stable_fns.contains(callee.as_str()))
+                                || callee == "__obj_set";
+                            if may_touch_obj_field_arr && !obj_field_arr_shadows.is_empty() {
+                                for &(olid, fidx) in &obj_field_arr_shadows {
+                                    if use_flat_obj_field_ptrs {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
+                                            olid.0, fidx
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL;",
+                                            olid.0, fidx
+                                        );
+                                    }
+                                }
+                            }
+                            if may_touch_map_slots {
+                                for &lid in &map_shadows {
                                     let _ = writeln!(
                                         out,
-                                        "    l_{0}_arr = tk_arr_lookup(l_{0});",
+                                        "    l_{0}_map = tk_map_lookup(l_{0});",
+                                        lid.0
+                                    );
+                                }
+                            }
+                            if may_touch_soa_slots {
+                                for &lid in &soa_shadows {
+                                    let _ = writeln!(
+                                        out,
+                                        "    l_{0}_soa = tk_soa_lookup(l_{0});",
                                         lid.0
                                     );
                                 }
                             }
                         }
-                        if may_touch_obj_slots {
-                            bb_obj_field_arr_cache.clear();
-                            for &olid in &obj_shadows {
-                                if f.locals
-                                    .get(olid.0 as usize)
-                                    .is_some_and(|loc| loc.is_inout_ptr)
-                                {
-                                    let _ = writeln!(
-                                        out,
-                                        "    {{ TkObj* _to = l_{0} ? tk_obj_lookup(*l_{0}) : NULL; l_{0}_flds = tk_obj_fields_ptr(_to); l_{0}_flen = _to ? _to->len : 0; }}",
-                                        olid.0
-                                    );
-                                } else {
-                                    let _ = writeln!(
-                                        out,
-                                        "    {{ TkObj* _to = tk_obj_lookup(l_{0}); l_{0}_flds = tk_obj_fields_ptr(_to); l_{0}_flen = _to ? _to->len : 0; }}",
-                                        olid.0
-                                    );
-                                }
-                            }
-                        }
-                        if (may_touch_buf || may_touch_obj_slots || callee == "__obj_set")
-                            && !obj_field_buf_shadows.is_empty()
-                        {
-                            for &(olid, fidx) in &obj_field_buf_shadows {
-                                if use_flat_obj_field_ptrs {
-                                    let _ = writeln!(
-                                        out,
-                                        "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_bptr = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->ptr : NULL; l_{0}_f{1}_blen = l_{0}_f{1}_buf ? l_{0}_f{1}_buf->len : 0;",
-                                        olid.0, fidx
-                                    );
-                                } else {
-                                    let _ = writeln!(
-                                        out,
-                                        "    l_{0}_f{1}_buf = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_buf_lookup(l_{0}_flds[{1}]) : NULL;",
-                                        olid.0, fidx
-                                    );
-                                }
-                            }
-                        }
-                        let may_touch_obj_field_arr = may_touch_arr_slots
-                            || may_touch_obj_slots
-                            || (is_user_fn && !obj_field_arr_stable_fns.contains(callee.as_str()))
-                            || callee == "__obj_set";
-                        if may_touch_obj_field_arr && !obj_field_arr_shadows.is_empty() {
-                            for &(olid, fidx) in &obj_field_arr_shadows {
-                                if use_flat_obj_field_ptrs {
-                                    let _ = writeln!(
-                                        out,
-                                        "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL; l_{0}_f{1}_dptr = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->ptr : NULL; l_{0}_f{1}_dlen = l_{0}_f{1}_arr ? l_{0}_f{1}_arr->len : 0;",
-                                        olid.0, fidx
-                                    );
-                                } else {
-                                    let _ = writeln!(
-                                        out,
-                                        "    l_{0}_f{1}_arr = (l_{0}_flds && {1}LL < l_{0}_flen) ? tk_arr_lookup(l_{0}_flds[{1}]) : NULL;",
-                                        olid.0, fidx
-                                    );
-                                }
-                            }
-                        }
-                        if may_touch_map_slots {
-                            for &lid in &map_shadows {
-                                let _ =
-                                    writeln!(out, "    l_{0}_map = tk_map_lookup(l_{0});", lid.0);
-                            }
-                        }
-                        if may_touch_soa_slots {
-                            for &lid in &soa_shadows {
-                                let _ =
-                                    writeln!(out, "    l_{0}_soa = tk_soa_lookup(l_{0});", lid.0);
-                            }
-                        }
                     }
+                    MirInst::Assume(v) => {
+                        let _ = writeln!(out, "    if (!v_{}) __builtin_unreachable();", v.0);
+                    }
+                    MirInst::Assert { cond, line } => {
+                        let _ = writeln!(
+                            out,
+                            "    if (__builtin_expect(!v_{}, 0)) tk_assert_fail({line}LL);",
+                            cond.0
+                        );
+                    }
+                    MirInst::AssertEq { lhs, rhs, line } => {
+                        let _ = writeln!(
+                            out,
+                            "    if (__builtin_expect(v_{} != v_{}, 0)) tk_assert_eq_fail(v_{}, v_{}, {line}LL);",
+                            lhs.0, rhs.0, lhs.0, rhs.0
+                        );
+                    }
+                    MirInst::ClockNow(d) => {
+                        let _ = writeln!(out, "    v_{} = (int64_t)tk_rt_clock_now_ns();", d.0);
+                    }
+                    MirInst::ClockSleep(_) | MirInst::TraceEnd(_) => {}
+                    MirInst::RandNext(d) => {
+                        let _ = writeln!(out, "    v_{} = (int64_t)tk_c11_rand_u64();", d.0);
+                    }
+                    MirInst::TraceBegin(d, _) => {
+                        let _ = writeln!(out, "    v_{} = 1LL;", d.0);
+                    }
+                    MirInst::PrintStr(s) => {
+                        let esc = escape_c_str_bytes(s.as_bytes());
+                        let _ = writeln!(out, "    puts(\"{esc}\");");
+                    }
+                    MirInst::PrintInt(v) => {
+                        let _ = writeln!(out, "    printf(\"%lld\\n\", (long long)v_{});", v.0);
+                    }
+                    MirInst::PrintFloat(v) => {
+                        let _ = writeln!(out, "    printf(\"%g\\n\", v_{});", v.0);
+                    }
+                    _ => return None,
                 }
-                MirInst::Assume(v) => {
-                    let _ = writeln!(out, "    if (!v_{}) __builtin_unreachable();", v.0);
-                }
-                MirInst::Assert { cond, line } => {
-                    let _ = writeln!(
-                        out,
-                        "    if (__builtin_expect(!v_{}, 0)) tk_assert_fail({line}LL);",
-                        cond.0
-                    );
-                }
-                MirInst::AssertEq { lhs, rhs, line } => {
-                    let _ = writeln!(
-                        out,
-                        "    if (__builtin_expect(v_{} != v_{}, 0)) tk_assert_eq_fail(v_{}, v_{}, {line}LL);",
-                        lhs.0, rhs.0, lhs.0, rhs.0
-                    );
-                }
-                MirInst::ClockNow(d) => {
-                    let _ = writeln!(out, "    v_{} = (int64_t)tk_rt_clock_now_ns();", d.0);
-                }
-                MirInst::ClockSleep(_) | MirInst::TraceEnd(_) => {}
-                MirInst::RandNext(d) => {
-                    let _ = writeln!(out, "    v_{} = (int64_t)tk_c11_rand_u64();", d.0);
-                }
-                MirInst::TraceBegin(d, _) => {
-                    let _ = writeln!(out, "    v_{} = 1LL;", d.0);
-                }
-                MirInst::PrintStr(s) => {
-                    let esc = escape_c_str_bytes(s.as_bytes());
-                    let _ = writeln!(out, "    puts(\"{esc}\");");
-                }
-                MirInst::PrintInt(v) => {
-                    let _ = writeln!(out, "    printf(\"%lld\\n\", (long long)v_{});", v.0);
-                }
-                MirInst::PrintFloat(v) => {
-                    let _ = writeln!(out, "    printf(\"%g\\n\", v_{});", v.0);
-                }
-                _ => return None,
             }
         }
-        match &bb.term {
-            Terminator::Jump(t) => {
-                if let Some(hdr_id) = fstr_loop_resets.get(&(bb.id, *t)) {
-                    let _ = writeln!(out, "    tk_fstr_arena_reset(_fm_{});", hdr_id.0);
+        let mut bb_term = String::new();
+        let mut bb_disp_cgoto: Option<String> = None;
+        {
+            let out = &mut bb_term;
+            match &bb.term {
+                Terminator::Jump(t) => {
+                    if let Some(hdr_id) = fstr_loop_resets.get(&(bb.id, *t)) {
+                        let _ = writeln!(out, "    tk_fstr_arena_reset(_fm_{});", hdr_id.0);
+                    }
+                    let _ = writeln!(out, "    goto bb_{};", t.0);
                 }
-                let _ = writeln!(out, "    goto bb_{};", t.0);
+                Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "    if (v_{}) goto bb_{}; else goto bb_{};",
+                        cond.0, then_bb.0, else_bb.0
+                    );
+                }
+                Terminator::SwitchInt {
+                    scrutinee,
+                    targets,
+                    otherwise,
+                } => {
+                    let mut seen_cases: BTreeSet<i64> = BTreeSet::new();
+                    let mut unique_cases: Vec<(i64, tektite_mir::BlockId)> =
+                        Vec::with_capacity(targets.len());
+                    for &(val, tb) in targets {
+                        if seen_cases.insert(val) {
+                            unique_cases.push((val, tb));
+                        }
+                    }
+                    let dense_range = if unique_cases.len() >= 8 {
+                        let min_v = unique_cases.iter().map(|(v, _)| *v).min().unwrap_or(0);
+                        let max_v = unique_cases.iter().map(|(v, _)| *v).max().unwrap_or(0);
+                        max_v
+                            .checked_sub(min_v)
+                            .filter(|&span| (0..=255).contains(&span))
+                            .map(|span| (min_v, (span + 1) as usize))
+                    } else {
+                        None
+                    };
+                    if let Some((min_v, table_len)) = dense_range {
+                        let is_hoisted = hoisted_jt_blocks.contains(&bb.id);
+                        out.push_str("#if defined(__GNUC__) && !defined(__STRICT_ANSI__)\n");
+                        if !is_hoisted {
+                            let mut slots = vec![otherwise.0; table_len];
+                            for &(val, tb) in &unique_cases {
+                                slots[(val - min_v) as usize] = tb.0;
+                            }
+                            let _ = writeln!(
+                                out,
+                                "    {{ static const void* const tk_jt_{}[{table_len}] = {{",
+                                bb.id.0
+                            );
+                            out.push_str("        ");
+                            for (i, &bid) in slots.iter().enumerate() {
+                                if i > 0 {
+                                    out.push_str(", ");
+                                }
+                                let _ = write!(out, "&&bb_{bid}");
+                            }
+                            out.push_str("\n    };\n");
+                        } else {
+                            out.push_str("    {\n");
+                        }
+                        let mut cgoto_snippet = String::new();
+                        if min_v == 0 {
+                            let _ = writeln!(
+                                cgoto_snippet,
+                                "    uint64_t tk_sw_{} = (uint64_t)v_{};",
+                                bb.id.0, scrutinee.0
+                            );
+                        } else if min_v == i64::MIN {
+                            let _ = writeln!(
+                                cgoto_snippet,
+                                "    uint64_t tk_sw_{} = (uint64_t)v_{} - (uint64_t)(-9223372036854775807LL - 1LL);",
+                                bb.id.0, scrutinee.0
+                            );
+                        } else {
+                            let _ = writeln!(
+                                cgoto_snippet,
+                                "    uint64_t tk_sw_{} = (uint64_t)v_{} - (uint64_t)({min_v}LL);",
+                                bb.id.0, scrutinee.0
+                            );
+                        }
+                        let _ = writeln!(
+                            cgoto_snippet,
+                            "    if (__builtin_expect(tk_sw_{0} < {table_len}ULL, 1)) goto *tk_jt_{0}[tk_sw_{0}];",
+                            bb.id.0
+                        );
+                        let _ = writeln!(cgoto_snippet, "    goto bb_{};", otherwise.0);
+                        out.push_str(&cgoto_snippet);
+                        out.push_str("    }\n#else\n");
+                        if is_hoisted {
+                            bb_disp_cgoto = Some(cgoto_snippet);
+                        }
+                    }
+                    let _ = writeln!(out, "    switch (v_{}) {{", scrutinee.0);
+                    for &(val, tb) in &unique_cases {
+                        if val == i64::MIN {
+                            let _ = writeln!(
+                                out,
+                                "    case (-9223372036854775807LL - 1LL): goto bb_{};",
+                                tb.0
+                            );
+                        } else {
+                            let _ = writeln!(out, "    case {val}LL: goto bb_{};", tb.0);
+                        }
+                    }
+                    let _ = writeln!(out, "    default: goto bb_{};", otherwise.0);
+                    out.push_str("    }\n");
+                    if dense_range.is_some() {
+                        out.push_str("#endif\n");
+                    }
+                }
+                Terminator::Return(opt) => {
+                    if f.ret_ty == MirType::Void {
+                        out.push_str("    return;\n");
+                    } else if let Some(v) = opt {
+                        let _ = writeln!(out, "    return v_{};", v.0);
+                    } else if is_exp
+                        && let MirType::Struct(sn) = &f.ret_ty
+                        && is_repr_c_value_struct(sn, structs)
+                    {
+                        let _ = writeln!(out, "    return ({sn}){{0}};");
+                    } else if matches!(f.ret_ty, MirType::Slice(_)) {
+                        out.push_str("    return (TkSlice){NULL, 0};\n");
+                    } else if matches!(f.ret_ty, MirType::Ptr | MirType::BitStruct(_)) {
+                        out.push_str("    return NULL;\n");
+                    } else if f.ret_ty == MirType::F64 {
+                        out.push_str("    return 0.0;\n");
+                    } else {
+                        out.push_str("    return 0;\n");
+                    }
+                }
             }
-            Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            } => {
+        }
+        emitted_blocks.push((bb.id, bb_body, bb_term, bb_disp_cgoto));
+    }
+    // Assemble emitted blocks, splicing direct-threaded dispatch tails into VM switch arms!
+    let mut latch_threaded_tail: BTreeMap<
+        tektite_mir::BlockId,
+        (BTreeSet<tektite_mir::BlockId>, String),
+    > = BTreeMap::new();
+    for tv in &threaded_vm_loops {
+        let latch_body = emitted_blocks
+            .iter()
+            .find(|(id, _, _, _)| *id == tv.latch_id)
+            .map(|(_, b, _, _)| b.as_str());
+        let hdr_body = emitted_blocks
+            .iter()
+            .find(|(id, _, _, _)| *id == tv.hdr_id)
+            .map(|(_, b, _, _)| b.as_str());
+        let disp_entry = emitted_blocks
+            .iter()
+            .find(|(id, _, _, _)| *id == tv.disp_id);
+        if let (Some(lb), Some(hb), Some((_, db, _, Some(cg)))) = (latch_body, hdr_body, disp_entry)
+        {
+            let mut tail = String::new();
+            tail.push_str("#if defined(__GNUC__) && !defined(__STRICT_ANSI__)\n    {\n");
+            tail.push_str(lb);
+            tail.push_str(hb);
+            if tv.disp_on_then {
                 let _ = writeln!(
-                    out,
-                    "    if (v_{}) goto bb_{}; else goto bb_{};",
-                    cond.0, then_bb.0, else_bb.0
+                    tail,
+                    "    if (__builtin_expect(!v_{}, 0)) goto bb_{};",
+                    tv.cond_vreg.0, tv.exit_id.0
+                );
+            } else {
+                let _ = writeln!(
+                    tail,
+                    "    if (__builtin_expect(v_{}, 0)) goto bb_{};",
+                    tv.cond_vreg.0, tv.exit_id.0
                 );
             }
-            Terminator::SwitchInt {
-                scrutinee,
-                targets,
-                otherwise,
-            } => {
-                let mut seen_cases: BTreeSet<i64> = BTreeSet::new();
-                let mut unique_cases: Vec<(i64, tektite_mir::BlockId)> =
-                    Vec::with_capacity(targets.len());
-                for &(val, tb) in targets {
-                    if seen_cases.insert(val) {
-                        unique_cases.push((val, tb));
-                    }
-                }
-                let dense_range = if unique_cases.len() >= 8 {
-                    let min_v = unique_cases.iter().map(|(v, _)| *v).min().unwrap_or(0);
-                    let max_v = unique_cases.iter().map(|(v, _)| *v).max().unwrap_or(0);
-                    max_v
-                        .checked_sub(min_v)
-                        .filter(|&span| (0..=255).contains(&span))
-                        .map(|span| (min_v, (span + 1) as usize))
-                } else {
-                    None
-                };
-                if let Some((min_v, table_len)) = dense_range {
-                    let mut slots = vec![otherwise.0; table_len];
-                    for &(val, tb) in &unique_cases {
-                        slots[(val - min_v) as usize] = tb.0;
-                    }
-                    out.push_str("#if defined(__GNUC__) && !defined(__STRICT_ANSI__)\n");
-                    let _ = writeln!(
-                        out,
-                        "    {{ static const void* const tk_jt_{}[{table_len}] = {{",
-                        bb.id.0
-                    );
-                    out.push_str("        ");
-                    for (i, &bid) in slots.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        let _ = write!(out, "&&bb_{bid}");
-                    }
-                    out.push_str("\n    };\n");
-                    if min_v == 0 {
-                        let _ = writeln!(
-                            out,
-                            "    uint64_t tk_sw_{} = (uint64_t)v_{};",
-                            bb.id.0, scrutinee.0
-                        );
-                    } else if min_v == i64::MIN {
-                        let _ = writeln!(
-                            out,
-                            "    uint64_t tk_sw_{} = (uint64_t)v_{} - (uint64_t)(-9223372036854775807LL - 1LL);",
-                            bb.id.0, scrutinee.0
-                        );
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "    uint64_t tk_sw_{} = (uint64_t)v_{} - (uint64_t)({min_v}LL);",
-                            bb.id.0, scrutinee.0
-                        );
-                    }
-                    let _ = writeln!(
-                        out,
-                        "    if (__builtin_expect(tk_sw_{0} < {table_len}ULL, 1)) goto *tk_jt_{0}[tk_sw_{0}];",
-                        bb.id.0
-                    );
-                    let _ = writeln!(out, "    goto bb_{}; }}", otherwise.0);
-                    out.push_str("#else\n");
-                }
-                let _ = writeln!(out, "    switch (v_{}) {{", scrutinee.0);
-                for &(val, tb) in &unique_cases {
-                    if val == i64::MIN {
-                        let _ = writeln!(
-                            out,
-                            "    case (-9223372036854775807LL - 1LL): goto bb_{};",
-                            tb.0
-                        );
-                    } else {
-                        let _ = writeln!(out, "    case {val}LL: goto bb_{};", tb.0);
-                    }
-                }
-                let _ = writeln!(out, "    default: goto bb_{};", otherwise.0);
-                out.push_str("    }\n");
-                if dense_range.is_some() {
-                    out.push_str("#endif\n");
-                }
-            }
-            Terminator::Return(opt) => {
-                if f.ret_ty == MirType::Void {
-                    out.push_str("    return;\n");
-                } else if let Some(v) = opt {
-                    let _ = writeln!(out, "    return v_{};", v.0);
-                } else if is_exp
-                    && let MirType::Struct(sn) = &f.ret_ty
-                    && is_repr_c_value_struct(sn, structs)
-                {
-                    let _ = writeln!(out, "    return ({sn}){{0}};");
-                } else if matches!(f.ret_ty, MirType::Slice(_)) {
-                    out.push_str("    return (TkSlice){NULL, 0};\n");
-                } else if matches!(f.ret_ty, MirType::Ptr | MirType::BitStruct(_)) {
-                    out.push_str("    return NULL;\n");
-                } else if f.ret_ty == MirType::F64 {
-                    out.push_str("    return 0.0;\n");
-                } else {
-                    out.push_str("    return 0;\n");
-                }
-            }
+            tail.push_str(db);
+            tail.push_str(cg);
+            tail.push_str("    }\n#else\n");
+            let _ = writeln!(tail, "    goto bb_{};", tv.latch_id.0);
+            tail.push_str("#endif\n");
+            let mut excl = BTreeSet::new();
+            excl.insert(tv.latch_id);
+            excl.insert(tv.hdr_id);
+            excl.insert(tv.disp_id);
+            latch_threaded_tail.insert(tv.latch_id, (excl, tail));
+        }
+    }
+    for (bi, (bid, body, term, _)) in emitted_blocks.into_iter().enumerate() {
+        let _ = writeln!(out, "bb_{}:;", bid.0);
+        out.push_str(&body);
+        if let Terminator::Jump(t) = f.blocks[bi].term
+            && !fstr_loop_resets.contains_key(&(bid, t))
+            && let Some((excl, tail)) = latch_threaded_tail.get(&t)
+            && !excl.contains(&bid)
+        {
+            out.push_str(tail);
+        } else {
+            out.push_str(&term);
         }
     }
     out.push_str("}\n\n");

@@ -2360,15 +2360,60 @@ static TK_NOINLINE int64_t tk_net_tcp_accept(int64_t listen_fd, int64_t timeout_
     return (int64_t)c;
 }
 
+static TK_TLS uint64_t tk_net_hot_ns = 0;
+
+static inline uint64_t tk_net_mono_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline void tk_net_cpu_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
 static TK_NOINLINE int64_t tk_net_read_buf(int64_t fd, int64_t buf_h, int64_t max_bytes) {
     if (fd < 0 || fd > 2147483647LL || max_bytes <= 0 || max_bytes > (64LL << 20)) return -1;
     TkBuf* b = tk_buf_lookup(buf_h);
     if (!b) return -1;
     if (max_bytes > b->cap - b->len) tk_buf_grow(b, b->len + max_bytes);
+    uint8_t* dst = b->ptr + b->len;
+#ifdef MSG_DONTWAIT
+    ssize_t nb = recv((int)fd, dst, (size_t)max_bytes, MSG_DONTWAIT);
+    if (nb >= 0) {
+        b->len += (int64_t)nb;
+        if (nb > 0) tk_net_hot_ns = tk_net_mono_ns();
+        return (int64_t)nb;
+    }
+    if ((errno == EAGAIN || errno == EWOULDBLOCK) && tk_net_hot_ns != 0) {
+        uint64_t t0 = tk_net_mono_ns();
+        if (t0 >= tk_net_hot_ns && (t0 - tk_net_hot_ns) < 5000000ULL) {
+            for (int iter = 0; iter < 512; iter++) {
+                for (int p = 0; p < 16; p++) tk_net_cpu_pause();
+                nb = recv((int)fd, dst, (size_t)max_bytes, MSG_DONTWAIT);
+                if (nb >= 0) {
+                    b->len += (int64_t)nb;
+                    if (nb > 0) tk_net_hot_ns = tk_net_mono_ns();
+                    return (int64_t)nb;
+                }
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    if (errno == ENOTSOCK) break;
+                    return -1;
+                }
+                if ((iter & 7) == 7 && (tk_net_mono_ns() - t0) >= 40000ULL) break;
+            }
+        }
+    }
+#endif
     ssize_t n;
-    do { n = read((int)fd, b->ptr + b->len, (size_t)max_bytes); } while (n < 0 && errno == EINTR);
+    do { n = read((int)fd, dst, (size_t)max_bytes); } while (n < 0 && errno == EINTR);
     if (n < 0) return -1;
     b->len += (int64_t)n;
+    if (n > 0) tk_net_hot_ns = tk_net_mono_ns();
     return (int64_t)n;
 }
 
@@ -2395,6 +2440,7 @@ static TK_NOINLINE int64_t tk_net_write_buf(int64_t fd, int64_t buf_h, int64_t o
         if (n <= 0) return sent > 0 ? sent : -1;
         sent += (int64_t)n;
     }
+    if (sent > 0) tk_net_hot_ns = tk_net_mono_ns();
     return sent;
 }
 
