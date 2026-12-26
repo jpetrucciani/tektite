@@ -2246,3 +2246,1526 @@ pub fn main() -> i64 {
         "expected hoisted struct-field TkBuf* shadow for h.str_arena"
     );
 }
+
+#[test]
+fn gap015_and_switchboard_str_slab_pool_exit_regressions() {
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1. GAP-015: Forwarded `inout` struct mutations (recursive, nested, 3-level)
+    //    must preserve writes across Cranelift `tektite test`, `tektite run`, and C11 `--release`.
+    let gap015_src = r#"
+struct P {
+    pub pos: i64,
+    pub lim: i64,
+}
+
+fn adv(inout p: P) -> i64 {
+    p.pos = p.pos + 1
+    return p.pos
+}
+
+fn rec(inout p: P) -> i64 {
+    if p.pos < p.lim {
+        let _ = adv(inout p)
+        return 1 + rec(inout p)
+    }
+    return 0
+}
+
+fn wrap(inout p: P) -> i64 {
+    let a = adv(inout p)
+    return a * 100 + p.pos
+}
+
+fn wrap2(inout p: P) -> i64 {
+    let a = adv(inout p)
+    let b = wrap(inout p)
+    return a * 1000 + b
+}
+
+test "gap015_forwarded_inout_struct_mutations" {
+    var pa = P { pos: 0, lim: 5 }
+    let ra = rec(inout pa)
+    assert(ra == 5 && pa.pos == 5)
+
+    var pb = P { pos: 0, lim: 5 }
+    let rb = wrap(inout pb)
+    assert(rb == 101 && pb.pos == 1)
+
+    var pc = P { pos: 0, lim: 5 }
+    let rc = wrap2(inout pc)
+    assert(rc == 1202 && pc.pos == 2)
+}
+
+fn main() -> i64 {
+    var pa = P { pos: 0, lim: 5 }
+    let ra = rec(inout pa)
+    var pb = P { pos: 0, lim: 5 }
+    let rb = wrap(inout pb)
+    var pc = P { pos: 0, lim: 5 }
+    let rc = wrap2(inout pc)
+    let _ = stdout_write(f"GAP015:{ra},{pa.pos};{rb},{pb.pos};{rc},{pc.pos}\n")
+    return 0
+}
+"#;
+    let gap015_path = td.path().join("gap015.tek");
+    std::fs::write(&gap015_path, gap015_src).expect("write gap015.tek");
+
+    let test_out = Command::new(tektite_bin())
+        .args(["test", gap015_path.to_str().unwrap()])
+        .output()
+        .expect("tektite test gap015");
+    assert!(
+        test_out.status.success(),
+        "tektite test gap015 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&test_out.stdout),
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+
+    let jit_out = Command::new(tektite_bin())
+        .args(["run", "--no-cache", gap015_path.to_str().unwrap()])
+        .output()
+        .expect("tektite run gap015");
+    assert!(
+        jit_out.status.success()
+            && String::from_utf8_lossy(&jit_out.stdout).contains("GAP015:5,5;101,1;1202,2"),
+        "JIT gap015 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&jit_out.stdout),
+        String::from_utf8_lossy(&jit_out.stderr)
+    );
+
+    let gap015_bin = td.path().join("gap015_rel");
+    let build_out = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            "-o",
+            gap015_bin.to_str().unwrap(),
+            gap015_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build release gap015");
+    assert!(
+        build_out.status.success(),
+        "build release gap015 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let rel_out = Command::new(&gap015_bin).output().expect("exec gap015_rel");
+    assert!(
+        rel_out.status.success()
+            && String::from_utf8_lossy(&rel_out.stdout).contains("GAP015:5,5;101,1;1202,2"),
+        "release gap015 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rel_out.stdout),
+        String::from_utf8_lossy(&rel_out.stderr)
+    );
+
+    // 2. Switchboard Bug #1: O(1) StrSlab TLS cache + generational slot reuse under
+    //    multithreaded Full-RT + SQLite + persistent strings + repeated str_arena_mark/reset.
+    let sb1_src = r#"
+fn work(i: i64) -> i64 {
+    let m = str_arena_mark()
+    let n = str_len(str_to_upper(f"ticket {i}"))
+    let _ = str_arena_reset(m)
+    return n
+}
+
+fn main() -> i64 {
+    let db = sqlite_open_str(":memory:")
+    let _ = sqlite_exec_str(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);")
+    let w = thread_spawn(|| { return 42 })
+    assert(thread_join(w) == 42)
+
+    // Populate persistent strings that survive every arena reset.
+    let keep = svec_new()
+    var k: i64 = 0
+    while k < 2000 {
+        let _ = svec_push(keep, str_to_upper(f"persistent_ticket_{k}"))
+        k = k + 1
+    }
+
+    // Verify generational slot reuse never returns stale data after str_free.
+    let victim = str_to_upper("ephemeral_victim_token")
+    assert(str_len(victim) == 22)
+    let _ = str_free(victim)
+    let fresh = str_to_upper("replacement")
+    assert(str_len(fresh) == 11)
+    assert(str_len(victim) == 0)
+
+    var first_us: i64 = 0
+    var last_us: i64 = 0
+    var r: i64 = 0
+    while r < 6 {
+        let t0 = time_mono_us()
+        var acc: i64 = 0
+        var i: i64 = 0
+        while i < 8000 {
+            acc = acc + work(i)
+            i = i + 1
+        }
+        let dt = time_mono_us() - t0
+        assert(acc > 0)
+        if r == 0 { first_us = dt }
+        last_us = dt
+        r = r + 1
+    }
+
+    // Persistent strings must still be intact after 48,000 arena resets.
+    assert(str_eq(svec_get(keep, 0), "PERSISTENT_TICKET_0") == 1)
+    assert(str_eq(svec_get(keep, 1999), "PERSISTENT_TICKET_1999") == 1)
+    let _ = sqlite_close(db)
+    let _ = stdout_write(f"SB1_OK first={first_us} last={last_us}\n")
+    return 0
+}
+"#;
+    let sb1_path = td.path().join("sb1_str_slab.tek");
+    std::fs::write(&sb1_path, sb1_src).expect("write sb1_str_slab.tek");
+    let sb1_bin = td.path().join("sb1_str_slab_rel");
+    let build_sb1 = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            "-o",
+            sb1_bin.to_str().unwrap(),
+            sb1_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build sb1");
+    assert!(
+        build_sb1.status.success(),
+        "build sb1 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&build_sb1.stdout),
+        String::from_utf8_lossy(&build_sb1.stderr)
+    );
+    let sb1_t0 = std::time::Instant::now();
+    let sb1_out = Command::new(&sb1_bin).output().expect("exec sb1");
+    let sb1_elapsed = sb1_t0.elapsed();
+    assert!(
+        sb1_out.status.success() && String::from_utf8_lossy(&sb1_out.stdout).contains("SB1_OK"),
+        "exec sb1 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&sb1_out.stdout),
+        String::from_utf8_lossy(&sb1_out.stderr)
+    );
+    assert!(
+        sb1_elapsed < std::time::Duration::from_secs(3),
+        "SB1 str_arena_reset regressed to O(N) scan: took {:?} ({})",
+        sb1_elapsed,
+        String::from_utf8_lossy(&sb1_out.stdout)
+    );
+
+    // 3. Switchboard Bug #2: Unjoined blocked worker thread must NOT block process exit.
+    let sb2_src = r#"
+fn wait_long() -> i64 {
+    let _ = time_sleep_ms(8000)
+    return 0
+}
+
+fn main() -> i64 {
+    let j = thread_spawn(|| { return 77 })
+    assert(thread_join(j) == 77)
+    let _h = thread_spawn(|| wait_long())
+    let _ = time_sleep_ms(120)
+    let _ = stdout_write("SB2_EXIT_FAST\n")
+    return 0
+}
+"#;
+    let sb2_path = td.path().join("sb2_pool_exit.tek");
+    std::fs::write(&sb2_path, sb2_src).expect("write sb2_pool_exit.tek");
+    let sb2_bin = td.path().join("sb2_pool_exit_rel");
+    let build_sb2 = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            "-o",
+            sb2_bin.to_str().unwrap(),
+            sb2_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build sb2");
+    assert!(
+        build_sb2.status.success(),
+        "build sb2 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&build_sb2.stdout),
+        String::from_utf8_lossy(&build_sb2.stderr)
+    );
+    let sb2_t0 = std::time::Instant::now();
+    let sb2_out = Command::new(&sb2_bin).output().expect("exec sb2");
+    let sb2_elapsed = sb2_t0.elapsed();
+    assert!(
+        sb2_out.status.success()
+            && String::from_utf8_lossy(&sb2_out.stdout).contains("SB2_EXIT_FAST"),
+        "exec sb2 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&sb2_out.stdout),
+        String::from_utf8_lossy(&sb2_out.stderr)
+    );
+    assert!(
+        sb2_elapsed < std::time::Duration::from_secs(3),
+        "SB2 process hung on exit waiting for blocked worker thread: took {:?}",
+        sb2_elapsed
+    );
+
+    // 4. Switchboard Bug #3: Single-threaded Full-RT str_arena_mark/reset rewinds C11 0x7E arena.
+    let sb3_src = r#"
+fn main() -> i64 {
+    let db = sqlite_open_str(":memory:")
+    let _ = sqlite_exec_str(db, "CREATE TABLE t (x INTEGER);")
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < 200000 {
+        let m = str_arena_mark()
+        let a = f"ticket_{i}"
+        let b = str_to_upper(a)
+        let c = str_concat(b, "_ok")
+        acc = acc + str_len(c)
+        let _ = str_arena_reset(m)
+        i = i + 1
+    }
+    let _ = sqlite_close(db)
+    let _ = stdout_write(f"SB3_OK acc={acc}\n")
+    return 0
+}
+"#;
+    let sb3_path = td.path().join("sb3_st_arena.tek");
+    std::fs::write(&sb3_path, sb3_src).expect("write sb3_st_arena.tek");
+    let sb3_bin = td.path().join("sb3_st_arena_rel");
+    let build_sb3 = Command::new(tektite_bin())
+        .env("TEKTITE_KEEP_C", "1")
+        .args([
+            "build",
+            "--release",
+            "-o",
+            sb3_bin.to_str().unwrap(),
+            sb3_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build sb3");
+    assert!(
+        build_sb3.status.success(),
+        "build sb3 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&build_sb3.stdout),
+        String::from_utf8_lossy(&build_sb3.stderr)
+    );
+    let sb3_c = std::fs::read_to_string(td.path().join("sb3_st_arena_rel.rel.c"))
+        .expect("read sb3_st_arena_rel.rel.c");
+    assert!(
+        sb3_c.contains("#define tk_rt_str_arena_mark tk_fstr_user_arena_mark")
+            && sb3_c.contains("#define tk_rt_str_arena_reset tk_fstr_user_arena_reset"),
+        "expected TK_FULL_STR_FAST to route str_arena_mark/reset to tk_fstr_user_arena_*"
+    );
+    let sb3_out = Command::new(&sb3_bin).output().expect("exec sb3");
+    assert!(
+        sb3_out.status.success() && String::from_utf8_lossy(&sb3_out.stdout).contains("SB3_OK"),
+        "exec sb3 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&sb3_out.stdout),
+        String::from_utf8_lossy(&sb3_out.stderr)
+    );
+}
+
+#[test]
+fn snek_v033_buf_overloads_proc_exec_and_sqlite_batch_coherence() {
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1. Zero-copy sqlite_bind_buf, regex_find_bounds_buf, web_router_{route,match}_id,
+    //    and transactional SqlInsertBatch (200 rows + mid-tx SELECT + ROLLBACK + UNIQUE error replay).
+    let src = r#"
+import std::regex
+
+fn main() -> i64 {
+    let arena = bytebuf_new(128)
+    let _ = buf_push_str(arena, "prefix svc=edge lat=42 code=200 suffix")
+
+    let re = regex.compile("svc=([a-z]+)\\s+lat=([0-9]+)")
+    let bnd = regex.find_bounds_buf(re, arena, 7, 24, 0)
+    assert(bnd >= 0)
+    let m_start = bnd >> 32
+    let m_end = bnd & 4294967295
+    assert_eq(m_start, 0)
+    assert_eq(m_end, 15)
+    let _ = regex.free(re)
+
+    let r = web_router_new()
+    let _ = web_router_route_id(r, "GET", "/items/:id", 42)
+    assert_eq(web_router_match_id(r, "GET", "/items/99"), 42)
+
+    let db = sqlite_open_str(":memory:")
+    let _ = sqlite_exec_str(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, tag TEXT UNIQUE NOT NULL, v INTEGER NOT NULL);")
+    let ins = sqlite_prepare(db, "INSERT INTO t (tag, v) VALUES (?1, ?2)")
+
+    // Test sqlite_bind_buf directly from ByteBuf slice
+    let _ = sqlite_bind_buf(ins, 1, arena, 7, 8)
+    let _ = sqlite_bind_i64(ins, 2, 100)
+    assert_eq(sqlite_step(ins), 0)
+    let _ = sqlite_reset(ins)
+    assert_eq(sqlite_query_i64_str(db, "SELECT v FROM t WHERE tag = 'svc=edge'"), 100)
+
+    // Test 200-row transactional batching + mid-tx read-your-own-writes + COMMIT
+    let _ = sqlite_exec_str(db, "BEGIN TRANSACTION")
+    for i in 0..200 {
+        let tag = f"row_{i}"
+        let _ = sqlite_bind_str(ins, 1, tag)
+        let _ = sqlite_bind_i64(ins, 2, i * 3)
+        let _ = sqlite_step(ins)
+        let _ = sqlite_reset(ins)
+    }
+    // Mid-transaction read MUST flush pending buffered rows automatically!
+    assert_eq(sqlite_query_i64_str(db, "SELECT COUNT(*) FROM t"), 201)
+    assert_eq(sqlite_query_i64_str(db, "SELECT v FROM t WHERE tag = 'row_199'"), 597)
+    let _ = sqlite_exec_str(db, "COMMIT")
+    assert_eq(sqlite_query_i64_str(db, "SELECT COUNT(*) FROM t"), 201)
+
+    // Test ROLLBACK atomicity with buffered inserts
+    let _ = sqlite_exec_str(db, "BEGIN TRANSACTION")
+    for i in 0..80 {
+        let tag = f"rb_{i}"
+        let _ = sqlite_bind_str(ins, 1, tag)
+        let _ = sqlite_bind_i64(ins, 2, i)
+        let _ = sqlite_step(ins)
+        let _ = sqlite_reset(ins)
+    }
+    let _ = sqlite_exec_str(db, "ROLLBACK")
+    assert_eq(sqlite_query_i64_str(db, "SELECT COUNT(*) FROM t"), 201)
+
+    let _ = sqlite_finalize(ins)
+    let _ = sqlite_close(db)
+    let _ = buf_free(arena)
+    let _ = stdout_write("V033_ALL_OK\n")
+    return 0
+}
+"#;
+    let p = td.path().join("v033_features.tek");
+    std::fs::write(&p, src).expect("write v033_features.tek");
+    // Run via JIT (`tektite run`) AND C11 `--release`!
+    let jit_out = Command::new(tektite_bin())
+        .args(["run", p.to_str().unwrap()])
+        .output()
+        .expect("jit run");
+    assert!(
+        jit_out.status.success()
+            && String::from_utf8_lossy(&jit_out.stdout).contains("V033_ALL_OK"),
+        "jit failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&jit_out.stdout),
+        String::from_utf8_lossy(&jit_out.stderr)
+    );
+    let rel_bin = td.path().join("v033_features_rel");
+    let rel_build = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            "-o",
+            rel_bin.to_str().unwrap(),
+            p.to_str().unwrap(),
+        ])
+        .output()
+        .expect("rel build");
+    assert!(
+        rel_build.status.success(),
+        "rel build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rel_build.stdout),
+        String::from_utf8_lossy(&rel_build.stderr)
+    );
+    let rel_out = Command::new(&rel_bin).output().expect("rel run");
+    assert!(
+        rel_out.status.success()
+            && String::from_utf8_lossy(&rel_out.stdout).contains("V033_ALL_OK"),
+        "rel run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rel_out.stdout),
+        String::from_utf8_lossy(&rel_out.stderr)
+    );
+
+    // 2. Scoped `capabilities = ["proc_exec"]` works WITHOUT `SysRaw` or `trusted { ... }`,
+    //    and is rejected when neither `proc_exec` nor `sys_raw` is declared.
+    let proj_ok = td.path().join("proc_ok");
+    std::fs::create_dir_all(proj_ok.join("src")).expect("mkdir proc_ok");
+    std::fs::write(
+        proj_ok.join("tektite.toml"),
+        "[package]\nname = \"proc_ok\"\nversion = \"0.1.0\"\ncapabilities = [\"proc_exec\"]\n",
+    )
+    .expect("write toml ok");
+    std::fs::write(
+        proj_ok.join("src/main.tek"),
+        "fn main() -> i64 {\n    let s = proc_exec_stdout(\"echo\", \"PROC_EXEC_SCOPED_OK\")\n    let _ = stdout_write(s)\n    return 0\n}\n",
+    )
+    .expect("write main ok");
+    let chk_ok = Command::new(tektite_bin())
+        .args(["check", proj_ok.to_str().unwrap()])
+        .output()
+        .expect("check proc_ok");
+    assert!(
+        chk_ok.status.success(),
+        "scoped proc_exec check failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&chk_ok.stdout),
+        String::from_utf8_lossy(&chk_ok.stderr)
+    );
+    let lint_strict = Command::new(tektite_bin())
+        .args([
+            "lint",
+            "--strict-trusted",
+            "--deny-warnings",
+            proj_ok.join("src/main.tek").to_str().unwrap(),
+        ])
+        .output()
+        .expect("lint strict");
+    assert!(
+        lint_strict.status.success(),
+        "scoped proc_exec must pass --strict-trusted:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lint_strict.stdout),
+        String::from_utf8_lossy(&lint_strict.stderr)
+    );
+
+    let proj_deny = td.path().join("proc_deny");
+    std::fs::create_dir_all(proj_deny.join("src")).expect("mkdir proc_deny");
+    std::fs::write(
+        proj_deny.join("tektite.toml"),
+        "[package]\nname = \"proc_deny\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write toml deny");
+    std::fs::write(
+        proj_deny.join("src/main.tek"),
+        "fn main() -> i64 {\n    let _ = proc_exec_stdout(\"echo\", \"nope\")\n    return 0\n}\n",
+    )
+    .expect("write main deny");
+    let chk_deny = Command::new(tektite_bin())
+        .args(["check", proj_deny.to_str().unwrap()])
+        .output()
+        .expect("check proc_deny");
+    assert!(
+        !chk_deny.status.success(),
+        "proc_exec_stdout without capability must fail check"
+    );
+}
+
+#[test]
+fn snek_asks_v033_attrs_zero_copy_router_hash_and_local_s3() {
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1. #[inline], #[inline(always)], #[inline(never)], #[hot], #[cold], #[threaded_dispatch],
+    //    sqlite_col_to_buf, regex_is_match_buf, buf_hash_fnv64/wyhash, web_router_add_id/match_buf.
+    let src = r#"import std::regex
+
+#[inline(always)]
+fn add_fast(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+#[cold]
+#[inline(never)]
+fn cold_fallback(x: i64) -> i64 {
+    return x * 7
+}
+
+#[hot]
+#[threaded_dispatch]
+fn run_mini_vm(code: IntArr) -> i64 {
+    var pc: i64 = 0
+    var acc: i64 = 0
+    let n = arr_len(code)
+    while pc < n {
+        let op = arr_get(code, pc)
+        pc = pc + 1
+        let _ = match op {
+            0 => {
+                acc = add_fast(acc, 1)
+                continue
+                0
+            },
+            1 => {
+                acc = add_fast(acc, 2)
+                continue
+                0
+            },
+            2 => {
+                acc = add_fast(acc, 3)
+                continue
+                0
+            },
+            3 => {
+                acc = add_fast(acc, 4)
+                continue
+                0
+            },
+            4 => {
+                acc = add_fast(acc, 5)
+                continue
+                0
+            },
+            5 => {
+                acc = add_fast(acc, 6)
+                continue
+                0
+            },
+            6 => {
+                acc = add_fast(acc, 7)
+                continue
+                0
+            },
+            7 => {
+                acc = add_fast(acc, 8)
+                continue
+                0
+            },
+            _ => {
+                acc = cold_fallback(acc)
+                0
+            },
+        }
+    }
+    return acc
+}
+
+fn main() -> i64 {
+    let code = intarr_new(16)
+    for i in 0..8 {
+        let _ = arr_push(code, i)
+    }
+    assert_eq(run_mini_vm(code), 36)
+
+    // buf_hash_fnv64 + buf_hash_wyhash determinism across JIT and C11
+    let b = bytebuf_new(128)
+    let _ = buf_push_str(b, "prefix:/users/42/files/a/b/c.txt?v=1")
+    let h_fnv = buf_hash_fnv64(b, 7, 25)
+    let h_wy = buf_hash_wyhash(b, 7, 25)
+    assert(h_fnv != 0)
+    assert(h_wy != 0)
+
+    // regex_is_match_buf + std::regex::is_match_buf
+    let re = regex.compile("users/[0-9]+/files")
+    assert(regex.is_match_buf(re, b, 7, 25))
+    assert(!regex.is_match_buf(re, b, 0, 6))
+    let _ = regex.free(re)
+
+    // web_router_add_id + web_router_match_buf zero-alloc span capture
+    let r = web_router_new()
+    let _ = web_router_add_id(r, 1, "/healthz", 10)
+    let _ = web_router_add_id(r, 1, "/users/:id/files/*rest", 20)
+    let spans = intarr_new(8)
+    let rid = web_router_match_buf(r, 1, b, 7, 29, spans)
+    assert_eq(rid, 20)
+    assert_eq(arr_len(spans), 4)
+    assert_str_eq(buf_to_str(b, 7 + arr_get(spans, 0), arr_get(spans, 1)), "42")
+    assert_str_eq(buf_to_str(b, 7 + arr_get(spans, 2), arr_get(spans, 3)), "a/b/c.txt")
+    assert_eq(web_router_match_buf(r, 2, b, 7, 29, spans), -1)
+
+    // sqlite_col_to_buf zero-copy SELECT directly into ByteBuf
+    let db = sqlite_open_str(":memory:")
+    let _ = sqlite_exec_str(db, "CREATE TABLE kv (k TEXT, v TEXT);")
+    let _ = sqlite_exec_str(db, "INSERT INTO kv VALUES ('alpha', 'hello-from-sqlite-buf');")
+    let q = sqlite_prepare(db, "SELECT v FROM kv WHERE k = 'alpha'")
+    assert_eq(sqlite_step(q), 1)
+    let out_buf = bytebuf_new(64)
+    let nbytes = sqlite_col_to_buf(q, 0, out_buf)
+    assert_eq(nbytes, 21)
+    assert_str_eq(buf_to_str(out_buf, 0, nbytes), "hello-from-sqlite-buf")
+    let _ = sqlite_finalize(q)
+    let _ = sqlite_close(db)
+
+    let _ = stdout_write(f"SNEK_ASKS_OK fnv={h_fnv} wy={h_wy}\n")
+    return 0
+}
+"#;
+    let p = td.path().join("snek_asks.tek");
+    std::fs::write(&p, src).expect("write snek_asks.tek");
+
+    // Verify `tektite fmt --check` is idempotent on all new attributes
+    let fmt_out = Command::new(tektite_bin())
+        .args(["fmt", p.to_str().unwrap()])
+        .output()
+        .expect("fmt");
+    assert!(
+        fmt_out.status.success(),
+        "fmt failed: {}",
+        String::from_utf8_lossy(&fmt_out.stderr)
+    );
+    let formatted = String::from_utf8_lossy(&fmt_out.stdout);
+    assert!(formatted.contains("#[inline(always)]"));
+    assert!(formatted.contains("#[cold]"));
+    assert!(formatted.contains("#[inline(never)]"));
+    assert!(formatted.contains("#[hot]"));
+    assert!(formatted.contains("#[threaded_dispatch]"));
+
+    // Run JIT and C11 `--release` and assert IDENTICAL output (proving exact hash + router + sqlite parity!)
+    let jit_out = Command::new(tektite_bin())
+        .args(["run", p.to_str().unwrap()])
+        .output()
+        .expect("jit run");
+    let jit_s = String::from_utf8_lossy(&jit_out.stdout);
+    assert!(
+        jit_out.status.success() && jit_s.contains("SNEK_ASKS_OK"),
+        "jit failed:\nstdout={jit_s}\nstderr={}",
+        String::from_utf8_lossy(&jit_out.stderr)
+    );
+
+    let rel_bin = td.path().join("snek_asks_rel");
+    let rel_build = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            "-o",
+            rel_bin.to_str().unwrap(),
+            p.to_str().unwrap(),
+        ])
+        .output()
+        .expect("rel build");
+    assert!(
+        rel_build.status.success(),
+        "rel build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rel_build.stdout),
+        String::from_utf8_lossy(&rel_build.stderr)
+    );
+    let rel_out = Command::new(&rel_bin).output().expect("rel run");
+    let rel_s = String::from_utf8_lossy(&rel_out.stdout);
+    assert!(
+        rel_out.status.success() && rel_s == jit_s,
+        "JIT vs C11 mismatch!\njit={jit_s}\nrel={rel_s}\nstderr={}",
+        String::from_utf8_lossy(&rel_out.stderr)
+    );
+
+    // 2. Verify `tektite_build_project` works under scoped `capabilities = ["proc_exec"]`
+    //    and is rejected without capability.
+    let sub_proj = td.path().join("mini_app");
+    std::fs::create_dir_all(sub_proj.join("src")).expect("mkdir mini_app");
+    std::fs::write(
+        sub_proj.join("tektite.toml"),
+        "[package]\nname = \"mini_app\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write mini_app toml");
+    std::fs::write(
+        sub_proj.join("src/main.tek"),
+        "fn main() -> i64 {\n    let _ = stdout_write(\"MINI_BUILT_OK\\n\")\n    return 0\n}\n",
+    )
+    .expect("write mini_app main");
+
+    let builder_proj = td.path().join("builder_app");
+    std::fs::create_dir_all(builder_proj.join("src")).expect("mkdir builder_app");
+    std::fs::write(
+        builder_proj.join("tektite.toml"),
+        "[package]\nname = \"builder_app\"\nversion = \"0.1.0\"\ncapabilities = [\"proc_exec\"]\n",
+    )
+    .expect("write builder toml");
+    let out_exe = td.path().join("mini_built_bin");
+    std::fs::write(
+        builder_proj.join("src/main.tek"),
+        format!(
+            "fn main() -> i64 {{\n    return tektite_build_project(\"{}\", \"{}\", 1, 0)\n}}\n",
+            sub_proj.display(),
+            out_exe.display()
+        ),
+    )
+    .expect("write builder main");
+    let b_chk = Command::new(tektite_bin())
+        .args(["check", builder_proj.to_str().unwrap()])
+        .output()
+        .expect("check builder_app");
+    assert!(
+        b_chk.status.success(),
+        "tektite_build_project check failed:\n{}",
+        String::from_utf8_lossy(&b_chk.stderr)
+    );
+    let b_run = Command::new(tektite_bin())
+        .env("TEKTITE_BIN", tektite_bin())
+        .args(["run", builder_proj.to_str().unwrap()])
+        .output()
+        .expect("run builder_app");
+    assert!(
+        b_run.status.success() && out_exe.is_file(),
+        "tektite_build_project run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&b_run.stdout),
+        String::from_utf8_lossy(&b_run.stderr)
+    );
+    let mini_out = Command::new(&out_exe)
+        .output()
+        .expect("exec mini_built_bin");
+    assert!(
+        mini_out.status.success()
+            && String::from_utf8_lossy(&mini_out.stdout).contains("MINI_BUILT_OK"),
+        "mini_built_bin failed"
+    );
+
+    // 3. Verify Example 66 Local S3 Service + Keep-Alive Client passes lint (0 warnings) & test
+    let ex66 = workspace_root().join("examples/66_local_s3_service.tek");
+    let ex66_lint = Command::new(tektite_bin())
+        .args(["lint", "--deny-warnings", ex66.to_str().unwrap()])
+        .output()
+        .expect("lint ex66");
+    assert!(
+        ex66_lint.status.success(),
+        "ex66 lint failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ex66_lint.stdout),
+        String::from_utf8_lossy(&ex66_lint.stderr)
+    );
+    let ex66_test = Command::new(tektite_bin())
+        .args(["test", ex66.to_str().unwrap()])
+        .output()
+        .expect("test ex66");
+    assert!(
+        ex66_test.status.success(),
+        "ex66 test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ex66_test.stdout),
+        String::from_utf8_lossy(&ex66_test.stderr)
+    );
+}
+
+#[test]
+fn v040_buf_copy_crypto_batch_regex_mt_strings_and_stack_structs() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let src = td.path().join("v040_perf.tek");
+    std::fs::write(
+        &src,
+        r#"import std::regex
+import std::s3
+
+struct LocalPt {
+    pub x: i64,
+    pub y: i64,
+    pub z: i64,
+}
+
+struct BigLocal10 {
+    pub f0: i64,
+    pub f1: i64,
+    pub f2: i64,
+    pub f3: i64,
+    pub f4: i64,
+    pub f5: i64,
+    pub f6: i64,
+    pub f7: i64,
+    pub f8: i64,
+    pub f9: i64,
+}
+
+fn sum_stack_structs(n: i64) -> i64 {
+    var total: i64 = 0
+    for i in 0..n {
+        let p = LocalPt { x: i, y: i * 2, z: i + 3 }
+        p.x = p.x + 1
+        let q = BigLocal10 {
+            f0: i, f1: 1, f2: 2, f3: 3, f4: 4,
+            f5: 5, f6: 6, f7: 7, f8: 8, f9: 9,
+        }
+        q.f0 = q.f0 + q.f9
+        total = total + p.x + p.y + p.z + q.f0 + q.f1
+    }
+    return total
+}
+
+fn mt_str_worker(tid: i64, out_arr: IntArr, db_h: i64) -> i64 {
+    var acc: i64 = 0
+    for i in 0..200 {
+        let raw = f"worker_{tid}_item_{i}"
+        let up = str_to_upper(raw)
+        let sl = str_slice(up, 0, 6)
+        if str_eq(sl, "WORKER") && str_contains(up, "ITEM_") {
+            acc = acc + str_len(up)
+        }
+    }
+    // Pass a thread-local 0x7D string across the Rust FFI boundary (`regex_is_match`)
+    let re = regex_compile("[A-Z]+_[0-9]+")
+    let sample = str_concat(f"TOK_{tid}_", str_from_i64(acc))
+    let m = regex_is_match(re, sample)
+    let _ = regex_free(re)
+    let _ = arr_set(out_arr, tid, acc * 10 + m)
+    return db_h * 0 + acc
+}
+
+pub fn run_all() -> i64 {
+    // 1. buf_copy_range: disjoint + overlapping left & right memmove
+    let b = bytebuf_new(32)
+    let _ = buf_push_str(b, "0123456789ABCDEF")
+    let _ = buf_copy_range(b, 0, b, 4, 8)
+    assert_str_eq(buf_to_str(b, 0, 12), "456789AB89AB")
+    let _ = buf_clear(b)
+    let _ = buf_push_str(b, "0123456789ABCDEF")
+    let _ = buf_copy_range(b, 4, b, 0, 8)
+    assert_str_eq(buf_to_str(b, 0, 12), "012301234567")
+    let _ = buf_free(b)
+
+    // 2. buf_sha256_hex_range + crypto_hmac_sha256_range (with key==out aliasing)
+    let msg = bytebuf_new(64)
+    let _ = buf_push_str(msg, "xxabcyy")
+    let h = bytebuf_new(64)
+    assert_eq(buf_sha256_hex_range(msg, 2, 3, h), 64)
+    assert_str_eq(
+        buf_to_str(h, 0, 64),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    )
+    let _ = buf_clear(h)
+    assert_eq(buf_sha256_hex_range(msg, 0, 0, h), 64)
+    assert_str_eq(
+        buf_to_str(h, 0, 64),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    )
+    // Verify std::s3::sigv4_sign (which uses crypto_hmac_sha256_range with scratch aliasing)
+    let sig = s3.sigv4_sign(
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        "20130524",
+        "us-east-1",
+        "s3",
+        "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972",
+    )
+    assert_str_eq(sig, "67fe34c8530db585abddc51067328adfedb6e42487d2566dc7d927d6e2722900")
+    let _ = buf_free(msg)
+    let _ = buf_free(h)
+
+    // 3. Batch regex_find_all_bounds_buf + leading char-class FastLinearRegex + >256 chunking
+    let hay = bytebuf_new(4096)
+    for i in 0..320 {
+        let _ = buf_push_str(hay, f"id={i} ")
+    }
+    let re_num = regex.compile("\\d+")
+    let bounds = intarr_new(64)
+    let cnt = regex.find_all_bounds_buf(re_num, hay, 0, buf_len(hay), bounds)
+    assert_eq(cnt, 320)
+    assert_eq(arr_len(bounds), 640)
+    // First match is "0" at offset 3..4, last match is "319"
+    assert_str_eq(buf_to_str(hay, arr_get(bounds, 0), arr_get(bounds, 1) - arr_get(bounds, 0)), "0")
+    let last_s = arr_get(bounds, 638)
+    let last_e = arr_get(bounds, 639)
+    assert_str_eq(buf_to_str(hay, last_s, last_e - last_s), "319")
+    let _ = regex.free(re_num)
+    let _ = arr_free(bounds)
+    let _ = buf_free(hay)
+
+    // 4. Stack-promoted non-escaping structs (3-field SROA + 10-field _ostk[10])
+    // sum_{i=0..99} ((i+1) + 2i + (i+3) + (i+9) + 1) = sum_{i=0..99} (5i + 14) = 5*(4950) + 1400 = 26150
+    assert_eq(sum_stack_structs(100), 26150)
+
+    // 5. Per-thread 0x7D lock-free MT strings across thread_spawn + FFI
+    let db = sqlite_open_str(":memory:")
+    let outs = intarr_new(4)
+    let _ = arr_resize(outs, 4)
+    let t0 = thread_spawn(|| mt_str_worker(0, outs, db))
+    let t1 = thread_spawn(|| mt_str_worker(1, outs, db))
+    let t2 = thread_spawn(|| mt_str_worker(2, outs, db))
+    let t3 = thread_spawn(|| mt_str_worker(3, outs, db))
+    let r0 = thread_join(t0)
+    let r1 = thread_join(t1)
+    let r2 = thread_join(t2)
+    let r3 = thread_join(t3)
+    assert(r0 > 3000 && r0 == r1 && r1 == r2 && r2 == r3)
+    assert_eq(arr_get(outs, 0), r0 * 10 + 1)
+    assert_eq(arr_get(outs, 3), r3 * 10 + 1)
+    let _ = arr_free(outs)
+    let _ = sqlite_close(db)
+    return 0
+}
+
+test "v040 upgrades" {
+    assert_eq(run_all(), 0)
+}
+
+fn main() -> i64 {
+    let r = run_all()
+    let _ = stdout_write("V040_ALL_OK\n")
+    return r
+}
+"#,
+    )
+    .expect("write v040_perf.tek");
+
+    // 1. JIT test
+    let t_out = Command::new(tektite_bin())
+        .args(["test", src.to_str().unwrap()])
+        .output()
+        .expect("tektite test v040_perf.tek");
+    assert!(
+        t_out.status.success(),
+        "JIT test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&t_out.stdout),
+        String::from_utf8_lossy(&t_out.stderr)
+    );
+
+    // 2. C11 --release build + run (and verify stack struct promotion fired!)
+    let bin = td.path().join("v040_perf_bin");
+    let b_out = Command::new(tektite_bin())
+        .env("TEKTITE_KEEP_C", "1")
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("tektite build --release v040_perf.tek");
+    assert!(
+        b_out.status.success(),
+        "release build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&b_out.stdout),
+        String::from_utf8_lossy(&b_out.stderr)
+    );
+    let r_out = Command::new(&bin).output().expect("run v040_perf_bin");
+    assert!(
+        r_out.status.success() && String::from_utf8_lossy(&r_out.stdout).contains("V040_ALL_OK"),
+        "release run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&r_out.stdout),
+        String::from_utf8_lossy(&r_out.stderr)
+    );
+    let kept_c = td.path().join("v040_perf_bin.rel.c");
+    let c_src = std::fs::read_to_string(&kept_c).expect("read kept .rel.c");
+    assert!(
+        c_src.contains("_ostk[10]"),
+        "expected stack_obj_locals to promote non-escaping 10-field BigLocal10 to _ostk[10]"
+    );
+}
+
+#[test]
+fn v040_snek_wave3_frontend_checks_flat_vm_buf_primitives_and_lite_shani() {
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1. Frontend checks: E0221 (undefined identifier) & E0222 (arity mismatch)
+    let bad_ident = td.path().join("bad_ident.tek");
+    std::fs::write(&bad_ident, "fn main() -> i64 { return missing_var + 1 }\n")
+        .expect("write bad_ident.tek");
+    let bi_out = Command::new(tektite_bin())
+        .args(["check", bad_ident.to_str().unwrap()])
+        .output()
+        .expect("check bad_ident");
+    assert!(
+        !bi_out.status.success() && String::from_utf8_lossy(&bi_out.stderr).contains("E0221"),
+        "expected E0221 for undefined identifier:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&bi_out.stdout),
+        String::from_utf8_lossy(&bi_out.stderr)
+    );
+
+    let bad_arity = td.path().join("bad_arity.tek");
+    std::fs::write(
+        &bad_arity,
+        "fn add5(a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 { return a + b + c + d + e }\nfn main() -> i64 { return add5(1, 2, 3, 4) }\n",
+    )
+    .expect("write bad_arity.tek");
+    let ba_out = Command::new(tektite_bin())
+        .args(["check", bad_arity.to_str().unwrap()])
+        .output()
+        .expect("check bad_arity");
+    assert!(
+        !ba_out.status.success() && String::from_utf8_lossy(&ba_out.stderr).contains("E0222"),
+        "expected E0222 for arity mismatch:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ba_out.stdout),
+        String::from_utf8_lossy(&ba_out.stderr)
+    );
+
+    // 2. New buf primitives (`buf_find_byte_range`, `buf_push_f64`, `regex_replace_all_buf`)
+    //    + `#[threaded_dispatch]` flat raw pointers (>4 arrs) & `#[cold]` branch hints
+    let prim_src = td.path().join("wave3_prims.tek");
+    std::fs::write(
+        &prim_src,
+        r##"import std::regex
+
+#[cold]
+fn cold_fallback(x: i64) -> i64 {
+    return x + 1000
+}
+
+#[threaded_dispatch]
+fn mini_vm_6arrs(
+    code: IntArr,
+    a0: IntArr,
+    a1: IntArr,
+    a2: IntArr,
+    a3: IntArr,
+    a4: IntArr,
+) -> i64 {
+    var pc: i64 = 0
+    var acc: i64 = 0
+    let n = arr_len(code)
+    while pc < n {
+        let op = arr_get(code, pc)
+        pc = pc + 1
+        match op {
+            0 => { acc = acc + arr_get(a0, 0); let _ = arr_push(a0, 0) }
+            1 => { acc = acc + arr_get(a1, 0); let _ = arr_push(a1, 0) }
+            2 => { acc = acc + arr_get(a2, 0); let _ = arr_push(a2, 0) }
+            3 => { acc = acc + arr_get(a3, 0); let _ = arr_push(a3, 0) }
+            4 => { acc = acc + arr_get(a4, 0); let _ = arr_push(a4, 0) }
+            5 => { acc = acc + 5 }
+            6 => { acc = acc + 6 }
+            7 => { acc = acc + 7 }
+            8 => {
+                if acc > 50 {
+                    acc = cold_fallback(acc)
+                }
+            }
+            _ => { break }
+        }
+    }
+    return acc
+}
+
+pub fn run_prims() -> i64 {
+    // buf_find_byte_range: must respect `end` bound and NOT scan past it
+    let b = bytebuf_new(32)
+    let _ = buf_push_str(b, "abc,def,ghi,jkl")
+    assert_eq(buf_find_byte_range(b, 44, 0, 3), -1)
+    assert_eq(buf_find_byte_range(b, 44, 0, 4), 3)
+    assert_eq(buf_find_byte_range(b, 44, 4, 8), 7)
+    assert_eq(buf_find_byte_range(b, 44, 8, 11), -1)
+
+    // buf_push_f64 + buf_parse_i64_range + buf_parse_f64_range
+    let fb = bytebuf_new(64)
+    let _ = buf_push_f64(fb, 3.5)
+    let _ = buf_push_str(fb, "|")
+    let _ = buf_push_f64(fb, -12.25)
+    let _ = buf_push_str(fb, "|")
+    let _ = buf_push_f64(fb, 0.0)
+    assert_str_eq(buf_to_str(fb, 0, buf_len(fb)), "3.5|-12.25|0")
+    let pb = bytebuf_new(64)
+    let _ = buf_push_str(pb, "  -42 , 3.5 , bad , +1234567890 ")
+    assert_eq(buf_parse_i64_range(pb, 0, 6, 99), -42)
+    assert_eq(buf_parse_i64_range(pb, 13, 5, 99), 99)
+    assert_eq(buf_parse_i64_range(pb, 19, 13, 0), 1234567890)
+    assert(buf_parse_f64_range(pb, 7, 5, 0.0) == 3.5)
+    assert(buf_parse_f64_range(pb, 13, 5, 7.25) == 7.25)
+    let _ = buf_free(pb)
+
+    // arr_dot_f64_range: AVX-512 / AVX2 / scalar FMA dot product over bit-packed IntArr
+    let da = intarr_new(40)
+    let db = intarr_new(40)
+    for di in 0..40 {
+        let _ = arr_push(da, f64_to_bits(f64(di + 1) * 0.5))
+        let _ = arr_push(db, f64_to_bits(2.0))
+    }
+    // sum_{i=0..35} ((i+1)*0.5 * 2.0) = sum(1..=36) = 36*37/2 = 666.0 (covers 32-elem AVX-512 + tail)
+    let dsum = arr_dot_f64_range(da, 0, db, 0, 36)
+    assert(dsum > 665.999 && dsum < 666.001)
+    let dsub = arr_dot_f64_range(da, 2, db, 0, 4)
+    // (3 + 4 + 5 + 6) = 18.0
+    assert(dsub > 17.999 && dsub < 18.001)
+    let _ = arr_free(da)
+    let _ = arr_free(db)
+
+    // Security & correctness regression: RFC 4231 HMAC-SHA256 Test Case 2 ("Jefe" / "what do ya want for nothing?"),
+    // plus key-switch TLS cache invalidation, empty msg, 56-byte boundary, and >64-byte key!
+    let hk1 = bytebuf_new(16)
+    let _ = buf_push_str(hk1, "Jefe")
+    let hm1 = bytebuf_new(64)
+    let _ = buf_push_str(hm1, "what do ya want for nothing?")
+    let hmac_out = bytebuf_new(32)
+    assert_eq(crypto_hmac_sha256_range(hk1, 0, 4, hm1, 0, 28, hmac_out), 32)
+    // RFC 4231 TC2: 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
+    assert_eq(buf_get(hmac_out, 0), 91)   // 0x5b
+    assert_eq(buf_get(hmac_out, 1), 220)  // 0xdc
+    assert_eq(buf_get(hmac_out, 30), 56)  // 0x38
+    assert_eq(buf_get(hmac_out, 31), 67)  // 0x43
+    // Repeat same key (hits TLS HMAC key cache) -> identical bytes
+    let _ = buf_clear(hmac_out)
+    assert_eq(crypto_hmac_sha256_range(hk1, 0, 4, hm1, 0, 28, hmac_out), 32)
+    assert_eq(buf_get(hmac_out, 0), 91)
+    assert_eq(buf_get(hmac_out, 31), 67)
+    // Switch to >64B key (RFC 4231 TC6: 131 bytes of 0xaa) + 54B message
+    let hk6 = bytebuf_new(140)
+    let _ = buf_resize(hk6, 131)
+    let _ = buf_fill(hk6, 0, 131, 170)
+    let hm6 = bytebuf_new(64)
+    let _ = buf_push_str(hm6, "Test Using Larger Than Block-Size Key - Hash Key First")
+    let _ = buf_clear(hmac_out)
+    assert_eq(crypto_hmac_sha256_range(hk6, 0, 131, hm6, 0, 54, hmac_out), 32)
+    // RFC 4231 TC6: 60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54
+    assert_eq(buf_get(hmac_out, 0), 96)   // 0x60
+    assert_eq(buf_get(hmac_out, 1), 228)  // 0xe4
+    assert_eq(buf_get(hmac_out, 31), 84)  // 0x54
+    // 56-byte boundary message (forces 2-block SHA-NI path) with "Jefe"
+    let hm56 = bytebuf_new(64)
+    let _ = buf_resize(hm56, 56)
+    let _ = buf_fill(hm56, 0, 56, 65)
+    let _ = buf_clear(hmac_out)
+    assert_eq(crypto_hmac_sha256_range(hk1, 0, 4, hm56, 0, 56, hmac_out), 32)
+    let _ = buf_free(hk1)
+    let _ = buf_free(hm1)
+    let _ = buf_free(hk6)
+    let _ = buf_free(hm6)
+    let _ = buf_free(hm56)
+    let _ = buf_free(hmac_out)
+
+    // Security & correctness regression: C11 router exact-before-param precedence!
+    let rprec = web_router_new()
+    let _ = web_router_add_id(rprec, 1, "/users/:id", 10)
+    let _ = web_router_add_id(rprec, 1, "/users/admin", 20)
+    let rp_buf = bytebuf_new(64)
+    let _ = buf_push_str(rp_buf, "/users/admin/users/alice")
+    let rp_sp = intarr_new(8)
+    // Even though `/users/:id` was registered first, `/users/admin` MUST match exact route 20!
+    assert_eq(web_router_match_buf(rprec, 1, rp_buf, 0, 12, rp_sp), 20)
+    assert_eq(arr_len(rp_sp), 0)
+    assert_eq(web_router_match_buf(rprec, 1, rp_buf, 12, 12, rp_sp), 10)
+    assert_eq(arr_len(rp_sp), 2)
+    let _ = buf_free(rp_buf)
+    let _ = arr_free(rp_sp)
+
+    // Large (>4096B) 0x7E string arena mark/reset reclamation (no leak, no UAF)
+    let bigb = bytebuf_new(6000)
+    let _ = buf_resize(bigb, 6000)
+    let _ = buf_fill(bigb, 0, 6000, 120)
+    for _ in 0..8 {
+        let mk = str_arena_mark()
+        let bs = buf_to_str(bigb, 0, 6000)
+        assert_eq(str_len(bs), 6000)
+        assert_eq(str_byte_at(bs, 5999), 120)
+        let _ = str_arena_reset(mk)
+    }
+    let _ = buf_free(bigb)
+
+    // regex_replace_all_buf: FastLinearRegex literal + capture backref replacement
+    let src = bytebuf_new(64)
+    let _ = buf_push_str(src, "XXid=12,id=345YY")
+    let repl = bytebuf_new(16)
+    let _ = buf_push_str(repl, "#NUM")
+    let dst = bytebuf_new(64)
+    let re = regex.compile("id=\\d+")
+    let w = regex.replace_all_buf(re, src, 2, 12, repl, 0, 4, dst)
+    assert_eq(w, 9)
+    assert_str_eq(buf_to_str(dst, 0, w), "#NUM,#NUM")
+    let _ = regex.free(re)
+
+    let re2 = regex.compile("([a-z]+)=(\\d+)")
+    let repl2 = bytebuf_new(16)
+    let _ = buf_push_str(repl2, "$2:$1")
+    let _ = buf_clear(dst)
+    let w2 = regex.replace_all_buf(re2, src, 2, 12, repl2, 0, 5, dst)
+    assert_str_eq(buf_to_str(dst, 0, w2), "12:id,345:id")
+    let _ = regex.free(re2)
+
+    // mini_vm_6arrs
+    let code = intarr_new(16)
+    let a0 = intarr_new(4)
+    let a1 = intarr_new(4)
+    let a2 = intarr_new(4)
+    let a3 = intarr_new(4)
+    let a4 = intarr_new(4)
+    let _ = arr_push(a0, 10)
+    let _ = arr_push(a1, 20)
+    let _ = arr_push(a2, 30)
+    let _ = arr_push(a3, 40)
+    let _ = arr_push(a4, 50)
+    for k in 0..9 {
+        let _ = arr_push(code, k)
+    }
+    // 10+20+30+40+50 + 5+6+7 + 1000 = 1168
+    assert_eq(mini_vm_6arrs(code, a0, a1, a2, a3, a4), 1168)
+
+    let _ = buf_free(b)
+    let _ = buf_free(fb)
+    let _ = buf_free(src)
+    let _ = buf_free(repl)
+    let _ = buf_free(repl2)
+    let _ = buf_free(dst)
+    let _ = arr_free(code)
+    let _ = arr_free(a0)
+    let _ = arr_free(a1)
+    let _ = arr_free(a2)
+    let _ = arr_free(a3)
+    let _ = arr_free(a4)
+    return 0
+}
+
+test "wave3 prims" {
+    assert_eq(run_prims(), 0)
+}
+
+fn main() -> i64 {
+    let r = run_prims()
+    let _ = stdout_write("WAVE3_PRIMS_OK\n")
+    return r
+}
+"##,
+    )
+    .expect("write wave3_prims.tek");
+
+    let jt = Command::new(tektite_bin())
+        .args(["test", prim_src.to_str().unwrap()])
+        .output()
+        .expect("jit test wave3_prims");
+    assert!(
+        jt.status.success(),
+        "wave3_prims JIT failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&jt.stdout),
+        String::from_utf8_lossy(&jt.stderr)
+    );
+    let prim_bin = td.path().join("wave3_prims_bin");
+    let pb = Command::new(tektite_bin())
+        .env("TEKTITE_KEEP_C", "1")
+        .args([
+            "build",
+            "--release",
+            prim_src.to_str().unwrap(),
+            "-o",
+            prim_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build wave3_prims");
+    assert!(
+        pb.status.success(),
+        "wave3_prims release build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&pb.stdout),
+        String::from_utf8_lossy(&pb.stderr)
+    );
+    let pr = Command::new(&prim_bin).output().expect("run wave3_prims");
+    assert!(
+        pr.status.success() && String::from_utf8_lossy(&pr.stdout).contains("WAVE3_PRIMS_OK"),
+        "wave3_prims run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&pr.stdout),
+        String::from_utf8_lossy(&pr.stderr)
+    );
+    let prim_c = std::fs::read_to_string(td.path().join("wave3_prims_bin.rel.c"))
+        .expect("read wave3_prims .rel.c");
+    assert!(
+        prim_c.contains("_dptr = ")
+            && prim_c.contains("__builtin_expect(v_")
+            && prim_c.contains("no-crossjumping")
+            && prim_c.contains("_tk_jt_tgt_"),
+        "expected flat _dptr promotion, cold-branch __builtin_expect, no-crossjumping, and _tk_jt_tgt_ asm barrier"
+    );
+
+    // 3. RuntimeTier::CoreSlim (Lite tier): 0x7E bump-arena strings + inline hardware SHA-NI!
+    let lite_src = td.path().join("lite_shani.tek");
+    std::fs::write(
+        &lite_src,
+        r#"fn main() -> i64 {
+    let b = bytebuf_new(128)
+    let _ = buf_push_str(b, "abc")
+    let h = bytebuf_new(64)
+    let _ = buf_sha256_hex_range(b, 0, 3, h)
+    let hs = buf_to_str(h, 0, 64)
+    assert(str_eq(hs, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 1)
+    // Multi-block (>64B) SHA-256 vector ("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq" = 56B -> 2 padded blocks)
+    let b2 = bytebuf_new(128)
+    let _ = buf_push_str(b2, "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    let _ = buf_clear(h)
+    let _ = buf_sha256_hex_range(b2, 0, buf_len(b2), h)
+    assert(str_eq(buf_to_str(h, 0, 64), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") == 1)
+    // HMAC-SHA256 RFC 4231 test case 2: key="Jefe", data="what do ya want for nothing?"
+    let k = bytebuf_new(16)
+    let _ = buf_push_str(k, "Jefe")
+    let m = bytebuf_new(64)
+    let _ = buf_push_str(m, "what do ya want for nothing?")
+    let mac = bytebuf_new(32)
+    let _ = crypto_hmac_sha256_range(k, 0, 4, m, 0, 28, mac)
+    let mh = bytebuf_new(64)
+    for i in 0..32 {
+        let _ = buf_push_hex_u8(mh, buf_get(mac, i))
+    }
+    assert(str_eq(buf_to_str(mh, 0, 64), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843") == 1)
+    // Large >4096B buf_to_str + zero-copy str_slice in Lite tier (stays 0x7E fast string!)
+    let big = bytebuf_new(10000)
+    for bi in 0..1000 {
+        let _ = buf_push_str(big, "0123456789")
+    }
+    let big_s = buf_to_str(big, 0, buf_len(big))
+    assert(str_len(big_s) == 10000)
+    assert(str_byte_at(big_s, 9995) == 53)
+    assert(str_eq(str_slice(big_s, 5000, 5010), "0123456789") == 1)
+    let _ = buf_free(big)
+    let _ = stdout_write("LITE_SHANI_OK\n")
+    let _ = buf_free(b)
+    let _ = buf_free(b2)
+    let _ = buf_free(h)
+    let _ = buf_free(k)
+    let _ = buf_free(m)
+    let _ = buf_free(mac)
+    let _ = buf_free(mh)
+    return 0
+}
+"#,
+    )
+    .expect("write lite_shani.tek");
+    let lite_bin = td.path().join("lite_shani_bin");
+    let lb = Command::new(tektite_bin())
+        .env("TEKTITE_KEEP_C", "1")
+        .args([
+            "build",
+            "--release",
+            lite_src.to_str().unwrap(),
+            "-o",
+            lite_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build lite_shani");
+    assert!(
+        lb.status.success(),
+        "lite_shani release build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lb.stdout),
+        String::from_utf8_lossy(&lb.stderr)
+    );
+    let lr = Command::new(&lite_bin).output().expect("run lite_shani");
+    assert!(
+        lr.status.success() && String::from_utf8_lossy(&lr.stdout).contains("LITE_SHANI_OK"),
+        "lite_shani run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lr.stdout),
+        String::from_utf8_lossy(&lr.stderr)
+    );
+    let lite_c = std::fs::read_to_string(td.path().join("lite_shani_bin.rel.c"))
+        .expect("read lite_shani .rel.c");
+    assert!(
+        lite_c.contains("#define TK_FULL_STR_FAST 1")
+            && !lite_c.contains("#define TK_HAS_FULL_RUNTIME 1"),
+        "expected Lite tier (CoreSlim) to enable TK_FULL_STR_FAST without TK_HAS_FULL_RUNTIME"
+    );
+}
+
+#[test]
+fn snek_wave5_mt_tls_pool_flat_spine_and_no_gcse() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let src = td.path().join("wave5.tek");
+    std::fs::write(
+        &src,
+        r#"#[cold]
+fn vm_cold_helper(regs: i64, x: i64) -> i64 {
+    let _ = arr_push(regs, x & 255)
+    return arr_len(regs)
+}
+
+#[threaded_dispatch]
+fn dispatch_vm(code: i64, regs: i64, a0: i64, a1: i64, a2: i64, a3: i64, steps: i64) -> i64 {
+    var pc: i64 = 0
+    var acc: i64 = 0
+    var i: i64 = 0
+    let clen = arr_len(code)
+    while i < steps {
+        if pc >= clen {
+            pc = 0
+        }
+        let op = arr_get(code, pc)
+        pc = pc + 1
+        match op {
+            0 => { acc = acc + arr_get(a0, 0) + arr_get(a0, 1) + arr_get(a0, 2) + arr_get(a0, 3) }
+            1 => { acc = acc + arr_get(a1, 0) + arr_get(a1, 1) + arr_get(a1, 2) + arr_get(a1, 3) }
+            2 => { acc = acc + arr_get(a2, 0) + arr_get(a2, 1) + arr_get(a2, 2) + arr_get(a2, 3) }
+            3 => { acc = acc + arr_get(a3, 0) + arr_get(a3, 1) + arr_get(a3, 2) + arr_get(a3, 3) }
+            4 => { acc = acc + arr_get(regs, 0) + arr_get(a0, 0) + arr_get(a1, 0) }
+            5 => { acc = acc + arr_get(regs, 1) + arr_get(a2, 0) + arr_get(a3, 0) }
+            6 => { acc = acc + arr_get(regs, 2) + arr_get(a0, 1) + arr_get(a1, 1) }
+            7 => { acc = acc + arr_get(regs, 3) + arr_get(a2, 1) + arr_get(a3, 1) }
+            8 => { acc = acc + vm_cold_helper(regs, acc + 1) }
+            9 => { acc = acc + vm_cold_helper(regs, acc + 2) }
+            10 => { acc = acc + vm_cold_helper(regs, acc + 3) }
+            11 => { acc = acc + vm_cold_helper(regs, acc + 4) }
+            12 => { acc = acc + vm_cold_helper(regs, acc + 5) }
+            13 => { acc = acc + vm_cold_helper(regs, acc + 6) }
+            14 => { acc = acc + vm_cold_helper(regs, acc + 7) }
+            15 => { acc = acc + vm_cold_helper(regs, acc + 8) }
+            16 => { acc = acc + vm_cold_helper(regs, acc + 9) }
+            17 => { acc = acc + vm_cold_helper(regs, acc + 10) }
+            18 => { acc = acc + vm_cold_helper(regs, acc + 11) }
+            19 => { acc = acc + vm_cold_helper(regs, acc + 12) }
+            20 => { acc = acc + vm_cold_helper(regs, acc + 13) }
+            21 => { acc = acc + vm_cold_helper(regs, acc + 14) }
+            22 => { acc = acc + vm_cold_helper(regs, acc + 15) }
+            23 => { acc = acc + vm_cold_helper(regs, acc + 16) }
+            24 => { acc = acc + vm_cold_helper(regs, acc + 17) }
+            _ => { acc = acc + 1 }
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+fn mt_pool_worker(tid: i64) -> i64 {
+    var total: i64 = 0
+    for round in 0..3 {
+        // Grow IntArr across 128 B -> 256 KiB -> 512 KiB -> 1 MiB -> 2 MiB (exercises chunk + big TLS pools)
+        let a = arr_new(16)
+        var k: i64 = 0
+        while k < 140000 {
+            let _ = arr_push(a, k + tid + round)
+            k = k + 1
+        }
+        total = total + arr_get(a, 0) + arr_get(a, 139999)
+        let _ = arr_free(a)
+
+        // Reuse dirty ByteBuf via TLS pool and verify buf_resize zero-fills cleanly!
+        let b1 = buf_new(131072)
+        let _ = buf_resize(b1, 131072)
+        let _ = buf_fill(b1, 0, 131072, 77)
+        let _ = buf_free(b1)
+
+        let b2 = buf_new(131072)
+        let _ = buf_resize(b2, 131072)
+        assert(buf_get(b2, 0) == 0)
+        assert(buf_get(b2, 65536) == 0)
+        assert(buf_get(b2, 131071) == 0)
+        // Grow ByteBuf past 512 KiB and 1 MiB
+        let _ = buf_resize(b2, 1100000)
+        assert(buf_get(b2, 1099999) == 0)
+        let _ = buf_free(b2)
+    }
+    return total
+}
+
+fn main() -> i64 {
+    let code = arr_new(16)
+    for i in 0..8 {
+        let _ = arr_push(code, i)
+    }
+    let regs = arr_new(4)
+    let a0 = arr_new(4)
+    let a1 = arr_new(4)
+    let a2 = arr_new(4)
+    let a3 = arr_new(4)
+    for i in 0..4 {
+        let _ = arr_push(regs, i + 1)
+        let _ = arr_push(a0, 10 + i)
+        let _ = arr_push(a1, 20 + i)
+        let _ = arr_push(a2, 30 + i)
+        let _ = arr_push(a3, 40 + i)
+    }
+    let vm_r = dispatch_vm(code, regs, a0, a1, a2, a3, 64)
+    assert(vm_r > 0)
+
+    let ths = arr_new(8)
+    for t in 0..8 {
+        let _ = arr_push(ths, thread_spawn(|| mt_pool_worker(t)))
+    }
+    var sum: i64 = 0
+    for t in 0..8 {
+        sum = sum + thread_join(arr_get(ths, t))
+    }
+    assert(sum > 0)
+    let _ = stdout_write(f"WAVE5_OK:{vm_r}:{sum}\n")
+    return 0
+}
+"#,
+    )
+    .expect("write wave5.tek");
+    let bin = td.path().join("wave5_bin");
+    let b = Command::new(tektite_bin())
+        .env("TEKTITE_KEEP_C", "1")
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build wave5");
+    assert!(
+        b.status.success(),
+        "wave5 release build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&b.stdout),
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let r = Command::new(&bin).output().expect("run wave5");
+    assert!(
+        r.status.success() && String::from_utf8_lossy(&r.stdout).contains("WAVE5_OK:"),
+        "wave5 run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&r.stdout),
+        String::from_utf8_lossy(&r.stderr)
+    );
+    let c_src =
+        std::fs::read_to_string(td.path().join("wave5_bin.rel.c")).expect("read wave5 .rel.c");
+    assert!(
+        c_src.contains("TK_THREADED_DISPATCH_FN int64_t tk_fn_dispatch_vm("),
+        "expected #[threaded_dispatch] to emit TK_THREADED_DISPATCH_FN"
+    );
+    // Param 0 is `code` (l_0) — must be promoted to flat `(l_0_dptr, l_0_dlen)` despite having only 1 textual arr_get!
+    assert!(
+        c_src.contains("int64_t* l_0_dptr = NULL;"),
+        "expected loop-header-spine `code` (l_0) to be promoted to flat dptr!"
+    );
+    // Verify at least 5 flat arrays promoted inside #[threaded_dispatch]
+    let dptr_count = (0..6)
+        .filter(|i| c_src.contains(&format!("int64_t* l_{i}_dptr = NULL;")))
+        .count();
+    assert!(
+        dptr_count >= 5,
+        "expected >= 5 flat arrays in #[threaded_dispatch], got {dptr_count}"
+    );
+}

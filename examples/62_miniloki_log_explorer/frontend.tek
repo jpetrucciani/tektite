@@ -157,12 +157,7 @@ pub fn on_sort() -> i64 {
     let _ = dom.str_set(0, field)
     let _ = dom.state_set(3, next_asc)
     let _ = dom.state_set(2, 0)
-    let is_num = if str_eq(field, "latency") == 1 || str_eq(field, "id") == 1 {
-        1
-    } else {
-        0
-    }
-    let _ = dom.store_sort("_logs", field, next_asc, is_num)
+    let _ = dom.store_sort("_logs", field, next_asc)
     let _ = render_logs()
     return next_asc
 }

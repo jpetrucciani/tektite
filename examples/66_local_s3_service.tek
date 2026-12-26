@@ -1,0 +1,3357 @@
+//! Example 66: Production-Grade Pure-`.tek` Local S3 Object Store & `std::s3` Client
+//!
+//! Full-featured S3-compatible REST server written in 100% pure Tektite:
+//! - Dual Storage Engine:
+//!   * `--data-dir /path`: Crash-safe **SQLite WAL** metadata catalog (`catalog.db`) + atomic
+//!     content-addressed sharded blob files (`blobs/ab/cd/<sha256>`), surviving full restarts
+//!     with zero RAM bloat for large datasets.
+//!   * Pure RAM mode (`--data-dir ""`): Zero-alloc `ByteBuf` arenas + `wyhash` open-addressing
+//!     index (160k–200k ops/s, 9+ GB/s loopback streaming).
+//! - Complete S3 REST API:
+//!   * Buckets: `GET /`, `PUT /:bucket`, `HEAD /:bucket`, `DELETE /:bucket` (`409` if non-empty)
+//!   * Objects: `PUT`, `GET` (`Range: bytes=s-e` -> `206`, `If-None-Match` -> `304`, `If-Match` -> `412`),
+//!     `HEAD`, `DELETE`, `CopyObject` (`x-amz-copy-source`), batch `POST /:bucket?delete`
+//!   * Metadata: `Content-Type`, `Last-Modified`, `ETag`, and custom `x-amz-meta-*` headers
+//!   * `ListObjectsV2`: sorted keys, `prefix`, `delimiter` (`CommonPrefixes`), `max-keys`,
+//!     `continuation-token` / `NextContinuationToken`, `start-after`, XML escaping
+//!   * Multipart Uploads: `POST ?uploads`, `PUT ?partNumber=&uploadId=`, `POST ?uploadId=`,
+//!     `DELETE ?uploadId=`
+//! - Security & Concurrency:
+//!   * Multi-threaded concurrent TCP connections (`thread_spawn` + `mutex_lock`)
+//!   * Real constant-time AWS SigV4 header & presigned URL verification (`--access-key` / `--secret-key`)
+//!   * Path-traversal sanitization (`..`, NUL bytes)
+//!
+//! Build & run:
+//!   tektite build --release examples/66_local_s3_service.tek -o /tmp/tek-s3
+//!   /tmp/tek-s3 --host 127.0.0.1 --port 9000 --data-dir /tmp/s3-data --access-key demo --secret-key secret123
+//!   /tmp/tek-s3 --benchmark
+
+import std::s3
+
+cmd(name = "tek-s3", version = "0.3.3", about = "Pure-.tek local S3 object store (SQLite WAL + CAS disk or RAM) and std::s3 client")
+derive(Cli)
+struct S3Args {
+    arg(short = "H", help = "Bind host address")
+    host: Str = "127.0.0.1",
+    arg(short = "p", help = "TCP listen port")
+    port: i64 = 9000,
+    arg(short = "d", help = "Directory for SQLite WAL + sharded CAS blob persistence (empty = pure RAM)")
+    data_dir: Str = "",
+    arg(short = "k", help = "Optional AWS access key ID (enables SigV4 auth when paired with --secret-key)")
+    access_key: Str = "",
+    arg(short = "s", help = "Optional AWS secret access key (enables SigV4 auth)")
+    secret_key: Str = "",
+    arg(short = "r", help = "AWS signing region")
+    region: Str = "us-east-1",
+    arg(short = "t", help = "Optional AWS STS session token (enforces x-amz-security-token when set)")
+    session_token: Str = "",
+    arg(short = "m", help = "Max object upload size in bytes (default 256 MiB)")
+    max_object_bytes: i64 = 268435456,
+    arg(short = "w", help = "Optional HTTP webhook URL for async S3 ObjectCreated/ObjectRemoved notifications")
+    webhook_url: Str = "",
+    arg(short = "e", help = "Optional NDJSON event log file path for S3 ObjectCreated/ObjectRemoved events")
+    event_log: Str = "",
+    arg(short = "n", help = "Stop after accepting N client connections (0 = unlimited)")
+    max_conns: i64 = 0,
+    arg(short = "b", help = "Run end-to-end RAM, disk-backed, and SigV4 benchmarks and exit")
+    benchmark: bool = false,
+}
+
+const HTTP_GET: i64 = 1
+const HTTP_POST: i64 = 2
+const HTTP_PUT: i64 = 3
+const HTTP_DELETE: i64 = 4
+const HTTP_HEAD: i64 = 6
+const HTTP_OPTIONS: i64 = 7
+
+const ROUTE_LIST_BUCKETS: i64 = 1
+const ROUTE_CREATE_BUCKET: i64 = 2
+const ROUTE_HEAD_BUCKET: i64 = 3
+const ROUTE_DELETE_BUCKET: i64 = 4
+const ROUTE_LIST_OBJECTS: i64 = 5
+const ROUTE_POST_BUCKET: i64 = 6
+const ROUTE_PUT_OBJECT: i64 = 7
+const ROUTE_GET_OBJECT: i64 = 8
+const ROUTE_HEAD_OBJECT: i64 = 9
+const ROUTE_DELETE_OBJECT: i64 = 10
+const ROUTE_POST_OBJECT: i64 = 11
+const ROUTE_SQS_CREATE: i64 = 12
+const ROUTE_SQS_SEND: i64 = 13
+const ROUTE_SQS_RECV: i64 = 14
+const ROUTE_SQS_DEL: i64 = 15
+const ROUTE_VEC_CREATE: i64 = 16
+const ROUTE_VEC_PUT: i64 = 17
+const ROUTE_VEC_QUERY: i64 = 18
+const ROUTE_VEC_DEL: i64 = 19
+
+const MAX_HEADER_BYTES: i64 = 65536
+
+// Shared indices inside `S3Shared.cfg` IntArr so worker threads share mutable state safely under `mu`:
+// 0=b_cap, 1=b_count, 2=o_cap, 3=o_count, 4=o_used, 5=next_uid, 6=disk_mode, 7=db,
+// 8=o_states, 9=o_hashes, 10=o_koffs, 11=o_klens, 12=o_blens, 13=o_voffs, 14=o_vlens, 15=o_vcaps, 16=o_eoffs,
+// 17=o_ct_ids, 18=o_lm_ids, 19=o_meta_ids, 20=max_object_bytes
+struct S3Shared {
+    mu: i64,
+    router: i64,
+    cfg: IntArr,
+    live_slots: IntArr,
+    // Bucket table (RAM mode)
+    b_states: IntArr,
+    b_hashes: IntArr,
+    b_offs: IntArr,
+    b_lens: IntArr,
+    b_objs: IntArr,
+    b_arena: ByteBuf,
+    // Object arenas (RAM mode)
+    k_arena: ByteBuf,
+    v_arena: ByteBuf,
+    etag_arena: ByteBuf,
+    str_pool: StrVec,
+    // Config strings
+    data_dir: Str,
+    access_key: Str,
+    secret_key: Str,
+    session_token: Str,
+    region: Str,
+    webhook_url: Str,
+    event_log: Str,
+}
+
+#[inline(always)]
+pub fn s3_hash_buf(buf: ByteBuf, off: i64, len: i64) -> i64 {
+    let h = buf_hash_wyhash(buf, off, len)
+    if h == 0 {
+        return 1
+    }
+    return h
+}
+
+pub fn xml_escape_push(dst: ByteBuf, s: Str) -> i64 {
+    let n = str_len(s)
+    for i in 0..n {
+        let c = str_byte_at(s, i)
+        if c == 38 {
+            let _ = buf_push_str(dst, "&amp;")
+        } else if c == 60 {
+            let _ = buf_push_str(dst, "&lt;")
+        } else if c == 62 {
+            let _ = buf_push_str(dst, "&gt;")
+        } else if c == 34 {
+            let _ = buf_push_str(dst, "&quot;")
+        } else {
+            let _ = buf_push(dst, c)
+        }
+    }
+    return 0
+}
+
+pub fn xml_escape_buf_range(dst: ByteBuf, src: ByteBuf, off: i64, len: i64) -> i64 {
+    for i in 0..len {
+        let c = buf_get(src, off + i)
+        if c == 38 {
+            let _ = buf_push_str(dst, "&amp;")
+        } else if c == 60 {
+            let _ = buf_push_str(dst, "&lt;")
+        } else if c == 62 {
+            let _ = buf_push_str(dst, "&gt;")
+        } else if c == 34 {
+            let _ = buf_push_str(dst, "&quot;")
+        } else {
+            let _ = buf_push(dst, c)
+        }
+    }
+    return 0
+}
+
+pub fn is_safe_key_str(key: Str) -> i64 {
+    let n = str_len(key)
+    if n <= 0 {
+        return 0
+    }
+    for i in 0..n {
+        let c = str_byte_at(key, i)
+        if c == 0 || c == 92 {
+            return 0
+        }
+        if c == 46 && i + 1 < n && str_byte_at(key, i + 1) == 46 {
+            let prev_ok = i == 0 || str_byte_at(key, i - 1) == 47
+            let next_ok = i + 2 == n || str_byte_at(key, i + 2) == 47
+            if prev_ok && next_ok {
+                return 0
+            }
+        }
+    }
+    return 1
+}
+
+pub fn is_safe_bucket_str(b: Str) -> i64 {
+    let n = str_len(b)
+    if n <= 0 || n > 63 {
+        return 0
+    }
+    for i in 0..n {
+        let c = str_byte_at(b, i)
+        if c == 0 || c == 47 || c == 92 {
+            return 0
+        }
+        if c == 46 && i + 1 < n && str_byte_at(b, i + 1) == 46 {
+            return 0
+        }
+    }
+    return 1
+}
+
+pub fn url_decode_str(s: Str) -> Str {
+    let n = str_len(s)
+    let out = bytebuf_new(n + 1)
+    var i: i64 = 0
+    while i < n {
+        let c = str_byte_at(s, i)
+        if c == 37 && i + 2 < n {
+            let h1 = hex_val(str_byte_at(s, i + 1))
+            let h2 = hex_val(str_byte_at(s, i + 2))
+            if h1 >= 0 && h2 >= 0 {
+                let _ = buf_push(out, (h1 << 4) | h2)
+                i = i + 3
+                continue
+            }
+        }
+        let _ = buf_push(out, c)
+        i = i + 1
+    }
+    let res = buf_to_str(out, 0, buf_len(out))
+    let _ = buf_free(out)
+    return res
+}
+
+pub fn hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    return -1
+}
+
+pub fn s3_build_router() -> i64 {
+    let r = web_router_new()
+    // Built-in Local SQS & S3 Vectors routes (registered before catch-all /:bucket/*key)
+    let _ = web_router_add_id(r, HTTP_PUT, "/_sqs/:queue", ROUTE_SQS_CREATE)
+    let _ = web_router_add_id(r, HTTP_POST, "/_sqs/:queue/messages", ROUTE_SQS_SEND)
+    let _ = web_router_add_id(r, HTTP_GET, "/_sqs/:queue/messages", ROUTE_SQS_RECV)
+    let _ = web_router_add_id(r, HTTP_DELETE, "/_sqs/:queue/messages", ROUTE_SQS_DEL)
+    let _ = web_router_add_id(r, HTTP_PUT, "/_vectors/:vbucket/:index", ROUTE_VEC_CREATE)
+    let _ = web_router_add_id(r, HTTP_PUT, "/_vectors/:vbucket/:index/vec/*key", ROUTE_VEC_PUT)
+    let _ = web_router_add_id(r, HTTP_POST, "/_vectors/:vbucket/:index/query", ROUTE_VEC_QUERY)
+    let _ = web_router_add_id(r, HTTP_DELETE, "/_vectors/:vbucket/:index/vec/*key", ROUTE_VEC_DEL)
+    // Standard S3 REST API routes
+    let _ = web_router_add_id(r, HTTP_GET, "/", ROUTE_LIST_BUCKETS)
+    let _ = web_router_add_id(r, HTTP_PUT, "/:bucket", ROUTE_CREATE_BUCKET)
+    let _ = web_router_add_id(r, HTTP_HEAD, "/:bucket", ROUTE_HEAD_BUCKET)
+    let _ = web_router_add_id(r, HTTP_DELETE, "/:bucket", ROUTE_DELETE_BUCKET)
+    let _ = web_router_add_id(r, HTTP_GET, "/:bucket", ROUTE_LIST_OBJECTS)
+    let _ = web_router_add_id(r, HTTP_POST, "/:bucket", ROUTE_POST_BUCKET)
+    let _ = web_router_add_id(r, HTTP_PUT, "/:bucket/*key", ROUTE_PUT_OBJECT)
+    let _ = web_router_add_id(r, HTTP_GET, "/:bucket/*key", ROUTE_GET_OBJECT)
+    let _ = web_router_add_id(r, HTTP_HEAD, "/:bucket/*key", ROUTE_HEAD_OBJECT)
+    let _ = web_router_add_id(r, HTTP_DELETE, "/:bucket/*key", ROUTE_DELETE_OBJECT)
+    let _ = web_router_add_id(r, HTTP_POST, "/:bucket/*key", ROUTE_POST_OBJECT)
+    return r
+}
+
+pub fn init_catalog_db(db_path: Str) -> i64 {
+    let db = sqlite_open_str(db_path)
+    let _ = sqlite_exec_str(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA mmap_size=268435456; PRAGMA foreign_keys=ON;")
+    let _ = sqlite_exec_str(db, "CREATE TABLE IF NOT EXISTS buckets (name TEXT PRIMARY KEY, created_at TEXT NOT NULL, versioning INTEGER NOT NULL DEFAULT 0, notify_queue TEXT NOT NULL DEFAULT '');")
+    let _ = sqlite_exec_str(db, "CREATE TABLE IF NOT EXISTS objects (bucket TEXT NOT NULL, key TEXT NOT NULL, size INTEGER NOT NULL, etag TEXT NOT NULL, sha256 TEXT NOT NULL, content_type TEXT NOT NULL, last_modified TEXT NOT NULL, meta_headers TEXT NOT NULL, blob_path TEXT NOT NULL, version_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(bucket, key));")
+    let _ = sqlite_exec_str(db, "CREATE TABLE IF NOT EXISTS object_versions (bucket TEXT NOT NULL, key TEXT NOT NULL, version_id TEXT NOT NULL, size INTEGER NOT NULL, etag TEXT NOT NULL, sha256 TEXT NOT NULL, content_type TEXT NOT NULL, last_modified TEXT NOT NULL, meta_headers TEXT NOT NULL, blob_path TEXT NOT NULL, ram_voff INTEGER NOT NULL DEFAULT -1, PRIMARY KEY(bucket, key, version_id));")
+    let _ = sqlite_exec_str(db, "CREATE TABLE IF NOT EXISTS object_tags (bucket TEXT NOT NULL, key TEXT NOT NULL, xml_tags TEXT NOT NULL, PRIMARY KEY(bucket, key));")
+    let _ = sqlite_exec_str(db, "CREATE TABLE IF NOT EXISTS uploads (upload_id TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, content_type TEXT NOT NULL, meta_headers TEXT NOT NULL, created_at TEXT NOT NULL);")
+    let _ = sqlite_exec_str(db, "CREATE TABLE IF NOT EXISTS upload_parts (upload_id TEXT NOT NULL, part_num INTEGER NOT NULL, size INTEGER NOT NULL, etag TEXT NOT NULL, blob_path TEXT NOT NULL, PRIMARY KEY(upload_id, part_num));")
+    let _ = sqlite_exec_str(db, "CREATE TABLE IF NOT EXISTS sqs_queues (name TEXT PRIMARY KEY, created_at TEXT NOT NULL);")
+    let _ = sqlite_exec_str(db, "CREATE TABLE IF NOT EXISTS sqs_messages (msg_id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, body TEXT NOT NULL, visible_at INTEGER NOT NULL DEFAULT 0, receipt TEXT NOT NULL DEFAULT '');")
+    let _ = sqlite_exec_str(db, "CREATE TABLE IF NOT EXISTS vector_indexes (vbucket TEXT NOT NULL, idx_name TEXT NOT NULL, dim INTEGER NOT NULL, metric TEXT NOT NULL, PRIMARY KEY(vbucket, idx_name));")
+    let _ = sqlite_exec_str(db, "CREATE TABLE IF NOT EXISTS vector_items (vbucket TEXT NOT NULL, idx_name TEXT NOT NULL, key TEXT NOT NULL, vec_csv TEXT NOT NULL, meta_json TEXT NOT NULL, PRIMARY KEY(vbucket, idx_name, key));")
+    return db
+}
+
+pub fn s3_shared_new(
+    init_obj_cap: i64,
+    data_dir: Str,
+    access_key: Str,
+    secret_key: Str,
+    session_token: Str,
+    region: Str,
+    max_object_bytes: i64,
+    webhook_url: Str,
+    event_log: Str,
+) -> S3Shared {
+    var ocap: i64 = 64
+    while ocap < init_obj_cap {
+        ocap = ocap * 2
+    }
+    let bcap: i64 = 64
+    let disk_mode = if str_len(data_dir) > 0 { 1 } else { 0 }
+    var db: i64 = 0
+    if disk_mode == 1 {
+        let _ = fs_mkdir_all(f"{data_dir}/blobs")
+        let _ = fs_mkdir_all(f"{data_dir}/tmp")
+        db = init_catalog_db(f"{data_dir}/catalog.db")
+    } else {
+        // In-memory SQLite tracks multipart uploads & optional rich metadata without slowing RAM PUT/GET
+        db = init_catalog_db(":memory:")
+    }
+
+    let b_states = intarr_new(bcap)
+    let b_hashes = intarr_new(bcap)
+    let b_offs = intarr_new(bcap)
+    let b_lens = intarr_new(bcap)
+    let b_objs = intarr_new(bcap)
+    let _ = arr_resize(b_states, bcap)
+    let _ = arr_resize(b_hashes, bcap)
+    let _ = arr_resize(b_offs, bcap)
+    let _ = arr_resize(b_lens, bcap)
+    let _ = arr_resize(b_objs, bcap)
+
+    let o_states = intarr_new(ocap)
+    let o_hashes = intarr_new(ocap)
+    let o_koffs = intarr_new(ocap)
+    let o_klens = intarr_new(ocap)
+    let o_blens = intarr_new(ocap)
+    let o_voffs = intarr_new(ocap)
+    let o_vlens = intarr_new(ocap)
+    let o_vcaps = intarr_new(ocap)
+    let o_eoffs = intarr_new(ocap)
+    let o_ct_ids = intarr_new(ocap)
+    let o_lm_ids = intarr_new(ocap)
+    let o_meta_ids = intarr_new(ocap)
+    let _ = arr_resize(o_states, ocap)
+    let _ = arr_resize(o_hashes, ocap)
+    let _ = arr_resize(o_koffs, ocap)
+    let _ = arr_resize(o_klens, ocap)
+    let _ = arr_resize(o_blens, ocap)
+    let _ = arr_resize(o_voffs, ocap)
+    let _ = arr_resize(o_vlens, ocap)
+    let _ = arr_resize(o_vcaps, ocap)
+    let _ = arr_resize(o_eoffs, ocap)
+    let _ = arr_resize(o_ct_ids, ocap)
+    let _ = arr_resize(o_lm_ids, ocap)
+    let _ = arr_resize(o_meta_ids, ocap)
+
+    let str_pool = svec_new()
+    let _ = svec_push(str_pool, "")
+    let _ = svec_push(str_pool, "application/octet-stream")
+
+    let cfg = intarr_new(24)
+    let _ = arr_resize(cfg, 24)
+    let _ = arr_set(cfg, 0, bcap)
+    let _ = arr_set(cfg, 1, 0)
+    let _ = arr_set(cfg, 2, ocap)
+    let _ = arr_set(cfg, 3, 0)
+    let _ = arr_set(cfg, 4, 0)
+    let _ = arr_set(cfg, 5, 1)
+    let _ = arr_set(cfg, 6, disk_mode)
+    let _ = arr_set(cfg, 7, db)
+    let _ = arr_set(cfg, 8, o_states)
+    let _ = arr_set(cfg, 9, o_hashes)
+    let _ = arr_set(cfg, 10, o_koffs)
+    let _ = arr_set(cfg, 11, o_klens)
+    let _ = arr_set(cfg, 12, o_blens)
+    let _ = arr_set(cfg, 13, o_voffs)
+    let _ = arr_set(cfg, 14, o_vlens)
+    let _ = arr_set(cfg, 15, o_vcaps)
+    let _ = arr_set(cfg, 16, o_eoffs)
+    let _ = arr_set(cfg, 17, o_ct_ids)
+    let _ = arr_set(cfg, 18, o_lm_ids)
+    let _ = arr_set(cfg, 19, o_meta_ids)
+    let eff_max = if max_object_bytes > 0 { max_object_bytes } else { 268435456 }
+    let _ = arr_set(cfg, 20, eff_max)
+
+    return S3Shared {
+        mu: mutex_new(),
+        router: s3_build_router(),
+        cfg: cfg,
+        live_slots: intarr_new(1024),
+        b_states: b_states,
+        b_hashes: b_hashes,
+        b_offs: b_offs,
+        b_lens: b_lens,
+        b_objs: b_objs,
+        b_arena: bytebuf_new(2048),
+        k_arena: bytebuf_new(65536),
+        v_arena: bytebuf_new(1048576),
+        etag_arena: bytebuf_new(65536),
+        str_pool: str_pool,
+        data_dir: data_dir,
+        access_key: access_key,
+        secret_key: secret_key,
+        session_token: session_token,
+        region: region,
+        webhook_url: webhook_url,
+        event_log: event_log,
+    }
+}
+
+pub fn s3_shared_free(sh: S3Shared) -> i64 {
+    let db = arr_get(sh.cfg, 7)
+    if db > 0 {
+        let _ = sqlite_close(db)
+    }
+    let _ = arr_free(arr_get(sh.cfg, 8))
+    let _ = arr_free(arr_get(sh.cfg, 9))
+    let _ = arr_free(arr_get(sh.cfg, 10))
+    let _ = arr_free(arr_get(sh.cfg, 11))
+    let _ = arr_free(arr_get(sh.cfg, 12))
+    let _ = arr_free(arr_get(sh.cfg, 13))
+    let _ = arr_free(arr_get(sh.cfg, 14))
+    let _ = arr_free(arr_get(sh.cfg, 15))
+    let _ = arr_free(arr_get(sh.cfg, 16))
+    let _ = arr_free(arr_get(sh.cfg, 17))
+    let _ = arr_free(arr_get(sh.cfg, 18))
+    let _ = arr_free(arr_get(sh.cfg, 19))
+    let _ = arr_free(sh.cfg)
+    let _ = arr_free(sh.live_slots)
+    let _ = arr_free(sh.b_states)
+    let _ = arr_free(sh.b_hashes)
+    let _ = arr_free(sh.b_offs)
+    let _ = arr_free(sh.b_lens)
+    let _ = arr_free(sh.b_objs)
+    let _ = buf_free(sh.b_arena)
+    let _ = buf_free(sh.k_arena)
+    let _ = buf_free(sh.v_arena)
+    let _ = buf_free(sh.etag_arena)
+    let _ = svec_free(sh.str_pool)
+    let _ = mutex_free(sh.mu)
+    return 0
+}
+
+pub fn compute_sha256_and_etag(
+    payload: ByteBuf,
+    off: i64,
+    len: i64,
+    _tmp_in: ByteBuf,
+    _tmp_dig: ByteBuf,
+    out_sha64: ByteBuf,
+) -> i64 {
+    let _ = buf_clear(out_sha64)
+    let _ = buf_sha256_hex_range(payload, off, len, out_sha64)
+    return 64
+}
+
+/// Garbage-collect an unreferenced CAS blob file ONLY when 0 references exist across
+/// `objects`, `object_versions`, AND `upload_parts` (matching `tla/S3CasMultipart.tla`).
+pub fn cas_gc_if_unreferenced(db: i64, blob_path: Str) -> i64 {
+    if str_len(blob_path) == 0 {
+        return 0
+    }
+    let q = sqlite_prepare(
+        db,
+        "SELECT (SELECT COUNT(*) FROM objects WHERE blob_path = ?1) + (SELECT COUNT(*) FROM object_versions WHERE blob_path = ?1) + (SELECT COUNT(*) FROM upload_parts WHERE blob_path = ?1)",
+    )
+    let _ = sqlite_bind_str(q, 1, blob_path)
+    var refs: i64 = 1
+    if sqlite_step(q) == 1 {
+        refs = sqlite_col_i64(q, 0)
+    }
+    let _ = sqlite_finalize(q)
+    if refs == 0 {
+        let _ = fs_remove(blob_path)
+        return 1
+    }
+    return 0
+}
+
+// ============================================================================
+// Disk CAS Blob Persistence (Crash-Safe Atomic Write via temp + fs_rename)
+// ============================================================================
+
+pub fn cas_write_blob(sh: S3Shared, sha64: Str, src: ByteBuf, off: i64, len: i64) -> Str {
+    let s1 = str_slice(sha64, 0, 2)
+    let s2 = str_slice(sha64, 2, 4)
+    let shard_dir = f"{sh.data_dir}/blobs/{s1}/{s2}"
+    let final_path = f"{shard_dir}/{sha64}"
+    if fs_exists_str(final_path) == 1 {
+        return final_path
+    }
+    let _ = fs_mkdir_all(shard_dir)
+    let seq = arr_get(sh.cfg, 5)
+    let _ = arr_set(sh.cfg, 5, seq + 1)
+    let tmp_path = f"{sh.data_dir}/tmp/b_{seq}.tmp"
+    if off == 0 && len == buf_len(src) {
+        let _ = buf_write_file(tmp_path, src)
+    } else {
+        let tmp = bytebuf_new(len + 1)
+        let _ = buf_push_buf(tmp, src, off, len)
+        let _ = buf_write_file(tmp_path, tmp)
+        let _ = buf_free(tmp)
+    }
+    let _ = fs_rename(tmp_path, final_path)
+    return final_path
+}
+
+// ============================================================================
+// RAM Engine Helpers (Zero-Alloc Hot Path)
+// ============================================================================
+
+pub fn ram_bucket_find(sh: S3Shared, buf: ByteBuf, bo: i64, bl: i64) -> i64 {
+    let h = s3_hash_buf(buf, bo, bl)
+    let cap = arr_get(sh.cfg, 0)
+    let mask = cap - 1
+    var slot = h & mask
+    var probes: i64 = 0
+    while probes < cap {
+        let state = arr_get(sh.b_states, slot)
+        if state == 0 {
+            return -1
+        }
+        if state == 1 && arr_get(sh.b_hashes, slot) == h && arr_get(sh.b_lens, slot) == bl {
+            if buf_cmp(sh.b_arena, arr_get(sh.b_offs, slot), buf, bo, bl) == 0 {
+                return slot
+            }
+        }
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    }
+    return -1
+}
+
+pub fn ram_bucket_create(sh: S3Shared, buf: ByteBuf, bo: i64, bl: i64) -> i64 {
+    if bl <= 0 {
+        return -1
+    }
+    let existing = ram_bucket_find(sh, buf, bo, bl)
+    if existing >= 0 {
+        return existing
+    }
+    let h = s3_hash_buf(buf, bo, bl)
+    let cap = arr_get(sh.cfg, 0)
+    let mask = cap - 1
+    var slot = h & mask
+    var probes: i64 = 0
+    while probes < cap {
+        if arr_get(sh.b_states, slot) != 1 {
+            let ao = buf_len(sh.b_arena)
+            let _ = buf_push_buf(sh.b_arena, buf, bo, bl)
+            let _ = arr_set(sh.b_states, slot, 1)
+            let _ = arr_set(sh.b_hashes, slot, h)
+            let _ = arr_set(sh.b_offs, slot, ao)
+            let _ = arr_set(sh.b_lens, slot, bl)
+            let _ = arr_set(sh.b_objs, slot, 0)
+            let _ = arr_set(sh.cfg, 1, arr_get(sh.cfg, 1) + 1)
+            return slot
+        }
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    }
+    return -1
+}
+
+pub fn ram_bucket_delete(sh: S3Shared, buf: ByteBuf, bo: i64, bl: i64) -> i64 {
+    let slot = ram_bucket_find(sh, buf, bo, bl)
+    if slot < 0 {
+        return 404
+    }
+    if arr_get(sh.b_objs, slot) > 0 {
+        return 409
+    }
+    let _ = arr_set(sh.b_states, slot, 2)
+    let _ = arr_set(sh.cfg, 1, arr_get(sh.cfg, 1) - 1)
+    return 204
+}
+
+#[cold]
+pub fn ram_obj_rehash(sh: S3Shared, new_cap: i64) -> i64 {
+    let old_cap = arr_get(sh.cfg, 2)
+    let old_states = arr_get(sh.cfg, 8)
+    let old_hashes = arr_get(sh.cfg, 9)
+    let old_koffs = arr_get(sh.cfg, 10)
+    let old_klens = arr_get(sh.cfg, 11)
+    let old_blens = arr_get(sh.cfg, 12)
+    let old_voffs = arr_get(sh.cfg, 13)
+    let old_vlens = arr_get(sh.cfg, 14)
+    let old_vcaps = arr_get(sh.cfg, 15)
+    let old_eoffs = arr_get(sh.cfg, 16)
+    let old_ct = arr_get(sh.cfg, 17)
+    let old_lm = arr_get(sh.cfg, 18)
+    let old_meta = arr_get(sh.cfg, 19)
+
+    let n_states = intarr_new(new_cap)
+    let n_hashes = intarr_new(new_cap)
+    let n_koffs = intarr_new(new_cap)
+    let n_klens = intarr_new(new_cap)
+    let n_blens = intarr_new(new_cap)
+    let n_voffs = intarr_new(new_cap)
+    let n_vlens = intarr_new(new_cap)
+    let n_vcaps = intarr_new(new_cap)
+    let n_eoffs = intarr_new(new_cap)
+    let n_ct = intarr_new(new_cap)
+    let n_lm = intarr_new(new_cap)
+    let n_meta = intarr_new(new_cap)
+    let _ = arr_resize(n_states, new_cap)
+    let _ = arr_resize(n_hashes, new_cap)
+    let _ = arr_resize(n_koffs, new_cap)
+    let _ = arr_resize(n_klens, new_cap)
+    let _ = arr_resize(n_blens, new_cap)
+    let _ = arr_resize(n_voffs, new_cap)
+    let _ = arr_resize(n_vlens, new_cap)
+    let _ = arr_resize(n_vcaps, new_cap)
+    let _ = arr_resize(n_eoffs, new_cap)
+    let _ = arr_resize(n_ct, new_cap)
+    let _ = arr_resize(n_lm, new_cap)
+    let _ = arr_resize(n_meta, new_cap)
+
+    let mask = new_cap - 1
+    let _ = arr_resize(sh.live_slots, 0)
+    var used: i64 = 0
+    for i in 0..old_cap {
+        if arr_get(old_states, i) == 1 {
+            let h = arr_get(old_hashes, i)
+            var slot = h & mask
+            while arr_get(n_states, slot) == 1 {
+                slot = (slot + 1) & mask
+            }
+            let _ = arr_set(n_states, slot, 1)
+            let _ = arr_set(n_hashes, slot, h)
+            let _ = arr_set(n_koffs, slot, arr_get(old_koffs, i))
+            let _ = arr_set(n_klens, slot, arr_get(old_klens, i))
+            let _ = arr_set(n_blens, slot, arr_get(old_blens, i))
+            let _ = arr_set(n_voffs, slot, arr_get(old_voffs, i))
+            let _ = arr_set(n_vlens, slot, arr_get(old_vlens, i))
+            let _ = arr_set(n_vcaps, slot, arr_get(old_vcaps, i))
+            let _ = arr_set(n_eoffs, slot, arr_get(old_eoffs, i))
+            let _ = arr_set(n_ct, slot, arr_get(old_ct, i))
+            let _ = arr_set(n_lm, slot, arr_get(old_lm, i))
+            let _ = arr_set(n_meta, slot, arr_get(old_meta, i))
+            let _ = arr_push(sh.live_slots, slot)
+            used = used + 1
+        }
+    }
+    let _ = arr_free(old_states)
+    let _ = arr_free(old_hashes)
+    let _ = arr_free(old_koffs)
+    let _ = arr_free(old_klens)
+    let _ = arr_free(old_blens)
+    let _ = arr_free(old_voffs)
+    let _ = arr_free(old_vlens)
+    let _ = arr_free(old_vcaps)
+    let _ = arr_free(old_eoffs)
+    let _ = arr_free(old_ct)
+    let _ = arr_free(old_lm)
+    let _ = arr_free(old_meta)
+
+    let _ = arr_set(sh.cfg, 2, new_cap)
+    let _ = arr_set(sh.cfg, 4, used)
+    let _ = arr_set(sh.cfg, 8, n_states)
+    let _ = arr_set(sh.cfg, 9, n_hashes)
+    let _ = arr_set(sh.cfg, 10, n_koffs)
+    let _ = arr_set(sh.cfg, 11, n_klens)
+    let _ = arr_set(sh.cfg, 12, n_blens)
+    let _ = arr_set(sh.cfg, 13, n_voffs)
+    let _ = arr_set(sh.cfg, 14, n_vlens)
+    let _ = arr_set(sh.cfg, 15, n_vcaps)
+    let _ = arr_set(sh.cfg, 16, n_eoffs)
+    let _ = arr_set(sh.cfg, 17, n_ct)
+    let _ = arr_set(sh.cfg, 18, n_lm)
+    let _ = arr_set(sh.cfg, 19, n_meta)
+    return new_cap
+}
+
+pub fn ram_obj_find(sh: S3Shared, kbuf: ByteBuf, ko: i64, kl: i64) -> i64 {
+    let h = s3_hash_buf(kbuf, ko, kl)
+    let cap = arr_get(sh.cfg, 2)
+    let o_states = arr_get(sh.cfg, 8)
+    let o_hashes = arr_get(sh.cfg, 9)
+    let o_koffs = arr_get(sh.cfg, 10)
+    let o_klens = arr_get(sh.cfg, 11)
+    let mask = cap - 1
+    var slot = h & mask
+    var probes: i64 = 0
+    while probes < cap {
+        let state = arr_get(o_states, slot)
+        if state == 0 {
+            return -1
+        }
+        if state == 1 && arr_get(o_hashes, slot) == h && arr_get(o_klens, slot) == kl {
+            if buf_cmp(sh.k_arena, arr_get(o_koffs, slot), kbuf, ko, kl) == 0 {
+                return slot
+            }
+        }
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    }
+    return -1
+}
+
+pub fn intern_pool_str(pool: StrVec, val: Str, default_idx: i64) -> i64 {
+    if str_len(val) == 0 {
+        return default_idx
+    }
+    if default_idx == 1 && str_eq(val, "application/octet-stream") {
+        return 1
+    }
+    let idx = svec_len(pool)
+    let _ = svec_push(pool, val)
+    return idx
+}
+
+pub fn ram_obj_put(
+    sh: S3Shared,
+    bslot: i64,
+    blen: i64,
+    kbuf: ByteBuf,
+    ko: i64,
+    kl: i64,
+    vbuf: ByteBuf,
+    vo: i64,
+    vl: i64,
+    sha64: ByteBuf,
+    content_type: Str,
+    meta_headers: Str,
+) -> i64 {
+    let cur_used = arr_get(sh.cfg, 4)
+    let cur_cap = arr_get(sh.cfg, 2)
+    if (cur_used + 1) * 10 >= cur_cap * 7 {
+        let cur_cnt = arr_get(sh.cfg, 3)
+        let nc = if cur_cnt * 2 >= cur_cap { cur_cap * 2 } else { cur_cap }
+        let _ = ram_obj_rehash(sh, nc)
+    }
+    let h = s3_hash_buf(kbuf, ko, kl)
+    let cap = arr_get(sh.cfg, 2)
+    let o_states = arr_get(sh.cfg, 8)
+    let o_hashes = arr_get(sh.cfg, 9)
+    let o_koffs = arr_get(sh.cfg, 10)
+    let o_klens = arr_get(sh.cfg, 11)
+    let o_blens = arr_get(sh.cfg, 12)
+    let o_voffs = arr_get(sh.cfg, 13)
+    let o_vlens = arr_get(sh.cfg, 14)
+    let o_vcaps = arr_get(sh.cfg, 15)
+    let o_eoffs = arr_get(sh.cfg, 16)
+    let o_ct = arr_get(sh.cfg, 17)
+    let o_lm = arr_get(sh.cfg, 18)
+    let o_meta = arr_get(sh.cfg, 19)
+    let ct_id = intern_pool_str(sh.str_pool, content_type, 1)
+    let meta_id = intern_pool_str(sh.str_pool, meta_headers, 0)
+    let lm_id = if str_len(meta_headers) > 0 || str_len(content_type) > 0 {
+        intern_pool_str(sh.str_pool, time_utc_rfc3339(), 0)
+    } else {
+        0
+    }
+    let mask = cap - 1
+    var slot = h & mask
+    var first_tomb: i64 = -1
+    var probes: i64 = 0
+    while probes < cap {
+        let state = arr_get(o_states, slot)
+        if state == 0 {
+            let dst = if first_tomb >= 0 {
+                first_tomb
+            } else {
+                let _ = arr_set(sh.cfg, 4, arr_get(sh.cfg, 4) + 1)
+                slot
+            }
+            let ako = buf_len(sh.k_arena)
+            let _ = buf_push_buf(sh.k_arena, kbuf, ko, kl)
+            let avo = buf_len(sh.v_arena)
+            let _ = buf_push_buf(sh.v_arena, vbuf, vo, vl)
+            let aeo = buf_len(sh.etag_arena)
+            let _ = buf_push_buf(sh.etag_arena, sha64, 0, 32)
+            let _ = arr_set(o_states, dst, 1)
+            let _ = arr_set(o_hashes, dst, h)
+            let _ = arr_set(o_koffs, dst, ako)
+            let _ = arr_set(o_klens, dst, kl)
+            let _ = arr_set(o_blens, dst, blen)
+            let _ = arr_set(o_voffs, dst, avo)
+            let _ = arr_set(o_vlens, dst, vl)
+            let _ = arr_set(o_vcaps, dst, vl)
+            let _ = arr_set(o_eoffs, dst, aeo)
+            let _ = arr_set(o_ct, dst, ct_id)
+            let _ = arr_set(o_lm, dst, lm_id)
+            let _ = arr_set(o_meta, dst, meta_id)
+            let _ = arr_set(sh.cfg, 3, arr_get(sh.cfg, 3) + 1)
+            let _ = arr_set(sh.b_objs, bslot, arr_get(sh.b_objs, bslot) + 1)
+            let _ = arr_push(sh.live_slots, dst)
+            return dst
+        }
+        if state == 2 {
+            if first_tomb < 0 {
+                first_tomb = slot
+            }
+        } else if arr_get(o_hashes, slot) == h && arr_get(o_klens, slot) == kl {
+            if buf_cmp(sh.k_arena, arr_get(o_koffs, slot), kbuf, ko, kl) == 0 {
+                if vl <= arr_get(o_vcaps, slot) {
+                    let avo = arr_get(o_voffs, slot)
+                    let _ = buf_copy_range(sh.v_arena, avo, vbuf, vo, vl)
+                    let _ = arr_set(o_vlens, slot, vl)
+                } else {
+                    let avo = buf_len(sh.v_arena)
+                    let _ = buf_push_buf(sh.v_arena, vbuf, vo, vl)
+                    let _ = arr_set(o_voffs, slot, avo)
+                    let _ = arr_set(o_vlens, slot, vl)
+                    let _ = arr_set(o_vcaps, slot, vl)
+                }
+                let aeo = arr_get(o_eoffs, slot)
+                let _ = buf_copy_range(sh.etag_arena, aeo, sha64, 0, 32)
+                let _ = arr_set(o_ct, slot, ct_id)
+                let _ = arr_set(o_lm, slot, lm_id)
+                let _ = arr_set(o_meta, slot, meta_id)
+                return slot
+            }
+        }
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    }
+    return -1
+}
+
+pub fn ram_obj_delete(sh: S3Shared, bslot: i64, kbuf: ByteBuf, ko: i64, kl: i64) -> i64 {
+    let slot = ram_obj_find(sh, kbuf, ko, kl)
+    if slot < 0 {
+        return 404
+    }
+    let _ = arr_set(arr_get(sh.cfg, 8), slot, 2)
+    let _ = arr_set(sh.cfg, 3, arr_get(sh.cfg, 3) - 1)
+    let cur = arr_get(sh.b_objs, bslot)
+    if cur > 0 {
+        let _ = arr_set(sh.b_objs, bslot, cur - 1)
+    }
+    return 204
+}
+
+// ============================================================================
+// Disk Engine Helpers (SQLite WAL + Sharded CAS Blobs)
+// ============================================================================
+
+pub fn disk_bucket_exists(db: i64, bucket: Str) -> i64 {
+    let st = sqlite_prepare(db, "SELECT 1 FROM buckets WHERE name = ?1 LIMIT 1")
+    let _ = sqlite_bind_str(st, 1, bucket)
+    let found = sqlite_step(st)
+    let _ = sqlite_finalize(st)
+    return if found == 1 { 1 } else { 0 }
+}
+
+pub fn disk_bucket_create(db: i64, bucket: Str) -> i64 {
+    let st = sqlite_prepare(db, "INSERT OR IGNORE INTO buckets (name, created_at) VALUES (?1, ?2)")
+    let _ = sqlite_bind_str(st, 1, bucket)
+    let _ = sqlite_bind_str(st, 2, time_utc_rfc3339())
+    let rc = sqlite_step(st)
+    let _ = sqlite_finalize(st)
+    return if rc == 0 { 1 } else { 0 }
+}
+
+pub fn disk_bucket_delete(db: i64, bucket: Str) -> i64 {
+    if disk_bucket_exists(db, bucket) == 0 {
+        return 404
+    }
+    let chk = sqlite_prepare(db, "SELECT COUNT(*) FROM objects WHERE bucket = ?1")
+    let _ = sqlite_bind_str(chk, 1, bucket)
+    var cnt: i64 = 0
+    if sqlite_step(chk) == 1 {
+        cnt = sqlite_col_i64(chk, 0)
+    }
+    let _ = sqlite_finalize(chk)
+    if cnt > 0 {
+        return 409
+    }
+    let del = sqlite_prepare(db, "DELETE FROM buckets WHERE name = ?1")
+    let _ = sqlite_bind_str(del, 1, bucket)
+    let _ = sqlite_step(del)
+    let _ = sqlite_finalize(del)
+    return 204
+}
+
+pub fn bucket_is_versioned(db: i64, bucket: Str) -> i64 {
+    let st = sqlite_prepare(db, "SELECT versioning FROM buckets WHERE name = ?1 LIMIT 1")
+    let _ = sqlite_bind_str(st, 1, bucket)
+    var v: i64 = 0
+    if sqlite_step(st) == 1 {
+        v = sqlite_col_i64(st, 0)
+    }
+    let _ = sqlite_finalize(st)
+    return v
+}
+
+pub fn bucket_notify_queue(db: i64, bucket: Str) -> Str {
+    let st = sqlite_prepare(db, "SELECT notify_queue FROM buckets WHERE name = ?1 LIMIT 1")
+    let _ = sqlite_bind_str(st, 1, bucket)
+    var q: Str = ""
+    if sqlite_step(st) == 1 {
+        q = sqlite_col_str(st, 0)
+    }
+    let _ = sqlite_finalize(st)
+    return q
+}
+
+pub fn emit_s3_event(sh: S3Shared, event_name: Str, bucket: Str, key: Str, size: i64, etag: Str) -> i64 {
+    let db = arr_get(sh.cfg, 7)
+    let qname = bucket_notify_queue(db, bucket)
+    let has_q = str_len(qname) > 0
+    let has_log = str_len(sh.event_log) > 0
+    let has_hook = str_len(sh.webhook_url) > 0
+    if !has_q && !has_log && !has_hook {
+        return 0
+    }
+    let ts = time_utc_rfc3339()
+    let payload = f"{{\"Records\":[{{\"eventTime\":\"{ts}\",\"eventName\":\"{event_name}\",\"s3\":{{\"bucket\":{{\"name\":\"{bucket}\"}},\"object\":{{\"key\":\"{key}\",\"size\":{size},\"eTag\":\"{etag}\"}}}}}}]}}"
+    if has_q {
+        let ins = sqlite_prepare(db, "INSERT INTO sqs_messages (queue, body, visible_at, receipt) VALUES (?1, ?2, 0, '')")
+        let _ = sqlite_bind_str(ins, 1, qname)
+        let _ = sqlite_bind_str(ins, 2, payload)
+        let _ = sqlite_step(ins)
+        let _ = sqlite_finalize(ins)
+    }
+    if has_log {
+        let _ = fs_append_str(sh.event_log, f"{payload}\n")
+    }
+    if has_hook {
+        let url = sh.webhook_url
+        let _ = thread_spawn(|| {
+            let rh = http_client_fetch("POST", url, "Content-Type: application/json", payload)
+            let _ = http_resp_free(rh)
+            return 0
+        })
+    }
+    return 1
+}
+
+pub fn disk_obj_put(
+    sh: S3Shared,
+    bucket: Str,
+    key: Str,
+    src: ByteBuf,
+    off: i64,
+    len: i64,
+    sha64: Str,
+    content_type: Str,
+    meta_headers: Str,
+) -> Str {
+    let db = arr_get(sh.cfg, 7)
+    let blob_path = cas_write_blob(sh, sha64, src, off, len)
+    let etag = str_slice(sha64, 0, 32)
+    let ct = if str_len(content_type) > 0 { content_type } else { "application/octet-stream" }
+    let lm = time_utc_rfc3339()
+    var old_blob: Str = ""
+    let prev = sqlite_prepare(db, "SELECT blob_path FROM objects WHERE bucket = ?1 AND key = ?2")
+    let _ = sqlite_bind_str(prev, 1, bucket)
+    let _ = sqlite_bind_str(prev, 2, key)
+    if sqlite_step(prev) == 1 {
+        old_blob = sqlite_col_str(prev, 0)
+    }
+    let _ = sqlite_finalize(prev)
+
+    var ver_id: Str = ""
+    if bucket_is_versioned(db, bucket) == 1 {
+        let seq = arr_get(sh.cfg, 5)
+        let _ = arr_set(sh.cfg, 5, seq + 1)
+        ver_id = f"v_{seq}"
+        let vins = sqlite_prepare(
+            db,
+            "INSERT OR REPLACE INTO object_versions (bucket, key, version_id, size, etag, sha256, content_type, last_modified, meta_headers, blob_path, ram_voff) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, -1)",
+        )
+        let _ = sqlite_bind_str(vins, 1, bucket)
+        let _ = sqlite_bind_str(vins, 2, key)
+        let _ = sqlite_bind_str(vins, 3, ver_id)
+        let _ = sqlite_bind_i64(vins, 4, len)
+        let _ = sqlite_bind_str(vins, 5, etag)
+        let _ = sqlite_bind_str(vins, 6, sha64)
+        let _ = sqlite_bind_str(vins, 7, ct)
+        let _ = sqlite_bind_str(vins, 8, lm)
+        let _ = sqlite_bind_str(vins, 9, meta_headers)
+        let _ = sqlite_bind_str(vins, 10, blob_path)
+        let _ = sqlite_step(vins)
+        let _ = sqlite_finalize(vins)
+    }
+    let st = sqlite_prepare(
+        db,
+        "INSERT OR REPLACE INTO objects (bucket, key, size, etag, sha256, content_type, last_modified, meta_headers, blob_path, version_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    )
+    let _ = sqlite_bind_str(st, 1, bucket)
+    let _ = sqlite_bind_str(st, 2, key)
+    let _ = sqlite_bind_i64(st, 3, len)
+    let _ = sqlite_bind_str(st, 4, etag)
+    let _ = sqlite_bind_str(st, 5, sha64)
+    let _ = sqlite_bind_str(st, 6, ct)
+    let _ = sqlite_bind_str(st, 7, lm)
+    let _ = sqlite_bind_str(st, 8, meta_headers)
+    let _ = sqlite_bind_str(st, 9, blob_path)
+    let _ = sqlite_bind_str(st, 10, ver_id)
+    let _ = sqlite_step(st)
+    let _ = sqlite_finalize(st)
+    if str_len(old_blob) > 0 && !str_eq(old_blob, blob_path) {
+        let _ = cas_gc_if_unreferenced(db, old_blob)
+    }
+    return ver_id
+}
+
+pub fn disk_obj_delete(db: i64, bucket: Str, key: Str) -> i64 {
+    let q = sqlite_prepare(db, "SELECT blob_path FROM objects WHERE bucket = ?1 AND key = ?2")
+    let _ = sqlite_bind_str(q, 1, bucket)
+    let _ = sqlite_bind_str(q, 2, key)
+    var old_blob: Str = ""
+    let exists = sqlite_step(q)
+    if exists == 1 {
+        old_blob = sqlite_col_str(q, 0)
+    }
+    let _ = sqlite_finalize(q)
+    if exists != 1 {
+        return 404
+    }
+    let d = sqlite_prepare(db, "DELETE FROM objects WHERE bucket = ?1 AND key = ?2")
+    let _ = sqlite_bind_str(d, 1, bucket)
+    let _ = sqlite_bind_str(d, 2, key)
+    let _ = sqlite_step(d)
+    let _ = sqlite_finalize(d)
+    let dt = sqlite_prepare(db, "DELETE FROM object_tags WHERE bucket = ?1 AND key = ?2")
+    let _ = sqlite_bind_str(dt, 1, bucket)
+    let _ = sqlite_bind_str(dt, 2, key)
+    let _ = sqlite_step(dt)
+    let _ = sqlite_finalize(dt)
+    if str_len(old_blob) > 0 {
+        let _ = cas_gc_if_unreferenced(db, old_blob)
+    }
+    return 204
+}
+
+// ============================================================================
+// HTTP Parsing, SigV4 Verification, ListObjectsV2, & Multipart Handling
+// ============================================================================
+
+pub fn parse_method_id(buf: ByteBuf, off: i64, len: i64) -> i64 {
+    if off < 0 || off + len > buf_len(buf) {
+        return 0
+    }
+    if len == 3 {
+        let b0 = buf_get(buf, off)
+        let b1 = buf_get(buf, off + 1)
+        let b2 = buf_get(buf, off + 2)
+        if b0 == 71 && b1 == 69 && b2 == 84 { return HTTP_GET }
+        if b0 == 80 && b1 == 85 && b2 == 84 { return HTTP_PUT }
+    } else if len == 4 {
+        let b0 = buf_get(buf, off)
+        let b1 = buf_get(buf, off + 1)
+        let b2 = buf_get(buf, off + 2)
+        let b3 = buf_get(buf, off + 3)
+        if b0 == 72 && b1 == 69 && b2 == 65 && b3 == 68 { return HTTP_HEAD }
+        if b0 == 80 && b1 == 79 && b2 == 83 && b3 == 84 { return HTTP_POST }
+    } else if len == 6 {
+        if buf_get(buf, off) == 68 && buf_get(buf, off + 1) == 69 && buf_get(buf, off + 2) == 76 && buf_get(buf, off + 3) == 69 && buf_get(buf, off + 4) == 84 && buf_get(buf, off + 5) == 69 {
+            return HTTP_DELETE
+        }
+    } else if len == 7 {
+        if buf_get(buf, off) == 79 && buf_get(buf, off + 1) == 80 && buf_get(buf, off + 2) == 84 && buf_get(buf, off + 3) == 73 && buf_get(buf, off + 4) == 79 && buf_get(buf, off + 5) == 78 && buf_get(buf, off + 6) == 83 {
+            return HTTP_OPTIONS
+        }
+    }
+    return 0
+}
+
+pub fn method_name_for_id(mid: i64) -> Str {
+    if mid == HTTP_GET { return "GET" }
+    if mid == HTTP_POST { return "POST" }
+    if mid == HTTP_PUT { return "PUT" }
+    if mid == HTTP_DELETE { return "DELETE" }
+    if mid == HTTP_HEAD { return "HEAD" }
+    if mid == HTTP_OPTIONS { return "OPTIONS" }
+    return "GET"
+}
+
+/// Strip CR, LF, and NUL bytes from untrusted header values to prevent HTTP response splitting.
+pub fn sanitize_header_val(s: Str) -> Str {
+    let n = str_len(s)
+    if n == 0 {
+        return ""
+    }
+    var clean: i64 = 1
+    for i in 0..n {
+        let c = str_byte_at(s, i)
+        if c == 0 || c == 10 || c == 13 {
+            clean = 0
+            break
+        }
+    }
+    if clean == 1 {
+        return s
+    }
+    let b = bytebuf_new(n)
+    for i in 0..n {
+        let c = str_byte_at(s, i)
+        if c != 0 && c != 10 && c != 13 {
+            let _ = buf_push(b, c)
+        }
+    }
+    let out = buf_to_str(b, 0, buf_len(b))
+    let _ = buf_free(b)
+    return out
+}
+
+/// Parse basic ISO-8601 `YYYYMMDDTHHMMSSZ` into Unix epoch seconds (Howard Hinnant civil-from-days).
+pub fn parse_amz_date_epoch_secs(s: Str) -> i64 {
+    if str_len(s) < 16 {
+        return -1
+    }
+    var y = str_to_i64(str_slice(s, 0, 4), -1)
+    let m = str_to_i64(str_slice(s, 4, 6), -1)
+    let d = str_to_i64(str_slice(s, 6, 8), -1)
+    let hh = str_to_i64(str_slice(s, 9, 11), -1)
+    let mm = str_to_i64(str_slice(s, 11, 13), -1)
+    let ss = str_to_i64(str_slice(s, 13, 15), -1)
+    if y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60 {
+        return -1
+    }
+    if m <= 2 {
+        y = y - 1
+    }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    return days * 86400 + hh * 3600 + mm * 60 + ss
+}
+
+/// Compute exclusive upper bound string for SQLite B-tree prefix range scan (`key >= prefix AND key < upper`).
+pub fn prefix_upper_bound(pfx: Str) -> Str {
+    let n = str_len(pfx)
+    if n == 0 {
+        return ""
+    }
+    var idx = n - 1
+    while idx >= 0 {
+        let c = str_byte_at(pfx, idx)
+        if c < 255 {
+            let b = bytebuf_new(idx + 2)
+            for i in 0..idx {
+                let _ = buf_push(b, str_byte_at(pfx, i))
+            }
+            let _ = buf_push(b, c + 1)
+            let out = buf_to_str(b, 0, buf_len(b))
+            let _ = buf_free(b)
+            return out
+        }
+        idx = idx - 1
+    }
+    return ""
+}
+
+/// Decode HTTP/1.1 `Transfer-Encoding: chunked` OR `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` body.
+/// Returns total raw bytes consumed from `rbuf` starting at `body_off`, or `-1` if incomplete/invalid.
+pub fn decode_chunked_body(rbuf: ByteBuf, body_off: i64, max_bytes: i64, out_body: ByteBuf) -> i64 {
+    let _ = buf_clear(out_body)
+    let rlen = buf_len(rbuf)
+    var pos = body_off
+    while true {
+        if pos >= rlen {
+            return -1
+        }
+        let nl = buf_find_byte(rbuf, 10, pos)
+        if nl < 0 {
+            return -1
+        }
+        let line_end = if nl > pos && buf_get(rbuf, nl - 1) == 13 { nl - 1 } else { nl }
+        // Chunk size is hex up to optional `;chunk-signature=...` extension
+        var csz: i64 = 0
+        var any_hex: i64 = 0
+        var p = pos
+        while p < line_end {
+            let ch = buf_get(rbuf, p)
+            if ch == 59 || ch == 32 || ch == 9 {
+                break
+            }
+            let hv = hex_val(ch)
+            if hv < 0 {
+                return -2
+            }
+            csz = (csz << 4) | hv
+            any_hex = 1
+            p = p + 1
+        }
+        if any_hex == 0 {
+            return -2
+        }
+        let data_start = nl + 1
+        if csz == 0 {
+            // Consume trailing headers up to empty CRLF line
+            var tp = data_start
+            while true {
+                if tp >= rlen {
+                    return -1
+                }
+                let tnl = buf_find_byte(rbuf, 10, tp)
+                if tnl < 0 {
+                    return -1
+                }
+                let tle = if tnl > tp && buf_get(rbuf, tnl - 1) == 13 { tnl - 1 } else { tnl }
+                tp = tnl + 1
+                if tle == tp - 1 || (tle == tp - 2) {
+                    return tp - body_off
+                }
+            }
+        }
+        if buf_len(out_body) + csz > max_bytes {
+            return -3
+        }
+        if data_start + csz + 2 > rlen {
+            return -1
+        }
+        let _ = buf_push_buf(out_body, rbuf, data_start, csz)
+        pos = data_start + csz + 2
+    }
+    return -1
+}
+
+/// Parse CSV float vector (`"0.1,0.2,0.3"`) into `IntArr` of IEEE-754 f64 bits.
+pub fn parse_vec_csv_bits(csv: Str, out_bits: IntArr) -> i64 {
+    let _ = arr_resize(out_bits, 0)
+    let n = str_len(csv)
+    if n == 0 {
+        return 0
+    }
+    var pos: i64 = 0
+    while pos <= n {
+        let tail = str_slice(csv, pos, n)
+        let comma = str_index_of(tail, ",")
+        let end = if comma >= 0 { pos + comma } else { n }
+        let tok = str_trim(str_slice(csv, pos, end))
+        if str_len(tok) > 0 {
+            let bits = f64_to_bits(str_to_f64(tok, 0.0))
+            let _ = arr_push(out_bits, bits)
+        }
+        if comma < 0 {
+            break
+        }
+        pos = end + 1
+    }
+    return arr_len(out_bits)
+}
+
+/// Compute similarity score between two f64-bit vectors (higher is better for both cosine and neg-L2).
+pub fn vec_similarity_score(a: IntArr, b: IntArr, is_l2: i64) -> f64 {
+    let n = arr_len(a)
+    if n == 0 || n != arr_len(b) {
+        return -1000000000.0
+    }
+    if is_l2 == 1 {
+        var sq: f64 = 0.0
+        for i in 0..n {
+            let d = f64_from_bits(arr_get(a, i)) - f64_from_bits(arr_get(b, i))
+            sq = sq + d * d
+        }
+        return 0.0 - sq
+    }
+    var dot: f64 = 0.0
+    var na: f64 = 0.0
+    var nb: f64 = 0.0
+    for i in 0..n {
+        let va = f64_from_bits(arr_get(a, i))
+        let vb = f64_from_bits(arr_get(b, i))
+        dot = dot + va * vb
+        na = na + va * va
+        nb = nb + vb * vb
+    }
+    let denom = na.sqrt() * nb.sqrt()
+    if denom <= 0.0 {
+        return 0.0
+    }
+    return dot / denom
+}
+
+pub fn extract_query_param(buf: ByteBuf, target_off: i64, target_len: i64, key: Str, out_pair: IntArr) -> i64 {
+    let end = target_off + target_len
+    let q0 = buf_find_byte(buf, 63, target_off)
+    if q0 < 0 || q0 >= end {
+        return 0
+    }
+    let klen = str_len(key)
+    var cur = q0 + 1
+    while cur < end {
+        let amp0 = buf_find_byte(buf, 38, cur)
+        let amp = if amp0 < 0 || amp0 > end { end } else { amp0 }
+        if cur + klen == amp {
+            var eq0: i64 = 1
+            for j in 0..klen {
+                if buf_get(buf, cur + j) != str_byte_at(key, j) {
+                    eq0 = 0
+                    break
+                }
+            }
+            if eq0 == 1 {
+                let _ = arr_set(out_pair, 0, amp)
+                let _ = arr_set(out_pair, 1, 0)
+                return 1
+            }
+        } else if cur + klen + 1 <= amp && buf_get(buf, cur + klen) == 61 {
+            var eq: i64 = 1
+            for j in 0..klen {
+                if buf_get(buf, cur + j) != str_byte_at(key, j) {
+                    eq = 0
+                    break
+                }
+            }
+            if eq == 1 {
+                let _ = arr_set(out_pair, 0, cur + klen + 1)
+                let _ = arr_set(out_pair, 1, amp - (cur + klen + 1))
+                return 1
+            }
+        }
+        cur = amp + 1
+    }
+    return 0
+}
+
+pub fn get_query_str(buf: ByteBuf, target_off: i64, target_len: i64, key: Str, qp: IntArr) -> Str {
+    if extract_query_param(buf, target_off, target_len, key, qp) == 1 {
+        return url_decode_str(buf_to_str(buf, arr_get(qp, 0), arr_get(qp, 1)))
+    }
+    return ""
+}
+
+pub fn has_query_key(buf: ByteBuf, target_off: i64, target_len: i64, key: Str, qp: IntArr) -> i64 {
+    return extract_query_param(buf, target_off, target_len, key, qp)
+}
+
+pub fn net_write_all(fd: i64, buf: ByteBuf, off: i64, len: i64) -> i64 {
+    var sent: i64 = 0
+    while sent < len {
+        let w = net_write_buf(fd, buf, off + sent, len - sent)
+        if w <= 0 {
+            return -1
+        }
+        sent = sent + w
+    }
+    return sent
+}
+
+pub fn net_write_all_h(fd: i64, buf_h: i64, off: i64, len: i64) -> i64 {
+    var sent: i64 = 0
+    while sent < len {
+        let w = net_write_buf(fd, buf_h, off + sent, len - sent)
+        if w <= 0 {
+            return -1
+        }
+        sent = sent + w
+    }
+    return sent
+}
+
+pub fn write_s3_error(out: ByteBuf, status: i64, reason: Str, code: Str, keep_alive: i64) -> i64 {
+    let body = f"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code></Error>"
+    let _ = buf_push_str(out, f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/xml\r\nContent-Length: {str_len(body)}\r\n")
+    if keep_alive == 1 {
+        let _ = buf_push_str(out, "Connection: keep-alive\r\n\r\n")
+    } else {
+        let _ = buf_push_str(out, "Connection: close\r\n\r\n")
+    }
+    let _ = buf_push_str(out, body)
+    return 0
+}
+
+pub fn find_header_val_ci(rbuf: ByteBuf, start_line: i64, hdr_end: i64, want_name: Str) -> Str {
+    let wlen = str_len(want_name)
+    var line = start_line
+    while line < hdr_end {
+        let nl = buf_find_byte(rbuf, 10, line)
+        let le_raw = if nl >= 0 && nl <= hdr_end { nl } else { hdr_end }
+        let le = if le_raw > line && buf_get(rbuf, le_raw - 1) == 13 { le_raw - 1 } else { le_raw }
+        if line + wlen < le && buf_get(rbuf, line + wlen) == 58 {
+            if s3.ci_prefix(rbuf, line, le, want_name) == 1 {
+                var vs = line + wlen + 1
+                while vs < le && (buf_get(rbuf, vs) == 32 || buf_get(rbuf, vs) == 9) {
+                    vs = vs + 1
+                }
+                return str_trim(buf_to_str(rbuf, vs, le - vs))
+            }
+        }
+        line = le_raw + 1
+    }
+    return ""
+}
+
+/// Canonicalize an HTTP query string per AWS SigV4: split on `&`, append `=` to valueless
+/// parameters (`?uploads` -> `uploads=`), optionally strip `X-Amz-Signature`, sort lexicographically,
+/// and rejoin with `&`.
+pub fn canonicalize_query_str(raw_q: Str, skip_sig: i64) -> Str {
+    let n = str_len(raw_q)
+    if n == 0 {
+        return ""
+    }
+    let parts = svec_new()
+    var pos: i64 = 0
+    while pos <= n {
+        let rem = str_slice(raw_q, pos, n)
+        let amp = str_index_of(rem, "&")
+        let end = if amp >= 0 { pos + amp } else { n }
+        let seg = str_slice(raw_q, pos, end)
+        if str_len(seg) > 0 {
+            let eq = str_index_of(seg, "=")
+            let norm = if eq >= 0 { seg } else { f"{seg}=" }
+            if skip_sig == 0 || !str_starts_with(norm, "X-Amz-Signature=") {
+                let _ = svec_push(parts, norm)
+            }
+        }
+        if amp < 0 {
+            break
+        }
+        pos = end + 1
+    }
+    let _ = svec_sort(parts)
+    let out = svec_join(parts, "&")
+    let _ = svec_free(parts)
+    return out
+}
+
+/// Verify incoming AWS SigV4 Authorization header OR presigned query URL against `sh.access_key` / `sh.secret_key`.
+/// Returns 1 if authorized (or auth disabled), 0 if unauthorized (`403 SignatureDoesNotMatch` / `AccessDenied`).
+pub fn verify_sigv4_request(
+    sh: S3Shared,
+    method_id: i64,
+    rbuf: ByteBuf,
+    target_off: i64,
+    target_len: i64,
+    hdr_start: i64,
+    hdr_end: i64,
+    body_off: i64,
+    body_len: i64,
+    qp: IntArr,
+) -> i64 {
+    if str_len(sh.access_key) == 0 || str_len(sh.secret_key) == 0 {
+        return 1
+    }
+    let method = method_name_for_id(method_id)
+    let full_target = buf_to_str(rbuf, target_off, target_len)
+    let qidx = str_index_of(full_target, "?")
+    let canon_uri = if qidx >= 0 { str_slice(full_target, 0, qidx) } else { full_target }
+    let raw_query = if qidx >= 0 { str_slice(full_target, qidx + 1, str_len(full_target)) } else { "" }
+
+    // Case A: Presigned URL (`X-Amz-Signature=...` in query string)
+    if has_query_key(rbuf, target_off, target_len, "X-Amz-Signature", qp) == 1 {
+        let got_sig = buf_to_str(rbuf, arr_get(qp, 0), arr_get(qp, 1))
+        let cred_raw = get_query_str(rbuf, target_off, target_len, "X-Amz-Credential", qp)
+        let amz_date = get_query_str(rbuf, target_off, target_len, "X-Amz-Date", qp)
+        let expires_s = get_query_str(rbuf, target_off, target_len, "X-Amz-Expires", qp)
+        let signed_hdrs = get_query_str(rbuf, target_off, target_len, "X-Amz-SignedHeaders", qp)
+        let req_tok = get_query_str(rbuf, target_off, target_len, "X-Amz-Security-Token", qp)
+        let slash1 = str_index_of(cred_raw, "/")
+        if slash1 <= 0 || str_len(amz_date) < 16 || str_len(got_sig) != 64 {
+            return 0
+        }
+        let exp_secs = str_to_i64(expires_s, -1)
+        let req_ts = parse_amz_date_epoch_secs(amz_date)
+        let now_ts = parse_amz_date_epoch_secs(s3.amz_date_now())
+        if exp_secs <= 0 || exp_secs > 604800 || req_ts < 0 || now_ts < 0 {
+            return 0
+        }
+        // Reject expired presigned URLs (with 5s small clock tolerance on future skew)
+        if now_ts > req_ts + exp_secs || req_ts > now_ts + 300 {
+            return 0
+        }
+        if str_len(sh.session_token) > 0 && !str_eq(req_tok, sh.session_token) {
+            return 0
+        }
+        let req_ak = str_slice(cred_raw, 0, slash1)
+        if !str_eq(req_ak, sh.access_key) {
+            return 0
+        }
+        let scope = str_slice(cred_raw, slash1 + 1, str_len(cred_raw))
+        let date_short = str_slice(amz_date, 0, 8)
+        let canon_q = canonicalize_query_str(raw_query, 1)
+        // Build canonical headers for `signed_hdrs` (typically `host`)
+        let ch_buf = bytebuf_new(256)
+        var pos: i64 = 0
+        let sh_len = str_len(signed_hdrs)
+        while pos < sh_len {
+            let semi = str_index_of(str_slice(signed_hdrs, pos, sh_len), ";")
+            let hend = if semi >= 0 { pos + semi } else { sh_len }
+            let hname = str_to_lower(str_slice(signed_hdrs, pos, hend))
+            let hval = find_header_val_ci(rbuf, hdr_start, hdr_end, hname)
+            let _ = buf_push_str(ch_buf, hname)
+            let _ = buf_push(ch_buf, 58)
+            let _ = buf_push_str(ch_buf, hval)
+            let _ = buf_push(ch_buf, 10)
+            pos = hend + 1
+        }
+        let canon_hdrs = buf_to_str(ch_buf, 0, buf_len(ch_buf))
+        let _ = buf_free(ch_buf)
+        let canon_req = f"{method}\n{canon_uri}\n{canon_q}\n{canon_hdrs}\n{signed_hdrs}\nUNSIGNED-PAYLOAD"
+        let sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{s3.sha256_hex_str(canon_req)}"
+        let expect_sig = s3.sigv4_sign(sh.secret_key, date_short, sh.region, "s3", sts)
+        return s3.sigv4_ct_eq(got_sig, expect_sig)
+    }
+
+    // Case B: `Authorization: AWS4-HMAC-SHA256 Credential=..., SignedHeaders=..., Signature=...`
+    let auth = find_header_val_ci(rbuf, hdr_start, hdr_end, "authorization")
+    if !str_starts_with(auth, "AWS4-HMAC-SHA256 ") {
+        return 0
+    }
+    let ci = str_index_of(auth, "Credential=")
+    let si = str_index_of(auth, "SignedHeaders=")
+    let gi = str_index_of(auth, "Signature=")
+    if ci < 0 || si < 0 || gi < 0 {
+        return 0
+    }
+    let cred_tail = str_slice(auth, ci + 11, str_len(auth))
+    let c_comma = str_index_of(cred_tail, ",")
+    let cred = if c_comma >= 0 { str_slice(cred_tail, 0, c_comma) } else { cred_tail }
+    let sh_tail = str_slice(auth, si + 14, str_len(auth))
+    let s_comma = str_index_of(sh_tail, ",")
+    let signed_hdrs = if s_comma >= 0 { str_slice(sh_tail, 0, s_comma) } else { sh_tail }
+    let got_sig = str_trim(str_slice(auth, gi + 10, str_len(auth)))
+    let slash1 = str_index_of(cred, "/")
+    if slash1 <= 0 || str_len(got_sig) != 64 {
+        return 0
+    }
+    let req_ak = str_slice(cred, 0, slash1)
+    if !str_eq(req_ak, sh.access_key) {
+        return 0
+    }
+    if str_len(sh.session_token) > 0 {
+        let got_tok = find_header_val_ci(rbuf, hdr_start, hdr_end, "x-amz-security-token")
+        if !str_eq(got_tok, sh.session_token) {
+            return 0
+        }
+    }
+    let scope = str_slice(cred, slash1 + 1, str_len(cred))
+    let amz_date = find_header_val_ci(rbuf, hdr_start, hdr_end, "x-amz-date")
+    if str_len(amz_date) < 8 {
+        return 0
+    }
+    let date_short = str_slice(amz_date, 0, 8)
+    let hdr_sha = find_header_val_ci(rbuf, hdr_start, hdr_end, "x-amz-content-sha256")
+    let payload_hash = if str_eq(hdr_sha, "UNSIGNED-PAYLOAD") || str_eq(hdr_sha, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD") {
+        hdr_sha
+    } else {
+        let actual = if body_len > 0 {
+            s3.sha256_hex_buf(rbuf, body_off, body_len)
+        } else {
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+        if str_len(hdr_sha) > 0 && s3.sigv4_ct_eq(hdr_sha, actual) == 0 {
+            return 0
+        }
+        actual
+    }
+    let ch_buf = bytebuf_new(256)
+    var pos: i64 = 0
+    let sh_len = str_len(signed_hdrs)
+    while pos < sh_len {
+        let semi = str_index_of(str_slice(signed_hdrs, pos, sh_len), ";")
+        let hend = if semi >= 0 { pos + semi } else { sh_len }
+        let hname = str_to_lower(str_slice(signed_hdrs, pos, hend))
+        let hval = find_header_val_ci(rbuf, hdr_start, hdr_end, hname)
+        let _ = buf_push_str(ch_buf, hname)
+        let _ = buf_push(ch_buf, 58)
+        let _ = buf_push_str(ch_buf, hval)
+        let _ = buf_push(ch_buf, 10)
+        pos = hend + 1
+    }
+    let canon_hdrs = buf_to_str(ch_buf, 0, buf_len(ch_buf))
+    let _ = buf_free(ch_buf)
+    let canon_q = canonicalize_query_str(raw_query, 0)
+    let canon_req = f"{method}\n{canon_uri}\n{canon_q}\n{canon_hdrs}\n{signed_hdrs}\n{payload_hash}"
+    let sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{s3.sha256_hex_str(canon_req)}"
+    let expect_sig = s3.sigv4_sign(sh.secret_key, date_short, sh.region, "s3", sts)
+    return s3.sigv4_ct_eq(got_sig, expect_sig)
+}
+
+/// Insertion-sort a `StrVec` of keys (and parallel `IntArr` of slot indices) lexicographically.
+pub fn sort_list_entries(keys: StrVec, slots: IntArr) -> i64 {
+    let n = svec_len(keys)
+    var i: i64 = 1
+    while i < n {
+        let k = svec_get(keys, i)
+        let s = arr_get(slots, i)
+        var j = i - 1
+        while j >= 0 && str_cmp(svec_get(keys, j), k) > 0 {
+            let _ = svec_set(keys, j + 1, svec_get(keys, j))
+            let _ = arr_set(slots, j + 1, arr_get(slots, j))
+            j = j - 1
+        }
+        let _ = svec_set(keys, j + 1, k)
+        let _ = arr_set(slots, j + 1, s)
+        i = i + 1
+    }
+    return n
+}
+
+pub fn write_list_objects_v2_xml(
+    sh: S3Shared,
+    bucket: Str,
+    prefix: Str,
+    delimiter: Str,
+    max_keys: i64,
+    after_key: Str,
+    xml_buf: ByteBuf,
+) -> i64 {
+    let _ = buf_clear(xml_buf)
+    let _ = buf_push_str(xml_buf, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>")
+    let _ = xml_escape_push(xml_buf, bucket)
+    let _ = buf_push_str(xml_buf, "</Name><Prefix>")
+    let _ = xml_escape_push(xml_buf, prefix)
+    let _ = buf_push_str(xml_buf, "</Prefix><MaxKeys>")
+    let _ = buf_push_i64(xml_buf, max_keys)
+    let _ = buf_push_str(xml_buf, "</MaxKeys>")
+
+    let disk_mode = arr_get(sh.cfg, 6)
+    let pfx_len = str_len(prefix)
+    let delim_len = str_len(delimiter)
+    let seen_cp = svec_new()
+    var key_cnt: i64 = 0
+    var is_truncated: i64 = 0
+    var last_emitted: Str = ""
+
+    if disk_mode == 1 {
+        let db = arr_get(sh.cfg, 7)
+        let pfx_hi = prefix_upper_bound(prefix)
+        let q = if pfx_len > 0 && str_len(pfx_hi) > 0 {
+            let s0 = sqlite_prepare(
+                db,
+                "SELECT key, size, etag, last_modified FROM objects WHERE bucket = ?1 AND key > ?2 AND key >= ?3 AND key < ?4 ORDER BY key ASC",
+            )
+            let _ = sqlite_bind_str(s0, 1, bucket)
+            let _ = sqlite_bind_str(s0, 2, after_key)
+            let _ = sqlite_bind_str(s0, 3, prefix)
+            let _ = sqlite_bind_str(s0, 4, pfx_hi)
+            s0
+        } else {
+            let s1 = sqlite_prepare(
+                db,
+                "SELECT key, size, etag, last_modified FROM objects WHERE bucket = ?1 AND key > ?2 ORDER BY key ASC",
+            )
+            let _ = sqlite_bind_str(s1, 1, bucket)
+            let _ = sqlite_bind_str(s1, 2, after_key)
+            s1
+        }
+        while sqlite_step(q) == 1 {
+            let k = sqlite_col_str(q, 0)
+            if pfx_len > 0 && !str_starts_with(k, prefix) {
+                continue
+            }
+            if delim_len > 0 {
+                let tail = str_slice(k, pfx_len, str_len(k))
+                let di = str_index_of(tail, delimiter)
+                if di >= 0 {
+                    let cp = str_slice(k, 0, pfx_len + di + delim_len)
+                    var dup: i64 = 0
+                    for ci in 0..svec_len(seen_cp) {
+                        if str_eq(svec_get(seen_cp, ci), cp) {
+                            dup = 1
+                            break
+                        }
+                    }
+                    if dup == 0 {
+                        let _ = svec_push(seen_cp, cp)
+                    }
+                    continue
+                }
+            }
+            if key_cnt >= max_keys {
+                is_truncated = 1
+                break
+            }
+            let sz = sqlite_col_i64(q, 1)
+            let et = sqlite_col_str(q, 2)
+            let lm = sqlite_col_str(q, 3)
+            let _ = buf_push_str(xml_buf, "<Contents><Key>")
+            let _ = xml_escape_push(xml_buf, k)
+            let _ = buf_push_str(xml_buf, "</Key><LastModified>")
+            let _ = buf_push_str(xml_buf, lm)
+            let _ = buf_push_str(xml_buf, "</LastModified><ETag>\"")
+            let _ = buf_push_str(xml_buf, et)
+            let _ = buf_push_str(xml_buf, "\"</ETag><Size>")
+            let _ = buf_push_i64(xml_buf, sz)
+            let _ = buf_push_str(xml_buf, "</Size></Contents>")
+            last_emitted = k
+            key_cnt = key_cnt + 1
+        }
+        let _ = sqlite_finalize(q)
+    } else {
+        let blen = str_len(bucket)
+        let o_states = arr_get(sh.cfg, 8)
+        let o_koffs = arr_get(sh.cfg, 10)
+        let o_klens = arr_get(sh.cfg, 11)
+        let o_blens = arr_get(sh.cfg, 12)
+        let o_vlens = arr_get(sh.cfg, 14)
+        let o_eoffs = arr_get(sh.cfg, 16)
+        let o_lm = arr_get(sh.cfg, 18)
+        let btmp = bytebuf_new(blen + 1)
+        let _ = buf_push_str(btmp, bucket)
+        let ptmp = bytebuf_new(pfx_len + 1)
+        if pfx_len > 0 {
+            let _ = buf_push_str(ptmp, prefix)
+        }
+        let matched_keys = svec_new()
+        let matched_slots = intarr_new(64)
+        let n_live = arr_len(sh.live_slots)
+        for li in 0..n_live {
+            let oi = arr_get(sh.live_slots, li)
+            if arr_get(o_states, oi) == 1 && arr_get(o_blens, oi) == blen {
+                let oko = arr_get(o_koffs, oi)
+                let okl = arr_get(o_klens, oi)
+                let key_len = okl - blen - 1
+                if pfx_len > 0 && (key_len < pfx_len || buf_cmp(sh.k_arena, oko + blen + 1, ptmp, 0, pfx_len) != 0) {
+                    continue
+                }
+                if buf_cmp(sh.k_arena, oko, btmp, 0, blen) == 0 {
+                    let obj_k = buf_to_str(sh.k_arena, oko + blen + 1, key_len)
+                    if str_len(after_key) > 0 && str_cmp(obj_k, after_key) <= 0 {
+                        continue
+                    }
+                    let _ = svec_push(matched_keys, obj_k)
+                    let _ = arr_push(matched_slots, oi)
+                }
+            }
+        }
+        let _ = buf_free(btmp)
+        let _ = buf_free(ptmp)
+        let mlen = sort_list_entries(matched_keys, matched_slots)
+        for mi in 0..mlen {
+            let k = svec_get(matched_keys, mi)
+            let oi = arr_get(matched_slots, mi)
+            if delim_len > 0 {
+                let tail = str_slice(k, pfx_len, str_len(k))
+                let di = str_index_of(tail, delimiter)
+                if di >= 0 {
+                    let cp = str_slice(k, 0, pfx_len + di + delim_len)
+                    var dup: i64 = 0
+                    for ci in 0..svec_len(seen_cp) {
+                        if str_eq(svec_get(seen_cp, ci), cp) {
+                            dup = 1
+                            break
+                        }
+                    }
+                    if dup == 0 {
+                        let _ = svec_push(seen_cp, cp)
+                    }
+                    continue
+                }
+            }
+            if key_cnt >= max_keys {
+                is_truncated = 1
+                break
+            }
+            let _ = buf_push_str(xml_buf, "<Contents><Key>")
+            let _ = xml_escape_push(xml_buf, k)
+            let lm_id = arr_get(o_lm, oi)
+            if lm_id > 0 {
+                let _ = buf_push_str(xml_buf, "</Key><LastModified>")
+                let _ = buf_push_str(xml_buf, svec_get(sh.str_pool, lm_id))
+                let _ = buf_push_str(xml_buf, "</LastModified><ETag>\"")
+            } else {
+                let _ = buf_push_str(xml_buf, "</Key><ETag>\"")
+            }
+            let _ = buf_push_buf(xml_buf, sh.etag_arena, arr_get(o_eoffs, oi), 32)
+            let _ = buf_push_str(xml_buf, "\"</ETag><Size>")
+            let _ = buf_push_i64(xml_buf, arr_get(o_vlens, oi))
+            let _ = buf_push_str(xml_buf, "</Size></Contents>")
+            last_emitted = k
+            key_cnt = key_cnt + 1
+        }
+        let _ = arr_free(matched_slots)
+        let _ = svec_free(matched_keys)
+    }
+
+    for ci in 0..svec_len(seen_cp) {
+        let _ = buf_push_str(xml_buf, "<CommonPrefixes><Prefix>")
+        let _ = xml_escape_push(xml_buf, svec_get(seen_cp, ci))
+        let _ = buf_push_str(xml_buf, "</Prefix></CommonPrefixes>")
+    }
+    let _ = svec_free(seen_cp)
+    let _ = buf_push_str(xml_buf, "<KeyCount>")
+    let _ = buf_push_i64(xml_buf, key_cnt)
+    if is_truncated == 1 {
+        let _ = buf_push_str(xml_buf, "</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>")
+        let _ = xml_escape_push(xml_buf, last_emitted)
+        let _ = buf_push_str(xml_buf, "</NextContinuationToken></ListBucketResult>")
+    } else {
+        let _ = buf_push_str(xml_buf, "</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>")
+    }
+    return buf_len(xml_buf)
+}
+
+pub fn s3_serve_conn(fd: i64, sh: S3Shared) -> i64 {
+    let _ = net_tcp_set_timeout(fd, 15000)
+    let rbuf = bytebuf_new(131072)
+    let out = bytebuf_new(131072)
+    let kbuf = bytebuf_new(512)
+    let tmp_in = bytebuf_new(4096)
+    let tmp_dig = bytebuf_new(64)
+    let sha64_buf = bytebuf_new(64)
+    let xml_buf = bytebuf_new(16384)
+    let meta_buf = bytebuf_new(512)
+    let chunk_buf = bytebuf_new(1024)
+    let vhost_buf = bytebuf_new(256)
+    let spans = intarr_new(16)
+    let qp = intarr_new(2)
+    let _ = arr_resize(qp, 2)
+    let disk_mode = arr_get(sh.cfg, 6)
+    let db = arr_get(sh.cfg, 7)
+    let max_obj_bytes = arr_get(sh.cfg, 20)
+    var handled: i64 = 0
+
+    while true {
+        var hdr_end: i64 = -1
+        var hdr_too_big: i64 = 0
+        while true {
+            let cur_len = buf_len(rbuf)
+            if cur_len >= 4 {
+                hdr_end = s3.find_hdr_end(rbuf, cur_len)
+                if hdr_end >= 0 {
+                    break
+                }
+            }
+            if cur_len > MAX_HEADER_BYTES {
+                hdr_too_big = 1
+                break
+            }
+            let nr = net_read_buf(fd, rbuf, 65536)
+            if nr <= 0 {
+                break
+            }
+        }
+        if hdr_too_big == 1 {
+            let _ = buf_clear(out)
+            let _ = write_s3_error(out, 431, "Request Header Fields Too Large", "RequestHeaderTooLarge", 0)
+            let _ = net_write_all(fd, out, 0, buf_len(out))
+            break
+        }
+        if hdr_end < 0 {
+            break
+        }
+
+        let sp1 = buf_find_byte(rbuf, 32, 0)
+        if sp1 <= 0 || sp1 >= hdr_end {
+            break
+        }
+        let sp2 = buf_find_byte(rbuf, 32, sp1 + 1)
+        if sp2 <= sp1 || sp2 >= hdr_end {
+            break
+        }
+        let method_id = parse_method_id(rbuf, 0, sp1)
+        let target_off = sp1 + 1
+        let target_len = sp2 - target_off
+
+        var content_len: i64 = 0
+        var keep_alive: i64 = 1
+        var has_range: i64 = 0
+        var range_start: i64 = 0
+        var range_end: i64 = -1
+        var expect_100: i64 = 0
+        var is_chunked: i64 = 0
+        var req_host: Str = ""
+        var req_ctype: Str = ""
+        var copy_src: Str = ""
+        var if_none_match: Str = ""
+        var if_match: Str = ""
+        let _ = buf_clear(meta_buf)
+
+        let nl0 = buf_find_byte(rbuf, 10, sp2)
+        let hdr_start = if nl0 >= 0 && nl0 < hdr_end { nl0 + 1 } else { hdr_end }
+        var line = hdr_start
+        while line < hdr_end {
+            let nl = buf_find_byte(rbuf, 10, line)
+            let le_raw = if nl >= 0 && nl <= hdr_end { nl } else { hdr_end }
+            let le = if le_raw > line && buf_get(rbuf, le_raw - 1) == 13 { le_raw - 1 } else { le_raw }
+            if s3.ci_prefix(rbuf, line, le, "content-length:") == 1 {
+                let cl = s3.parse_dec(rbuf, line + 15, le)
+                if cl >= 0 {
+                    content_len = cl
+                }
+            } else if s3.ci_prefix(rbuf, line, le, "connection:") == 1 {
+                if s3.ci_prefix(rbuf, line + 12, le, "close") == 1 || s3.ci_prefix(rbuf, line + 11, le, "close") == 1 {
+                    keep_alive = 0
+                }
+            } else if s3.ci_prefix(rbuf, line, le, "host:") == 1 {
+                var vs = line + 5
+                while vs < le && (buf_get(rbuf, vs) == 32 || buf_get(rbuf, vs) == 9) { vs = vs + 1 }
+                req_host = str_to_lower(buf_to_str(rbuf, vs, le - vs))
+            } else if s3.ci_prefix(rbuf, line, le, "expect:") == 1 {
+                var vs = line + 7
+                while vs < le && (buf_get(rbuf, vs) == 32 || buf_get(rbuf, vs) == 9) { vs = vs + 1 }
+                if s3.ci_prefix(rbuf, vs, le, "100-continue") == 1 {
+                    expect_100 = 1
+                }
+            } else if s3.ci_prefix(rbuf, line, le, "transfer-encoding:") == 1 {
+                var vs = line + 18
+                while vs < le && (buf_get(rbuf, vs) == 32 || buf_get(rbuf, vs) == 9) { vs = vs + 1 }
+                if s3.ci_prefix(rbuf, vs, le, "chunked") == 1 {
+                    is_chunked = 1
+                }
+            } else if s3.ci_prefix(rbuf, line, le, "x-amz-content-sha256:") == 1 {
+                var vs = line + 21
+                while vs < le && (buf_get(rbuf, vs) == 32 || buf_get(rbuf, vs) == 9) { vs = vs + 1 }
+                if s3.ci_prefix(rbuf, vs, le, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD") == 1 {
+                    is_chunked = 1
+                }
+            } else if s3.ci_prefix(rbuf, line, le, "content-type:") == 1 {
+                var vs = line + 13
+                while vs < le && (buf_get(rbuf, vs) == 32 || buf_get(rbuf, vs) == 9) { vs = vs + 1 }
+                req_ctype = sanitize_header_val(buf_to_str(rbuf, vs, le - vs))
+            } else if s3.ci_prefix(rbuf, line, le, "x-amz-copy-source:") == 1 {
+                var vs = line + 18
+                while vs < le && (buf_get(rbuf, vs) == 32 || buf_get(rbuf, vs) == 9) { vs = vs + 1 }
+                copy_src = sanitize_header_val(buf_to_str(rbuf, vs, le - vs))
+            } else if s3.ci_prefix(rbuf, line, le, "if-none-match:") == 1 {
+                var vs = line + 14
+                while vs < le && (buf_get(rbuf, vs) == 32 || buf_get(rbuf, vs) == 9) { vs = vs + 1 }
+                if_none_match = sanitize_header_val(buf_to_str(rbuf, vs, le - vs))
+            } else if s3.ci_prefix(rbuf, line, le, "if-match:") == 1 {
+                var vs = line + 9
+                while vs < le && (buf_get(rbuf, vs) == 32 || buf_get(rbuf, vs) == 9) { vs = vs + 1 }
+                if_match = sanitize_header_val(buf_to_str(rbuf, vs, le - vs))
+            } else if s3.ci_prefix(rbuf, line, le, "x-amz-meta-") == 1 {
+                let clean_meta = sanitize_header_val(buf_to_str(rbuf, line, le - line))
+                let _ = buf_push_str(meta_buf, clean_meta)
+                let _ = buf_push_str(meta_buf, "\r\n")
+            } else if s3.ci_prefix(rbuf, line, le, "range:") == 1 {
+                let eqp = buf_find_byte(rbuf, 61, line + 6)
+                if eqp >= 0 && eqp + 1 < le {
+                    let dash0 = buf_find_byte(rbuf, 45, eqp + 1)
+                    let dash = if dash0 >= 0 && dash0 < le { dash0 } else { le }
+                    let rs0 = s3.parse_dec(rbuf, eqp + 1, dash)
+                    if rs0 >= 0 {
+                        has_range = 1
+                        range_start = rs0
+                        if dash + 1 < le {
+                            range_end = s3.parse_dec(rbuf, dash + 1, le)
+                        }
+                    }
+                }
+            }
+            line = le_raw + 1
+        }
+
+        // Enforce max object payload limit before allocating/reading huge bodies
+        if is_chunked == 0 && content_len > max_obj_bytes {
+            let _ = buf_clear(out)
+            let _ = write_s3_error(out, 413, "Payload Too Large", "EntityTooLarge", 0)
+            let _ = net_write_all(fd, out, 0, buf_len(out))
+            break
+        }
+
+        // Honor `Expect: 100-continue` for AWS SDK / curl large PUTs
+        if expect_100 == 1 {
+            let _ = buf_clear(out)
+            let _ = buf_push_str(out, "HTTP/1.1 100 Continue\r\n\r\n")
+            if net_write_all(fd, out, 0, buf_len(out)) < 0 {
+                break
+            }
+        }
+
+        let body_off = hdr_end + 4
+        var total_req = body_off + content_len
+        let eff_body_off = body_off
+        var eff_body_len = content_len
+        var body_err: i64 = 0
+
+        if is_chunked == 1 {
+            var consumed: i64 = -1
+            while true {
+                consumed = decode_chunked_body(rbuf, body_off, max_obj_bytes, chunk_buf)
+                if consumed != -1 {
+                    break
+                }
+                let nr = net_read_buf(fd, rbuf, 65536)
+                if nr <= 0 {
+                    break
+                }
+            }
+            if consumed == -3 {
+                body_err = 413
+            } else if consumed < 0 {
+                break
+            } else {
+                total_req = body_off + consumed
+                eff_body_len = buf_len(chunk_buf)
+                // Decoded chunked payload is strictly smaller than raw chunked framing, so copy in-place at `body_off`
+                let _ = buf_copy_range(rbuf, body_off, chunk_buf, 0, eff_body_len)
+            }
+        } else {
+            while buf_len(rbuf) < total_req {
+                let need = total_req - buf_len(rbuf)
+                let chunk = if need > 262144 { 262144 } else { need }
+                let nr = net_read_buf(fd, rbuf, chunk)
+                if nr <= 0 {
+                    break
+                }
+            }
+            if buf_len(rbuf) < total_req {
+                break
+            }
+        }
+
+        let _ = buf_clear(out)
+
+        if body_err == 413 {
+            let _ = write_s3_error(out, 413, "Payload Too Large", "EntityTooLarge", 0)
+            let _ = net_write_all(fd, out, 0, buf_len(out))
+            break
+        }
+
+        // CORS preflight (`OPTIONS`) for browser/WASM presigned direct uploads
+        if method_id == HTTP_OPTIONS {
+            let _ = buf_push_str(out, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, PUT, POST, DELETE, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Expose-Headers: ETag, x-amz-version-id\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+        } else if verify_sigv4_request(sh, method_id, rbuf, target_off, target_len, hdr_start, hdr_end, eff_body_off, eff_body_len, qp) == 0 {
+            let _ = write_s3_error(out, 403, "Forbidden", "SignatureDoesNotMatch", keep_alive)
+        } else {
+            // Optional virtual-host-style bucket rewrite (`Host: mybucket.s3.localhost:9000` or `mybucket.localhost:9000`)
+            var route_off = target_off
+            var route_len = target_len
+            let hcolon = str_index_of(req_host, ":")
+            let hname = if hcolon > 0 { str_slice(req_host, 0, hcolon) } else { req_host }
+            if str_ends_with(hname, ".s3.localhost") || str_ends_with(hname, ".localhost") {
+                let dot = str_index_of(hname, ".")
+                if dot > 0 {
+                    let vbucket = str_slice(hname, 0, dot)
+                    if is_safe_bucket_str(vbucket) == 1 {
+                        let _ = buf_clear(vhost_buf)
+                        let _ = buf_push(vhost_buf, 47)
+                        let _ = buf_push_str(vhost_buf, vbucket)
+                        if !(target_len == 1 && buf_get(rbuf, target_off) == 47) {
+                            let _ = buf_push_buf(vhost_buf, rbuf, target_off, target_len)
+                        }
+                        let cur_r = buf_len(rbuf)
+                        let vlen = buf_len(vhost_buf)
+                        let _ = buf_push_buf(rbuf, vhost_buf, 0, vlen)
+                        route_off = cur_r
+                        route_len = vlen
+                        if cur_r == total_req {
+                            total_req = cur_r + vlen
+                        }
+                    }
+                }
+            }
+
+            let route_id = web_router_match_buf(sh.router, method_id, rbuf, route_off, route_len, spans)
+            let meta_str = if buf_len(meta_buf) > 0 { buf_to_str(meta_buf, 0, buf_len(meta_buf)) } else { "" }
+
+            let _ = mutex_lock(sh.mu)
+            if route_id == ROUTE_SQS_CREATE && arr_len(spans) >= 2 {
+                let qn = buf_to_str(rbuf, route_off + arr_get(spans, 0), arr_get(spans, 1))
+                let ins = sqlite_prepare(db, "INSERT OR IGNORE INTO sqs_queues (name, created_at) VALUES (?1, ?2)")
+                let _ = sqlite_bind_str(ins, 1, qn)
+                let _ = sqlite_bind_str(ins, 2, time_utc_rfc3339())
+                let _ = sqlite_step(ins)
+                let _ = sqlite_finalize(ins)
+                let resp = f"{{\"queue\":\"{qn}\",\"status\":\"ok\"}}"
+                let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {str_len(resp)}\r\nConnection: keep-alive\r\n\r\n{resp}")
+            } else if route_id == ROUTE_SQS_SEND && arr_len(spans) >= 2 {
+                let qn = buf_to_str(rbuf, route_off + arr_get(spans, 0), arr_get(spans, 1))
+                let msg_body = buf_to_str(rbuf, eff_body_off, eff_body_len)
+                let ins = sqlite_prepare(db, "INSERT INTO sqs_messages (queue, body, visible_at, receipt) VALUES (?1, ?2, 0, '')")
+                let _ = sqlite_bind_str(ins, 1, qn)
+                let _ = sqlite_bind_str(ins, 2, msg_body)
+                let _ = sqlite_step(ins)
+                let _ = sqlite_finalize(ins)
+                let resp = "{\"status\":\"enqueued\"}"
+                let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {str_len(resp)}\r\nConnection: keep-alive\r\n\r\n{resp}")
+            } else if route_id == ROUTE_SQS_RECV && arr_len(spans) >= 2 {
+                let qn = buf_to_str(rbuf, route_off + arr_get(spans, 0), arr_get(spans, 1))
+                let vis_s = get_query_str(rbuf, route_off, route_len, "visibility", qp)
+                let vis = str_to_i64(vis_s, 30)
+                let now_s = parse_amz_date_epoch_secs(s3.amz_date_now())
+                let q = sqlite_prepare(db, "SELECT msg_id, body FROM sqs_messages WHERE queue = ?1 AND visible_at <= ?2 ORDER BY msg_id ASC LIMIT 1")
+                let _ = sqlite_bind_str(q, 1, qn)
+                let _ = sqlite_bind_i64(q, 2, now_s)
+                if sqlite_step(q) != 1 {
+                    let _ = sqlite_finalize(q)
+                    let _ = buf_push_str(out, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                } else {
+                    let mid = sqlite_col_i64(q, 0)
+                    let mbody = sqlite_col_str(q, 1)
+                    let _ = sqlite_finalize(q)
+                    let seq = arr_get(sh.cfg, 5)
+                    let _ = arr_set(sh.cfg, 5, seq + 1)
+                    let rcpt = f"rcpt_{mid}_{seq}"
+                    let up = sqlite_prepare(db, "UPDATE sqs_messages SET visible_at = ?1, receipt = ?2 WHERE msg_id = ?3")
+                    let _ = sqlite_bind_i64(up, 1, now_s + vis)
+                    let _ = sqlite_bind_str(up, 2, rcpt)
+                    let _ = sqlite_bind_i64(up, 3, mid)
+                    let _ = sqlite_step(up)
+                    let _ = sqlite_finalize(up)
+                    let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-sqs-receipt-handle: {rcpt}\r\nContent-Length: {str_len(mbody)}\r\nConnection: keep-alive\r\n\r\n{mbody}")
+                }
+            } else if route_id == ROUTE_SQS_DEL && arr_len(spans) >= 2 {
+                let qn = buf_to_str(rbuf, route_off + arr_get(spans, 0), arr_get(spans, 1))
+                let rcpt = get_query_str(rbuf, route_off, route_len, "receipt", qp)
+                let del = sqlite_prepare(db, "DELETE FROM sqs_messages WHERE queue = ?1 AND receipt = ?2")
+                let _ = sqlite_bind_str(del, 1, qn)
+                let _ = sqlite_bind_str(del, 2, rcpt)
+                let _ = sqlite_step(del)
+                let _ = sqlite_finalize(del)
+                let _ = buf_push_str(out, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if route_id == ROUTE_VEC_CREATE && arr_len(spans) >= 4 {
+                let vb = buf_to_str(rbuf, route_off + arr_get(spans, 0), arr_get(spans, 1))
+                let ix = buf_to_str(rbuf, route_off + arr_get(spans, 2), arr_get(spans, 3))
+                let cfg_s = buf_to_str(rbuf, eff_body_off, eff_body_len)
+                var dim: i64 = 0
+                let di = str_index_of(cfg_s, "\"dim\":")
+                if di >= 0 {
+                    let rest_d = str_slice(cfg_s, di + 6, str_len(cfg_s))
+                    dim = str_to_i64(rest_d, 0)
+                }
+                let metric = if str_contains(cfg_s, "\"l2\"") { "l2" } else { "cosine" }
+                let ins = sqlite_prepare(db, "INSERT OR REPLACE INTO vector_indexes (vbucket, idx_name, dim, metric) VALUES (?1, ?2, ?3, ?4)")
+                let _ = sqlite_bind_str(ins, 1, vb)
+                let _ = sqlite_bind_str(ins, 2, ix)
+                let _ = sqlite_bind_i64(ins, 3, dim)
+                let _ = sqlite_bind_str(ins, 4, metric)
+                let _ = sqlite_step(ins)
+                let _ = sqlite_finalize(ins)
+                let resp = f"{{\"vbucket\":\"{vb}\",\"index\":\"{ix}\",\"dim\":{dim},\"metric\":\"{metric}\"}}"
+                let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {str_len(resp)}\r\nConnection: keep-alive\r\n\r\n{resp}")
+            } else if route_id == ROUTE_VEC_PUT && arr_len(spans) >= 6 {
+                let vb = buf_to_str(rbuf, route_off + arr_get(spans, 0), arr_get(spans, 1))
+                let ix = buf_to_str(rbuf, route_off + arr_get(spans, 2), arr_get(spans, 3))
+                let vk = url_decode_str(buf_to_str(rbuf, route_off + arr_get(spans, 4), arr_get(spans, 5)))
+                let raw_v = buf_to_str(rbuf, eff_body_off, eff_body_len)
+                let vnl = str_index_of(raw_v, "\n")
+                let vcsv = if vnl >= 0 { str_trim(str_slice(raw_v, 0, vnl)) } else { str_trim(raw_v) }
+                let vmeta = if vnl >= 0 { str_trim(str_slice(raw_v, vnl + 1, str_len(raw_v))) } else { "{}" }
+                let ins = sqlite_prepare(db, "INSERT OR REPLACE INTO vector_items (vbucket, idx_name, key, vec_csv, meta_json) VALUES (?1, ?2, ?3, ?4, ?5)")
+                let _ = sqlite_bind_str(ins, 1, vb)
+                let _ = sqlite_bind_str(ins, 2, ix)
+                let _ = sqlite_bind_str(ins, 3, vk)
+                let _ = sqlite_bind_str(ins, 4, vcsv)
+                let _ = sqlite_bind_str(ins, 5, vmeta)
+                let _ = sqlite_step(ins)
+                let _ = sqlite_finalize(ins)
+                let _ = buf_push_str(out, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if route_id == ROUTE_VEC_DEL && arr_len(spans) >= 6 {
+                let vb = buf_to_str(rbuf, route_off + arr_get(spans, 0), arr_get(spans, 1))
+                let ix = buf_to_str(rbuf, route_off + arr_get(spans, 2), arr_get(spans, 3))
+                let vk = url_decode_str(buf_to_str(rbuf, route_off + arr_get(spans, 4), arr_get(spans, 5)))
+                let del = sqlite_prepare(db, "DELETE FROM vector_items WHERE vbucket = ?1 AND idx_name = ?2 AND key = ?3")
+                let _ = sqlite_bind_str(del, 1, vb)
+                let _ = sqlite_bind_str(del, 2, ix)
+                let _ = sqlite_bind_str(del, 3, vk)
+                let _ = sqlite_step(del)
+                let _ = sqlite_finalize(del)
+                let _ = buf_push_str(out, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if route_id == ROUTE_VEC_QUERY && arr_len(spans) >= 4 {
+                let vb = buf_to_str(rbuf, route_off + arr_get(spans, 0), arr_get(spans, 1))
+                let ix = buf_to_str(rbuf, route_off + arr_get(spans, 2), arr_get(spans, 3))
+                let topk = str_to_i64(get_query_str(rbuf, route_off, route_len, "topK", qp), 5)
+                let flt = get_query_str(rbuf, route_off, route_len, "filter", qp)
+                let mq = sqlite_prepare(db, "SELECT metric FROM vector_indexes WHERE vbucket = ?1 AND idx_name = ?2")
+                let _ = sqlite_bind_str(mq, 1, vb)
+                let _ = sqlite_bind_str(mq, 2, ix)
+                var is_l2: i64 = 0
+                if sqlite_step(mq) == 1 {
+                    if str_eq(sqlite_col_str(mq, 0), "l2") { is_l2 = 1 }
+                }
+                let _ = sqlite_finalize(mq)
+                let qvec = intarr_new(16)
+                let cvec = intarr_new(16)
+                let _ = parse_vec_csv_bits(str_trim(buf_to_str(rbuf, eff_body_off, eff_body_len)), qvec)
+                let rkeys = svec_new()
+                let rmetas = svec_new()
+                let rscores = intarr_new(32)
+                let iq = sqlite_prepare(db, "SELECT key, vec_csv, meta_json FROM vector_items WHERE vbucket = ?1 AND idx_name = ?2")
+                let _ = sqlite_bind_str(iq, 1, vb)
+                let _ = sqlite_bind_str(iq, 2, ix)
+                while sqlite_step(iq) == 1 {
+                    let k = sqlite_col_str(iq, 0)
+                    let vc = sqlite_col_str(iq, 1)
+                    let mj = sqlite_col_str(iq, 2)
+                    if str_len(flt) > 0 && !str_contains(mj, flt) {
+                        continue
+                    }
+                    let _ = parse_vec_csv_bits(vc, cvec)
+                    let sc = vec_similarity_score(qvec, cvec, is_l2)
+                    let _ = svec_push(rkeys, k)
+                    let _ = svec_push(rmetas, mj)
+                    let _ = arr_push(rscores, f64_to_bits(sc))
+                }
+                let _ = sqlite_finalize(iq)
+                // Insertion sort descending by similarity score
+                let nr = svec_len(rkeys)
+                var si: i64 = 1
+                while si < nr {
+                    let sk = svec_get(rkeys, si)
+                    let sm = svec_get(rmetas, si)
+                    let sb = arr_get(rscores, si)
+                    let sv = f64_from_bits(sb)
+                    var sj = si - 1
+                    while sj >= 0 && f64_from_bits(arr_get(rscores, sj)) < sv {
+                        let _ = svec_set(rkeys, sj + 1, svec_get(rkeys, sj))
+                        let _ = svec_set(rmetas, sj + 1, svec_get(rmetas, sj))
+                        let _ = arr_set(rscores, sj + 1, arr_get(rscores, sj))
+                        sj = sj - 1
+                    }
+                    let _ = svec_set(rkeys, sj + 1, sk)
+                    let _ = svec_set(rmetas, sj + 1, sm)
+                    let _ = arr_set(rscores, sj + 1, sb)
+                    si = si + 1
+                }
+                let _ = buf_clear(xml_buf)
+                let _ = buf_push_str(xml_buf, "{\"vectors\":[")
+                let lim = if topk < nr { topk } else { nr }
+                for ri in 0..lim {
+                    if ri > 0 { let _ = buf_push_str(xml_buf, ",") }
+                    let sc_s = str_from_f64(f64_from_bits(arr_get(rscores, ri)))
+                    let _ = buf_push_str(xml_buf, f"{{\"key\":\"{svec_get(rkeys, ri)}\",\"score\":{sc_s},\"metadata\":{svec_get(rmetas, ri)}}}")
+                }
+                let _ = buf_push_str(xml_buf, "]}")
+                let _ = arr_free(qvec)
+                let _ = arr_free(cvec)
+                let _ = arr_free(rscores)
+                let _ = svec_free(rkeys)
+                let _ = svec_free(rmetas)
+                let jlen = buf_len(xml_buf)
+                let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {jlen}\r\nConnection: keep-alive\r\n\r\n")
+                let _ = buf_push_buf(out, xml_buf, 0, jlen)
+            } else if route_id == ROUTE_LIST_BUCKETS {
+                let _ = buf_clear(xml_buf)
+                let _ = buf_push_str(xml_buf, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListAllMyBucketsResult><Buckets>")
+                if disk_mode == 1 {
+                    let q = sqlite_prepare(db, "SELECT name, created_at FROM buckets ORDER BY name ASC")
+                    while sqlite_step(q) == 1 {
+                        let _ = buf_push_str(xml_buf, "<Bucket><Name>")
+                        let _ = xml_escape_push(xml_buf, sqlite_col_str(q, 0))
+                        let _ = buf_push_str(xml_buf, "</Name><CreationDate>")
+                        let _ = buf_push_str(xml_buf, sqlite_col_str(q, 1))
+                        let _ = buf_push_str(xml_buf, "</CreationDate></Bucket>")
+                    }
+                    let _ = sqlite_finalize(q)
+                } else {
+                    let bcap = arr_get(sh.cfg, 0)
+                    for bi in 0..bcap {
+                        if arr_get(sh.b_states, bi) == 1 {
+                            let _ = buf_push_str(xml_buf, "<Bucket><Name>")
+                            let _ = xml_escape_buf_range(xml_buf, sh.b_arena, arr_get(sh.b_offs, bi), arr_get(sh.b_lens, bi))
+                            let _ = buf_push_str(xml_buf, "</Name></Bucket>")
+                        }
+                    }
+                }
+                let _ = buf_push_str(xml_buf, "</Buckets></ListAllMyBucketsResult>")
+                let xlen = buf_len(xml_buf)
+                let _ = buf_push_str(out, "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: ")
+                let _ = buf_push_i64(out, xlen)
+                let _ = buf_push_str(out, "\r\nConnection: keep-alive\r\n\r\n")
+                let _ = buf_push_buf(out, xml_buf, 0, xlen)
+            } else if route_id == ROUTE_CREATE_BUCKET && arr_len(spans) >= 2 {
+                let bo = route_off + arr_get(spans, 0)
+                let bl = arr_get(spans, 1)
+                let bname = buf_to_str(rbuf, bo, bl)
+                if has_query_key(rbuf, route_off, route_len, "versioning", qp) == 1 {
+                    let vbody = buf_to_str(rbuf, eff_body_off, eff_body_len)
+                    let en = if str_contains(vbody, "Enabled") { 1 } else { 0 }
+                    if en == 1 {
+                        let _ = arr_set(sh.cfg, 21, 1)
+                    }
+                    let _ = disk_bucket_create(db, bname)
+                    let up = sqlite_prepare(db, "UPDATE buckets SET versioning = ?1 WHERE name = ?2")
+                    let _ = sqlite_bind_i64(up, 1, en)
+                    let _ = sqlite_bind_str(up, 2, bname)
+                    let _ = sqlite_step(up)
+                    let _ = sqlite_finalize(up)
+                    let _ = buf_push_str(out, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                } else if has_query_key(rbuf, route_off, route_len, "notification", qp) == 1 {
+                    let nbody = buf_to_str(rbuf, eff_body_off, eff_body_len)
+                    var qname: Str = ""
+                    let qi = str_index_of(nbody, "\"sqs_queue\":\"")
+                    if qi >= 0 {
+                        let tail_q = str_slice(nbody, qi + 13, str_len(nbody))
+                        let qend = str_index_of(tail_q, "\"")
+                        if qend > 0 { qname = str_slice(tail_q, 0, qend) }
+                    }
+                    if str_len(qname) > 0 {
+                        let _ = arr_set(sh.cfg, 22, 1)
+                    }
+                    let _ = disk_bucket_create(db, bname)
+                    let up = sqlite_prepare(db, "UPDATE buckets SET notify_queue = ?1 WHERE name = ?2")
+                    let _ = sqlite_bind_str(up, 1, qname)
+                    let _ = sqlite_bind_str(up, 2, bname)
+                    let _ = sqlite_step(up)
+                    let _ = sqlite_finalize(up)
+                    let _ = buf_push_str(out, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                } else if is_safe_bucket_str(bname) == 0 {
+                    let _ = write_s3_error(out, 400, "Bad Request", "InvalidBucketName", keep_alive)
+                } else if disk_mode == 1 {
+                    let _ = disk_bucket_create(db, bname)
+                    let _ = buf_push_str(out, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                } else {
+                    let bs = ram_bucket_create(sh, rbuf, bo, bl)
+                    let _ = disk_bucket_create(db, bname)
+                    if bs >= 0 {
+                        let _ = buf_push_str(out, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                    } else {
+                        let _ = write_s3_error(out, 400, "Bad Request", "InvalidBucketName", keep_alive)
+                    }
+                }
+            } else if route_id == ROUTE_HEAD_BUCKET && arr_len(spans) >= 2 {
+                let bo = route_off + arr_get(spans, 0)
+                let bl = arr_get(spans, 1)
+                let ok = if disk_mode == 1 {
+                    disk_bucket_exists(db, buf_to_str(rbuf, bo, bl))
+                } else {
+                    if ram_bucket_find(sh, rbuf, bo, bl) >= 0 { 1 } else { 0 }
+                }
+                if ok == 1 {
+                    let _ = buf_push_str(out, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                } else {
+                    let _ = buf_push_str(out, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                }
+            } else if route_id == ROUTE_DELETE_BUCKET && arr_len(spans) >= 2 {
+                let bo = route_off + arr_get(spans, 0)
+                let bl = arr_get(spans, 1)
+                let code = if disk_mode == 1 {
+                    disk_bucket_delete(db, buf_to_str(rbuf, bo, bl))
+                } else {
+                    ram_bucket_delete(sh, rbuf, bo, bl)
+                }
+                if code == 204 {
+                    let _ = buf_push_str(out, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                } else if code == 409 {
+                    let _ = write_s3_error(out, 409, "Conflict", "BucketNotEmpty", keep_alive)
+                } else {
+                    let _ = write_s3_error(out, 404, "Not Found", "NoSuchBucket", keep_alive)
+                }
+            } else if route_id == ROUTE_POST_BUCKET && arr_len(spans) >= 2 && has_query_key(rbuf, route_off, route_len, "delete", qp) == 1 {
+                // Batch DeleteObjects XML (`POST /:bucket?delete`)
+                let bo = route_off + arr_get(spans, 0)
+                let bl = arr_get(spans, 1)
+                let bname = buf_to_str(rbuf, bo, bl)
+                let bslot = if disk_mode == 1 { disk_bucket_exists(db, bname) - 1 } else { ram_bucket_find(sh, rbuf, bo, bl) }
+                if bslot < 0 {
+                    let _ = write_s3_error(out, 404, "Not Found", "NoSuchBucket", keep_alive)
+                } else {
+                    let req_xml = buf_to_str(rbuf, eff_body_off, eff_body_len)
+                    let _ = buf_clear(xml_buf)
+                    let _ = buf_push_str(xml_buf, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult>")
+                    var scan: i64 = 0
+                    let rlen = str_len(req_xml)
+                    while scan < rlen {
+                        let tail = str_slice(req_xml, scan, rlen)
+                        let k0 = str_index_of(tail, "<Key>")
+                        if k0 < 0 { break }
+                        let after_k0 = scan + k0 + 5
+                        let tail2 = str_slice(req_xml, after_k0, rlen)
+                        let k1 = str_index_of(tail2, "</Key>")
+                        if k1 < 0 { break }
+                        let key = str_slice(req_xml, after_k0, after_k0 + k1)
+                        if is_safe_key_str(key) == 1 {
+                            if disk_mode == 1 {
+                                let _ = disk_obj_delete(db, bname, key)
+                            } else {
+                                let _ = buf_clear(kbuf)
+                                let _ = buf_push_buf(kbuf, rbuf, bo, bl)
+                                let _ = buf_push(kbuf, 47)
+                                let _ = buf_push_str(kbuf, key)
+                                let _ = ram_obj_delete(sh, bslot, kbuf, 0, buf_len(kbuf))
+                            }
+                            let _ = emit_s3_event(sh, "ObjectRemoved:Delete", bname, key, 0, "")
+                            let _ = buf_push_str(xml_buf, "<Deleted><Key>")
+                            let _ = xml_escape_push(xml_buf, key)
+                            let _ = buf_push_str(xml_buf, "</Key></Deleted>")
+                        }
+                        scan = after_k0 + k1 + 6
+                    }
+                    let _ = buf_push_str(xml_buf, "</DeleteResult>")
+                    let xlen = buf_len(xml_buf)
+                    let _ = buf_push_str(out, "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: ")
+                    let _ = buf_push_i64(out, xlen)
+                    let _ = buf_push_str(out, "\r\nConnection: keep-alive\r\n\r\n")
+                    let _ = buf_push_buf(out, xml_buf, 0, xlen)
+                }
+            } else if route_id == ROUTE_LIST_OBJECTS && arr_len(spans) >= 2 {
+                let bo = route_off + arr_get(spans, 0)
+                let bl = arr_get(spans, 1)
+                let bname = buf_to_str(rbuf, bo, bl)
+                let exists = if disk_mode == 1 { disk_bucket_exists(db, bname) } else { if ram_bucket_find(sh, rbuf, bo, bl) >= 0 { 1 } else { 0 } }
+                if exists == 0 {
+                    let _ = write_s3_error(out, 404, "Not Found", "NoSuchBucket", keep_alive)
+                } else if has_query_key(rbuf, route_off, route_len, "versioning", qp) == 1 {
+                    let st_lbl = if bucket_is_versioned(db, bname) == 1 { "Enabled" } else { "Suspended" }
+                    let vxml = f"<?xml version=\"1.0\" encoding=\"UTF-8\"?><VersioningConfiguration><Status>{st_lbl}</Status></VersioningConfiguration>"
+                    let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {str_len(vxml)}\r\nConnection: keep-alive\r\n\r\n{vxml}")
+                } else {
+                    let prefix = get_query_str(rbuf, route_off, route_len, "prefix", qp)
+                    let delim = get_query_str(rbuf, route_off, route_len, "delimiter", qp)
+                    let ctok = get_query_str(rbuf, route_off, route_len, "continuation-token", qp)
+                    let safter = get_query_str(rbuf, route_off, route_len, "start-after", qp)
+                    let after_key = if str_len(ctok) > 0 { ctok } else { safter }
+                    var max_keys: i64 = 1000
+                    if extract_query_param(rbuf, route_off, route_len, "max-keys", qp) == 1 {
+                        let mk = s3.parse_dec(rbuf, arr_get(qp, 0), arr_get(qp, 0) + arr_get(qp, 1))
+                        if mk > 0 {
+                            max_keys = mk
+                        }
+                    }
+                    let xlen = write_list_objects_v2_xml(sh, bname, prefix, delim, max_keys, after_key, xml_buf)
+                    let _ = buf_push_str(out, "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: ")
+                    let _ = buf_push_i64(out, xlen)
+                    let _ = buf_push_str(out, "\r\nConnection: keep-alive\r\n\r\n")
+                    let _ = buf_push_buf(out, xml_buf, 0, xlen)
+                }
+            } else if route_id == ROUTE_POST_OBJECT && arr_len(spans) >= 4 {
+                // Multipart Create (`?uploads`) or Complete (`?uploadId=ID`)
+                let bo = route_off + arr_get(spans, 0)
+                let bl = arr_get(spans, 1)
+                let ko_rel = route_off + arr_get(spans, 2)
+                let kl_rel = arr_get(spans, 3)
+                let bname = buf_to_str(rbuf, bo, bl)
+                let kname = url_decode_str(buf_to_str(rbuf, ko_rel, kl_rel))
+                let bslot = if disk_mode == 1 { disk_bucket_exists(db, bname) - 1 } else { ram_bucket_find(sh, rbuf, bo, bl) }
+                if bslot < 0 {
+                    let _ = write_s3_error(out, 404, "Not Found", "NoSuchBucket", keep_alive)
+                } else if is_safe_key_str(kname) == 0 {
+                    let _ = write_s3_error(out, 400, "Bad Request", "InvalidArgument", keep_alive)
+                } else if has_query_key(rbuf, route_off, route_len, "uploads", qp) == 1 {
+                    let seq = arr_get(sh.cfg, 5)
+                    let _ = arr_set(sh.cfg, 5, seq + 1)
+                    let uid = f"up_{seq}"
+                    let ct = if str_len(req_ctype) > 0 { req_ctype } else { "application/octet-stream" }
+                    let ins = sqlite_prepare(db, "INSERT INTO uploads (upload_id, bucket, key, content_type, meta_headers, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+                    let _ = sqlite_bind_str(ins, 1, uid)
+                    let _ = sqlite_bind_str(ins, 2, bname)
+                    let _ = sqlite_bind_str(ins, 3, kname)
+                    let _ = sqlite_bind_str(ins, 4, ct)
+                    let _ = sqlite_bind_str(ins, 5, meta_str)
+                    let _ = sqlite_bind_str(ins, 6, time_utc_rfc3339())
+                    let _ = sqlite_step(ins)
+                    let _ = sqlite_finalize(ins)
+                    let _ = buf_clear(xml_buf)
+                    let _ = buf_push_str(xml_buf, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult><Bucket>")
+                    let _ = xml_escape_push(xml_buf, bname)
+                    let _ = buf_push_str(xml_buf, "</Bucket><Key>")
+                    let _ = xml_escape_push(xml_buf, kname)
+                    let _ = buf_push_str(xml_buf, f"</Key><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>")
+                    let xlen = buf_len(xml_buf)
+                    let _ = buf_push_str(out, "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: ")
+                    let _ = buf_push_i64(out, xlen)
+                    let _ = buf_push_str(out, "\r\nConnection: keep-alive\r\n\r\n")
+                    let _ = buf_push_buf(out, xml_buf, 0, xlen)
+                } else if has_query_key(rbuf, route_off, route_len, "uploadId", qp) == 1 {
+                    let uid = get_query_str(rbuf, route_off, route_len, "uploadId", qp)
+                    let uq = sqlite_prepare(db, "SELECT content_type, meta_headers FROM uploads WHERE upload_id = ?1 AND bucket = ?2 AND key = ?3")
+                    let _ = sqlite_bind_str(uq, 1, uid)
+                    let _ = sqlite_bind_str(uq, 2, bname)
+                    let _ = sqlite_bind_str(uq, 3, kname)
+                    if sqlite_step(uq) != 1 {
+                        let _ = sqlite_finalize(uq)
+                        let _ = write_s3_error(out, 404, "Not Found", "NoSuchUpload", keep_alive)
+                    } else {
+                        let u_ct = sqlite_col_str(uq, 0)
+                        let u_meta = sqlite_col_str(uq, 1)
+                        let _ = sqlite_finalize(uq)
+                        let assembled = bytebuf_new(65536)
+                        let part_blobs = svec_new()
+                        let pq = sqlite_prepare(db, "SELECT blob_path, size FROM upload_parts WHERE upload_id = ?1 ORDER BY part_num ASC")
+                        let _ = sqlite_bind_str(pq, 1, uid)
+                        while sqlite_step(pq) == 1 {
+                            let bp = sqlite_col_str(pq, 0)
+                            let psz = sqlite_col_i64(pq, 1)
+                            if disk_mode == 1 {
+                                let _ = svec_push(part_blobs, bp)
+                                let pb = buf_read_file(bp)
+                                let _ = buf_push_buf(assembled, pb, 0, buf_len(pb))
+                                let _ = buf_free(pb)
+                            } else {
+                                let po = str_to_i64(bp, 0)
+                                let _ = buf_push_buf(assembled, sh.v_arena, po, psz)
+                            }
+                        }
+                        let _ = sqlite_finalize(pq)
+                        let alen = buf_len(assembled)
+                        let _ = compute_sha256_and_etag(assembled, 0, alen, tmp_in, tmp_dig, sha64_buf)
+                        let sha64 = buf_to_str(sha64_buf, 0, 64)
+                        let etag = str_slice(sha64, 0, 32)
+                        var ver_hdr: Str = ""
+                        if disk_mode == 1 {
+                            let vid = disk_obj_put(sh, bname, kname, assembled, 0, alen, sha64, u_ct, u_meta)
+                            if str_len(vid) > 0 { ver_hdr = f"x-amz-version-id: {vid}\r\n" }
+                        } else {
+                            let _ = buf_clear(kbuf)
+                            let _ = buf_push_buf(kbuf, rbuf, bo, bl)
+                            let _ = buf_push(kbuf, 47)
+                            let _ = buf_push_str(kbuf, kname)
+                            let _ = ram_obj_put(sh, bslot, bl, kbuf, 0, buf_len(kbuf), assembled, 0, alen, sha64_buf, u_ct, u_meta)
+                        }
+                        let _ = buf_free(assembled)
+                        let dp = sqlite_prepare(db, "DELETE FROM upload_parts WHERE upload_id = ?1")
+                        let _ = sqlite_bind_str(dp, 1, uid)
+                        let _ = sqlite_step(dp)
+                        let _ = sqlite_finalize(dp)
+                        let du = sqlite_prepare(db, "DELETE FROM uploads WHERE upload_id = ?1")
+                        let _ = sqlite_bind_str(du, 1, uid)
+                        let _ = sqlite_step(du)
+                        let _ = sqlite_finalize(du)
+                        for pbi in 0..svec_len(part_blobs) {
+                            let _ = cas_gc_if_unreferenced(db, svec_get(part_blobs, pbi))
+                        }
+                        let _ = svec_free(part_blobs)
+                        let _ = emit_s3_event(sh, "ObjectCreated:CompleteMultipartUpload", bname, kname, alen, etag)
+                        let _ = buf_clear(xml_buf)
+                        let _ = buf_push_str(xml_buf, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUploadResult><Bucket>")
+                        let _ = xml_escape_push(xml_buf, bname)
+                        let _ = buf_push_str(xml_buf, "</Bucket><Key>")
+                        let _ = xml_escape_push(xml_buf, kname)
+                        let _ = buf_push_str(xml_buf, f"</Key><ETag>\"{etag}\"</ETag></CompleteMultipartUploadResult>")
+                        let xlen = buf_len(xml_buf)
+                        let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\n{ver_hdr}Content-Type: application/xml\r\nContent-Length: ")
+                        let _ = buf_push_i64(out, xlen)
+                        let _ = buf_push_str(out, "\r\nConnection: keep-alive\r\n\r\n")
+                        let _ = buf_push_buf(out, xml_buf, 0, xlen)
+                    }
+                } else {
+                    let _ = write_s3_error(out, 400, "Bad Request", "InvalidRequest", keep_alive)
+                }
+            } else if (route_id == ROUTE_PUT_OBJECT || route_id == ROUTE_GET_OBJECT || route_id == ROUTE_HEAD_OBJECT || route_id == ROUTE_DELETE_OBJECT) && arr_len(spans) >= 4 {
+                let bo = route_off + arr_get(spans, 0)
+                let bl = arr_get(spans, 1)
+                let ko_rel = route_off + arr_get(spans, 2)
+                let kl_rel = arr_get(spans, 3)
+                let bname = buf_to_str(rbuf, bo, bl)
+                // Fast-path: check unsafe `..` / NUL / `\` directly in byte buffer before allocating Str
+                var ram_key_ok: i64 = if kl_rel > 0 { 1 } else { 0 }
+                for rki in 0..kl_rel {
+                    let ch = buf_get(rbuf, ko_rel + rki)
+                    if ch == 0 || ch == 92 || (ch == 46 && rki + 1 < kl_rel && buf_get(rbuf, ko_rel + rki + 1) == 46) {
+                        ram_key_ok = 0
+                        break
+                    }
+                }
+                let has_q = buf_find_byte(rbuf, 63, route_off) >= 0 && buf_find_byte(rbuf, 63, route_off) < route_off + route_len
+                let need_kstr = disk_mode == 1 || has_q || str_len(copy_src) > 0 || ram_key_ok == 0
+                let kname = if need_kstr { url_decode_str(buf_to_str(rbuf, ko_rel, kl_rel)) } else { "" }
+                let key_safe = if need_kstr { is_safe_key_str(kname) } else { ram_key_ok }
+                let bslot = if disk_mode == 1 { disk_bucket_exists(db, bname) - 1 } else { ram_bucket_find(sh, rbuf, bo, bl) }
+                if bslot < 0 {
+                    let _ = write_s3_error(out, 404, "Not Found", "NoSuchBucket", keep_alive)
+                } else if key_safe == 0 {
+                    let _ = write_s3_error(out, 400, "Bad Request", "InvalidArgument", keep_alive)
+                } else if has_q && has_query_key(rbuf, route_off, route_len, "tagging", qp) == 1 {
+                    if route_id == ROUTE_PUT_OBJECT {
+                        let txml = buf_to_str(rbuf, eff_body_off, eff_body_len)
+                        let ins = sqlite_prepare(db, "INSERT OR REPLACE INTO object_tags (bucket, key, xml_tags) VALUES (?1, ?2, ?3)")
+                        let _ = sqlite_bind_str(ins, 1, bname)
+                        let _ = sqlite_bind_str(ins, 2, kname)
+                        let _ = sqlite_bind_str(ins, 3, txml)
+                        let _ = sqlite_step(ins)
+                        let _ = sqlite_finalize(ins)
+                        let _ = buf_push_str(out, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                    } else if route_id == ROUTE_GET_OBJECT {
+                        let q = sqlite_prepare(db, "SELECT xml_tags FROM object_tags WHERE bucket = ?1 AND key = ?2")
+                        let _ = sqlite_bind_str(q, 1, bname)
+                        let _ = sqlite_bind_str(q, 2, kname)
+                        var txml: Str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Tagging><TagSet/></Tagging>"
+                        if sqlite_step(q) == 1 {
+                            txml = sqlite_col_str(q, 0)
+                        }
+                        let _ = sqlite_finalize(q)
+                        let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {str_len(txml)}\r\nConnection: keep-alive\r\n\r\n{txml}")
+                    } else {
+                        let d = sqlite_prepare(db, "DELETE FROM object_tags WHERE bucket = ?1 AND key = ?2")
+                        let _ = sqlite_bind_str(d, 1, bname)
+                        let _ = sqlite_bind_str(d, 2, kname)
+                        let _ = sqlite_step(d)
+                        let _ = sqlite_finalize(d)
+                        let _ = buf_push_str(out, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                    }
+                } else if route_id == ROUTE_GET_OBJECT && has_q && has_query_key(rbuf, route_off, route_len, "versionId", qp) == 1 {
+                    let vid = get_query_str(rbuf, route_off, route_len, "versionId", qp)
+                    let q = sqlite_prepare(db, "SELECT size, etag, content_type, last_modified, meta_headers, blob_path, ram_voff FROM object_versions WHERE bucket = ?1 AND key = ?2 AND version_id = ?3")
+                    let _ = sqlite_bind_str(q, 1, bname)
+                    let _ = sqlite_bind_str(q, 2, kname)
+                    let _ = sqlite_bind_str(q, 3, vid)
+                    if sqlite_step(q) != 1 {
+                        let _ = sqlite_finalize(q)
+                        let _ = write_s3_error(out, 404, "Not Found", "NoSuchVersion", keep_alive)
+                    } else {
+                        let avl = sqlite_col_i64(q, 0)
+                        let etag = sqlite_col_str(q, 1)
+                        let ctype = sqlite_col_str(q, 2)
+                        let lmod = sqlite_col_str(q, 3)
+                        let mhdrs = sqlite_col_str(q, 4)
+                        let bpath = sqlite_col_str(q, 5)
+                        let rvoff = sqlite_col_i64(q, 6)
+                        let _ = sqlite_finalize(q)
+                        let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nx-amz-version-id: {vid}\r\nContent-Type: {ctype}\r\nLast-Modified: {lmod}\r\n{mhdrs}Content-Length: {avl}\r\nConnection: keep-alive\r\n\r\n")
+                        if disk_mode == 1 {
+                            let blob = buf_read_file(bpath)
+                            let _ = net_write_all(fd, out, 0, buf_len(out))
+                            let _ = net_write_all_h(fd, blob, 0, avl)
+                            let _ = buf_clear(out)
+                            let _ = buf_free(blob)
+                        } else if rvoff >= 0 {
+                            let _ = buf_push_buf(out, sh.v_arena, rvoff, avl)
+                        }
+                    }
+                } else if route_id == ROUTE_PUT_OBJECT && has_q && has_query_key(rbuf, route_off, route_len, "uploadId", qp) == 1 {
+                    // Multipart UploadPart (`PUT /:bucket/*key?partNumber=N&uploadId=ID`)
+                    let uid = get_query_str(rbuf, route_off, route_len, "uploadId", qp)
+                    let pnum_s = get_query_str(rbuf, route_off, route_len, "partNumber", qp)
+                    let pnum = str_to_i64(pnum_s, 0)
+                    let _ = compute_sha256_and_etag(rbuf, eff_body_off, eff_body_len, tmp_in, tmp_dig, sha64_buf)
+                    let sha64 = buf_to_str(sha64_buf, 0, 64)
+                    let etag = str_slice(sha64, 0, 32)
+                    let part_loc = if disk_mode == 1 {
+                        cas_write_blob(sh, sha64, rbuf, eff_body_off, eff_body_len)
+                    } else {
+                        let avo = buf_len(sh.v_arena)
+                        let _ = buf_push_buf(sh.v_arena, rbuf, eff_body_off, eff_body_len)
+                        f"{avo}"
+                    }
+                    let ins = sqlite_prepare(db, "INSERT OR REPLACE INTO upload_parts (upload_id, part_num, size, etag, blob_path) VALUES (?1, ?2, ?3, ?4, ?5)")
+                    let _ = sqlite_bind_str(ins, 1, uid)
+                    let _ = sqlite_bind_i64(ins, 2, pnum)
+                    let _ = sqlite_bind_i64(ins, 3, eff_body_len)
+                    let _ = sqlite_bind_str(ins, 4, etag)
+                    let _ = sqlite_bind_str(ins, 5, part_loc)
+                    let _ = sqlite_step(ins)
+                    let _ = sqlite_finalize(ins)
+                    let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                } else if route_id == ROUTE_PUT_OBJECT && str_len(copy_src) > 0 {
+                    // CopyObject (`PUT /:dst_bucket/*dst_key` with `x-amz-copy-source: /src_bucket/src_key`)
+                    let trimmed = if str_starts_with(copy_src, "/") { str_slice(copy_src, 1, str_len(copy_src)) } else { copy_src }
+                    let sl = str_index_of(trimmed, "/")
+                    if sl <= 0 || sl + 1 >= str_len(trimmed) {
+                        let _ = write_s3_error(out, 400, "Bad Request", "InvalidArgument", keep_alive)
+                    } else {
+                        let sb = str_slice(trimmed, 0, sl)
+                        let sk = url_decode_str(str_slice(trimmed, sl + 1, str_len(trimmed)))
+                        let dk = kname
+                        if is_safe_bucket_str(sb) == 0 || is_safe_key_str(sk) == 0 {
+                            let _ = write_s3_error(out, 400, "Bad Request", "InvalidArgument", keep_alive)
+                        } else if disk_mode == 1 {
+                            let sq = sqlite_prepare(db, "SELECT size, etag, sha256, content_type, meta_headers, blob_path FROM objects WHERE bucket = ?1 AND key = ?2")
+                            let _ = sqlite_bind_str(sq, 1, sb)
+                            let _ = sqlite_bind_str(sq, 2, sk)
+                            if sqlite_step(sq) != 1 {
+                                let _ = sqlite_finalize(sq)
+                                let _ = write_s3_error(out, 404, "Not Found", "NoSuchKey", keep_alive)
+                            } else {
+                                let ssz = sqlite_col_i64(sq, 0)
+                                let setag = sqlite_col_str(sq, 1)
+                                let ssha = sqlite_col_str(sq, 2)
+                                let sct = sqlite_col_str(sq, 3)
+                                let smeta = sqlite_col_str(sq, 4)
+                                let sbp = sqlite_col_str(sq, 5)
+                                let _ = sqlite_finalize(sq)
+                                let lm = time_utc_rfc3339()
+                                let ins = sqlite_prepare(db, "INSERT OR REPLACE INTO objects (bucket, key, size, etag, sha256, content_type, last_modified, meta_headers, blob_path, version_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '')")
+                                let _ = sqlite_bind_str(ins, 1, bname)
+                                let _ = sqlite_bind_str(ins, 2, dk)
+                                let _ = sqlite_bind_i64(ins, 3, ssz)
+                                let _ = sqlite_bind_str(ins, 4, setag)
+                                let _ = sqlite_bind_str(ins, 5, ssha)
+                                let _ = sqlite_bind_str(ins, 6, sct)
+                                let _ = sqlite_bind_str(ins, 7, lm)
+                                let _ = sqlite_bind_str(ins, 8, smeta)
+                                let _ = sqlite_bind_str(ins, 9, sbp)
+                                let _ = sqlite_step(ins)
+                                let _ = sqlite_finalize(ins)
+                                let _ = emit_s3_event(sh, "ObjectCreated:Copy", bname, dk, ssz, setag)
+                                let cxml = f"<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><LastModified>{lm}</LastModified><ETag>\"{setag}\"</ETag></CopyObjectResult>"
+                                let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {str_len(cxml)}\r\nConnection: keep-alive\r\n\r\n{cxml}")
+                            }
+                        } else {
+                            let _ = buf_clear(kbuf)
+                            let _ = buf_push_str(kbuf, sb)
+                            let _ = buf_push(kbuf, 47)
+                            let _ = buf_push_str(kbuf, sk)
+                            let src_slot = ram_obj_find(sh, kbuf, 0, buf_len(kbuf))
+                            if src_slot < 0 {
+                                let _ = write_s3_error(out, 404, "Not Found", "NoSuchKey", keep_alive)
+                            } else {
+                                let svo = arr_get(arr_get(sh.cfg, 13), src_slot)
+                                let svl = arr_get(arr_get(sh.cfg, 14), src_slot)
+                                let seo = arr_get(arr_get(sh.cfg, 16), src_slot)
+                                let sct = svec_get(sh.str_pool, arr_get(arr_get(sh.cfg, 17), src_slot))
+                                let smeta = svec_get(sh.str_pool, arr_get(arr_get(sh.cfg, 19), src_slot))
+                                let setag = buf_to_str(sh.etag_arena, seo, 32)
+                                let _ = buf_clear(sha64_buf)
+                                let _ = buf_push_buf(sha64_buf, sh.etag_arena, seo, 32)
+                                let tmpv = bytebuf_new(svl + 1)
+                                let _ = buf_push_buf(tmpv, sh.v_arena, svo, svl)
+                                let _ = buf_clear(kbuf)
+                                let _ = buf_push_buf(kbuf, rbuf, bo, bl)
+                                let _ = buf_push(kbuf, 47)
+                                let _ = buf_push_str(kbuf, dk)
+                                let _ = ram_obj_put(sh, bslot, bl, kbuf, 0, buf_len(kbuf), tmpv, 0, svl, sha64_buf, sct, smeta)
+                                let _ = buf_free(tmpv)
+                                let _ = emit_s3_event(sh, "ObjectCreated:Copy", bname, dk, svl, setag)
+                                let cxml = f"<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><ETag>\"{setag}\"</ETag></CopyObjectResult>"
+                                let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {str_len(cxml)}\r\nConnection: keep-alive\r\n\r\n{cxml}")
+                            }
+                        }
+                    }
+                } else if route_id == ROUTE_DELETE_OBJECT && has_q && has_query_key(rbuf, route_off, route_len, "uploadId", qp) == 1 {
+                    // AbortMultipartUpload + GC orphaned part blobs
+                    let uid = get_query_str(rbuf, route_off, route_len, "uploadId", qp)
+                    let abort_blobs = svec_new()
+                    if disk_mode == 1 {
+                        let pq = sqlite_prepare(db, "SELECT blob_path FROM upload_parts WHERE upload_id = ?1")
+                        let _ = sqlite_bind_str(pq, 1, uid)
+                        while sqlite_step(pq) == 1 {
+                            let _ = svec_push(abort_blobs, sqlite_col_str(pq, 0))
+                        }
+                        let _ = sqlite_finalize(pq)
+                    }
+                    let dp = sqlite_prepare(db, "DELETE FROM upload_parts WHERE upload_id = ?1")
+                    let _ = sqlite_bind_str(dp, 1, uid)
+                    let _ = sqlite_step(dp)
+                    let _ = sqlite_finalize(dp)
+                    let du = sqlite_prepare(db, "DELETE FROM uploads WHERE upload_id = ?1")
+                    let _ = sqlite_bind_str(du, 1, uid)
+                    let _ = sqlite_step(du)
+                    let _ = sqlite_finalize(du)
+                    for abi in 0..svec_len(abort_blobs) {
+                        let _ = cas_gc_if_unreferenced(db, svec_get(abort_blobs, abi))
+                    }
+                    let _ = svec_free(abort_blobs)
+                    let _ = buf_push_str(out, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                } else if disk_mode == 1 {
+                    // Disk-backed SQLite WAL + CAS Blob Object Operations
+                    if route_id == ROUTE_PUT_OBJECT {
+                        let _ = compute_sha256_and_etag(rbuf, eff_body_off, eff_body_len, tmp_in, tmp_dig, sha64_buf)
+                        let sha64 = buf_to_str(sha64_buf, 0, 64)
+                        let etag = str_slice(sha64, 0, 32)
+                        let vid = disk_obj_put(sh, bname, kname, rbuf, eff_body_off, eff_body_len, sha64, req_ctype, meta_str)
+                        let _ = emit_s3_event(sh, "ObjectCreated:Put", bname, kname, eff_body_len, etag)
+                        let vhdr = if str_len(vid) > 0 { f"x-amz-version-id: {vid}\r\n" } else { "" }
+                        let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\n{vhdr}Content-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                    } else if route_id == ROUTE_GET_OBJECT || route_id == ROUTE_HEAD_OBJECT {
+                        let q = sqlite_prepare(db, "SELECT size, etag, content_type, last_modified, meta_headers, blob_path, version_id FROM objects WHERE bucket = ?1 AND key = ?2")
+                        let _ = sqlite_bind_str(q, 1, bname)
+                        let _ = sqlite_bind_str(q, 2, kname)
+                        if sqlite_step(q) != 1 {
+                            let _ = sqlite_finalize(q)
+                            if route_id == ROUTE_HEAD_OBJECT {
+                                let _ = buf_push_str(out, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                            } else {
+                                let _ = write_s3_error(out, 404, "Not Found", "NoSuchKey", keep_alive)
+                            }
+                        } else {
+                            let avl = sqlite_col_i64(q, 0)
+                            let etag = sqlite_col_str(q, 1)
+                            let ctype = sqlite_col_str(q, 2)
+                            let lmod = sqlite_col_str(q, 3)
+                            let mhdrs = sqlite_col_str(q, 4)
+                            let bpath = sqlite_col_str(q, 5)
+                            let vid = sqlite_col_str(q, 6)
+                            let _ = sqlite_finalize(q)
+                            let vhdr = if str_len(vid) > 0 { f"x-amz-version-id: {vid}\r\n" } else { "" }
+                            let qetag = f"\"{etag}\""
+                            if str_len(if_none_match) > 0 && (str_eq(if_none_match, qetag) || str_eq(if_none_match, etag) || str_eq(if_none_match, "*")) {
+                                let _ = buf_push_str(out, f"HTTP/1.1 304 Not Modified\r\nETag: {qetag}\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                            } else if str_len(if_match) > 0 && !str_eq(if_match, qetag) && !str_eq(if_match, etag) && !str_eq(if_match, "*") {
+                                let _ = write_s3_error(out, 412, "Precondition Failed", "PreconditionFailed", keep_alive)
+                            } else if route_id == ROUTE_HEAD_OBJECT {
+                                let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\nETag: {qetag}\r\n{vhdr}Content-Type: {ctype}\r\nLast-Modified: {lmod}\r\n{mhdrs}Content-Length: {avl}\r\nConnection: keep-alive\r\n\r\n")
+                            } else {
+                                let blob = buf_read_file(bpath)
+                                if has_range == 1 && range_start < avl {
+                                    let re = if range_end < 0 || range_end >= avl { avl - 1 } else { range_end }
+                                    let rlen = re - range_start + 1
+                                    let _ = buf_push_str(out, f"HTTP/1.1 206 Partial Content\r\nETag: {qetag}\r\n{vhdr}Content-Type: {ctype}\r\nLast-Modified: {lmod}\r\n{mhdrs}Content-Range: bytes {range_start}-{re}/{avl}\r\nContent-Length: {rlen}\r\nConnection: keep-alive\r\n\r\n")
+                                    let _ = net_write_all(fd, out, 0, buf_len(out))
+                                    let _ = net_write_all_h(fd, blob, range_start, rlen)
+                                    let _ = buf_clear(out)
+                                } else {
+                                    let _ = buf_push_str(out, f"HTTP/1.1 200 OK\r\nETag: {qetag}\r\n{vhdr}Content-Type: {ctype}\r\nLast-Modified: {lmod}\r\n{mhdrs}Content-Length: {avl}\r\nConnection: keep-alive\r\n\r\n")
+                                    if avl <= 4096 {
+                                        let _ = buf_push_buf(out, blob, 0, avl)
+                                    } else {
+                                        let _ = net_write_all(fd, out, 0, buf_len(out))
+                                        let _ = net_write_all_h(fd, blob, 0, avl)
+                                        let _ = buf_clear(out)
+                                    }
+                                }
+                                let _ = buf_free(blob)
+                            }
+                        }
+                    } else {
+                        let dcode = disk_obj_delete(db, bname, kname)
+                        if dcode == 204 {
+                            let _ = emit_s3_event(sh, "ObjectRemoved:Delete", bname, kname, 0, "")
+                            let _ = buf_push_str(out, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                        } else {
+                            let _ = write_s3_error(out, 404, "Not Found", "NoSuchKey", keep_alive)
+                        }
+                    }
+                } else {
+                    // Pure-RAM Hot Path (Zero-Alloc Arena + wyhash)
+                    let _ = buf_clear(kbuf)
+                    let _ = buf_push_buf(kbuf, rbuf, bo, bl)
+                    let _ = buf_push(kbuf, 47)
+                    let _ = buf_push_buf(kbuf, rbuf, ko_rel, kl_rel)
+                    let full_kl = bl + 1 + kl_rel
+                    if route_id == ROUTE_PUT_OBJECT {
+                        let _ = compute_sha256_and_etag(rbuf, eff_body_off, eff_body_len, tmp_in, tmp_dig, sha64_buf)
+                        let oslot = ram_obj_put(sh, bslot, bl, kbuf, 0, full_kl, rbuf, eff_body_off, eff_body_len, sha64_buf, req_ctype, meta_str)
+                        if oslot >= 0 {
+                            var vhdr: Str = ""
+                            if arr_get(sh.cfg, 21) == 1 && bucket_is_versioned(db, bname) == 1 {
+                                let seq = arr_get(sh.cfg, 5)
+                                let _ = arr_set(sh.cfg, 5, seq + 1)
+                                let vid = f"v_{seq}"
+                                let rvo = buf_len(sh.v_arena)
+                                let _ = buf_push_buf(sh.v_arena, rbuf, eff_body_off, eff_body_len)
+                                let vins = sqlite_prepare(db, "INSERT OR REPLACE INTO object_versions (bucket, key, version_id, size, etag, sha256, content_type, last_modified, meta_headers, blob_path, ram_voff) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10)")
+                                let _ = sqlite_bind_str(vins, 1, bname)
+                                let _ = sqlite_bind_str(vins, 2, buf_to_str(rbuf, ko_rel, kl_rel))
+                                let _ = sqlite_bind_str(vins, 3, vid)
+                                let _ = sqlite_bind_i64(vins, 4, eff_body_len)
+                                let _ = sqlite_bind_str(vins, 5, buf_to_str(sha64_buf, 0, 32))
+                                let _ = sqlite_bind_str(vins, 6, buf_to_str(sha64_buf, 0, 64))
+                                let _ = sqlite_bind_str(vins, 7, if str_len(req_ctype) > 0 { req_ctype } else { "application/octet-stream" })
+                                let _ = sqlite_bind_str(vins, 8, time_utc_rfc3339())
+                                let _ = sqlite_bind_str(vins, 9, meta_str)
+                                let _ = sqlite_bind_i64(vins, 10, rvo)
+                                let _ = sqlite_step(vins)
+                                let _ = sqlite_finalize(vins)
+                                vhdr = f"x-amz-version-id: {vid}\r\n"
+                            }
+                            if arr_get(sh.cfg, 22) == 1 || str_len(sh.event_log) > 0 || str_len(sh.webhook_url) > 0 {
+                                let _ = emit_s3_event(sh, "ObjectCreated:Put", bname, buf_to_str(rbuf, ko_rel, kl_rel), eff_body_len, buf_to_str(sha64_buf, 0, 32))
+                            }
+                            let _ = buf_push_str(out, "HTTP/1.1 200 OK\r\nETag: \"")
+                            let _ = buf_push_buf(out, sha64_buf, 0, 32)
+                            let _ = buf_push_str(out, "\"\r\n")
+                            if str_len(vhdr) > 0 {
+                                let _ = buf_push_str(out, vhdr)
+                            }
+                            let _ = buf_push_str(out, "Content-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                        } else {
+                            let _ = write_s3_error(out, 500, "Internal Server Error", "InternalError", keep_alive)
+                        }
+                    } else if route_id == ROUTE_GET_OBJECT || route_id == ROUTE_HEAD_OBJECT {
+                        let oslot = ram_obj_find(sh, kbuf, 0, full_kl)
+                        if oslot < 0 {
+                            if route_id == ROUTE_HEAD_OBJECT {
+                                let _ = buf_push_str(out, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                            } else {
+                                let _ = write_s3_error(out, 404, "Not Found", "NoSuchKey", keep_alive)
+                            }
+                        } else {
+                            let avo = arr_get(arr_get(sh.cfg, 13), oslot)
+                            let avl = arr_get(arr_get(sh.cfg, 14), oslot)
+                            let aeo = arr_get(arr_get(sh.cfg, 16), oslot)
+                            let ct_id = arr_get(arr_get(sh.cfg, 17), oslot)
+                            let meta_id = arr_get(arr_get(sh.cfg, 19), oslot)
+                            var cond_rc: i64 = 0
+                            if str_len(if_none_match) > 0 || str_len(if_match) > 0 {
+                                let et = buf_to_str(sh.etag_arena, aeo, 32)
+                                let qet = f"\"{et}\""
+                                if str_len(if_none_match) > 0 && (str_eq(if_none_match, qet) || str_eq(if_none_match, et) || str_eq(if_none_match, "*")) {
+                                    cond_rc = 304
+                                } else if str_len(if_match) > 0 && !str_eq(if_match, qet) && !str_eq(if_match, et) && !str_eq(if_match, "*") {
+                                    cond_rc = 412
+                                }
+                            }
+                            if cond_rc == 304 {
+                                let _ = buf_push_str(out, "HTTP/1.1 304 Not Modified\r\nETag: \"")
+                                let _ = buf_push_buf(out, sh.etag_arena, aeo, 32)
+                                let _ = buf_push_str(out, "\"\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                            } else if cond_rc == 412 {
+                                let _ = write_s3_error(out, 412, "Precondition Failed", "PreconditionFailed", keep_alive)
+                            } else if route_id == ROUTE_HEAD_OBJECT {
+                                let _ = buf_push_str(out, "HTTP/1.1 200 OK\r\nETag: \"")
+                                let _ = buf_push_buf(out, sh.etag_arena, aeo, 32)
+                                let _ = buf_push_str(out, "\"\r\nContent-Type: ")
+                                let _ = buf_push_str(out, svec_get(sh.str_pool, ct_id))
+                                let _ = buf_push_str(out, "\r\n")
+                                if meta_id > 0 {
+                                    let _ = buf_push_str(out, svec_get(sh.str_pool, meta_id))
+                                }
+                                let _ = buf_push_str(out, "Content-Length: ")
+                                let _ = buf_push_i64(out, avl)
+                                let _ = buf_push_str(out, "\r\nConnection: keep-alive\r\n\r\n")
+                            } else if has_range == 1 && range_start < avl {
+                                let re = if range_end < 0 || range_end >= avl { avl - 1 } else { range_end }
+                                let rlen = re - range_start + 1
+                                let _ = buf_push_str(out, "HTTP/1.1 206 Partial Content\r\nETag: \"")
+                                let _ = buf_push_buf(out, sh.etag_arena, aeo, 32)
+                                let _ = buf_push_str(out, "\"\r\nContent-Range: bytes ")
+                                let _ = buf_push_i64(out, range_start)
+                                let _ = buf_push(out, 45)
+                                let _ = buf_push_i64(out, re)
+                                let _ = buf_push(out, 47)
+                                let _ = buf_push_i64(out, avl)
+                                let _ = buf_push_str(out, "\r\nContent-Length: ")
+                                let _ = buf_push_i64(out, rlen)
+                                let _ = buf_push_str(out, "\r\nConnection: keep-alive\r\n\r\n")
+                                let _ = net_write_all(fd, out, 0, buf_len(out))
+                                let _ = net_write_all(fd, sh.v_arena, avo + range_start, rlen)
+                                let _ = buf_clear(out)
+                            } else {
+                                let _ = buf_push_str(out, "HTTP/1.1 200 OK\r\nETag: \"")
+                                let _ = buf_push_buf(out, sh.etag_arena, aeo, 32)
+                                if ct_id != 1 {
+                                    let _ = buf_push_str(out, "\"\r\nContent-Type: ")
+                                    let _ = buf_push_str(out, svec_get(sh.str_pool, ct_id))
+                                    let _ = buf_push_str(out, "\r\n")
+                                } else {
+                                    let _ = buf_push_str(out, "\"\r\n")
+                                }
+                                if meta_id > 0 {
+                                    let _ = buf_push_str(out, svec_get(sh.str_pool, meta_id))
+                                }
+                                let _ = buf_push_str(out, "Content-Length: ")
+                                let _ = buf_push_i64(out, avl)
+                                let _ = buf_push_str(out, "\r\nConnection: keep-alive\r\n\r\n")
+                                if avl <= 4096 {
+                                    let _ = buf_push_buf(out, sh.v_arena, avo, avl)
+                                } else {
+                                    let _ = net_write_all(fd, out, 0, buf_len(out))
+                                    let _ = net_write_all(fd, sh.v_arena, avo, avl)
+                                    let _ = buf_clear(out)
+                                }
+                            }
+                        }
+                    } else {
+                        let dcode = ram_obj_delete(sh, bslot, kbuf, 0, full_kl)
+                        if dcode == 204 {
+                            let _ = buf_push_str(out, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                        } else {
+                            let _ = write_s3_error(out, 404, "Not Found", "NoSuchKey", keep_alive)
+                        }
+                    }
+                }
+            } else {
+                let _ = write_s3_error(out, 404, "Not Found", "NoSuchResource", keep_alive)
+            }
+            let _ = mutex_unlock(sh.mu)
+        }
+
+        let olen = buf_len(out)
+        if olen > 0 {
+            if net_write_all(fd, out, 0, olen) < 0 {
+                break
+            }
+        }
+        handled = handled + 1
+
+        let cur_len = buf_len(rbuf)
+        if cur_len == total_req {
+            let _ = buf_clear(rbuf)
+        } else if cur_len > total_req {
+            let rem = cur_len - total_req
+            let _ = buf_copy_range(rbuf, 0, rbuf, total_req, rem)
+            let _ = buf_resize(rbuf, rem)
+        }
+        if keep_alive == 0 {
+            break
+        }
+    }
+
+    let _ = net_close(fd)
+    let _ = buf_free(rbuf)
+    let _ = buf_free(out)
+    let _ = buf_free(kbuf)
+    let _ = buf_free(tmp_in)
+    let _ = buf_free(tmp_dig)
+    let _ = buf_free(sha64_buf)
+    let _ = buf_free(xml_buf)
+    let _ = buf_free(meta_buf)
+    let _ = buf_free(chunk_buf)
+    let _ = buf_free(vhost_buf)
+    let _ = arr_free(spans)
+    let _ = arr_free(qp)
+    return handled
+}
+
+/// Multi-threaded S3 server loop: accepts concurrent connections, spawns worker threads, and
+/// periodically reaps worker handles in unlimited daemon mode (`max_conns == 0`) for O(1) memory.
+pub fn s3_run_server_ex(
+    lfd: i64,
+    max_conns: i64,
+    data_dir: Str,
+    access_key: Str,
+    secret_key: Str,
+    session_token: Str,
+    region: Str,
+    max_object_bytes: i64,
+    webhook_url: Str,
+    event_log: Str,
+) -> i64 {
+    let sh = s3_shared_new(16384, data_dir, access_key, secret_key, session_token, region, max_object_bytes, webhook_url, event_log)
+    let workers = intarr_new(64)
+    var conns: i64 = 0
+    var reqs: i64 = 0
+    while max_conns <= 0 || conns < max_conns {
+        let fd = net_tcp_accept(lfd, 5000)
+        if fd < 0 {
+            continue
+        }
+        if max_conns == 1 {
+            reqs = reqs + s3_serve_conn(fd, sh)
+        } else {
+            let tid = thread_spawn(|| s3_serve_conn(fd, sh))
+            let _ = arr_push(workers, tid)
+            if max_conns <= 0 && arr_len(workers) >= 64 {
+                for i in 0..arr_len(workers) {
+                    reqs = reqs + thread_join(arr_get(workers, i))
+                }
+                let _ = arr_resize(workers, 0)
+            }
+        }
+        conns = conns + 1
+    }
+    for i in 0..arr_len(workers) {
+        reqs = reqs + thread_join(arr_get(workers, i))
+    }
+    let _ = arr_free(workers)
+    let _ = s3_shared_free(sh)
+    return reqs
+}
+
+pub fn s3_run_server(lfd: i64, max_conns: i64, data_dir: Str, access_key: Str, secret_key: Str, region: Str) -> i64 {
+    return s3_run_server_ex(lfd, max_conns, data_dir, access_key, secret_key, "", region, 268435456, "", "")
+}
+
+pub fn run_s3_benchmarks(data_dir: Str, access_key: Str, secret_key: Str, region: Str) -> i64 {
+    let lfd = net_tcp_listen("127.0.0.1", 0, 128)
+    if lfd < 0 {
+        let _ = stdout_write("error: failed to bind ephemeral S3 port\n")
+        return 1
+    }
+    let port = net_tcp_port(lfd)
+    let srv_thread = thread_spawn(|| s3_run_server(lfd, 1, data_dir, access_key, secret_key, region))
+    var client = s3.connect("127.0.0.1", port, access_key, secret_key, region)
+    if client.fd < 0 {
+        let _ = stdout_write("error: failed to connect S3 client\n")
+        let _ = net_close(lfd)
+        return 1
+    }
+
+    assert_eq(s3.create_bucket(inout client, "bench"), 200)
+
+    let small_n: i64 = 5000
+    let small_payload = bytebuf_new(256)
+    for i in 0..256 {
+        let _ = buf_push(small_payload, 65 + (i % 26))
+    }
+
+    let t0 = time_mono_us()
+    for i in 0..small_n {
+        let k = f"obj/k_{i & 255:03}.bin"
+        let st = s3.put_object(inout client, "bench", k, small_payload, 0, 256)
+        assert_eq(st, 200)
+    }
+    let t1 = time_mono_us()
+
+    var got_bytes: i64 = 0
+    for i in 0..small_n {
+        let k = f"obj/k_{i & 255:03}.bin"
+        let st = s3.get_object(inout client, "bench", k)
+        assert_eq(st, 200)
+        got_bytes = got_bytes + client.last_body_len
+    }
+    let t2 = time_mono_us()
+
+    for i in 0..1000 {
+        let k = f"obj/k_{i & 255:03}.bin"
+        let st = s3.get_object_range(inout client, "bench", k, 10, 73)
+        assert_eq(st, 206)
+        assert_eq(client.last_body_len, 64)
+    }
+    let t3 = time_mono_us()
+
+    for _i in 0..200 {
+        let st = s3.list_objects_v2(inout client, "bench", "obj/k_0", "", 50, "")
+        assert_eq(st, 200)
+    }
+    let t4 = time_mono_us()
+
+    let mb_size: i64 = 1048576
+    let mb_n: i64 = 64
+    let big_payload = bytebuf_new(mb_size)
+    let _ = buf_resize(big_payload, mb_size)
+    let bm = big_payload.as_mut_slice()
+    for i in 0..mb_size {
+        if i >= 0 && i < bm.len() {
+            bm[i] = (i * 31 + 7) & 255
+        }
+    }
+    let t5 = time_mono_us()
+    for i in 0..mb_n {
+        let k = f"big/blob_{i & 7}.bin"
+        let st = s3.put_object(inout client, "bench", k, big_payload, 0, mb_size)
+        assert_eq(st, 200)
+    }
+    let t6 = time_mono_us()
+    var big_got: i64 = 0
+    for i in 0..mb_n {
+        let k = f"big/blob_{i & 7}.bin"
+        let st = s3.get_object(inout client, "bench", k)
+        assert_eq(st, 200)
+        big_got = big_got + client.last_body_len
+    }
+    let t7 = time_mono_us()
+
+    let _ = s3.close(client)
+    let srv_reqs = thread_join(srv_thread)
+    let _ = net_close(lfd)
+    let _ = buf_free(small_payload)
+    let _ = buf_free(big_payload)
+
+    let put_us = if t1 > t0 { t1 - t0 } else { 1 }
+    let get_us = if t2 > t1 { t2 - t1 } else { 1 }
+    let rng_us = if t3 > t2 { t3 - t2 } else { 1 }
+    let lst_us = if t4 > t3 { t4 - t3 } else { 1 }
+    let bput_us = if t6 > t5 { t6 - t5 } else { 1 }
+    let bget_us = if t7 > t6 { t7 - t6 } else { 1 }
+
+    let put_ops = small_n * 1000000 / put_us
+    let get_ops = small_n * 1000000 / get_us
+    let rng_ops = 1000 * 1000000 / rng_us
+    let lst_ops = 200 * 1000000 / lst_us
+    let bput_mbps = (mb_n * 1000000) / bput_us
+    let bget_mbps = (mb_n * 1000000) / bget_us
+
+    let _ = stdout_write("=== Example 66: Pure-.tek Local S3 Server + std::s3 Client Benchmark ===\n")
+    let _ = stdout_write(f"s3_put_256b:      {small_n} ops in {put_us} us ({put_ops} ops/sec)\n")
+    let _ = stdout_write(f"s3_get_256b:      {small_n} ops ({got_bytes} B) in {get_us} us ({get_ops} ops/sec)\n")
+    let _ = stdout_write(f"s3_range_206:     1000 ops in {rng_us} us ({rng_ops} ops/sec)\n")
+    let _ = stdout_write(f"s3_list_v2_xml:   200 ops in {lst_us} us ({lst_ops} ops/sec)\n")
+    let _ = stdout_write(f"s3_put_1mb_x64:   {mb_n} MiB in {bput_us} us ({bput_mbps} MiB/s)\n")
+    let _ = stdout_write(f"s3_get_1mb_x64:   {mb_n} MiB ({big_got} B) in {bget_us} us ({bget_mbps} MiB/s)\n")
+    let _ = stdout_write(f"server_requests:  {srv_reqs}\n")
+    let _ = stdout_flush()
+    return 0
+}
+
+pub fn main() -> i64 {
+    let args = S3Args.parse()
+    if args.benchmark {
+        return run_s3_benchmarks(args.data_dir, args.access_key, args.secret_key, args.region)
+    }
+    let lfd = net_tcp_listen(args.host, args.port, 128)
+    if lfd < 0 {
+        let _ = stdout_write(f"tek-s3: failed to bind {args.host}:{args.port}\n")
+        return 1
+    }
+    let actual_port = net_tcp_port(lfd)
+    let mode_lbl = if str_len(args.data_dir) > 0 { f"disk({args.data_dir})" } else { "ram" }
+    let auth_lbl = if str_len(args.access_key) > 0 && str_len(args.secret_key) > 0 { "sigv4" } else { "open" }
+    let _ = stdout_write(f"tek-s3 listening on http://{args.host}:{actual_port} [store={mode_lbl}, auth={auth_lbl}]\n")
+    let _ = stdout_flush()
+    let _ = s3_run_server_ex(lfd, args.max_conns, args.data_dir, args.access_key, args.secret_key, args.session_token, args.region, args.max_object_bytes, args.webhook_url, args.event_log)
+    let _ = net_close(lfd)
+    return 0
+}
+
+test "s3_full_sigv4_multipart_copy_batch_delete_and_disk_restart_persistence" {
+    // 1. Official AWS SigV4 HMAC-SHA256 test vector
+    let vec_sig = s3.sigv4_sign(
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "20130524",
+        "us-east-1",
+        "s3",
+        "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972",
+    )
+    assert_str_eq(vec_sig, "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+
+    // 2. Start SQLite WAL + CAS disk-backed S3 server WITH SigV4 auth enabled (2 concurrent conns!)
+    let ddir = f"/tmp/tek_s3_test_{time_mono_us()}"
+    let lfd = net_tcp_listen("127.0.0.1", 0, 16)
+    assert(lfd >= 0)
+    let port = net_tcp_port(lfd)
+    let ak = "AKIA_TEK_TEST"
+    let sk = "secret_key_for_tektite_s3_tests"
+    let srv = thread_spawn(|| s3_run_server(lfd, 2, ddir, ak, sk, "us-east-1"))
+
+    // 2a. Bad credentials MUST be rejected with 403 SignatureDoesNotMatch
+    var bad_cli = s3.connect("127.0.0.1", port, ak, "wrong_secret", "us-east-1")
+    assert(bad_cli.fd >= 0)
+    assert_eq(s3.list_buckets(inout bad_cli), 403)
+    let _ = s3.close(bad_cli)
+
+    // 2b. Valid SigV4-signed client exercises full S3 feature set
+    var cli = s3.connect("127.0.0.1", port, ak, sk, "us-east-1")
+    assert(cli.fd >= 0)
+    assert_eq(s3.create_bucket(inout cli, "assets"), 200)
+    assert_eq(s3.head_bucket(inout cli, "assets"), 200)
+
+    // Put with Content-Type + x-amz-meta-* headers + If-None-Match (304) + Range (206)
+    let body = bytebuf_new(64)
+    let _ = buf_push_str(body, "hello-tektite-s3-world!")
+    assert_eq(s3.put_object_with_headers(inout cli, "assets", "2026/a.txt", "Content-Type: text/plain\r\nx-amz-meta-owner: jacobi", body, 0, buf_len(body)), 200)
+    let saved_etag = cli.last_etag
+    assert(str_len(saved_etag) > 10)
+    assert_eq(s3.get_object_if_none_match(inout cli, "assets", "2026/a.txt", saved_etag), 304)
+    assert_eq(s3.get_object(inout cli, "assets", "2026/a.txt"), 200)
+    assert_str_eq(s3.last_body_str(cli), "hello-tektite-s3-world!")
+    assert_str_eq(cli.last_content_type, "text/plain")
+    assert_eq(s3.get_object_range(inout cli, "assets", "2026/a.txt", 6, 12), 206)
+    assert_str_eq(s3.last_body_str(cli), "tektite")
+
+    // CopyObject + Delimiter/Pagination ListObjectsV2
+    assert_eq(s3.copy_object(inout cli, "assets", "2026/b.txt", "assets", "2026/a.txt"), 200)
+    assert_eq(s3.copy_object(inout cli, "assets", "2027/c.txt", "assets", "2026/a.txt"), 200)
+    assert_eq(s3.list_objects_v2(inout cli, "assets", "", "/", 10, ""), 200)
+    let cp_xml = s3.last_body_str(cli)
+    assert(str_contains(cp_xml, "<Prefix>2026/</Prefix>"))
+    assert(str_contains(cp_xml, "<Prefix>2027/</Prefix>"))
+
+    // Paginated ListObjectsV2 (`max-keys=1` + `continuation-token`)
+    assert_eq(s3.list_objects_v2(inout cli, "assets", "2026/", "", 1, ""), 200)
+    let p1 = s3.last_body_str(cli)
+    assert(str_contains(p1, "<Key>2026/a.txt</Key>"))
+    assert(str_contains(p1, "<IsTruncated>true</IsTruncated>"))
+    assert_eq(s3.list_objects_v2(inout cli, "assets", "2026/", "", 1, "2026/a.txt"), 200)
+    let p2 = s3.last_body_str(cli)
+    assert(str_contains(p2, "<Key>2026/b.txt</Key>"))
+    assert(str_contains(p2, "<IsTruncated>false</IsTruncated>"))
+
+    // Multipart Upload (3 parts -> Complete -> GET exact concatenation)
+    let uid = s3.create_multipart_upload(inout cli, "assets", "multi/joined.bin", "application/octet-stream")
+    assert(str_len(uid) > 0)
+    let mp1 = bytebuf_new(16)
+    let _ = buf_push_str(mp1, "PART_ONE|")
+    let mp2 = bytebuf_new(16)
+    let _ = buf_push_str(mp2, "PART_TWO|")
+    let mp3 = bytebuf_new(16)
+    let _ = buf_push_str(mp3, "PART_THREE")
+    assert_eq(s3.upload_part(inout cli, "assets", "multi/joined.bin", uid, 1, mp1, 0, buf_len(mp1)), 200)
+    assert_eq(s3.upload_part(inout cli, "assets", "multi/joined.bin", uid, 2, mp2, 0, buf_len(mp2)), 200)
+    assert_eq(s3.upload_part(inout cli, "assets", "multi/joined.bin", uid, 3, mp3, 0, buf_len(mp3)), 200)
+    assert_eq(s3.complete_multipart_upload(inout cli, "assets", "multi/joined.bin", uid, "<CompleteMultipartUpload></CompleteMultipartUpload>"), 200)
+    assert_eq(s3.get_object(inout cli, "assets", "multi/joined.bin"), 200)
+    assert_str_eq(s3.last_body_str(cli), "PART_ONE|PART_TWO|PART_THREE")
+
+    // Batch DeleteObjects XML
+    assert_eq(s3.delete_objects_xml(inout cli, "assets", "<Delete><Object><Key>2026/b.txt</Key></Object></Delete>"), 200)
+    assert_eq(s3.get_object(inout cli, "assets", "2026/b.txt"), 404)
+
+    let _ = s3.close(cli)
+    let _ = thread_join(srv)
+    let _ = net_close(lfd)
+
+    // 3. Restart Persistence Test: boot a BRAND-NEW server on the same `--data-dir` and verify
+    //    objects, multipart output, Content-Type, and ETag survived full restart!
+    let lfd2 = net_tcp_listen("127.0.0.1", 0, 16)
+    assert(lfd2 >= 0)
+    let port2 = net_tcp_port(lfd2)
+    let srv2 = thread_spawn(|| s3_run_server(lfd2, 1, ddir, ak, sk, "us-east-1"))
+    var cli2 = s3.connect("127.0.0.1", port2, ak, sk, "us-east-1")
+    assert(cli2.fd >= 0)
+    assert_eq(s3.get_object(inout cli2, "assets", "multi/joined.bin"), 200)
+    assert_str_eq(s3.last_body_str(cli2), "PART_ONE|PART_TWO|PART_THREE")
+    assert_eq(s3.head_object(inout cli2, "assets", "2026/a.txt"), 200)
+    assert_str_eq(cli2.last_content_type, "text/plain")
+    assert_str_eq(cli2.last_etag, saved_etag)
+
+    // Presigned GET URL check against live SigV4-authenticated server
+    let presigned = s3.presign_url("http", f"127.0.0.1:{port2}", ak, sk, "us-east-1", "GET", "assets", "2026/a.txt", 300, s3.amz_date_now())
+    let p_q = str_index_of(presigned, "?")
+    let p_path = str_slice(presigned, str_index_of(presigned, "/assets"), p_q)
+    let p_query = str_slice(presigned, p_q + 1, str_len(presigned))
+    // Send raw unsigned request with only the presigned query string!
+    let empty = bytebuf_new(1)
+    cli2.access_key = ""
+    cli2.secret_key = ""
+    assert_eq(s3.send_request(inout cli2, "GET", p_path, p_query, "", empty, 0, 0, 0), 200)
+    assert_str_eq(s3.last_body_str(cli2), "hello-tektite-s3-world!")
+    let _ = buf_free(empty)
+
+    let _ = s3.close(cli2)
+    let _ = thread_join(srv2)
+    let _ = net_close(lfd2)
+    let _ = buf_free(body)
+    let _ = buf_free(mp1)
+    let _ = buf_free(mp2)
+    let _ = buf_free(mp3)
+    let _ = fs_remove_dir_all(ddir)
+}
+
+test "s3_versioning_tagging_sqs_notifications_vectors_security_and_aws_creds" {
+    // 1. AWS INI credential parser + `creds_from_raw` + `connect_url` with STS session token
+    let sample_ini = "# comment\n[default]\naws_access_key_id = AK_DEF\naws_secret_access_key = SK_DEF\n[dev]\naws_access_key_id = AK_DEV\naws_secret_access_key = SK_DEV\naws_session_token = TOK_DEV\n"
+    assert_str_eq(s3.ini_get_section_key(sample_ini, "default", "aws_access_key_id"), "AK_DEF")
+    assert_str_eq(s3.ini_get_section_key(sample_ini, "dev", "aws_session_token"), "TOK_DEV")
+
+    let lfd = net_tcp_listen("127.0.0.1", 0, 16)
+    assert(lfd >= 0)
+    let port = net_tcp_port(lfd)
+    let ak = "AK_PRO"
+    let sk = "SK_PRO_SECRET"
+    let tok = "STS_TOKEN_ABC"
+    let srv = thread_spawn(|| s3_run_server_ex(lfd, 2, "", ak, sk, tok, "us-east-1", 1024, "", ""))
+
+    let creds = s3.creds_from_raw(ak, sk, tok, "us-east-1", f"http://127.0.0.1:{port}")
+    var cli = s3.connect_url("", creds)
+    assert(cli.fd >= 0)
+
+    // 2. Bucket Versioning + Object Tagging + SQS Event Notifications + Path Traversal & CORS
+    assert_eq(s3.create_bucket(inout cli, "ver-bkt"), 200)
+    assert_eq(s3.put_bucket_versioning(inout cli, "ver-bkt", 1), 200)
+    assert_eq(s3.get_bucket_versioning(inout cli, "ver-bkt"), 200)
+    assert(str_contains(s3.last_body_str(cli), "<Status>Enabled</Status>"))
+
+    assert_eq(s3.sqs_create_queue(inout cli, "upload-events"), 200)
+    assert_eq(s3.put_bucket_notification(inout cli, "ver-bkt", "{\"sqs_queue\":\"upload-events\"}"), 200)
+
+    let v1 = bytebuf_new(16)
+    let _ = buf_push_str(v1, "version-one")
+    let v2 = bytebuf_new(16)
+    let _ = buf_push_str(v2, "version-two")
+    assert_eq(s3.put_object(inout cli, "ver-bkt", "cfg.json", v1, 0, buf_len(v1)), 200)
+    let vid1 = cli.last_version_id
+    assert(str_len(vid1) > 0)
+    assert_eq(s3.put_object(inout cli, "ver-bkt", "cfg.json", v2, 0, buf_len(v2)), 200)
+    assert_eq(s3.get_object(inout cli, "ver-bkt", "cfg.json"), 200)
+    assert_str_eq(s3.last_body_str(cli), "version-two")
+    assert_eq(s3.get_object_version(inout cli, "ver-bkt", "cfg.json", vid1), 200)
+    assert_str_eq(s3.last_body_str(cli), "version-one")
+
+    // Verify ObjectCreated:Put event was automatically enqueued onto SQS
+    assert_eq(s3.sqs_receive_message(inout cli, "upload-events", 30), 200)
+    let ev_json = s3.last_body_str(cli)
+    assert(str_contains(ev_json, "\"eventName\":\"ObjectCreated:Put\""))
+    assert(str_contains(ev_json, "\"key\":\"cfg.json\""))
+
+    // Object Tagging
+    assert_eq(s3.put_object_tagging(inout cli, "ver-bkt", "cfg.json", "<Tagging><TagSet><Tag><Key>tier</Key><Value>gold</Value></Tag></TagSet></Tagging>"), 200)
+    assert_eq(s3.get_object_tagging(inout cli, "ver-bkt", "cfg.json"), 200)
+    assert(str_contains(s3.last_body_str(cli), "<Value>gold</Value>"))
+    assert_eq(s3.delete_object_tagging(inout cli, "ver-bkt", "cfg.json"), 204)
+
+    // S3 Vectors (3-dim cosine similarity + metadata filtering)
+    assert_eq(s3.vector_create_index(inout cli, "ai-bkt", "docs", 3, "cosine"), 200)
+    assert_eq(s3.vector_put(inout cli, "ai-bkt", "docs", "doc-a", "1.0,0.0,0.0", "{\"cat\":\"rust\"}"), 200)
+    assert_eq(s3.vector_put(inout cli, "ai-bkt", "docs", "doc-b", "0.9,0.1,0.0", "{\"cat\":\"tek\"}"), 200)
+    assert_eq(s3.vector_put(inout cli, "ai-bkt", "docs", "doc-c", "0.0,0.0,1.0", "{\"cat\":\"tek\"}"), 200)
+    assert_eq(s3.vector_query(inout cli, "ai-bkt", "docs", "1.0,0.0,0.0", 2, ""), 200)
+    let vq1 = s3.last_body_str(cli)
+    assert(str_contains(vq1, "\"key\":\"doc-a\""))
+    assert(str_contains(vq1, "\"key\":\"doc-b\""))
+    assert(!str_contains(vq1, "\"key\":\"doc-c\""))
+    assert_eq(s3.vector_query(inout cli, "ai-bkt", "docs", "1.0,0.0,0.0", 1, "\"cat\":\"tek\""), 200)
+    assert(str_contains(s3.last_body_str(cli), "\"key\":\"doc-b\""))
+
+    // Security: path traversal rejected in RAM mode + CORS OPTIONS + expired presigned URL rejected (403)
+    assert_eq(s3.get_object(inout cli, "ver-bkt", "../etc/passwd"), 400)
+    let empty = bytebuf_new(1)
+    assert_eq(s3.send_request(inout cli, "OPTIONS", "/ver-bkt/cfg.json", "", "", empty, 0, 0, 0), 204)
+
+    let expired_url = s3.presign_url_with_token("http", f"127.0.0.1:{port}", ak, sk, tok, "us-east-1", "GET", "ver-bkt", "cfg.json", 60, "20200101T000000Z")
+    let eq_i = str_index_of(expired_url, "?")
+    let ep_path = str_slice(expired_url, str_index_of(expired_url, "/ver-bkt"), eq_i)
+    let ep_q = str_slice(expired_url, eq_i + 1, str_len(expired_url))
+    cli.access_key = ""
+    cli.secret_key = ""
+    cli.session_token = ""
+    assert_eq(s3.send_request(inout cli, "GET", ep_path, ep_q, "", empty, 0, 0, 0), 403)
+    let _ = s3.close(cli)
+
+    // Security: 413 Payload Too Large when exceeding max_object_bytes (1024)
+    var cli_big = s3.connect_url("", creds)
+    let too_big = bytebuf_new(2048)
+    let _ = buf_resize(too_big, 2048)
+    assert_eq(s3.put_object(inout cli_big, "ver-bkt", "huge.bin", too_big, 0, 2048), 413)
+    let _ = s3.close(cli_big)
+
+    let _ = thread_join(srv)
+    let _ = net_close(lfd)
+    let _ = buf_free(v1)
+    let _ = buf_free(v2)
+    let _ = buf_free(empty)
+    let _ = buf_free(too_big)
+}

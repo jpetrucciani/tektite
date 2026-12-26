@@ -12,12 +12,38 @@ use crate::toolbox::MappedFile;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
 const WAL_MAGIC: u32 = 0x544B_574C;
 const WAL_HDR_LEN: usize = 24;
+
+#[derive(Default)]
+struct Fnv64Hasher(u64);
+
+impl Hasher for Fnv64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf29ce484222325u64
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3u64);
+        }
+        self.0 = h;
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<Fnv64Hasher>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalKvReport {
@@ -30,6 +56,18 @@ pub struct WalKvReport {
 
 #[inline]
 fn frame_checksum64(op: u8, klen: u32, vlen: u32, key: &[u8], val: &[u8]) -> u64 {
+    let total = 9 + key.len() + val.len();
+    if total <= 128 {
+        let mut stack = [0u8; 128];
+        stack[0] = op;
+        stack[1..5].copy_from_slice(&klen.to_le_bytes());
+        stack[5..9].copy_from_slice(&vlen.to_le_bytes());
+        stack[9..9 + key.len()].copy_from_slice(key);
+        stack[9 + key.len()..total].copy_from_slice(val);
+        let out = blake3::hash(&stack[..total]);
+        let b = out.as_bytes();
+        return u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    }
     let mut h = blake3::Hasher::new();
     h.update(&[op]);
     h.update(&klen.to_le_bytes());
@@ -55,117 +93,194 @@ pub fn run_wal_kv_cycle(
         std::fs::create_dir_all(p)?;
     }
 
-    // 1. Append framed records in buffered sequential I/O
+    // 1. Encode & BLAKE3-64 checksum framed records across up to 4 lightweight scoped threads
+    //    (avoids cold-initializing a large global rayon pool in one-shot CLI processes).
     {
-        let file = File::create(wal_path)?;
-        let mut w = BufWriter::with_capacity(256 * 1024, file);
-        let mut key_buf = [0u8; 24];
-        let mut val_buf = [0u8; 32];
-        let mut hdr = [0u8; WAL_HDR_LEN];
-        hdr[0..4].copy_from_slice(&WAL_MAGIC.to_le_bytes());
+        let mod_keys = (ops / 2).max(1);
+        let n_chunks = if ops >= 4_000 { 4 } else { 1 };
+        let chunk_ops = ops.div_ceil(n_chunks).max(1);
+        let encode_range = |start: usize, end: usize| -> Vec<u8> {
+            if start >= end {
+                return Vec::new();
+            }
+            let mut buf = Vec::with_capacity((end - start) * 48);
+            let mut key_buf = [0u8; 24];
+            let mut val_buf = [0u8; 32];
+            let mut hdr = [0u8; WAL_HDR_LEN];
+            hdr[0..4].copy_from_slice(&WAL_MAGIC.to_le_bytes());
+            for i in start..end {
+                let key_id = i % mod_keys;
+                let op: u8 = if i % 10 == 9 { 2 } else { 1 };
+                let klen = write_u64_key(&mut key_buf, key_id as u64);
+                let vlen = if op == 1 {
+                    write_u64_val(&mut val_buf, (i as u64).wrapping_mul(31) + 7)
+                } else {
+                    0
+                };
+                let key = &key_buf[..klen];
+                let val = &val_buf[..vlen];
+                let csum = frame_checksum64(op, klen as u32, vlen as u32, key, val);
+                hdr[4] = op;
+                hdr[5..8].fill(0);
+                hdr[8..12].copy_from_slice(&(klen as u32).to_le_bytes());
+                hdr[12..16].copy_from_slice(&(vlen as u32).to_le_bytes());
+                hdr[16..24].copy_from_slice(&csum.to_le_bytes());
+                buf.extend_from_slice(&hdr);
+                buf.extend_from_slice(key);
+                if vlen > 0 {
+                    buf.extend_from_slice(val);
+                }
+            }
+            buf
+        };
 
-        for i in 0..ops {
-            let key_id = i % (ops / 2).max(1);
-            let op: u8 = if i % 10 == 9 { 2 } else { 1 };
-            let klen = write_u64_key(&mut key_buf, key_id as u64);
-            let vlen = if op == 1 {
-                write_u64_val(&mut val_buf, (i as u64).wrapping_mul(31) + 7)
-            } else {
-                0
-            };
-            let key = &key_buf[..klen];
-            let val = &val_buf[..vlen];
-            let csum = frame_checksum64(op, klen as u32, vlen as u32, key, val);
+        let encoded_chunks: Vec<Vec<u8>> = if n_chunks == 1 {
+            vec![encode_range(0, ops)]
+        } else {
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_chunks - 1);
+                for ci in 1..n_chunks {
+                    let st = ci * chunk_ops;
+                    let en = (st + chunk_ops).min(ops);
+                    handles.push(s.spawn(move || encode_range(st, en)));
+                }
+                let mut out = Vec::with_capacity(n_chunks);
+                out.push(encode_range(0, chunk_ops.min(ops)));
+                for h in handles {
+                    out.push(h.join().unwrap_or_default());
+                }
+                out
+            })
+        };
 
-            hdr[4] = op;
-            hdr[5..8].fill(0);
-            hdr[8..12].copy_from_slice(&(klen as u32).to_le_bytes());
-            hdr[12..16].copy_from_slice(&(vlen as u32).to_le_bytes());
-            hdr[16..24].copy_from_slice(&csum.to_le_bytes());
-            w.write_all(&hdr)?;
-            w.write_all(key)?;
-            if vlen > 0 {
-                w.write_all(val)?;
+        let mut file = File::create(wal_path)?;
+        for chunk in &encoded_chunks {
+            if !chunk.is_empty() {
+                file.write_all(chunk)?;
             }
         }
         if inject_torn_tail {
             // Simulate a power-loss torn write at the tail of the WAL
-            w.write_all(&WAL_MAGIC.to_le_bytes())?;
-            w.write_all(&[1, 0, 0, 0, 99, 0, 0, 0])?;
+            let mut torn = [0u8; 12];
+            torn[0..4].copy_from_slice(&WAL_MAGIC.to_le_bytes());
+            torn[4..12].copy_from_slice(&[1, 0, 0, 0, 99, 0, 0, 0]);
+            file.write_all(&torn)?;
         }
-        w.flush()?;
-        w.get_ref().sync_all()?;
+        file.sync_all()?;
     }
 
-    // 2. Zero-copy mmap replay & BLAKE3-64 verification + safe torn-tail truncation
+    // 2. Zero-copy mmap scan + 4-thread BLAKE3-64 verification + exact prefix replay
     let mf = MappedFile::open_readonly(wal_path).map_err(std::io::Error::other)?;
     let data = mf.as_slice();
     let mut off = 0usize;
-    let mut frames_recovered = 0usize;
-    let mut corrupted_tail_truncated = false;
-    let mut kv: HashMap<&[u8], &[u8]> = HashMap::with_capacity((ops / 2).max(64));
+    let mut structural_corrupt = false;
+    type ParsedFrame = (usize, u8, u32, u32, usize, usize, usize, u64);
+    let mut frames: Vec<ParsedFrame> = Vec::with_capacity(ops.max(64));
 
     while off < data.len() {
         if off + WAL_HDR_LEN > data.len() {
-            corrupted_tail_truncated = true;
+            structural_corrupt = true;
             break;
         }
         let h = &data[off..off + WAL_HDR_LEN];
         let magic = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
         if magic != WAL_MAGIC {
-            corrupted_tail_truncated = true;
+            structural_corrupt = true;
             break;
         }
         let op = h[4];
-        let klen = u32::from_le_bytes([h[8], h[9], h[10], h[11]]) as usize;
-        let vlen = u32::from_le_bytes([h[12], h[13], h[14], h[15]]) as usize;
+        if op != 1 && op != 2 {
+            structural_corrupt = true;
+            break;
+        }
+        let klen = u32::from_le_bytes([h[8], h[9], h[10], h[11]]);
+        let vlen = u32::from_le_bytes([h[12], h[13], h[14], h[15]]);
         let expected_csum =
             u64::from_le_bytes([h[16], h[17], h[18], h[19], h[20], h[21], h[22], h[23]]);
         let Some(payload_start) = off.checked_add(WAL_HDR_LEN) else {
-            corrupted_tail_truncated = true;
+            structural_corrupt = true;
             break;
         };
-        let Some(val_start) = payload_start.checked_add(klen) else {
-            corrupted_tail_truncated = true;
+        let Some(val_start) = payload_start.checked_add(klen as usize) else {
+            structural_corrupt = true;
             break;
         };
-        let Some(frame_end) = val_start.checked_add(vlen) else {
-            corrupted_tail_truncated = true;
+        let Some(frame_end) = val_start.checked_add(vlen as usize) else {
+            structural_corrupt = true;
             break;
         };
         if frame_end > data.len() {
-            corrupted_tail_truncated = true;
+            structural_corrupt = true;
             break;
         }
-        let key = &data[payload_start..val_start];
-        let val = &data[val_start..frame_end];
-        let actual_csum = frame_checksum64(op, klen as u32, vlen as u32, key, val);
-        if actual_csum != expected_csum {
-            corrupted_tail_truncated = true;
-            break;
-        }
-        match op {
-            1 => {
-                kv.insert(key, val);
-            }
-            2 => {
-                kv.remove(key);
-            }
-            _ => {
-                corrupted_tail_truncated = true;
-                break;
-            }
-        }
-        frames_recovered += 1;
+        frames.push((
+            off,
+            op,
+            klen,
+            vlen,
+            payload_start,
+            val_start,
+            frame_end,
+            expected_csum,
+        ));
         off = frame_end;
     }
+
+    // Verify BLAKE3-64 checksums across 4 scoped threads and locate earliest corrupted frame.
+    let verify_slice = |base: usize, slice: &[ParsedFrame]| -> Option<usize> {
+        for (i, &(_, op, klen, vlen, ps, vs, fe, expected)) in slice.iter().enumerate() {
+            let actual = frame_checksum64(op, klen, vlen, &data[ps..vs], &data[vs..fe]);
+            if actual != expected {
+                return Some(base + i);
+            }
+        }
+        None
+    };
+    let first_bad_idx = if frames.len() >= 4_000 {
+        let csz = frames.len().div_ceil(4).max(1);
+        std::thread::scope(|s| {
+            let mut hs = Vec::with_capacity(3);
+            for ci in 1..4 {
+                let st = (ci * csz).min(frames.len());
+                let en = (st + csz).min(frames.len());
+                let sl = &frames[st..en];
+                hs.push(s.spawn(move || verify_slice(st, sl)));
+            }
+            let mut bad = verify_slice(0, &frames[..csz.min(frames.len())]);
+            for h in hs {
+                if let Ok(Some(bi)) = h.join() {
+                    bad = Some(bad.map_or(bi, |cur| cur.min(bi)));
+                }
+            }
+            bad
+        })
+    } else {
+        verify_slice(0, &frames)
+    };
+
+    let (valid_count, valid_end_off, corrupted_tail_truncated) = match first_bad_idx {
+        Some(bad_i) => (bad_i, frames[bad_i].0, true),
+        None => (frames.len(), off, structural_corrupt),
+    };
+
+    let mut kv: FastHashMap<&[u8], &[u8]> =
+        FastHashMap::with_capacity_and_hasher((ops / 2).max(64), BuildHasherDefault::default());
+    for &(_, op, _, _, ps, vs, fe, _) in &frames[..valid_count] {
+        let key = &data[ps..vs];
+        if op == 1 {
+            kv.insert(key, &data[vs..fe]);
+        } else {
+            kv.remove(key);
+        }
+    }
+    let frames_recovered = valid_count;
     let live_keys = kv.len();
     drop(kv);
     drop(mf);
 
     if corrupted_tail_truncated {
         let f = OpenOptions::new().write(true).open(wal_path)?;
-        f.set_len(off as u64)?;
+        f.set_len(valid_end_off as u64)?;
         f.sync_all()?;
     }
 

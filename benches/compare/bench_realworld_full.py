@@ -1027,18 +1027,30 @@ def main() -> int:
         })
 
         # 3. SQLite WAL 10k Prepared Ingest + 100 JSON Queries
-        def tek_sq_run():
-            d = json.loads(run_checked([str(tek_sq)]))
-            return d["us"] / 1000.0
+        sq_ref_bytes = [0]
 
         def rs_sq_run():
             d = json.loads(run_checked([str(rust_bin), "sqlite_wal"]))
+            assert d["json_bytes"] > 10000, f"unexpected rust sqlite json_bytes: {d}"
+            sq_ref_bytes[0] = d["json_bytes"]
             return d["us"] / 1000.0
 
+        def tek_sq_run():
+            d = json.loads(run_checked([str(tek_sq)]))
+            if sq_ref_bytes[0]:
+                assert d["json_bytes"] == sq_ref_bytes[0], (
+                    f"sqlite parity mismatch: tek={d['json_bytes']} vs rust={sq_ref_bytes[0]}"
+                )
+            else:
+                assert d["json_bytes"] > 10000, f"unexpected tek sqlite json_bytes: {d}"
+            return d["us"] / 1000.0
+
+        rs_sq_ms = median_ms(rs_sq_run)
+        tek_sq_ms = median_ms(tek_sq_run)
         results.append({
             "name": "SQLite WAL 10k + 100 JSON",
-            "tek_ms": median_ms(tek_sq_run),
-            "rust_ms": median_ms(rs_sq_run),
+            "tek_ms": tek_sq_ms,
+            "rust_ms": rs_sq_ms,
             "go_ms": None,
             "py_ms": median_ms(py_bench_sqlite_wal, runs=5),
             "py_label": "Py sqlite3",

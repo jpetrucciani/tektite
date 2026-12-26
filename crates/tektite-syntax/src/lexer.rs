@@ -195,6 +195,7 @@ impl<'a> Lexer<'a> {
                         TokenKind::Amp
                     }
                 }
+                b'#' => TokenKind::Hash,
                 b'|' => {
                     if self.peek() == Some(b'|') {
                         self.pos += 1;

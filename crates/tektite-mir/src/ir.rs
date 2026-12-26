@@ -349,6 +349,20 @@ pub struct BasicBlock {
     pub term: Terminator,
 }
 
+pub use tektite_syntax::ast::InlineHint;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodegenHints {
+    #[serde(default)]
+    pub inline: InlineHint,
+    #[serde(default)]
+    pub hot: bool,
+    #[serde(default)]
+    pub cold: bool,
+    #[serde(default)]
+    pub threaded_dispatch: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MirFunction {
     pub name: String,
@@ -368,6 +382,8 @@ pub struct MirFunction {
     pub source_file: String,
     #[serde(default)]
     pub source_line: u32,
+    #[serde(default)]
+    pub codegen_hints: CodegenHints,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

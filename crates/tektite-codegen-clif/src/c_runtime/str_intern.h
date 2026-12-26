@@ -9,15 +9,15 @@ typedef struct {
     size_t byte_off;
 } TkCStr;
 
-static TK_TLS TkCStr* tk_cstr_slots = NULL;
-static TK_TLS size_t tk_cstr_cap = 0;
-static TK_TLS size_t tk_cstr_used = 1; // 0 reserved as invalid/empty
-static TK_TLS uint8_t* tk_cstr_bytes = NULL;
-static TK_TLS size_t tk_cstr_bcap = 0;
-static TK_TLS size_t tk_cstr_bused = 0;
-static TK_TLS uint8_t* tk_csbuf_data = NULL;
-static TK_TLS size_t tk_csbuf_cap = 0;
-static TK_TLS size_t tk_csbuf_len = 0;
+TK_GLOBAL(TK_TLS TkCStr* tk_cstr_slots, NULL);
+TK_GLOBAL(TK_TLS size_t tk_cstr_cap, 0);
+TK_GLOBAL(TK_TLS size_t tk_cstr_used, 1); // 0 reserved as invalid/empty
+TK_GLOBAL(TK_TLS uint8_t* tk_cstr_bytes, NULL);
+TK_GLOBAL(TK_TLS size_t tk_cstr_bcap, 0);
+TK_GLOBAL(TK_TLS size_t tk_cstr_bused, 0);
+TK_GLOBAL(TK_TLS uint8_t* tk_csbuf_data, NULL);
+TK_GLOBAL(TK_TLS size_t tk_csbuf_cap, 0);
+TK_GLOBAL(TK_TLS size_t tk_csbuf_len, 0);
 
 #define TK_CSTR_MAX_SLOTS (1ULL << 26)
 #define TK_CSTR_MAX_BYTES (1ULL << 34)

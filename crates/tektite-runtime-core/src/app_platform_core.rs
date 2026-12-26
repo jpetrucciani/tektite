@@ -32,7 +32,7 @@ use std::os::windows::io::AsRawSocket;
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +45,7 @@ fn next_id() -> i64 {
 // 1. Web Router, Path Params, Query String, Headers, CORS, & L7 Proxy Forwarder
 // ============================================================================
 
+#[derive(Clone)]
 enum FastRouteAction {
     Dynamic,
     StaticWire {
@@ -59,9 +60,138 @@ enum FastRouteAction {
     },
 }
 
+#[derive(Clone)]
+enum PatternSeg {
+    Lit(Vec<u8>),
+    Param,
+    Wildcard,
+}
+
+fn parse_pattern_segs(pattern: &str) -> Vec<PatternSeg> {
+    let trimmed = pattern.trim_matches('/');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    trimmed
+        .split('/')
+        .map(|s| {
+            if s.starts_with(':') {
+                PatternSeg::Param
+            } else if s.starts_with('*') {
+                PatternSeg::Wildcard
+            } else {
+                PatternSeg::Lit(s.as_bytes().to_vec())
+            }
+        })
+        .collect()
+}
+
+fn method_id_to_str(method_id: i64) -> &'static str {
+    match method_id {
+        1 => "GET",
+        2 => "POST",
+        3 => "PUT",
+        4 => "DELETE",
+        5 => "PATCH",
+        6 => "HEAD",
+        7 => "OPTIONS",
+        _ => "ANY",
+    }
+}
+
+fn method_str_to_id(method: &str) -> i64 {
+    if method.eq_ignore_ascii_case("GET") {
+        1
+    } else if method.eq_ignore_ascii_case("POST") {
+        2
+    } else if method.eq_ignore_ascii_case("PUT") {
+        3
+    } else if method.eq_ignore_ascii_case("DELETE") {
+        4
+    } else if method.eq_ignore_ascii_case("PATCH") {
+        5
+    } else if method.eq_ignore_ascii_case("HEAD") {
+        6
+    } else if method.eq_ignore_ascii_case("OPTIONS") {
+        7
+    } else {
+        0
+    }
+}
+
+/// Zero-allocation segment matcher writing `(start_off, len)` pairs into `out_spans`.
+/// Returns `Some(n_ints_written)` on match (`2 * num_params`), `None` on mismatch.
+fn match_segs_zero_alloc(segs: &[PatternSeg], path: &[u8], out_spans: &mut [i64]) -> Option<usize> {
+    let mut pos = 0usize;
+    let n = path.len();
+    while pos < n && path[pos] == b'/' {
+        pos += 1;
+    }
+    let mut written = 0usize;
+    let mut si = 0usize;
+    while si < segs.len() {
+        match &segs[si] {
+            PatternSeg::Wildcard => {
+                // Capture remaining path (excluding trailing slash only if empty).
+                let start = pos;
+                let mut end = n;
+                if end > start && path[end - 1] == b'/' && end - start > 1 {
+                    end -= 1;
+                }
+                if written + 2 <= out_spans.len() {
+                    out_spans[written] = start as i64;
+                    out_spans[written + 1] = (end - start) as i64;
+                    written += 2;
+                }
+                return Some(written);
+            }
+            PatternSeg::Param => {
+                if pos >= n {
+                    return None;
+                }
+                let start = pos;
+                while pos < n && path[pos] != b'/' {
+                    pos += 1;
+                }
+                if pos == start {
+                    return None;
+                }
+                if written + 2 <= out_spans.len() {
+                    out_spans[written] = start as i64;
+                    out_spans[written + 1] = (pos - start) as i64;
+                    written += 2;
+                }
+            }
+            PatternSeg::Lit(lit) => {
+                if pos >= n {
+                    return None;
+                }
+                let start = pos;
+                while pos < n && path[pos] != b'/' {
+                    pos += 1;
+                }
+                if &path[start..pos] != lit.as_slice() {
+                    return None;
+                }
+            }
+        }
+        while pos < n && path[pos] == b'/' {
+            pos += 1;
+        }
+        si += 1;
+    }
+    if pos != n {
+        return None;
+    }
+    Some(written)
+}
+
+#[derive(Clone)]
 struct RouteEntry {
     method: String,
+    method_id: i64,
     pattern: String,
+    segs: Vec<PatternSeg>,
     tag: String,
     route_id: i64,
     has_params: bool,
@@ -70,6 +200,7 @@ struct RouteEntry {
 
 /// O(1) indexed HTTP router: exact paths hit `exact` in O(1), parameterized routes
 /// bucket by their first literal path segment in `param_prefix` (scales cleanly to 5,000+ routes!).
+#[derive(Clone)]
 struct RouterTable {
     routes: Vec<RouteEntry>,
     exact: HashMap<String, Vec<usize>>,
@@ -119,6 +250,78 @@ impl RouterTable {
             || route_method.eq_ignore_ascii_case(req_method)
     }
 
+    #[inline]
+    fn method_id_matches(route_mid: i64, req_mid: i64) -> bool {
+        route_mid == 0 || req_mid == 0 || route_mid == req_mid
+    }
+
+    fn match_id_spans_zero_alloc(
+        &self,
+        method_id: i64,
+        raw_path: &[u8],
+        out_spans: &mut [i64],
+    ) -> (i64, usize) {
+        let qpos = raw_path
+            .iter()
+            .position(|&b| b == b'?')
+            .unwrap_or(raw_path.len());
+        let clean_bytes = &raw_path[..qpos];
+        // Fast path for small route tables with no exact-only routes: zero UTF-8 scan & zero SipHash.
+        if self.exact.is_empty() && self.routes.len() <= 8 {
+            for r in &self.routes {
+                if Self::method_id_matches(r.method_id, method_id)
+                    && let Some(w) = match_segs_zero_alloc(&r.segs, clean_bytes, out_spans)
+                {
+                    return (r.route_id, w);
+                }
+            }
+            return (-1, 0);
+        }
+        if !self.exact.is_empty()
+            && let Ok(clean_str) = std::str::from_utf8(clean_bytes)
+            && let Some(indices) = self.exact.get(clean_str)
+        {
+            for &idx in indices {
+                let r = &self.routes[idx];
+                if Self::method_id_matches(r.method_id, method_id) {
+                    return (r.route_id, 0);
+                }
+            }
+        }
+        if !self.param_prefix.is_empty() {
+            // Extract first literal segment without allocating
+            let mut s = 0usize;
+            while s < clean_bytes.len() && clean_bytes[s] == b'/' {
+                s += 1;
+            }
+            let mut e = s;
+            while e < clean_bytes.len() && clean_bytes[e] != b'/' {
+                e += 1;
+            }
+            if let Ok(first_seg) = std::str::from_utf8(&clean_bytes[s..e])
+                && let Some(indices) = self.param_prefix.get(first_seg)
+            {
+                for &idx in indices {
+                    let r = &self.routes[idx];
+                    if Self::method_id_matches(r.method_id, method_id)
+                        && let Some(w) = match_segs_zero_alloc(&r.segs, clean_bytes, out_spans)
+                    {
+                        return (r.route_id, w);
+                    }
+                }
+            }
+        }
+        for &idx in &self.param_wild {
+            let r = &self.routes[idx];
+            if Self::method_id_matches(r.method_id, method_id)
+                && let Some(w) = match_segs_zero_alloc(&r.segs, clean_bytes, out_spans)
+            {
+                return (r.route_id, w);
+            }
+        }
+        (-1, 0)
+    }
+
     fn match_exact(&self, method: &str, clean_path: &str) -> Option<&RouteEntry> {
         let indices = self.exact.get(clean_path)?;
         for &idx in indices {
@@ -159,19 +362,22 @@ impl RouterTable {
     }
 }
 
-static ROUTERS: OnceLock<RwLock<HashMap<i64, RouterTable>>> = OnceLock::new();
-fn routers() -> &'static RwLock<HashMap<i64, RouterTable>> {
+static ROUTERS: OnceLock<RwLock<HashMap<i64, Arc<RouterTable>>>> = OnceLock::new();
+static ROUTER_GEN: AtomicU64 = AtomicU64::new(1);
+fn routers() -> &'static RwLock<HashMap<i64, Arc<RouterTable>>> {
     ROUTERS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 thread_local! {
     static LAST_PARAMS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static TL_ROUTER_CACHE: RefCell<(u64, i64, Option<Arc<RouterTable>>)> = const { RefCell::new((0, 0, None)) };
 }
 
 pub fn web_router_new() -> i64 {
     let id = next_id();
     if let Ok(mut m) = routers().write() {
-        m.insert(id, RouterTable::new());
+        m.insert(id, Arc::new(RouterTable::new()));
+        ROUTER_GEN.fetch_add(1, Ordering::Release);
     }
     id
 }
@@ -181,14 +387,21 @@ pub fn web_route(router_id: i64, method: &str, pattern: &str, tag: &str) -> i64 
         && let Some(rt) = m.get_mut(&router_id)
     {
         let has_params = pattern.contains(':') || pattern.contains('*');
-        rt.insert(RouteEntry {
+        Arc::make_mut(rt).insert(RouteEntry {
             method: method.to_ascii_uppercase(),
+            method_id: method_str_to_id(method),
             pattern: pattern.to_string(),
+            segs: if has_params {
+                parse_pattern_segs(pattern)
+            } else {
+                Vec::new()
+            },
             tag: tag.to_string(),
             route_id: -1,
             has_params,
             fast: FastRouteAction::Dynamic,
         });
+        ROUTER_GEN.fetch_add(1, Ordering::Release);
         return 1;
     }
     0
@@ -200,17 +413,91 @@ pub fn web_route_id(router_id: i64, method: &str, pattern: &str, id: i64) -> i64
         && let Some(rt) = m.get_mut(&router_id)
     {
         let has_params = pattern.contains(':') || pattern.contains('*');
-        rt.insert(RouteEntry {
+        Arc::make_mut(rt).insert(RouteEntry {
             method: method.to_ascii_uppercase(),
+            method_id: method_str_to_id(method),
             pattern: pattern.to_string(),
+            segs: if has_params {
+                parse_pattern_segs(pattern)
+            } else {
+                Vec::new()
+            },
             tag: String::new(),
             route_id: id,
             has_params,
             fast: FastRouteAction::Dynamic,
         });
+        ROUTER_GEN.fetch_add(1, Ordering::Release);
         return 1;
     }
     0
+}
+
+/// Register a route with an integer `method_id` (`0=ANY, 1=GET, 2=POST, 3=PUT, 4=DELETE, 5=PATCH, 6=HEAD, 7=OPTIONS`)
+/// and integer `route_id` for zero-allocation `web_router_match_buf` dispatch.
+pub fn web_router_add_id(router_id: i64, method_id: i64, pattern: &str, route_id: i64) -> i64 {
+    if let Ok(mut m) = routers().write()
+        && let Some(rt) = m.get_mut(&router_id)
+    {
+        let has_params = pattern.contains(':') || pattern.contains('*');
+        let mstr = method_id_to_str(method_id);
+        Arc::make_mut(rt).insert(RouteEntry {
+            method: mstr.to_string(),
+            method_id: if (0..=7).contains(&method_id) {
+                method_id
+            } else {
+                0
+            },
+            pattern: pattern.to_string(),
+            segs: if has_params {
+                parse_pattern_segs(pattern)
+            } else {
+                Vec::new()
+            },
+            tag: String::new(),
+            route_id,
+            has_params,
+            fast: FastRouteAction::Dynamic,
+        });
+        ROUTER_GEN.fetch_add(1, Ordering::Release);
+        return 1;
+    }
+    0
+}
+
+/// Zero-allocation route matching over raw UTF-8 path bytes, writing `(start_off, param_len)` pairs
+/// into `out_spans` and returning `(route_id, ints_written)`.
+/// Uses a lock-free TLS `Arc<RouterTable>` cache keyed by `ROUTER_GEN` (zero RwLock / atomic RMW on steady-state reads!).
+#[must_use]
+pub fn web_router_match_spans(
+    router_id: i64,
+    method_id: i64,
+    path: &[u8],
+    out_spans: &mut [i64],
+) -> (i64, usize) {
+    let router_gen = ROUTER_GEN.load(Ordering::Acquire);
+    TL_ROUTER_CACHE.with(|cell| {
+        {
+            let cache = cell.borrow();
+            if cache.0 == router_gen
+                && cache.1 == router_id
+                && let Some(ref rt) = cache.2
+            {
+                return rt.match_id_spans_zero_alloc(method_id, path, out_spans);
+            }
+        }
+        let fetched = routers()
+            .read()
+            .ok()
+            .and_then(|m| m.get(&router_id).cloned());
+        if let Some(rt) = fetched {
+            let res = rt.match_id_spans_zero_alloc(method_id, path, out_spans);
+            *cell.borrow_mut() = (router_gen, router_id, Some(rt));
+            res
+        } else {
+            (-1, 0)
+        }
+    })
 }
 
 fn http_reason(status: i64) -> &'static str {
@@ -364,9 +651,11 @@ pub fn web_route_static(
     if let Ok(mut m) = routers().write()
         && let Some(rt) = m.get_mut(&router_id)
     {
-        rt.insert(RouteEntry {
+        Arc::make_mut(rt).insert(RouteEntry {
             method: method.to_ascii_uppercase(),
+            method_id: method_str_to_id(method),
             pattern: pattern.to_string(),
+            segs: Vec::new(),
             tag: String::new(),
             route_id: -1,
             has_params: false,
@@ -377,6 +666,7 @@ pub fn web_route_static(
                 gz_close,
             },
         });
+        ROUTER_GEN.fetch_add(1, Ordering::Release);
         return 1;
     }
     0
@@ -395,9 +685,11 @@ pub fn web_route_asset_unauth(
     if let Ok(mut m) = routers().write()
         && let Some(rt) = m.get_mut(&router_id)
     {
-        rt.insert(RouteEntry {
+        Arc::make_mut(rt).insert(RouteEntry {
             method: method.to_ascii_uppercase(),
+            method_id: method_str_to_id(method),
             pattern: pattern.to_string(),
+            segs: Vec::new(),
             tag: tag.to_string(),
             route_id: -1,
             has_params: false,
@@ -406,6 +698,7 @@ pub fn web_route_asset_unauth(
                 asset_id,
             },
         });
+        ROUTER_GEN.fetch_add(1, Ordering::Release);
         return 1;
     }
     0

@@ -90,4 +90,28 @@ run_pass tla/WasmEphemeralReload.tla tla/WasmEphemeralReload.cfg
 run_expect_fail 12 tla/WasmEphemeralReloadBrokenPersistEph.cfg tla/WasmEphemeralReload.tla
 run_expect_fail 12 tla/WasmEphemeralReloadBrokenLogoutLeak.cfg tla/WasmEphemeralReload.tla
 
-echo "All 17 TLA+ model checks and 24 mutation-kill checks passed."
+run_pass tla/WorkerPoolShutdown.tla tla/WorkerPoolShutdown.cfg
+run_expect_fail 12 tla/WorkerPoolShutdownBrokenJoinBusy.cfg tla/WorkerPoolShutdown.tla
+run_expect_fail 12 tla/WorkerPoolShutdownBrokenBusyOrder.cfg tla/WorkerPoolShutdown.tla
+
+run_pass tla/StrSlabTlsCache.tla tla/StrSlabTlsCache.cfg
+run_expect_fail 12 tla/StrSlabTlsCacheBrokenFullCopy.cfg tla/StrSlabTlsCache.tla
+run_expect_fail 12 tla/StrSlabTlsCacheBrokenNoEpoch.cfg tla/StrSlabTlsCache.tla
+
+run_pass tla/S3CasMultipart.tla tla/S3CasMultipart.cfg
+run_expect_fail 12 tla/S3CasMultipartBrokenNoGcGuard.cfg tla/S3CasMultipart.tla
+run_expect_fail 12 tla/S3CasMultipartBrokenPartialVisible.cfg tla/S3CasMultipart.tla
+
+run_pass tla/LockFreeAtomicSlab.tla tla/LockFreeAtomicSlab.cfg
+run_expect_fail 12 tla/LockFreeAtomicSlabBrokenNoGenBump.cfg tla/LockFreeAtomicSlab.tla
+run_expect_fail 12 tla/LockFreeAtomicSlabBrokenEvenLiveGen.cfg tla/LockFreeAtomicSlab.tla
+
+run_pass tla/MtFastStrArena.tla tla/MtFastStrArena.cfg
+run_expect_fail 12 tla/MtFastStrArenaBrokenLeakOnReset.cfg tla/MtFastStrArena.tla
+run_expect_fail 12 tla/MtFastStrArenaBrokenDoubleFree.cfg tla/MtFastStrArena.tla
+
+run_pass tla/C11RouterMirror.tla tla/C11RouterMirror.cfg
+run_expect_fail 12 tla/C11RouterMirrorBrokenParamBeforeExact.cfg tla/C11RouterMirror.tla
+run_expect_fail 12 tla/C11RouterMirrorBrokenNoCollisionFallback.cfg tla/C11RouterMirror.tla
+
+echo "All 23 TLA+ model checks and 36 mutation-kill checks passed."

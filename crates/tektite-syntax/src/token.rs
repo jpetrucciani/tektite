@@ -61,6 +61,7 @@ pub enum TokenKind {
     RBracket,
 
     // Punctuation & Operators
+    Hash,
     Comma,
     Colon,
     ColonColon,

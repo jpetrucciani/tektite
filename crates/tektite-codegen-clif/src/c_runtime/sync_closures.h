@@ -31,17 +31,17 @@ typedef struct {
     uint16_t _pad;
 } TkSyncSlot;
 
-static TkSyncSlot tk_sync_slots[TK_SYNC_MAX_SLOTS];
-static uint32_t tk_sync_slot_used = 1;
-static uint32_t tk_sync_free_list[TK_SYNC_MAX_SLOTS];
-static uint32_t tk_sync_free_len = 0;
+TK_GLOBAL_NOINIT(TkSyncSlot tk_sync_slots[TK_SYNC_MAX_SLOTS]);
+TK_GLOBAL(uint32_t tk_sync_slot_used, 1);
+TK_GLOBAL_NOINIT(uint32_t tk_sync_free_list[TK_SYNC_MAX_SLOTS]);
+TK_GLOBAL(uint32_t tk_sync_free_len, 0);
 
 #ifdef _WIN32
-static SRWLOCK tk_sync_reg_mu = SRWLOCK_INIT;
+TK_GLOBAL(SRWLOCK tk_sync_reg_mu, SRWLOCK_INIT);
 static inline void tk_sync_reg_lock(void) { AcquireSRWLockExclusive(&tk_sync_reg_mu); }
 static inline void tk_sync_reg_unlock(void) { ReleaseSRWLockExclusive(&tk_sync_reg_mu); }
 #else
-static pthread_mutex_t tk_sync_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+TK_GLOBAL(pthread_mutex_t tk_sync_reg_mu, PTHREAD_MUTEX_INITIALIZER);
 static inline void tk_sync_reg_lock(void) { pthread_mutex_lock(&tk_sync_reg_mu); }
 static inline void tk_sync_reg_unlock(void) { pthread_mutex_unlock(&tk_sync_reg_mu); }
 #endif
@@ -224,71 +224,131 @@ static TK_NOINLINE int64_t tk_closure_free(int64_t h) {
     return 1;
 }
 
-// --- Native Lock-Free `AtomicI64` (refcounted + generational handle) ---
+// --- Native Lock-Free Cache-Line-Padded `AtomicI64` (generational slab, zero mutex on hot path) ---
+#define TK_ATOMIC_CHUNK_SHIFT 10U
+#define TK_ATOMIC_CHUNK_SIZE (1U << TK_ATOMIC_CHUNK_SHIFT)
+#define TK_ATOMIC_MAX_CHUNKS 256U
+
 typedef struct {
+    _Atomic uint32_t gen; // odd = live, even/0 = freed
+    uint32_t _pad0;
     _Atomic int64_t val;
-    _Atomic int64_t refs;
-} TkAtomic;
+    uint8_t _pad1[48]; // 64-byte cache-line stride prevents false sharing across adjacent atomics
+} TkAtomicSlot;
 
-static inline void tk_atomic_release(TkAtomic* a) {
-    if (atomic_fetch_sub_explicit(&a->refs, 1, memory_order_acq_rel) == 1) {
-        free(a);
-    }
-}
+TK_GLOBAL_NOINIT(TkAtomicSlot* _Atomic tk_atomic_chunks[TK_ATOMIC_MAX_CHUNKS]);
+TK_GLOBAL(uint32_t tk_atomic_used, 1);
+TK_GLOBAL(uint32_t* tk_atomic_free_list, NULL);
+TK_GLOBAL(uint32_t tk_atomic_free_len, 0);
+TK_GLOBAL(uint32_t tk_atomic_free_cap, 0);
 
-static inline TkAtomic* tk_atomic_borrow(int64_t h) {
-    tk_sync_reg_lock();
-    TkAtomic* a = (TkAtomic*)tk_sync_reg_peek_locked(h, TK_SKIND_ATOMIC, NULL);
-    if (a) atomic_fetch_add_explicit(&a->refs, 1, memory_order_relaxed);
-    tk_sync_reg_unlock();
-    return a;
+static inline TkAtomicSlot* tk_atomic_lookup(int64_t h) {
+    uint64_t uh = (uint64_t)h;
+    uint8_t kind = (uint8_t)((uh >> 60) & 0xFU);
+    uint32_t idx = (uint32_t)(uh & 0xFFFFFFFFULL);
+    uint32_t gen = (uint32_t)((uh >> 32) & 0x0FFFFFFFULL);
+    if (__builtin_expect(kind != TK_SKIND_ATOMIC || idx == 0U || (gen & 1U) == 0U, 0)) return NULL;
+    uint32_t cidx = idx >> TK_ATOMIC_CHUNK_SHIFT;
+    if (__builtin_expect(cidx >= TK_ATOMIC_MAX_CHUNKS, 0)) return NULL;
+    TkAtomicSlot* chunk = atomic_load_explicit(&tk_atomic_chunks[cidx], memory_order_acquire);
+    if (__builtin_expect(!chunk, 0)) return NULL;
+    TkAtomicSlot* slot = &chunk[idx & (TK_ATOMIC_CHUNK_SIZE - 1U)];
+    if (__builtin_expect(atomic_load_explicit(&slot->gen, memory_order_acquire) != gen, 0)) return NULL;
+    return slot;
 }
 
 static TK_NOINLINE int64_t tk_atomic_new(int64_t init) {
-    TkAtomic* a = (TkAtomic*)malloc(sizeof(TkAtomic));
-    if (!a) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
-    atomic_init(&a->val, init);
-    atomic_init(&a->refs, 1);
-    return tk_sync_reg_alloc(TK_SKIND_ATOMIC, a);
+    tk_sync_reg_lock();
+    uint32_t idx = 0;
+    if (tk_atomic_free_len > 0U) {
+        idx = tk_atomic_free_list[--tk_atomic_free_len];
+    } else {
+        if (tk_atomic_used >= TK_ATOMIC_MAX_CHUNKS * TK_ATOMIC_CHUNK_SIZE) {
+            tk_sync_reg_unlock();
+            fprintf(stderr, "tektite: atomic handle table exhausted\n");
+            exit(1);
+        }
+        idx = tk_atomic_used++;
+    }
+    uint32_t cidx = idx >> TK_ATOMIC_CHUNK_SHIFT;
+    TkAtomicSlot* chunk = atomic_load_explicit(&tk_atomic_chunks[cidx], memory_order_relaxed);
+    if (!chunk) {
+        uintptr_t raw = (uintptr_t)calloc((size_t)TK_ATOMIC_CHUNK_SIZE + 1U, sizeof(TkAtomicSlot));
+        if (!raw) {
+            tk_sync_reg_unlock();
+            fprintf(stderr, "tektite: out of memory\n");
+            exit(1);
+        }
+        chunk = (TkAtomicSlot*)((raw + 63U) & ~(uintptr_t)63U);
+        atomic_store_explicit(&tk_atomic_chunks[cidx], chunk, memory_order_release);
+    }
+    TkAtomicSlot* slot = &chunk[idx & (TK_ATOMIC_CHUNK_SIZE - 1U)];
+    uint32_t prev = atomic_load_explicit(&slot->gen, memory_order_relaxed);
+    uint32_t gen = (prev == 0U) ? 1U : ((prev + 1U) & 0x0FFFFFFFU);
+    if ((gen & 1U) == 0U) gen = (gen + 1U) & 0x0FFFFFFFU;
+    if (gen == 0U) gen = 1U;
+    atomic_store_explicit(&slot->val, init, memory_order_relaxed);
+    atomic_store_explicit(&slot->gen, gen, memory_order_release);
+    tk_sync_reg_unlock();
+    return tk_sync_pack_handle(TK_SKIND_ATOMIC, gen, idx);
 }
 
 static inline int64_t tk_atomic_load(int64_t h) {
-    TkAtomic* a = tk_atomic_borrow(h);
-    if (!a) return 0;
-    int64_t v = atomic_load_explicit(&a->val, memory_order_seq_cst);
-    tk_atomic_release(a);
-    return v;
+    TkAtomicSlot* s = tk_atomic_lookup(h);
+    if (__builtin_expect(!s, 0)) return 0;
+    return atomic_load_explicit(&s->val, memory_order_seq_cst);
 }
 
 static inline int64_t tk_atomic_store(int64_t h, int64_t v) {
-    TkAtomic* a = tk_atomic_borrow(h);
-    if (!a) return 0;
-    atomic_store_explicit(&a->val, v, memory_order_seq_cst);
-    tk_atomic_release(a);
+    TkAtomicSlot* s = tk_atomic_lookup(h);
+    if (__builtin_expect(!s, 0)) return 0;
+    atomic_store_explicit(&s->val, v, memory_order_seq_cst);
     return v;
 }
 
 static inline int64_t tk_atomic_add(int64_t h, int64_t delta) {
-    TkAtomic* a = tk_atomic_borrow(h);
-    if (!a) return 0;
-    int64_t prev = atomic_fetch_add_explicit(&a->val, delta, memory_order_seq_cst);
-    tk_atomic_release(a);
-    return prev;
+    TkAtomicSlot* s = tk_atomic_lookup(h);
+    if (__builtin_expect(!s, 0)) return 0;
+    return atomic_fetch_add_explicit(&s->val, delta, memory_order_seq_cst);
 }
 
 static inline int64_t tk_atomic_cas(int64_t h, int64_t expected, int64_t desired) {
-    TkAtomic* a = tk_atomic_borrow(h);
-    if (!a) return 0;
+    TkAtomicSlot* s = tk_atomic_lookup(h);
+    if (__builtin_expect(!s, 0)) return 0;
     int64_t exp = expected;
-    int64_t ok = atomic_compare_exchange_strong_explicit(&a->val, &exp, desired, memory_order_seq_cst, memory_order_seq_cst) ? 1 : 0;
-    tk_atomic_release(a);
-    return ok;
+    return atomic_compare_exchange_strong_explicit(&s->val, &exp, desired, memory_order_seq_cst, memory_order_seq_cst) ? 1 : 0;
 }
 
 static TK_NOINLINE int64_t tk_atomic_free(int64_t h) {
-    TkAtomic* a = (TkAtomic*)tk_sync_reg_take(h, TK_SKIND_ATOMIC);
-    if (!a) return 0;
-    tk_atomic_release(a);
+    uint64_t uh = (uint64_t)h;
+    uint8_t kind = (uint8_t)((uh >> 60) & 0xFU);
+    uint32_t idx = (uint32_t)(uh & 0xFFFFFFFFULL);
+    uint32_t gen = (uint32_t)((uh >> 32) & 0x0FFFFFFFULL);
+    if (kind != TK_SKIND_ATOMIC || idx == 0U || (gen & 1U) == 0U) return 0;
+    uint32_t cidx = idx >> TK_ATOMIC_CHUNK_SHIFT;
+    if (cidx >= TK_ATOMIC_MAX_CHUNKS) return 0;
+    tk_sync_reg_lock();
+    TkAtomicSlot* chunk = atomic_load_explicit(&tk_atomic_chunks[cidx], memory_order_relaxed);
+    if (!chunk) { tk_sync_reg_unlock(); return 0; }
+    TkAtomicSlot* slot = &chunk[idx & (TK_ATOMIC_CHUNK_SIZE - 1U)];
+    if (atomic_load_explicit(&slot->gen, memory_order_relaxed) != gen) {
+        tk_sync_reg_unlock();
+        return 0;
+    }
+    uint32_t dead_gen = (gen + 1U) & 0x0FFFFFFFU; // even = dead
+    atomic_store_explicit(&slot->gen, dead_gen, memory_order_release);
+    if (tk_atomic_free_len == tk_atomic_free_cap) {
+        uint32_t ncap = tk_atomic_free_cap ? (tk_atomic_free_cap * 2U) : 256U;
+        uint32_t* nfl = (uint32_t*)realloc(tk_atomic_free_list, (size_t)ncap * sizeof(uint32_t));
+        if (nfl) {
+            tk_atomic_free_list = nfl;
+            tk_atomic_free_cap = ncap;
+        }
+    }
+    if (tk_atomic_free_len < tk_atomic_free_cap) {
+        tk_atomic_free_list[tk_atomic_free_len++] = idx;
+    }
+    tk_sync_reg_unlock();
     return 1;
 }
 
@@ -491,6 +551,9 @@ static DWORD WINAPI tk_win_thread_trampoline(LPVOID p) {
 }
 
 static TK_NOINLINE int64_t tk_thread_spawn_closure(int64_t cl_h, int64_t own_cl) {
+#ifdef TK_MT
+    atomic_store_explicit(&tk_mt_spawned, 1U, memory_order_release);
+#endif
     TkThread* t = (TkThread*)calloc(1, sizeof(TkThread));
     if (!t) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
     t->is_closure = 1;
@@ -507,6 +570,9 @@ static TK_NOINLINE int64_t tk_thread_spawn_closure(int64_t cl_h, int64_t own_cl)
 
 static TK_NOINLINE int64_t tk_thread_spawn_fn(int64_t fn_ptr, int64_t arg) {
     if (fn_ptr == 0) return 0;
+#ifdef TK_MT
+    atomic_store_explicit(&tk_mt_spawned, 1U, memory_order_release);
+#endif
     TkThread* t = (TkThread*)calloc(1, sizeof(TkThread));
     if (!t) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
     t->is_closure = 0;
@@ -712,6 +778,7 @@ typedef struct {
     int64_t fn_or_cl;
     int64_t arg;
     int64_t result;
+    // 0 = running, 1 = joiner sleeping on done_cv, 2 = finished fast, 3 = finished & signaled
     _Atomic int done;
     pthread_mutex_t done_mu;
     pthread_cond_t done_cv;
@@ -722,16 +789,28 @@ typedef struct TkPoolWorker {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     TkThread* job;
+    int busy;
     int shutdown;
+    int sleeping;
+    _Atomic int wake_flag;
     struct TkPoolWorker* next_idle;
 } TkPoolWorker;
 
+static inline void tk_sync_cpu_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
 #define TK_POOL_MAX 64
-static pthread_mutex_t tk_pool_mu = PTHREAD_MUTEX_INITIALIZER;
-static TkPoolWorker* tk_pool_idle = NULL;
-static TkPoolWorker* tk_pool_all[TK_POOL_MAX];
-static int tk_pool_count = 0;
-static int tk_pool_atexit_reg = 0;
+TK_GLOBAL(pthread_mutex_t tk_pool_mu, PTHREAD_MUTEX_INITIALIZER);
+TK_GLOBAL(TkPoolWorker* tk_pool_idle, NULL);
+TK_GLOBAL_NOINIT(TkPoolWorker* tk_pool_all[TK_POOL_MAX]);
+TK_GLOBAL(int tk_pool_count, 0);
+TK_GLOBAL(int tk_pool_shutting_down, 0);
+TK_GLOBAL(int tk_pool_atexit_reg, 0);
 
 static void tk_run_thread_job(TkThread* t) {
     if (t->is_closure) {
@@ -754,26 +833,63 @@ static void* tk_posix_thread_trampoline(void* p) {
     return NULL;
 }
 
+static inline uint64_t tk_sync_mono_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 static void* tk_pool_worker_loop(void* p) {
     TkPoolWorker* w = (TkPoolWorker*)p;
     for (;;) {
+        // Adaptive user-space spin (up to ~5ms, matching rayon/Go runtime worker spin) so
+        // back-to-back parallel waves wake in ~1us instead of suffering 400-1000us futex/C-state
+        // wakeup latency; parks on pthread_cond_wait after 5ms (0% idle CPU) and exits immediately
+        // when `w->wake_flag` is set by `tk_pool_shutdown`.
+        if (!atomic_load_explicit(&w->wake_flag, memory_order_acquire)) {
+            uint64_t t0 = tk_sync_mono_ns();
+            for (int spin = 0; spin < 100000; spin++) {
+                if (atomic_load_explicit(&w->wake_flag, memory_order_acquire)) break;
+                for (int k = 0; k < 32; k++) tk_sync_cpu_pause();
+                if ((spin & 63) == 63 && (tk_sync_mono_ns() - t0) >= 5000000ULL) break;
+            }
+        }
         pthread_mutex_lock(&w->mu);
-        while (!w->job && !w->shutdown) {
-            pthread_cond_wait(&w->cv, &w->mu);
+        if (!w->job && !w->shutdown) {
+            w->sleeping = 1;
+            while (!w->job && !w->shutdown) {
+                pthread_cond_wait(&w->cv, &w->mu);
+            }
+            w->sleeping = 0;
         }
         TkThread* t = w->job;
         w->job = NULL;
         int stop = w->shutdown;
+        atomic_store_explicit(&w->wake_flag, stop ? 1 : 0, memory_order_relaxed);
         pthread_mutex_unlock(&w->mu);
         if (t) {
             tk_run_thread_job(t);
-            pthread_mutex_lock(&t->done_mu);
-            atomic_store_explicit(&t->done, 1, memory_order_release);
-            pthread_cond_signal(&t->done_cv);
-            pthread_mutex_unlock(&t->done_mu);
+            // Clear `busy` BEFORE signaling `t->done` so any thread returning from
+            // `tk_thread_join` strictly happens-after `w->busy == 0`!
+            pthread_mutex_lock(&w->mu);
+            w->busy = 0;
+            stop = w->shutdown;
+            pthread_mutex_unlock(&w->mu);
+            int expected = 0;
+            if (!atomic_compare_exchange_strong_explicit(
+                    &t->done, &expected, 2, memory_order_acq_rel, memory_order_acquire)) {
+                pthread_mutex_lock(&t->done_mu);
+                atomic_store_explicit(&t->done, 3, memory_order_release);
+                pthread_cond_signal(&t->done_cv);
+                pthread_mutex_unlock(&t->done_mu);
+            }
         }
         if (stop) break;
         pthread_mutex_lock(&tk_pool_mu);
+        if (tk_pool_shutting_down) {
+            pthread_mutex_unlock(&tk_pool_mu);
+            break;
+        }
         w->next_idle = tk_pool_idle;
         tk_pool_idle = w;
         pthread_mutex_unlock(&tk_pool_mu);
@@ -789,6 +905,7 @@ static void* tk_pool_worker_loop(void* p) {
 
 static void tk_pool_shutdown(void) {
     pthread_mutex_lock(&tk_pool_mu);
+    tk_pool_shutting_down = 1;
     int n = tk_pool_count;
     tk_pool_idle = NULL;
     pthread_mutex_unlock(&tk_pool_mu);
@@ -797,12 +914,21 @@ static void tk_pool_shutdown(void) {
         if (!w) continue;
         pthread_mutex_lock(&w->mu);
         w->shutdown = 1;
-        pthread_cond_signal(&w->cv);
+        atomic_store_explicit(&w->wake_flag, 1, memory_order_release);
+        int is_busy = w->busy;
+        if (w->sleeping) pthread_cond_signal(&w->cv);
         pthread_mutex_unlock(&w->mu);
-        pthread_join(w->th, NULL);
-        pthread_cond_destroy(&w->cv);
-        pthread_mutex_destroy(&w->mu);
-        free(w);
+        if (!is_busy) {
+            // Idle worker (all user tasks joined): cleanly join & free for zero LSan leaks.
+            pthread_join(w->th, NULL);
+            pthread_cond_destroy(&w->cv);
+            pthread_mutex_destroy(&w->mu);
+            free(w);
+        } else {
+            // Unjoined/detached background task (e.g. accept loop or long sleep):
+            // detach instead of blocking process exit!
+            pthread_detach(w->th);
+        }
         tk_pool_all[i] = NULL;
     }
     tk_pool_count = 0;
@@ -810,14 +936,20 @@ static void tk_pool_shutdown(void) {
 
 static int tk_pool_dispatch(TkThread* t) {
     pthread_mutex_lock(&tk_pool_mu);
+    if (tk_pool_shutting_down) {
+        pthread_mutex_unlock(&tk_pool_mu);
+        return 0;
+    }
     TkPoolWorker* w = tk_pool_idle;
     if (w) {
         tk_pool_idle = w->next_idle;
         w->next_idle = NULL;
         pthread_mutex_unlock(&tk_pool_mu);
         pthread_mutex_lock(&w->mu);
+        w->busy = 1;
         w->job = t;
-        pthread_cond_signal(&w->cv);
+        atomic_store_explicit(&w->wake_flag, 1, memory_order_release);
+        if (w->sleeping) pthread_cond_signal(&w->cv);
         pthread_mutex_unlock(&w->mu);
         return 1;
     }
@@ -826,7 +958,9 @@ static int tk_pool_dispatch(TkThread* t) {
         if (w) {
             pthread_mutex_init(&w->mu, NULL);
             pthread_cond_init(&w->cv, NULL);
+            w->busy = 1;
             w->job = t;
+            atomic_store_explicit(&w->wake_flag, 1, memory_order_relaxed);
             if (pthread_create(&w->th, NULL, tk_pool_worker_loop, w) == 0) {
                 tk_pool_all[tk_pool_count++] = w;
                 if (!tk_pool_atexit_reg) {
@@ -846,16 +980,15 @@ static int tk_pool_dispatch(TkThread* t) {
 }
 
 static TK_NOINLINE int64_t tk_thread_spawn_common(TkThread* t) {
+#ifdef TK_MT
+    atomic_store_explicit(&tk_mt_spawned, 1U, memory_order_release);
+#endif
     t->pooled = 1;
     atomic_store_explicit(&t->done, 0, memory_order_relaxed);
-    pthread_mutex_init(&t->done_mu, NULL);
-    pthread_cond_init(&t->done_cv, NULL);
     if (tk_pool_dispatch(t)) {
         return tk_sync_reg_alloc(TK_SKIND_THREAD, t);
     }
     t->pooled = 0;
-    pthread_cond_destroy(&t->done_cv);
-    pthread_mutex_destroy(&t->done_mu);
     if (pthread_create(&t->th, NULL, tk_posix_thread_trampoline, t) != 0) {
         if (t->is_closure && t->own_closure) tk_closure_free(t->fn_or_cl);
         free(t);
@@ -865,6 +998,9 @@ static TK_NOINLINE int64_t tk_thread_spawn_common(TkThread* t) {
 }
 
 static TK_NOINLINE int64_t tk_thread_spawn_closure(int64_t cl_h, int64_t own_cl) {
+#ifdef TK_MT
+    atomic_store_explicit(&tk_mt_spawned, 1U, memory_order_release);
+#endif
     TkThread* t = (TkThread*)calloc(1, sizeof(TkThread));
     if (!t) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
     t->is_closure = 1;
@@ -875,6 +1011,9 @@ static TK_NOINLINE int64_t tk_thread_spawn_closure(int64_t cl_h, int64_t own_cl)
 
 static TK_NOINLINE int64_t tk_thread_spawn_fn(int64_t fn_ptr, int64_t arg) {
     if (fn_ptr == 0) return 0;
+#ifdef TK_MT
+    atomic_store_explicit(&tk_mt_spawned, 1U, memory_order_release);
+#endif
     TkThread* t = (TkThread*)calloc(1, sizeof(TkThread));
     if (!t) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
     t->is_closure = 0;
@@ -888,13 +1027,29 @@ static TK_NOINLINE int64_t tk_thread_join(int64_t h) {
     TkThread* t = (TkThread*)tk_sync_reg_take(h, TK_SKIND_THREAD);
     if (!t) return 0;
     if (t->pooled) {
-        pthread_mutex_lock(&t->done_mu);
-        while (atomic_load_explicit(&t->done, memory_order_acquire) == 0) {
-            pthread_cond_wait(&t->done_cv, &t->done_mu);
+        int done = atomic_load_explicit(&t->done, memory_order_acquire);
+        if (done != 2) {
+            for (int spin = 0; spin < 512; spin++) {
+                done = atomic_load_explicit(&t->done, memory_order_acquire);
+                if (done == 2) break;
+                for (int k = 0; k < 16; k++) tk_sync_cpu_pause();
+            }
         }
-        pthread_mutex_unlock(&t->done_mu);
-        pthread_cond_destroy(&t->done_cv);
-        pthread_mutex_destroy(&t->done_mu);
+        if (done != 2) {
+            pthread_mutex_init(&t->done_mu, NULL);
+            pthread_cond_init(&t->done_cv, NULL);
+            pthread_mutex_lock(&t->done_mu);
+            int expected = 0;
+            if (atomic_compare_exchange_strong_explicit(
+                    &t->done, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
+                while (atomic_load_explicit(&t->done, memory_order_acquire) != 3) {
+                    pthread_cond_wait(&t->done_cv, &t->done_mu);
+                }
+            }
+            pthread_mutex_unlock(&t->done_mu);
+            pthread_cond_destroy(&t->done_cv);
+            pthread_mutex_destroy(&t->done_mu);
+        }
     } else {
         pthread_join(t->th, NULL);
     }

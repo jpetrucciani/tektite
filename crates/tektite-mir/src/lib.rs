@@ -85,12 +85,25 @@ fn lower_to_mir_internal(
         }
     }
 
-    let mut generic_fn_decls: BTreeMap<String, &FnDecl> = BTreeMap::new();
+    let extract_hints = |attrs: &[tektite_syntax::ast::Attr]| -> CodegenHints {
+        let mut h = CodegenHints::default();
+        for a in attrs {
+            match a {
+                tektite_syntax::ast::Attr::Inline(mode, _) => h.inline = *mode,
+                tektite_syntax::ast::Attr::Hot(_) => h.hot = true,
+                tektite_syntax::ast::Attr::Cold(_) => h.cold = true,
+                tektite_syntax::ast::Attr::ThreadedDispatch(_) => h.threaded_dispatch = true,
+                _ => {}
+            }
+        }
+        h
+    };
+    let mut generic_fn_decls: BTreeMap<String, (&FnDecl, CodegenHints)> = BTreeMap::new();
     for item in &hir.items {
         if let HirItemKind::Fn(f) = &item.kind
             && !f.sig.generics.is_empty()
         {
-            generic_fn_decls.insert(f.sig.name.clone(), f);
+            generic_fn_decls.insert(f.sig.name.clone(), (f, extract_hints(&item.attrs)));
         }
     }
     let mut mono_queue: Vec<(String, String, BTreeMap<String, Ty>)> = Vec::new();
@@ -105,7 +118,7 @@ fn lower_to_mir_internal(
                 if !f.sig.generics.is_empty() {
                     continue;
                 }
-                let mf = lower_fn(
+                let mut mf = lower_fn(
                     f,
                     &f.sig.name,
                     env,
@@ -120,6 +133,7 @@ fn lower_to_mir_internal(
                     &mut lifted_closures,
                     &mut closure_counter,
                 );
+                mf.codegen_hints = extract_hints(&item.attrs);
                 functions.push(mf);
             }
             HirItemKind::Test(t) => {
@@ -213,10 +227,10 @@ fn lower_to_mir_internal(
             break;
         }
         mono_count += 1;
-        if let Some(&template) = generic_fn_decls.get(&base_name) {
+        if let Some(&(template, hints)) = generic_fn_decls.get(&base_name) {
             let mut spec_decl = template.clone();
             spec_decl.sig.name = mangled;
-            let mf = lower_fn(
+            let mut mf = lower_fn(
                 &spec_decl,
                 &base_name,
                 env,
@@ -231,6 +245,7 @@ fn lower_to_mir_internal(
                 &mut lifted_closures,
                 &mut closure_counter,
             );
+            mf.codegen_hints = hints;
             functions.push(mf);
         }
     }
@@ -452,6 +467,7 @@ fn synthesize_drop_glue_functions(
             assumptions: Vec::new(),
             source_file: String::new(),
             source_line: 0,
+            codegen_hints: CodegenHints::default(),
         });
     }
 
@@ -591,6 +607,7 @@ fn synthesize_drop_glue_functions(
             assumptions: Vec::new(),
             source_file: String::new(),
             source_line: 0,
+            codegen_hints: CodegenHints::default(),
         });
     }
 
@@ -776,6 +793,7 @@ fn lower_fn(
         assumptions,
         source_file: String::new(),
         source_line: 0,
+        codegen_hints: CodegenHints::default(),
     }
 }
 
@@ -4044,6 +4062,73 @@ impl<'a> MirBuilder<'a> {
                         self.push_inst(MirInst::I64ToF64Bits(r, bits));
                         return (r, MirType::F64);
                     }
+                    if fname == "arr_dot_f64_range" && args.len() == 5 {
+                        let (av, _) = self.lower_expr(&args[0].value);
+                        let (ao, _) = self.lower_expr(&args[1].value);
+                        let (bv, _) = self.lower_expr(&args[2].value);
+                        let (bo, _) = self.lower_expr(&args[3].value);
+                        let (lv, _) = self.lower_expr(&args[4].value);
+                        let bits = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::Call {
+                            dst: Some(bits),
+                            callee: "arr_dot_f64_range_bits".to_string(),
+                            args: vec![av, ao, bv, bo, lv],
+                        });
+                        let r = self.new_vreg(MirType::F64);
+                        self.push_inst(MirInst::I64ToF64Bits(r, bits));
+                        return (r, MirType::F64);
+                    }
+                    if fname == "buf_parse_f64_range" && args.len() >= 3 {
+                        let (bv, _) = self.lower_expr(&args[0].value);
+                        let (ov, _) = self.lower_expr(&args[1].value);
+                        let (lv, _) = self.lower_expr(&args[2].value);
+                        let def_bits = if let Some(arg3) = args.get(3) {
+                            let (dv, dty) = self.lower_expr(&arg3.value);
+                            let dfv = if dty == MirType::F64 {
+                                dv
+                            } else {
+                                let c = self.new_vreg(MirType::F64);
+                                self.push_inst(MirInst::CastIntToFloat(c, dv));
+                                c
+                            };
+                            let b = self.new_vreg(MirType::I64);
+                            self.push_inst(MirInst::F64ToBits(b, dfv));
+                            b
+                        } else {
+                            let z = self.new_vreg(MirType::I64);
+                            self.push_inst(MirInst::ConstInt(z, 0));
+                            z
+                        };
+                        let bits = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::Call {
+                            dst: Some(bits),
+                            callee: "buf_parse_f64_range_bits".to_string(),
+                            args: vec![bv, ov, lv, def_bits],
+                        });
+                        let r = self.new_vreg(MirType::F64);
+                        self.push_inst(MirInst::I64ToF64Bits(r, bits));
+                        return (r, MirType::F64);
+                    }
+                    if fname == "buf_push_f64" && args.len() == 2 {
+                        let (bv, _) = self.lower_expr(&args[0].value);
+                        let (av, aty) = self.lower_expr(&args[1].value);
+                        let fv = if aty == MirType::F64 {
+                            av
+                        } else {
+                            let c = self.new_vreg(MirType::F64);
+                            self.push_inst(MirInst::CastIntToFloat(c, av));
+                            c
+                        };
+                        let bits = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::F64ToBits(bits, fv));
+                        let r = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::Call {
+                            dst: Some(r),
+                            callee: "buf_push_f64_bits".to_string(),
+                            args: vec![bv, bits],
+                        });
+                        return (r, MirType::I64);
+                    }
                     if fname == "str_from_f64"
                         && let Some(arg) = args.first()
                     {
@@ -5301,6 +5386,7 @@ impl<'a> MirBuilder<'a> {
             assumptions: Vec::new(),
             source_file: String::new(),
             source_line: 0,
+            codegen_hints: CodegenHints::default(),
         };
         self.lifted_closures.push(lifted_fn);
 
@@ -6340,6 +6426,7 @@ pub fn loop_work(n: i64, k: i64) -> i64 {
             assumptions: Vec::new(),
             source_file: String::new(),
             source_line: 0,
+            codegen_hints: CodegenHints::default(),
         };
         let errs = verify::verify_function(&broken).expect_err("expected verify errors");
         assert!(

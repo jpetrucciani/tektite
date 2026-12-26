@@ -259,31 +259,136 @@ impl<'a> Parser<'a> {
     }
 
     fn try_parse_attr(&mut self) -> Option<Attr> {
+        let mut bracket_start: Option<Span> = None;
+        if self.at(&TokenKind::Hash) && matches!(self.peek_at(1).kind, TokenKind::LBracket) {
+            bracket_start = Some(self.bump().span);
+            self.bump(); // `[`
+        }
         let TokenKind::Ident(name) = &self.peek().kind else {
+            if let Some(bs) = bracket_start {
+                self.diags.push(Diagnostic::error(
+                    "E0105",
+                    Category::Syntax,
+                    "expected attribute name inside `#[...]`",
+                    bs,
+                ));
+                while !self.at(&TokenKind::RBracket) && !self.at_eof() {
+                    self.bump();
+                }
+                let _ = self.eat(&TokenKind::RBracket);
+            }
             return None;
         };
-        if name == "total" {
+        let finish_bracket = |this: &mut Self, attr: Attr| -> Attr {
+            if let Some(bs) = bracket_start {
+                let end = this.expect(&TokenKind::RBracket, "`]`");
+                match attr {
+                    Attr::Export(t, _) => Attr::Export(t, bs.merge(end)),
+                    Attr::ReprC(_) => Attr::ReprC(bs.merge(end)),
+                    Attr::Endian(e, _) => Attr::Endian(e, bs.merge(end)),
+                    Attr::Derive(d, _) => Attr::Derive(d, bs.merge(end)),
+                    Attr::Cmd {
+                        name,
+                        version,
+                        about,
+                        ..
+                    } => Attr::Cmd {
+                        name,
+                        version,
+                        about,
+                        span: bs.merge(end),
+                    },
+                    Attr::Total(_) => Attr::Total(bs.merge(end)),
+                    Attr::Budget {
+                        max_heap_allocs, ..
+                    } => Attr::Budget {
+                        max_heap_allocs,
+                        span: bs.merge(end),
+                    },
+                    Attr::Inline(h, _) => Attr::Inline(h, bs.merge(end)),
+                    Attr::Hot(_) => Attr::Hot(bs.merge(end)),
+                    Attr::Cold(_) => Attr::Cold(bs.merge(end)),
+                    Attr::ThreadedDispatch(_) => Attr::ThreadedDispatch(bs.merge(end)),
+                }
+            } else {
+                attr
+            }
+        };
+        let name_str = name.clone();
+        if matches!(
+            name_str.as_str(),
+            "total" | "hot" | "cold" | "threaded_dispatch"
+        ) {
             let start = self.bump().span;
             let end = if self.eat(&TokenKind::LParen) {
                 self.expect(&TokenKind::RParen, "`)`")
             } else {
                 start
             };
-            return Some(Attr::Total(start.merge(end)));
+            let sp = start.merge(end);
+            let attr = match name_str.as_str() {
+                "hot" => Attr::Hot(sp),
+                "cold" => Attr::Cold(sp),
+                "threaded_dispatch" => Attr::ThreadedDispatch(sp),
+                _ => Attr::Total(sp),
+            };
+            return Some(finish_bracket(self, attr));
+        }
+        if name_str == "inline" {
+            let start = self.bump().span;
+            let (hint, end) = if self.eat(&TokenKind::LParen) {
+                let (mode, mspan) = self.expect_ident("inline mode (`always` or `never`)");
+                let h = match mode.as_str() {
+                    "always" => InlineHint::Always,
+                    "never" => InlineHint::Never,
+                    _ => {
+                        self.diags.push(Diagnostic::error(
+                            "E0105",
+                            Category::Syntax,
+                            format!("unknown inline mode `{mode}`; expected `always` or `never`"),
+                            mspan,
+                        ));
+                        InlineHint::Inline
+                    }
+                };
+                let e = self.expect(&TokenKind::RParen, "`)`");
+                (h, e)
+            } else {
+                (InlineHint::Inline, start)
+            };
+            return Some(finish_bracket(self, Attr::Inline(hint, start.merge(end))));
         }
         if !matches!(
-            name.as_str(),
+            name_str.as_str(),
             "export" | "repr" | "endian" | "derive" | "cmd" | "budget"
         ) {
+            if let Some(bs) = bracket_start {
+                self.diags.push(Diagnostic::error(
+                    "E0105",
+                    Category::Syntax,
+                    format!("unknown attribute `{name_str}`"),
+                    bs.merge(self.peek().span),
+                ));
+                while !self.at(&TokenKind::RBracket) && !self.at_eof() {
+                    self.bump();
+                }
+                let _ = self.eat(&TokenKind::RBracket);
+            }
             return None;
         }
         if !matches!(self.peek_at(1).kind, TokenKind::LParen) {
+            if bracket_start.is_some() {
+                while !self.at(&TokenKind::RBracket) && !self.at_eof() {
+                    self.bump();
+                }
+                let _ = self.eat(&TokenKind::RBracket);
+            }
             return None;
         }
-        let name = name.clone();
+        let name = name_str;
         let start = self.bump().span;
         self.expect(&TokenKind::LParen, "`(`");
-        match name.as_str() {
+        let parsed = match name.as_str() {
             "export" => {
                 let (target_name, tspan) = self.expect_ident("export target (`c` or `python`)");
                 let target = match target_name.as_str() {
@@ -427,7 +532,8 @@ impl<'a> Parser<'a> {
                 })
             }
             _ => unreachable!(),
-        }
+        };
+        parsed.map(|a| finish_bracket(self, a))
     }
 
     fn parse_import(&mut self) -> ImportDecl {

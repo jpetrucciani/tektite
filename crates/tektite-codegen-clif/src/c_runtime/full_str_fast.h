@@ -21,8 +21,14 @@ extern const TkRtStrView* _Atomic TK_RT_STR_CHUNKS[2048];
 extern _Atomic size_t TK_RT_STR_LEN;
 extern _Atomic uint64_t TK_RT_STR_FAST_OK;
 
+typedef struct {
+    TkRtStrView* _Atomic chunks[512];
+    _Atomic size_t len;
+} TkMtCstrTable;
+
 extern TkRtStrView* _Atomic TK_RT_CSTR_CHUNKS[2048];
 extern _Atomic size_t TK_RT_CSTR_LEN;
+extern TkMtCstrTable* _Atomic TK_RT_MTCSTR_TABLES[4096];
 
 extern const TkRtSvecView* _Atomic TK_RT_SVEC_CHUNKS[512];
 extern _Atomic size_t TK_RT_SVEC_LEN;
@@ -31,13 +37,25 @@ extern _Atomic uint64_t TK_RT_SVEC_FAST_OK;
 extern int64_t tk_rt_str_new_raw(const uint8_t* ptr, int64_t len);
 extern int64_t tk_rt_str_new_utf8(const uint8_t* ptr, int64_t len);
 extern int64_t tk_rt_str_free(int64_t id);
+extern int64_t tk_rt_str_arena_mark(void);
+extern int64_t tk_rt_str_arena_reset(int64_t mark);
 extern int64_t tk_rt_str_copy_to_buf(int64_t id, uint8_t* dst, int64_t cap);
+#ifdef TK_HAS_FULL_RUNTIME
 extern int64_t tk_rt_regex_find_bounds(int64_t re_id, int64_t text, int64_t start);
 extern int64_t tk_rt_regex_find_bounds_raw(int64_t re_id, const uint8_t* ptr, int64_t len, int64_t start);
 extern int64_t tk_rt_regex_is_match(int64_t re_id, int64_t text);
 extern int64_t tk_rt_regex_is_match_raw(int64_t re_id, const uint8_t* ptr, int64_t len);
 extern int64_t tk_rt_sqlite_bind_str(int64_t stmt_id, int64_t idx, int64_t val_id);
 extern int64_t tk_rt_sqlite_bind_str_raw(int64_t stmt_id, int64_t idx, const uint8_t* ptr, int64_t len);
+typedef struct {
+    int32_t kind;
+    int32_t idx;
+    int64_t val;
+    const uint8_t* ptr;
+} TkSqlBindOp;
+extern int64_t tk_rt_sqlite_exec_bound(int64_t stmt_id, const TkSqlBindOp* ops, int64_t n_ops, int64_t do_reset);
+extern int64_t tk_rt_sqlite_query_json_bound(int64_t stmt_id, const TkSqlBindOp* ops, int64_t n_ops, int64_t do_reset);
+#endif
 extern int64_t tk_rt_str_len(int64_t id);
 extern int64_t tk_rt_str_byte_at(int64_t id, int64_t idx);
 extern int64_t tk_rt_str_eq(int64_t a, int64_t b);
@@ -67,21 +85,170 @@ extern int64_t tk_rt_stdout_write(int64_t s);
 #define TK_FCSTR_TAG_SHIFT 56
 #define TK_FCSTR_TAG 0x7EULL
 #define TK_FCSTR_TAG_MASK (TK_FCSTR_TAG << TK_FCSTR_TAG_SHIFT)
+#define TK_MTCSTR_TAG 0x7DULL
+#define TK_MTCSTR_TAG_MASK (TK_MTCSTR_TAG << TK_FCSTR_TAG_SHIFT)
 #define TK_FCSTR_BLOCK_SIZE 65536ULL
 #define TK_FCSTR_MAX_BYTES (64ULL << 20)
 
-static TkRtStrView* tk_fcstr_chunks[2048];
-static size_t tk_fcstr_len = 0;
-static uint8_t* tk_fcstr_blocks[1024];
-static size_t tk_fcstr_block_count = 0;
-static uint8_t* tk_fcstr_cur_block = NULL;
-static size_t tk_fcstr_cur_used = 0;
-static size_t tk_fcstr_total_bytes = 0;
-static size_t tk_fcstr_owned_top_slot = 0;
-static int tk_fcstr_atexit_reg = 0;
-static int64_t tk_fcstr_empty_id = 0;
+typedef struct TkFcstrLargeNode {
+    void* ptr;
+    size_t len;
+    struct TkFcstrLargeNode* next;
+} TkFcstrLargeNode;
+
+TK_GLOBAL_NOINIT(TkRtStrView* tk_fcstr_chunks[2048]);
+TK_GLOBAL(size_t tk_fcstr_len, 0);
+TK_GLOBAL_NOINIT(uint8_t* tk_fcstr_blocks[1024]);
+TK_GLOBAL(size_t tk_fcstr_block_count, 0);
+TK_GLOBAL(uint8_t* tk_fcstr_cur_block, NULL);
+TK_GLOBAL(size_t tk_fcstr_cur_used, 0);
+TK_GLOBAL(size_t tk_fcstr_total_bytes, 0);
+TK_GLOBAL(size_t tk_fcstr_owned_top_slot, 0);
+TK_GLOBAL(int tk_fcstr_atexit_reg, 0);
+TK_GLOBAL(int64_t tk_fcstr_empty_id, 0);
+TK_GLOBAL(TkFcstrLargeNode* tk_fcstr_large_head, NULL);
+
+#ifdef TK_MT
+typedef struct TkMtCstrAllocNode {
+    void* ptr;
+    struct TkMtCstrAllocNode* next;
+} TkMtCstrAllocNode;
+
+TK_GLOBAL(_Atomic uint32_t tk_mtcstr_tid_ctr, 0U);
+TK_GLOBAL(_Atomic int tk_mtcstr_atexit_reg, 0);
+TK_GLOBAL(TkMtCstrAllocNode* _Atomic tk_mtcstr_alloc_head, NULL);
+TK_GLOBAL(TK_TLS uint32_t tk_mtcstr_tid, 0U);
+TK_GLOBAL(TK_TLS TkMtCstrTable* tk_mtcstr_tbl, NULL);
+TK_GLOBAL(TK_TLS size_t tk_mtcstr_len, 0);
+TK_GLOBAL(TK_TLS uint8_t* tk_mtcstr_cur_block, NULL);
+TK_GLOBAL(TK_TLS size_t tk_mtcstr_cur_used, 0);
+TK_GLOBAL(TK_TLS size_t tk_mtcstr_total_bytes, 0);
+
+static void tk_mtcstr_track_ptr(void* p) {
+    TkMtCstrAllocNode* node = (TkMtCstrAllocNode*)malloc(sizeof(TkMtCstrAllocNode));
+    if (!node) return;
+    node->ptr = p;
+    TkMtCstrAllocNode* head = atomic_load_explicit(&tk_mtcstr_alloc_head, memory_order_relaxed);
+    do {
+        node->next = head;
+    } while (!atomic_compare_exchange_weak_explicit(
+        &tk_mtcstr_alloc_head, &head, node, memory_order_release, memory_order_relaxed));
+}
+
+static void tk_mtcstr_cleanup(void) {
+    for (size_t i = 0; i < 4096; i++) {
+        atomic_store_explicit(&TK_RT_MTCSTR_TABLES[i], NULL, memory_order_relaxed);
+    }
+    TkMtCstrAllocNode* cur = atomic_exchange_explicit(&tk_mtcstr_alloc_head, NULL, memory_order_acquire);
+    while (cur) {
+        TkMtCstrAllocNode* next = cur->next;
+        free(cur->ptr);
+        free(cur);
+        cur = next;
+    }
+}
+
+static TK_NOINLINE TkMtCstrTable* tk_mtcstr_ensure_tbl(void) {
+    if (__builtin_expect(tk_mtcstr_tbl != NULL, 1)) return tk_mtcstr_tbl;
+    if (atomic_exchange_explicit(&tk_mtcstr_atexit_reg, 1, memory_order_acq_rel) == 0) {
+        atexit(tk_mtcstr_cleanup);
+    }
+    uint32_t tid = atomic_fetch_add_explicit(&tk_mtcstr_tid_ctr, 1U, memory_order_relaxed) + 1U;
+    if (tid >= 4096U) return NULL;
+    TkMtCstrTable* tbl = (TkMtCstrTable*)calloc(1, sizeof(TkMtCstrTable));
+    if (!tbl) return NULL;
+    tk_mtcstr_track_ptr(tbl);
+    tk_mtcstr_tid = tid;
+    tk_mtcstr_tbl = tbl;
+    atomic_store_explicit(&TK_RT_MTCSTR_TABLES[tid], tbl, memory_order_release);
+    return tbl;
+}
+
+static TK_NOINLINE TkRtStrView* tk_mtcstr_alloc_chunk(TkMtCstrTable* tbl, size_t cidx) {
+    TkRtStrView* ch = (TkRtStrView*)calloc(4096, sizeof(TkRtStrView));
+    if (!ch) return NULL;
+    tk_mtcstr_track_ptr(ch);
+    atomic_store_explicit(&tbl->chunks[cidx], ch, memory_order_release);
+    return ch;
+}
+
+static TK_NOINLINE uint8_t* tk_mtcstr_alloc_block(void) {
+    if (tk_mtcstr_total_bytes >= TK_FCSTR_MAX_BYTES) return NULL;
+    uint8_t* blk = (uint8_t*)malloc(TK_FCSTR_BLOCK_SIZE);
+    if (!blk) return NULL;
+    tk_mtcstr_track_ptr(blk);
+    tk_mtcstr_cur_block = blk;
+    tk_mtcstr_cur_used = 0;
+    tk_mtcstr_total_bytes += TK_FCSTR_BLOCK_SIZE;
+    return blk;
+}
+
+static inline int64_t tk_mtcstr_new_view(const uint8_t* ptr, int64_t len) {
+    if (len < 0 || tk_mtcstr_len >= (512ULL * 4096ULL - 4)) return tk_rt_str_new_utf8(ptr, len);
+    TkMtCstrTable* tbl = tk_mtcstr_ensure_tbl();
+    if (!tbl) return tk_rt_str_new_utf8(ptr, len);
+    size_t idx = tk_mtcstr_len;
+    size_t cidx = idx >> 12;
+    TkRtStrView* ch = atomic_load_explicit(&tbl->chunks[cidx], memory_order_relaxed);
+    if (__builtin_expect(!ch, 0)) {
+        ch = tk_mtcstr_alloc_chunk(tbl, cidx);
+        if (!ch) return tk_rt_str_new_utf8(ptr, len);
+    }
+    ch[idx & 4095].ptr = ptr ? ptr : (const uint8_t*)"";
+    ch[idx & 4095].len = (size_t)len;
+    tk_mtcstr_len = idx + 1;
+    atomic_store_explicit(&tbl->len, idx + 1, memory_order_release);
+    return (int64_t)(TK_MTCSTR_TAG_MASK | (((uint64_t)tk_mtcstr_tid) << 32) | (uint64_t)(idx + 1));
+}
+
+static inline int64_t tk_mtcstr_new_utf8(const uint8_t* ptr, int64_t len) {
+    if (len < 0 || len > (16LL << 20) || (len > 0 && !ptr) || tk_mtcstr_len >= (512ULL * 4096ULL - 4)) {
+        return tk_rt_str_new_utf8(ptr, len);
+    }
+    if (len == 0) return tk_mtcstr_new_view((const uint8_t*)"", 0);
+    TkMtCstrTable* tbl = tk_mtcstr_ensure_tbl();
+    if (!tbl) return tk_rt_str_new_utf8(ptr, len);
+    size_t n = (size_t)len;
+    uint8_t* dst = NULL;
+    if (__builtin_expect(n <= 4096, 1)) {
+        if (__builtin_expect(!tk_mtcstr_cur_block || tk_mtcstr_cur_used + n > TK_FCSTR_BLOCK_SIZE, 0)) {
+            if (!tk_mtcstr_alloc_block()) return tk_rt_str_new_utf8(ptr, len);
+        }
+        dst = tk_mtcstr_cur_block + tk_mtcstr_cur_used;
+        memcpy(dst, ptr, n);
+        tk_mtcstr_cur_used += n;
+    } else {
+        if (tk_mtcstr_total_bytes + n > TK_FCSTR_MAX_BYTES) return tk_rt_str_new_utf8(ptr, len);
+        dst = (uint8_t*)malloc(n);
+        if (!dst) return tk_rt_str_new_utf8(ptr, len);
+        memcpy(dst, ptr, n);
+        tk_mtcstr_total_bytes += n;
+        tk_mtcstr_track_ptr(dst);
+    }
+    size_t idx = tk_mtcstr_len;
+    size_t cidx = idx >> 12;
+    TkRtStrView* ch = atomic_load_explicit(&tbl->chunks[cidx], memory_order_relaxed);
+    if (__builtin_expect(!ch, 0)) {
+        ch = tk_mtcstr_alloc_chunk(tbl, cidx);
+        if (!ch) return tk_rt_str_new_utf8(ptr, len);
+    }
+    ch[idx & 4095].ptr = dst;
+    ch[idx & 4095].len = n;
+    tk_mtcstr_len = idx + 1;
+    atomic_store_explicit(&tbl->len, idx + 1, memory_order_release);
+    return (int64_t)(TK_MTCSTR_TAG_MASK | (((uint64_t)tk_mtcstr_tid) << 32) | (uint64_t)(idx + 1));
+}
+#endif
 
 static void tk_fcstr_cleanup(void) {
+    TkFcstrLargeNode* ln = tk_fcstr_large_head;
+    tk_fcstr_large_head = NULL;
+    while (ln) {
+        TkFcstrLargeNode* nx = ln->next;
+        free(ln->ptr);
+        free(ln);
+        ln = nx;
+    }
     for (size_t i = 0; i < tk_fcstr_block_count; i++) {
         free(tk_fcstr_blocks[i]);
         tk_fcstr_blocks[i] = NULL;
@@ -127,10 +294,17 @@ static TK_NOINLINE uint8_t* tk_fcstr_alloc_block(void) {
     return blk;
 }
 
-TK_INLINE int64_t tk_fstr_new_view(const uint8_t* ptr, int64_t len) {
-#ifndef TK_MT
+#ifdef TK_MT
+TK_TINY_INLINE int tk_fcstr_can_alloc(void) {
+    return atomic_load_explicit(&tk_mt_spawned, memory_order_relaxed) == 0U;
+}
+#else
+TK_TINY_INLINE int tk_fcstr_can_alloc(void) { return 1; }
+#endif
+
+static inline int64_t tk_fstr_new_view(const uint8_t* ptr, int64_t len) {
     if (__builtin_expect(
-            len >= 0 && tk_fcstr_len < (2048ULL * 4096ULL - 4) &&
+            tk_fcstr_can_alloc() && len >= 0 && tk_fcstr_len < (2048ULL * 4096ULL - 4) &&
                 atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0,
             1)) {
         if (len == 0 && tk_fcstr_empty_id != 0) return tk_fcstr_empty_id;
@@ -149,17 +323,60 @@ TK_INLINE int64_t tk_fstr_new_view(const uint8_t* ptr, int64_t len) {
         if (len == 0) tk_fcstr_empty_id = id;
         return id;
     }
+#ifdef TK_MT
+    if (atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0) {
+        return tk_mtcstr_new_view(ptr, len);
+    }
 #endif
     return tk_rt_str_new_utf8(ptr, len);
 }
 
-TK_INLINE int64_t tk_fstr_new_utf8(const uint8_t* ptr, int64_t len) {
-#ifndef TK_MT
+static TK_NOINLINE int64_t tk_fcstr_new_large_utf8(const uint8_t* ptr, int64_t len) {
+    if (len <= 0 || !ptr) return tk_rt_str_new_utf8(ptr, len);
+    size_t n = (size_t)len;
+    if (tk_fcstr_total_bytes + n > TK_FCSTR_MAX_BYTES) return tk_rt_str_new_utf8(ptr, len);
+    uint8_t* heap = (uint8_t*)malloc(n);
+    if (!heap) return tk_rt_str_new_utf8(ptr, len);
+    TkFcstrLargeNode* node = (TkFcstrLargeNode*)malloc(sizeof(TkFcstrLargeNode));
+    if (!node) {
+        free(heap);
+        return tk_rt_str_new_utf8(ptr, len);
+    }
+    if (!tk_fcstr_atexit_reg) {
+        tk_fcstr_atexit_reg = 1;
+        atexit(tk_fcstr_cleanup);
+    }
+    memcpy(heap, ptr, n);
+    node->ptr = heap;
+    node->len = n;
+    node->next = tk_fcstr_large_head;
+    tk_fcstr_large_head = node;
+    tk_fcstr_total_bytes += n;
+    size_t idx = tk_fcstr_len;
+    size_t cidx = idx >> 12;
+    TkRtStrView* ch = tk_fcstr_chunks[cidx];
+    if (__builtin_expect(!ch, 0)) {
+        ch = tk_fcstr_alloc_chunk(cidx);
+        if (!ch) return tk_rt_str_new_utf8(ptr, len);
+    }
+    ch[idx & 4095].ptr = heap;
+    ch[idx & 4095].len = n;
+    tk_fcstr_len = idx + 1;
+    tk_fcstr_owned_top_slot = 0;
+    atomic_store_explicit(&TK_RT_CSTR_LEN, idx + 1, memory_order_release);
+    return (int64_t)(TK_FCSTR_TAG_MASK | (uint64_t)(idx + 1));
+}
+
+static inline int64_t tk_fstr_new_utf8(const uint8_t* ptr, int64_t len) {
     if (__builtin_expect(
-            len >= 0 && len <= 4096 && tk_fcstr_len < (2048ULL * 4096ULL - 4) &&
+            tk_fcstr_can_alloc() && len >= 0 && len <= (16LL << 20) && (len == 0 || ptr != NULL) &&
+                tk_fcstr_len < (2048ULL * 4096ULL - 4) &&
                 atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0,
             1)) {
         if (len == 0) return tk_fstr_new_view((const uint8_t*)"", 0);
+        if (__builtin_expect(len > 4096, 0)) {
+            return tk_fcstr_new_large_utf8(ptr, len);
+        }
         size_t n = (size_t)len;
         if (__builtin_expect(!tk_fcstr_cur_block || tk_fcstr_cur_used + n > TK_FCSTR_BLOCK_SIZE, 0)) {
             if (!tk_fcstr_alloc_block()) return tk_rt_str_new_utf8(ptr, len);
@@ -181,6 +398,10 @@ TK_INLINE int64_t tk_fstr_new_utf8(const uint8_t* ptr, int64_t len) {
         atomic_store_explicit(&TK_RT_CSTR_LEN, idx + 1, memory_order_release);
         return (int64_t)(TK_FCSTR_TAG_MASK | (uint64_t)(idx + 1));
     }
+#ifdef TK_MT
+    if (atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0) {
+        return tk_mtcstr_new_utf8(ptr, len);
+    }
 #endif
     return tk_rt_str_new_utf8(ptr, len);
 }
@@ -189,46 +410,195 @@ typedef struct {
     size_t len;
     size_t block_count;
     size_t cur_used;
+    TkFcstrLargeNode* large_head;
 } TkFStrMark;
 
 TK_INLINE TkFStrMark tk_fstr_arena_mark(void) {
-    TkFStrMark m = { tk_fcstr_len, tk_fcstr_block_count, tk_fcstr_cur_used };
+    TkFStrMark m = { tk_fcstr_len, tk_fcstr_block_count, tk_fcstr_cur_used, tk_fcstr_large_head };
     return m;
 }
 
 TK_INLINE void tk_fstr_arena_reset(TkFStrMark m) {
-#ifndef TK_MT
-    if (__builtin_expect(tk_fcstr_block_count == m.block_count && tk_fcstr_len >= m.len, 1)) {
+    if (!tk_fcstr_can_alloc()) { (void)m; return; }
+    if (__builtin_expect(
+            tk_fcstr_len == m.len && tk_fcstr_block_count == m.block_count && tk_fcstr_large_head == m.large_head,
+            1)) {
+        tk_fcstr_cur_used = m.cur_used;
+        return;
+    }
+    if (__builtin_expect(tk_fcstr_len >= m.len && tk_fcstr_block_count >= m.block_count, 1)) {
+        if (__builtin_expect(tk_fcstr_large_head != m.large_head, 0)) {
+            while (tk_fcstr_large_head && tk_fcstr_large_head != m.large_head) {
+                TkFcstrLargeNode* ln = tk_fcstr_large_head;
+                tk_fcstr_large_head = ln->next;
+                if (tk_fcstr_total_bytes >= ln->len) {
+                    tk_fcstr_total_bytes -= ln->len;
+                }
+                free(ln->ptr);
+                free(ln);
+            }
+        }
+        if (__builtin_expect(tk_fcstr_block_count > m.block_count, 0)) {
+            while (tk_fcstr_block_count > m.block_count) {
+                size_t bi = --tk_fcstr_block_count;
+                free(tk_fcstr_blocks[bi]);
+                tk_fcstr_blocks[bi] = NULL;
+                if (tk_fcstr_total_bytes >= TK_FCSTR_BLOCK_SIZE) {
+                    tk_fcstr_total_bytes -= TK_FCSTR_BLOCK_SIZE;
+                }
+            }
+            tk_fcstr_cur_block = m.block_count > 0 ? tk_fcstr_blocks[m.block_count - 1] : NULL;
+        }
         tk_fcstr_cur_used = m.cur_used;
         tk_fcstr_len = m.len;
         tk_fcstr_owned_top_slot = 0;
+        if (tk_fcstr_empty_id != 0) {
+            size_t eslot = (size_t)((uint64_t)tk_fcstr_empty_id & 0x00FFFFFFFFFFFFFFULL);
+            if (eslot > m.len) tk_fcstr_empty_id = 0;
+        }
         atomic_store_explicit(&TK_RT_CSTR_LEN, m.len, memory_order_release);
     }
+}
+
+typedef struct {
+    TkFStrMark fm;
+    int64_t rt_mark;
+    uint64_t gen;
+} TkFStrUserMark;
+
+#define TK_ST_UMARK_TAG 0x2000000000000000ULL
+#define TK_UMARK_TAG_MASK 0x3000000000000000ULL
+TK_GLOBAL_NOINIT(TkFStrUserMark tk_fstr_umarks[64]);
+TK_GLOBAL(uint64_t tk_fstr_umark_seq, 0ULL);
+
+#ifdef TK_MT
+typedef struct {
+    size_t mt_len;
+    uint8_t* cur_block;
+    size_t cur_used;
+    int64_t rt_mark;
+    uint64_t gen;
+} TkMtFStrUserMark;
+
+static TK_TLS TkMtFStrUserMark tk_mtcstr_umarks[64];
+static TK_TLS uint64_t tk_mtcstr_umark_seq = 0ULL;
+#define TK_MT_UMARK_TAG 0x1000000000000000ULL
+#endif
+
+static inline int64_t tk_fstr_user_arena_mark(void) {
+    if (tk_fcstr_can_alloc()) {
+        int64_t rt_m = tk_rt_str_arena_mark();
+        uint64_t seq = ++tk_fstr_umark_seq;
+        uint64_t gen = (seq & 0x0000FFFFFFFFFFFFULL);
+        if (gen == 0ULL) gen = 1ULL;
+        size_t idx = (size_t)(seq & 63ULL);
+        tk_fstr_umarks[idx].fm = tk_fstr_arena_mark();
+        tk_fstr_umarks[idx].rt_mark = rt_m;
+        tk_fstr_umarks[idx].gen = gen;
+        return (int64_t)(TK_ST_UMARK_TAG | (gen << 6) | (uint64_t)idx);
+    }
+#ifdef TK_MT
+    {
+        int64_t rt_m = tk_rt_str_arena_mark();
+        uint64_t seq = ++tk_mtcstr_umark_seq;
+        uint64_t gen = (seq & 0x0000FFFFFFFFFFFFULL);
+        if (gen == 0ULL) gen = 1ULL;
+        size_t idx = (size_t)(seq & 63ULL);
+        tk_mtcstr_umarks[idx].mt_len = tk_mtcstr_len;
+        tk_mtcstr_umarks[idx].cur_block = tk_mtcstr_cur_block;
+        tk_mtcstr_umarks[idx].cur_used = tk_mtcstr_cur_used;
+        tk_mtcstr_umarks[idx].rt_mark = rt_m;
+        tk_mtcstr_umarks[idx].gen = gen;
+        return (int64_t)(TK_MT_UMARK_TAG | (gen << 6) | (uint64_t)idx);
+    }
 #else
-    (void)m;
+    return tk_rt_str_arena_mark();
 #endif
 }
 
-TK_INLINE int64_t tk_fstr_free(int64_t id) {
-    if (__builtin_expect(((uint64_t)id >> TK_FCSTR_TAG_SHIFT) == TK_FCSTR_TAG, 1)) {
-#ifndef TK_MT
-        if (id == tk_fcstr_empty_id) return 1;
-        size_t slot = (size_t)((uint64_t)id & 0x00FFFFFFFFFFFFFFULL);
-        if (slot > 0 && slot == tk_fcstr_len) {
-            size_t idx = slot - 1;
-            TkRtStrView* ch = tk_fcstr_chunks[idx >> 12];
-            if (ch) {
-                TkRtStrView v = ch[idx & 4095];
-                if (slot == tk_fcstr_owned_top_slot && tk_fcstr_cur_block && v.len <= tk_fcstr_cur_used &&
-                    v.ptr == tk_fcstr_cur_block + (tk_fcstr_cur_used - v.len)) {
-                    tk_fcstr_cur_used -= v.len;
-                    tk_fcstr_owned_top_slot = 0;
+static inline int64_t tk_fstr_user_arena_reset(int64_t mark) {
+    uint64_t umark = (uint64_t)mark;
+    if ((umark & TK_UMARK_TAG_MASK) == TK_ST_UMARK_TAG) {
+        if (!tk_fcstr_can_alloc()) return 0;
+        size_t idx = (size_t)(umark & 63ULL);
+        uint64_t gen = (umark >> 6) & 0x0000FFFFFFFFFFFFULL;
+        if (gen != 0ULL && tk_fstr_umarks[idx].gen == gen) {
+            TkFStrUserMark um = tk_fstr_umarks[idx];
+            tk_fstr_arena_reset(um.fm);
+            return tk_rt_str_arena_reset(um.rt_mark);
+        }
+        return 0;
+    }
+#ifdef TK_MT
+    if ((umark & TK_UMARK_TAG_MASK) == TK_MT_UMARK_TAG) {
+        size_t idx = (size_t)(umark & 63ULL);
+        uint64_t gen = (umark >> 6) & 0x0000FFFFFFFFFFFFULL;
+        if (gen != 0ULL && tk_mtcstr_umarks[idx].gen == gen) {
+            TkMtFStrUserMark um = tk_mtcstr_umarks[idx];
+            if (tk_mtcstr_len >= um.mt_len) {
+                tk_mtcstr_len = um.mt_len;
+                if (tk_mtcstr_tbl) {
+                    atomic_store_explicit(&tk_mtcstr_tbl->len, um.mt_len, memory_order_release);
                 }
-                ch[idx & 4095].ptr = NULL;
-                ch[idx & 4095].len = 0;
+                if (tk_mtcstr_cur_block == um.cur_block && tk_mtcstr_cur_used >= um.cur_used) {
+                    tk_mtcstr_cur_used = um.cur_used;
+                }
             }
-            tk_fcstr_len = idx;
-            atomic_store_explicit(&TK_RT_CSTR_LEN, idx, memory_order_release);
+            return tk_rt_str_arena_reset(um.rt_mark);
+        }
+        return 0;
+    }
+#endif
+    return tk_rt_str_arena_reset(mark);
+}
+
+static inline int64_t tk_fstr_free(int64_t id) {
+    uint64_t tag = (uint64_t)id >> TK_FCSTR_TAG_SHIFT;
+    if (__builtin_expect(tag == TK_FCSTR_TAG, 1)) {
+        if (tk_fcstr_can_alloc()) {
+            if (id == tk_fcstr_empty_id) return 1;
+            size_t slot = (size_t)((uint64_t)id & 0x00FFFFFFFFFFFFFFULL);
+            if (slot > 0 && slot == tk_fcstr_len) {
+                size_t idx = slot - 1;
+                TkRtStrView* ch = tk_fcstr_chunks[idx >> 12];
+                if (ch) {
+                    TkRtStrView v = ch[idx & 4095];
+                    if (slot == tk_fcstr_owned_top_slot && tk_fcstr_cur_block && v.len <= tk_fcstr_cur_used &&
+                        v.ptr == tk_fcstr_cur_block + (tk_fcstr_cur_used - v.len)) {
+                        tk_fcstr_cur_used -= v.len;
+                        tk_fcstr_owned_top_slot = 0;
+                    }
+                    ch[idx & 4095].ptr = NULL;
+                    ch[idx & 4095].len = 0;
+                }
+                tk_fcstr_len = idx;
+                atomic_store_explicit(&TK_RT_CSTR_LEN, idx, memory_order_release);
+            }
+        }
+        return 1;
+    }
+    if (tag == TK_MTCSTR_TAG) {
+#ifdef TK_MT
+        uint32_t tid = (uint32_t)(((uint64_t)id >> 32) & 0xFFFULL);
+        size_t slot = (size_t)((uint64_t)id & 0xFFFFFFFFULL);
+        if (tid > 0U && tid < 4096U && slot > 0) {
+            TkMtCstrTable* tbl = (tid == tk_mtcstr_tid && tk_mtcstr_tbl != NULL)
+                ? tk_mtcstr_tbl
+                : atomic_load_explicit(&TK_RT_MTCSTR_TABLES[tid], memory_order_acquire);
+            if (tbl) {
+                size_t idx = slot - 1;
+                size_t count = (tid == tk_mtcstr_tid)
+                    ? tk_mtcstr_len
+                    : atomic_load_explicit(&tbl->len, memory_order_acquire);
+                size_t cidx = idx >> 12;
+                if (idx < count && cidx < 512) {
+                    TkRtStrView* ch = atomic_load_explicit(&tbl->chunks[cidx], memory_order_acquire);
+                    if (ch) {
+                        ch[idx & 4095].ptr = NULL;
+                        ch[idx & 4095].len = 0;
+                    }
+                }
+            }
         }
 #endif
         return 1;
@@ -236,9 +606,10 @@ TK_INLINE int64_t tk_fstr_free(int64_t id) {
     return tk_rt_str_free(id);
 }
 
-TK_INLINE const uint8_t* tk_fstr_lookup(int64_t id, int64_t* out_len) {
+TK_HOT_INLINE const uint8_t* tk_fstr_lookup(int64_t id, int64_t* out_len) {
     if (__builtin_expect(id <= 0, 0)) return NULL;
-    if (__builtin_expect(((uint64_t)id >> TK_FCSTR_TAG_SHIFT) == TK_FCSTR_TAG, 1)) {
+    uint64_t tag = (uint64_t)id >> TK_FCSTR_TAG_SHIFT;
+    if (__builtin_expect(tag == TK_FCSTR_TAG, 1)) {
         size_t slot = (size_t)((uint64_t)id & 0x00FFFFFFFFFFFFFFULL);
         if (__builtin_expect(slot == 0 || slot > tk_fcstr_len, 0)) return NULL;
         size_t idx = slot - 1;
@@ -249,9 +620,34 @@ TK_INLINE const uint8_t* tk_fstr_lookup(int64_t id, int64_t* out_len) {
         *out_len = (int64_t)v.len;
         return v.ptr;
     }
+#ifdef TK_MT
+    if (tag == TK_MTCSTR_TAG) {
+        uint32_t tid = (uint32_t)(((uint64_t)id >> 32) & 0xFFFULL);
+        size_t slot = (size_t)((uint64_t)id & 0xFFFFFFFFULL);
+        if (__builtin_expect(tid == 0U || tid >= 4096U || slot == 0, 0)) return NULL;
+        TkMtCstrTable* tbl = __builtin_expect(tid == tk_mtcstr_tid && tk_mtcstr_tbl != NULL, 1)
+            ? tk_mtcstr_tbl
+            : atomic_load_explicit(&TK_RT_MTCSTR_TABLES[tid], memory_order_acquire);
+        if (__builtin_expect(!tbl, 0)) return NULL;
+        size_t idx = slot - 1;
+        size_t count = __builtin_expect(tid == tk_mtcstr_tid, 1)
+            ? tk_mtcstr_len
+            : atomic_load_explicit(&tbl->len, memory_order_acquire);
+        if (__builtin_expect(idx >= count, 0)) return NULL;
+        size_t cidx = idx >> 12;
+        if (__builtin_expect(cidx >= 512, 0)) return NULL;
+        const TkRtStrView* chunk = atomic_load_explicit(&tbl->chunks[cidx], memory_order_acquire);
+        if (__builtin_expect(!chunk, 0)) return NULL;
+        TkRtStrView v = chunk[idx & 4095];
+        if (__builtin_expect(!v.ptr, 0)) return NULL;
+        *out_len = (int64_t)v.len;
+        return v.ptr;
+    }
+#endif
     if (__builtin_expect(atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_acquire) == 0, 0)) {
         return NULL;
     }
+    if (__builtin_expect(((uint64_t)id >> 32) != 0, 0)) return NULL;
     size_t idx = (size_t)(id - 1);
     size_t count = atomic_load_explicit(&TK_RT_STR_LEN, memory_order_acquire);
     if (__builtin_expect(idx >= count, 0)) return NULL;
@@ -265,6 +661,7 @@ TK_INLINE const uint8_t* tk_fstr_lookup(int64_t id, int64_t* out_len) {
     return v.ptr;
 }
 
+#ifdef TK_HAS_FULL_RUNTIME
 TK_INLINE int64_t tk_fstr_regex_find_bounds(int64_t re_id, int64_t text, int64_t start) {
     int64_t len = 0;
     const uint8_t* p = tk_fstr_lookup(text, &len);
@@ -291,6 +688,7 @@ TK_INLINE int64_t tk_fstr_sqlite_bind_str(int64_t stmt_id, int64_t idx, int64_t 
     }
     return tk_rt_sqlite_bind_str(stmt_id, idx, val_id);
 }
+#endif
 
 TK_INLINE int64_t tk_fstr_len(int64_t id) {
     int64_t len = 0;
@@ -395,6 +793,56 @@ static inline int64_t tk_fstr_replace(int64_t id, int64_t from, int64_t to) {
             cur = h + 1;
         }
         if (!first_hit) return id;
+#ifndef TK_MT
+        // Zero-copy direct-to-arena fast path when output cannot exceed `sl` bytes (`tl <= fl`).
+        if (__builtin_expect(
+                tl <= fl && sl <= 4096 && tk_fcstr_len < (2048ULL * 4096ULL - 4) &&
+                    atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0,
+                1)) {
+            size_t max_n = (size_t)sl;
+            if (__builtin_expect(!tk_fcstr_cur_block || tk_fcstr_cur_used + max_n > TK_FCSTR_BLOCK_SIZE, 0)) {
+                if (!tk_fcstr_alloc_block()) goto replace_slow;
+            }
+            uint8_t* dst = tk_fcstr_cur_block + tk_fcstr_cur_used;
+            size_t olen = 0;
+            cur = sp;
+            const uint8_t* hit = first_hit;
+            while (hit) {
+                size_t pre = (size_t)(hit - cur);
+                if (pre > 0) { memcpy(dst + olen, cur, pre); olen += pre; }
+                if (tl > 0) { memcpy(dst + olen, tp, (size_t)tl); olen += (size_t)tl; }
+                cur = hit + fl;
+                hit = NULL;
+                const uint8_t* scan = cur;
+                while (scan + fl <= end) {
+                    const uint8_t* h = (const uint8_t*)memchr(scan, f0, (size_t)(end - fl - scan + 1));
+                    if (!h) break;
+                    if (fl == 1 || memcmp(h + 1, fp + 1, (size_t)(fl - 1)) == 0) {
+                        hit = h;
+                        break;
+                    }
+                    scan = h + 1;
+                }
+            }
+            size_t tail = (size_t)(end - cur);
+            if (tail > 0) { memcpy(dst + olen, cur, tail); olen += tail; }
+            tk_fcstr_cur_used += olen;
+            size_t idx = tk_fcstr_len;
+            size_t cidx = idx >> 12;
+            TkRtStrView* ch = tk_fcstr_chunks[cidx];
+            if (__builtin_expect(!ch, 0)) {
+                ch = tk_fcstr_alloc_chunk(cidx);
+                if (!ch) return tk_rt_str_new_utf8(dst, (int64_t)olen);
+            }
+            ch[idx & 4095].ptr = dst;
+            ch[idx & 4095].len = olen;
+            tk_fcstr_len = idx + 1;
+            tk_fcstr_owned_top_slot = idx + 1;
+            atomic_store_explicit(&TK_RT_CSTR_LEN, idx + 1, memory_order_release);
+            return (int64_t)(TK_FCSTR_TAG_MASK | (uint64_t)(idx + 1));
+        }
+    replace_slow:;
+#endif
         size_t cap = (size_t)sl + (size_t)(tl > fl ? (tl - fl) * 4 : 0) + 32;
         uint8_t stack_buf[512];
         uint8_t* out = (cap <= sizeof(stack_buf)) ? stack_buf : (uint8_t*)malloc(cap);
@@ -448,7 +896,7 @@ static inline int64_t tk_fstr_replace(int64_t id, int64_t from, int64_t to) {
     return tk_rt_str_replace(id, from, to);
 }
 
-TK_INLINE int64_t tk_fstr_hash_i64(int64_t id) {
+static inline int64_t tk_fstr_hash_i64(int64_t id) {
     int64_t len = 0;
     const uint8_t* p = tk_fstr_lookup(id, &len);
     if (__builtin_expect(p != NULL, 1)) {
@@ -600,7 +1048,7 @@ static inline int64_t tk_fstr_to_i64(int64_t id, int64_t defv) {
     return tk_rt_str_to_i64(id, defv);
 }
 
-TK_INLINE int64_t tk_fstr_svec_get(int64_t id, int64_t idx) {
+static inline int64_t tk_fstr_svec_get(int64_t id, int64_t idx) {
 #ifndef TK_MT
     uint64_t raw = (uint64_t)id;
     if (__builtin_expect((raw >> 56) == 5ULL && idx >= 0 &&
@@ -671,6 +1119,61 @@ static inline int64_t tk_fstr_to_lower(int64_t id) {
     int64_t len = 0;
     const uint8_t* p = tk_fstr_lookup(id, &len);
     if (__builtin_expect(p != NULL, 1)) {
+        if (__builtin_expect(len == 0, 0)) return id;
+#ifndef TK_MT
+        // Zero-copy direct-to-arena ASCII lowercase with 16-byte SIMD vector path!
+        if (__builtin_expect(
+                len <= 4096 && tk_fcstr_len < (2048ULL * 4096ULL - 4) &&
+                    atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0,
+                1)) {
+            size_t n = (size_t)len;
+            if (__builtin_expect(!tk_fcstr_cur_block || tk_fcstr_cur_used + n > TK_FCSTR_BLOCK_SIZE, 0)) {
+                if (!tk_fcstr_alloc_block()) goto lower_fallback;
+            }
+            uint8_t* dst = tk_fcstr_cur_block + tk_fcstr_cur_used;
+            size_t i = 0;
+            uint8_t high_or = 0;
+#if defined(__GNUC__) || defined(__clang__)
+            typedef uint8_t tk_u8x16 __attribute__((vector_size(16)));
+            tk_u8x16 v_a = { 'A','A','A','A','A','A','A','A','A','A','A','A','A','A','A','A' };
+            tk_u8x16 v_z = { 'Z','Z','Z','Z','Z','Z','Z','Z','Z','Z','Z','Z','Z','Z','Z','Z' };
+            tk_u8x16 v_32 = { 32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32 };
+            tk_u8x16 v_hi = { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 };
+            for (; i + 16 <= n; i += 16) {
+                tk_u8x16 v;
+                memcpy(&v, p + i, 16);
+                v_hi |= v;
+                tk_u8x16 mask = (v >= v_a) & (v <= v_z);
+                tk_u8x16 outv = v | (mask & v_32);
+                memcpy(dst + i, &outv, 16);
+            }
+            uint8_t hi_arr[16];
+            memcpy(hi_arr, &v_hi, 16);
+            for (int k = 0; k < 16; k++) high_or |= hi_arr[k];
+#endif
+            for (; i < n; i++) {
+                uint8_t c = p[i];
+                high_or |= c;
+                dst[i] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+            }
+            if (__builtin_expect((high_or & 0x80U) != 0U, 0)) return tk_rt_str_to_lower(id);
+            tk_fcstr_cur_used += n;
+            size_t idx = tk_fcstr_len;
+            size_t cidx = idx >> 12;
+            TkRtStrView* ch = tk_fcstr_chunks[cidx];
+            if (__builtin_expect(!ch, 0)) {
+                ch = tk_fcstr_alloc_chunk(cidx);
+                if (!ch) return tk_rt_str_new_utf8(dst, len);
+            }
+            ch[idx & 4095].ptr = dst;
+            ch[idx & 4095].len = n;
+            tk_fcstr_len = idx + 1;
+            tk_fcstr_owned_top_slot = idx + 1;
+            atomic_store_explicit(&TK_RT_CSTR_LEN, idx + 1, memory_order_release);
+            return (int64_t)(TK_FCSTR_TAG_MASK | (uint64_t)(idx + 1));
+        }
+    lower_fallback:;
+#endif
         if (__builtin_expect(len <= 256, 1)) {
             uint8_t tmp[256];
             int changed = 0;
@@ -702,6 +1205,60 @@ static inline int64_t tk_fstr_to_upper(int64_t id) {
     int64_t len = 0;
     const uint8_t* p = tk_fstr_lookup(id, &len);
     if (__builtin_expect(p != NULL, 1)) {
+        if (__builtin_expect(len == 0, 0)) return id;
+#ifndef TK_MT
+        if (__builtin_expect(
+                len <= 4096 && tk_fcstr_len < (2048ULL * 4096ULL - 4) &&
+                    atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0,
+                1)) {
+            size_t n = (size_t)len;
+            if (__builtin_expect(!tk_fcstr_cur_block || tk_fcstr_cur_used + n > TK_FCSTR_BLOCK_SIZE, 0)) {
+                if (!tk_fcstr_alloc_block()) goto upper_fallback;
+            }
+            uint8_t* dst = tk_fcstr_cur_block + tk_fcstr_cur_used;
+            size_t i = 0;
+            uint8_t high_or = 0;
+#if defined(__GNUC__) || defined(__clang__)
+            typedef uint8_t tk_u8x16 __attribute__((vector_size(16)));
+            tk_u8x16 v_a = { 'a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a' };
+            tk_u8x16 v_z = { 'z','z','z','z','z','z','z','z','z','z','z','z','z','z','z','z' };
+            tk_u8x16 v_32 = { 32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32 };
+            tk_u8x16 v_hi = { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 };
+            for (; i + 16 <= n; i += 16) {
+                tk_u8x16 v;
+                memcpy(&v, p + i, 16);
+                v_hi |= v;
+                tk_u8x16 mask = (v >= v_a) & (v <= v_z);
+                tk_u8x16 outv = v ^ (mask & v_32);
+                memcpy(dst + i, &outv, 16);
+            }
+            uint8_t hi_arr[16];
+            memcpy(hi_arr, &v_hi, 16);
+            for (int k = 0; k < 16; k++) high_or |= hi_arr[k];
+#endif
+            for (; i < n; i++) {
+                uint8_t c = p[i];
+                high_or |= c;
+                dst[i] = (c >= 'a' && c <= 'z') ? (uint8_t)(c - 32) : c;
+            }
+            if (__builtin_expect((high_or & 0x80U) != 0U, 0)) return tk_rt_str_to_upper(id);
+            tk_fcstr_cur_used += n;
+            size_t idx = tk_fcstr_len;
+            size_t cidx = idx >> 12;
+            TkRtStrView* ch = tk_fcstr_chunks[cidx];
+            if (__builtin_expect(!ch, 0)) {
+                ch = tk_fcstr_alloc_chunk(cidx);
+                if (!ch) return tk_rt_str_new_utf8(dst, len);
+            }
+            ch[idx & 4095].ptr = dst;
+            ch[idx & 4095].len = n;
+            tk_fcstr_len = idx + 1;
+            tk_fcstr_owned_top_slot = idx + 1;
+            atomic_store_explicit(&TK_RT_CSTR_LEN, idx + 1, memory_order_release);
+            return (int64_t)(TK_FCSTR_TAG_MASK | (uint64_t)(idx + 1));
+        }
+    upper_fallback:;
+#endif
         if (__builtin_expect(len <= 256, 1)) {
             uint8_t tmp[256];
             int changed = 0;
@@ -840,12 +1397,12 @@ static inline int64_t tk_fstr_split_get(int64_t id, int64_t sep, int64_t idx) {
 // Thread-local stack-based pure-C11 string builder (`sbuf_*`) for `RuntimeTier::Full`:
 // supports arbitrarily nested `f"..."` / `sbuf_begin()` frames, zero FFI per push,
 // and 1 single `tk_rt_str_new_utf8` allocation on `sbuf_finish()`.
-static TK_TLS uint8_t* tk_fsbuf_data = NULL;
-static TK_TLS size_t tk_fsbuf_len = 0;
-static TK_TLS size_t tk_fsbuf_cap = 0;
-static TK_TLS size_t* tk_fsbuf_starts = NULL;
-static TK_TLS size_t tk_fsbuf_depth = 0;
-static TK_TLS size_t tk_fsbuf_starts_cap = 0;
+TK_GLOBAL(TK_TLS uint8_t* tk_fsbuf_data, NULL);
+TK_GLOBAL(TK_TLS size_t tk_fsbuf_len, 0);
+TK_GLOBAL(TK_TLS size_t tk_fsbuf_cap, 0);
+TK_GLOBAL(TK_TLS size_t* tk_fsbuf_starts, NULL);
+TK_GLOBAL(TK_TLS size_t tk_fsbuf_depth, 0);
+TK_GLOBAL(TK_TLS size_t tk_fsbuf_starts_cap, 0);
 
 static TK_NOINLINE void tk_fsbuf_grow(size_t need) {
     size_t ncap = tk_fsbuf_cap ? tk_fsbuf_cap : 256;
@@ -881,7 +1438,7 @@ TK_INLINE int64_t tk_fsbuf_begin(void) {
     return 0;
 }
 
-TK_INLINE int64_t tk_fsbuf_push_str(int64_t s) {
+static inline int64_t tk_fsbuf_push_str(int64_t s) {
     int64_t len = 0;
     const uint8_t* p = tk_fstr_lookup(s, &len);
     if (__builtin_expect(p != NULL, 1)) {
@@ -975,7 +1532,7 @@ TK_INLINE int64_t tk_fsbuf_push_svec_html(int64_t sv, int64_t idx) {
     return tk_fsbuf_push_html_escape(tk_fstr_svec_get(sv, idx));
 }
 
-TK_INLINE int64_t tk_fsbuf_finish(void) {
+static inline int64_t tk_fsbuf_finish(void) {
     size_t start = tk_fsbuf_depth > 0 ? tk_fsbuf_starts[--tk_fsbuf_depth] : 0;
     size_t n = tk_fsbuf_len >= start ? (tk_fsbuf_len - start) : 0;
     const uint8_t* ptr = (n > 0 && tk_fsbuf_data) ? (tk_fsbuf_data + start) : (const uint8_t*)"";

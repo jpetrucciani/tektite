@@ -13,30 +13,32 @@
 //!   tektite build --release examples/64_mini_redis_resp_server.tek -o /tmp/mini-redis
 //!   /tmp/mini-redis --benchmark
 //!   /tmp/mini-redis --host 127.0.0.1 --port 6380
-
 cmd(name = "mini-redis", version = "0.3.2", about = "Pure-.tek pipelined Mini-Redis RESP2 server and TCP benchmark")
 derive(Cli)
 struct RedisArgs {
     arg(short = "H", help = "Bind host address")
     host: Str = "127.0.0.1",
-
     arg(short = "p", help = "TCP listen port")
     port: i64 = 6380,
-
     arg(short = "n", help = "Stop after handling N client connections (0 = unlimited)")
     max_conns: i64 = 0,
-
     arg(short = "b", help = "Run in-process + real TCP pipelined benchmark and exit")
     benchmark: bool = false,
 }
 
-/// Zero-allocation pure-`.tek` open-addressing byte-arena KV store.
-/// `tables` stores `[states, hashes, k_offs, k_lens, v_offs, v_lens, v_caps]` handles so `kv_rehash`
-/// swaps tables in-place without nested `inout` struct forwarding.
-/// `meta` stores `[cap, len, used]`.
 struct RespKv {
-    tables: IntArr,
-    meta: IntArr,
+    states: IntArr,
+    hashes: IntArr,
+    k_offs: IntArr,
+    k_lens: IntArr,
+    v_offs: IntArr,
+    v_lens: IntArr,
+    v_caps: IntArr,
+    v_ints: IntArr,
+    v_is_int: IntArr,
+    cap: i64,
+    count: i64,
+    used: i64,
     arena: ByteBuf,
 }
 
@@ -52,6 +54,8 @@ pub fn kv_new(init_cap: i64) -> RespKv {
     let v_offs = intarr_new(cap)
     let v_lens = intarr_new(cap)
     let v_caps = intarr_new(cap)
+    let v_ints = intarr_new(cap)
+    let v_is_int = intarr_new(cap)
     let _ = arr_resize(states, cap)
     let _ = arr_resize(hashes, cap)
     let _ = arr_resize(k_offs, cap)
@@ -59,43 +63,46 @@ pub fn kv_new(init_cap: i64) -> RespKv {
     let _ = arr_resize(v_offs, cap)
     let _ = arr_resize(v_lens, cap)
     let _ = arr_resize(v_caps, cap)
-    let tables = intarr_new(7)
-    let _ = arr_push(tables, states)
-    let _ = arr_push(tables, hashes)
-    let _ = arr_push(tables, k_offs)
-    let _ = arr_push(tables, k_lens)
-    let _ = arr_push(tables, v_offs)
-    let _ = arr_push(tables, v_lens)
-    let _ = arr_push(tables, v_caps)
-    let meta = intarr_new(3)
-    let _ = arr_push(meta, cap)
-    let _ = arr_push(meta, 0)
-    let _ = arr_push(meta, 0)
+    let _ = arr_resize(v_ints, cap)
+    let _ = arr_resize(v_is_int, cap)
     let arena = bytebuf_new(4096)
-    return RespKv {
-        tables: tables,
-        meta: meta,
-        arena: arena,
-    }
+    return RespKv { states: states, hashes: hashes, k_offs: k_offs, k_lens: k_lens, v_offs: v_offs, v_lens: v_lens, v_caps: v_caps, v_ints: v_ints, v_is_int: v_is_int, cap: cap, count: 0, used: 0, arena: arena }
 }
 
 pub fn kv_free(kv: RespKv) -> i64 {
-    for i in 0..7 {
-        let _ = arr_free(arr_get(kv.tables, i))
-    }
-    let _ = arr_free(kv.tables)
-    let _ = arr_free(kv.meta)
+    let _ = arr_free(kv.states)
+    let _ = arr_free(kv.hashes)
+    let _ = arr_free(kv.k_offs)
+    let _ = arr_free(kv.k_lens)
+    let _ = arr_free(kv.v_offs)
+    let _ = arr_free(kv.v_lens)
+    let _ = arr_free(kv.v_caps)
+    let _ = arr_free(kv.v_ints)
+    let _ = arr_free(kv.v_is_int)
     let _ = buf_free(kv.arena)
     return 0
 }
 
-/// FNV-1a 64-bit hash over `buf[off..off+len]` (never returns 0).
-pub fn buf_hash_range(buf: ByteBuf, off: i64, len: i64) -> i64 {
+#[inline(always)]
+pub fn kv_hash_buf(buf: ByteBuf, off: i64, len: i64) -> i64 {
+    let h = buf_hash_wyhash(buf, off, len)
+    if h == 0 {
+        return 1
+    }
+    return h
+}
+
+pub fn buf_hash_range(buf: Slice<u8>, off: i64, len: i64) -> i64 {
     var h: i64 = 2166136261
-    var i: i64 = 0
-    while i < len {
-        h = (h ^ buf_get(buf, off + i)) * 16777619
-        i = i + 1
+    let end = off + len
+    if off >= 0 && end <= buf.len() {
+        var i: i64 = off
+        while i < end {
+            if i >= 0 && i < buf.len() {
+                h = (h ^ buf[i]) * 16777619
+            }
+            i = i + 1
+        }
     }
     h = h ^ (h >> 16)
     if h == 0 {
@@ -104,38 +111,29 @@ pub fn buf_hash_range(buf: ByteBuf, off: i64, len: i64) -> i64 {
     return h
 }
 
-/// Exact byte equality between `a[ao..ao+len]` and `b[bo..bo+len]`.
 pub fn buf_range_eq(a: ByteBuf, ao: i64, b: ByteBuf, bo: i64, len: i64) -> i64 {
-    var i: i64 = 0
-    while i < len {
-        if buf_get(a, ao + i) != buf_get(b, bo + i) {
-            return 0
-        }
-        i = i + 1
+    if buf_cmp(a, ao, b, bo, len) == 0 {
+        return 1
     }
-    return 1
+    return 0
 }
 
-/// Appends `src[off..off+len]` into `dst`.
 pub fn buf_append_range(dst: ByteBuf, src: ByteBuf, off: i64, len: i64) -> i64 {
-    var i: i64 = 0
-    while i < len {
-        let _ = buf_push(dst, buf_get(src, off + i))
-        i = i + 1
-    }
+    let _ = buf_push_buf(dst, src, off, len)
     return len
 }
 
-pub fn kv_rehash(kv: RespKv, new_cap: i64) -> i64 {
-    let old_cap = arr_get(kv.meta, 0)
-    let old_states = arr_get(kv.tables, 0)
-    let old_hashes = arr_get(kv.tables, 1)
-    let old_k_offs = arr_get(kv.tables, 2)
-    let old_k_lens = arr_get(kv.tables, 3)
-    let old_v_offs = arr_get(kv.tables, 4)
-    let old_v_lens = arr_get(kv.tables, 5)
-    let old_v_caps = arr_get(kv.tables, 6)
-
+pub fn kv_rehash(inout kv: RespKv, new_cap: i64) -> i64 {
+    let old_cap = kv.cap
+    let old_states = kv.states
+    let old_hashes = kv.hashes
+    let old_k_offs = kv.k_offs
+    let old_k_lens = kv.k_lens
+    let old_v_offs = kv.v_offs
+    let old_v_lens = kv.v_lens
+    let old_v_caps = kv.v_caps
+    let old_v_ints = kv.v_ints
+    let old_v_is_int = kv.v_is_int
     let n_states = intarr_new(new_cap)
     let n_hashes = intarr_new(new_cap)
     let n_k_offs = intarr_new(new_cap)
@@ -143,6 +141,8 @@ pub fn kv_rehash(kv: RespKv, new_cap: i64) -> i64 {
     let n_v_offs = intarr_new(new_cap)
     let n_v_lens = intarr_new(new_cap)
     let n_v_caps = intarr_new(new_cap)
+    let n_v_ints = intarr_new(new_cap)
+    let n_v_is_int = intarr_new(new_cap)
     let _ = arr_resize(n_states, new_cap)
     let _ = arr_resize(n_hashes, new_cap)
     let _ = arr_resize(n_k_offs, new_cap)
@@ -150,7 +150,8 @@ pub fn kv_rehash(kv: RespKv, new_cap: i64) -> i64 {
     let _ = arr_resize(n_v_offs, new_cap)
     let _ = arr_resize(n_v_lens, new_cap)
     let _ = arr_resize(n_v_caps, new_cap)
-
+    let _ = arr_resize(n_v_ints, new_cap)
+    let _ = arr_resize(n_v_is_int, new_cap)
     let mask = new_cap - 1
     var i: i64 = 0
     while i < old_cap {
@@ -158,7 +159,7 @@ pub fn kv_rehash(kv: RespKv, new_cap: i64) -> i64 {
             let h = arr_get(old_hashes, i)
             var slot = h & mask
             while arr_get(n_states, slot) != 0 {
-                slot = (slot + 1) & mask
+                slot = slot + 1 & mask
             }
             let _ = arr_set(n_states, slot, 1)
             let _ = arr_set(n_hashes, slot, h)
@@ -167,20 +168,22 @@ pub fn kv_rehash(kv: RespKv, new_cap: i64) -> i64 {
             let _ = arr_set(n_v_offs, slot, arr_get(old_v_offs, i))
             let _ = arr_set(n_v_lens, slot, arr_get(old_v_lens, i))
             let _ = arr_set(n_v_caps, slot, arr_get(old_v_caps, i))
+            let _ = arr_set(n_v_ints, slot, arr_get(old_v_ints, i))
+            let _ = arr_set(n_v_is_int, slot, arr_get(old_v_is_int, i))
         }
         i = i + 1
     }
-
-    let _ = arr_set(kv.tables, 0, n_states)
-    let _ = arr_set(kv.tables, 1, n_hashes)
-    let _ = arr_set(kv.tables, 2, n_k_offs)
-    let _ = arr_set(kv.tables, 3, n_k_lens)
-    let _ = arr_set(kv.tables, 4, n_v_offs)
-    let _ = arr_set(kv.tables, 5, n_v_lens)
-    let _ = arr_set(kv.tables, 6, n_v_caps)
-    let _ = arr_set(kv.meta, 0, new_cap)
-    let _ = arr_set(kv.meta, 2, arr_get(kv.meta, 1))
-
+    kv.states = n_states
+    kv.hashes = n_hashes
+    kv.k_offs = n_k_offs
+    kv.k_lens = n_k_lens
+    kv.v_offs = n_v_offs
+    kv.v_lens = n_v_lens
+    kv.v_caps = n_v_caps
+    kv.v_ints = n_v_ints
+    kv.v_is_int = n_v_is_int
+    kv.cap = new_cap
+    kv.used = kv.count
     let _ = arr_free(old_states)
     let _ = arr_free(old_hashes)
     let _ = arr_free(old_k_offs)
@@ -188,136 +191,147 @@ pub fn kv_rehash(kv: RespKv, new_cap: i64) -> i64 {
     let _ = arr_free(old_v_offs)
     let _ = arr_free(old_v_lens)
     let _ = arr_free(old_v_caps)
+    let _ = arr_free(old_v_ints)
+    let _ = arr_free(old_v_is_int)
     return 0
 }
 
-/// Finds slot index for key `rbuf[ko..ko+kl]`, or `-1` if absent.
 pub fn kv_find_slot(kv: RespKv, rbuf: ByteBuf, ko: i64, kl: i64, h: i64) -> i64 {
-    let cap = arr_get(kv.meta, 0)
-    let states = arr_get(kv.tables, 0)
-    let hashes = arr_get(kv.tables, 1)
-    let k_offs = arr_get(kv.tables, 2)
-    let k_lens = arr_get(kv.tables, 3)
+    let cap = kv.cap
     let mask = cap - 1
+    let states = kv.states.as_slice()
+    let hashes = kv.hashes.as_slice()
+    let k_lens = kv.k_lens.as_slice()
+    let k_offs = kv.k_offs.as_slice()
     var slot = h & mask
     var probes: i64 = 0
-    while probes < cap {
-        let st = arr_get(states, slot)
+    while probes < cap && slot >= 0 && slot < states.len() && slot < hashes.len() && slot < k_lens.len() && slot < k_offs.len() {
+        let st = states[slot]
         if st == 0 {
             return -1
         }
-        if st == 1 && arr_get(hashes, slot) == h && arr_get(k_lens, slot) == kl {
-            if buf_range_eq(kv.arena, arr_get(k_offs, slot), rbuf, ko, kl) == 1 {
+        if st == 1 && hashes[slot] == h && k_lens[slot] == kl {
+            if buf_cmp(kv.arena, k_offs[slot], rbuf, ko, kl) == 0 {
                 return slot
             }
         }
-        slot = (slot + 1) & mask
+        slot = slot + 1 & mask
         probes = probes + 1
     }
     return -1
 }
 
-/// Inserts or updates key `rbuf[ko..ko+kl]` -> value `rbuf[vo..vo+vl]` with in-place overwrite.
-pub fn kv_set_range(kv: RespKv, rbuf: ByteBuf, ko: i64, kl: i64, vo: i64, vl: i64) -> i64 {
-    let cur_cap = arr_get(kv.meta, 0)
-    let cur_len = arr_get(kv.meta, 1)
-    let cur_used = arr_get(kv.meta, 2)
-    if (cur_used + 1) * 10 >= cur_cap * 7 {
-        let nc = if cur_len * 2 >= cur_cap {
-            cur_cap * 2
+pub fn kv_set_range(inout kv: RespKv, rbuf: ByteBuf, ko: i64, kl: i64, vo: i64, vl: i64) -> i64 {
+    if (kv.used + 1) * 10 >= kv.cap * 7 {
+        let nc = if kv.count * 2 >= kv.cap {
+            kv.cap * 2
         } else {
-            cur_cap
+            kv.cap
         }
-        let _ = kv_rehash(kv, nc)
+        let _ = kv_rehash(inout kv, nc)
     }
-    let cap = arr_get(kv.meta, 0)
-    let states = arr_get(kv.tables, 0)
-    let hashes = arr_get(kv.tables, 1)
-    let k_offs = arr_get(kv.tables, 2)
-    let k_lens = arr_get(kv.tables, 3)
-    let v_offs = arr_get(kv.tables, 4)
-    let v_lens = arr_get(kv.tables, 5)
-    let v_caps = arr_get(kv.tables, 6)
-    let h = buf_hash_range(rbuf, ko, kl)
+    let cap = kv.cap
+    let rbuf_s = rbuf.as_slice()
+    let h = kv_hash_buf(rbuf, ko, kl)
     let mask = cap - 1
+    let states = kv.states.as_mut_slice()
+    let hashes = kv.hashes.as_mut_slice()
+    let k_offs = kv.k_offs.as_mut_slice()
+    let k_lens = kv.k_lens.as_mut_slice()
+    let v_offs = kv.v_offs.as_mut_slice()
+    let v_lens = kv.v_lens.as_mut_slice()
+    let v_caps = kv.v_caps.as_mut_slice()
+    let v_is_int = kv.v_is_int.as_mut_slice()
     var slot = h & mask
     var first_tomb: i64 = -1
     var probes: i64 = 0
-    while probes < cap {
-        let st = arr_get(states, slot)
+    while probes < cap && slot >= 0 && slot < states.len() && slot < hashes.len() && slot < k_offs.len() && slot < k_lens.len() && slot < v_offs.len() && slot < v_lens.len() && slot < v_caps.len() && slot < v_is_int.len() {
+        let st = states[slot]
         if st == 0 {
             let dst = if first_tomb >= 0 {
                 first_tomb
             } else {
-                let _ = arr_set(kv.meta, 2, arr_get(kv.meta, 2) + 1)
+                kv.used = kv.used + 1
                 slot
             }
             let arena_ko = buf_len(kv.arena)
-            let _ = buf_append_range(kv.arena, rbuf, ko, kl)
+            let _ = buf_push_buf(kv.arena, rbuf, ko, kl)
             let arena_vo = buf_len(kv.arena)
-            let _ = buf_append_range(kv.arena, rbuf, vo, vl)
-            let _ = arr_set(states, dst, 1)
-            let _ = arr_set(hashes, dst, h)
-            let _ = arr_set(k_offs, dst, arena_ko)
-            let _ = arr_set(k_lens, dst, kl)
-            let _ = arr_set(v_offs, dst, arena_vo)
-            let _ = arr_set(v_lens, dst, vl)
-            let _ = arr_set(v_caps, dst, vl)
-            let _ = arr_set(kv.meta, 1, arr_get(kv.meta, 1) + 1)
+            let _ = buf_push_buf(kv.arena, rbuf, vo, vl)
+            if dst >= 0 && dst < states.len() && dst < hashes.len() && dst < k_offs.len() && dst < k_lens.len() && dst < v_offs.len() && dst < v_lens.len() && dst < v_caps.len() && dst < v_is_int.len() {
+                states[dst] = 1
+                hashes[dst] = h
+                k_offs[dst] = arena_ko
+                k_lens[dst] = kl
+                v_offs[dst] = arena_vo
+                v_lens[dst] = vl
+                v_caps[dst] = vl
+                v_is_int[dst] = 0
+            }
+            kv.count = kv.count + 1
             return 1
         }
         if st == 2 {
             if first_tomb < 0 {
                 first_tomb = slot
             }
-        } else if arr_get(hashes, slot) == h && arr_get(k_lens, slot) == kl {
-            if buf_range_eq(kv.arena, arr_get(k_offs, slot), rbuf, ko, kl) == 1 {
-                let cap_v = arr_get(v_caps, slot)
+        } else if hashes[slot] == h && k_lens[slot] == kl {
+            if buf_cmp(kv.arena, k_offs[slot], rbuf, ko, kl) == 0 {
+                let cap_v = v_caps[slot]
                 if vl <= cap_v {
-                    let avo = arr_get(v_offs, slot)
-                    var j: i64 = 0
-                    while j < vl {
-                        let _ = buf_set(kv.arena, avo + j, buf_get(rbuf, vo + j))
-                        j = j + 1
+                    let avo = v_offs[slot]
+                    let arena_m = kv.arena.as_mut_slice()
+                    if avo >= 0 && avo + vl <= arena_m.len() && vo >= 0 && vo + vl <= rbuf_s.len() {
+                        for j in 0..vl {
+                            if avo + j >= 0 && avo + j < arena_m.len() && vo + j >= 0 && vo + j < rbuf_s.len() {
+                                arena_m[avo + j] = rbuf_s[vo + j]
+                            }
+                        }
                     }
-                    let _ = arr_set(v_lens, slot, vl)
+                    v_lens[slot] = vl
+                    v_is_int[slot] = 0
                 } else {
                     let arena_vo = buf_len(kv.arena)
-                    let _ = buf_append_range(kv.arena, rbuf, vo, vl)
-                    let _ = arr_set(v_offs, slot, arena_vo)
-                    let _ = arr_set(v_lens, slot, vl)
-                    let _ = arr_set(v_caps, slot, vl)
+                    let _ = buf_push_buf(kv.arena, rbuf, vo, vl)
+                    v_offs[slot] = arena_vo
+                    v_lens[slot] = vl
+                    v_caps[slot] = vl
+                    v_is_int[slot] = 0
                 }
                 return 0
             }
         }
-        slot = (slot + 1) & mask
+        slot = slot + 1 & mask
         probes = probes + 1
     }
     return 0
 }
 
-/// Parses a signed decimal integer from `buf[off..off+len]`, returning `0` if invalid.
-pub fn parse_signed_range(buf: ByteBuf, off: i64, len: i64) -> i64 {
-    if len <= 0 {
+pub fn parse_signed_slice(buf: Slice<u8>, off: i64, len: i64) -> i64 {
+    if len <= 0 || off < 0 || off + len > buf.len() {
         return 0
     }
     var i: i64 = 0
     var neg: i64 = 0
-    if buf_get(buf, off) == 45 {
-        neg = 1
-        i = 1
+    if off >= 0 && off < buf.len() {
+        if buf[off] == 45 {
+            neg = 1
+            i = 1
+        }
     }
     if i >= len {
         return 0
     }
     var acc: i64 = 0
     while i < len {
-        let ch = buf_get(buf, off + i)
-        if ch < 48 || ch > 57 {
-            return 0
+        let idx = off + i
+        if idx >= 0 && idx < buf.len() {
+            let ch = buf[idx]
+            if ch < 48 || ch > 57 {
+                return 0
+            }
+            acc = acc * 10 + (ch - 48)
         }
-        acc = acc * 10 + (ch - 48)
         i = i + 1
     }
     if neg == 1 {
@@ -326,204 +340,149 @@ pub fn parse_signed_range(buf: ByteBuf, off: i64, len: i64) -> i64 {
     return acc
 }
 
-/// Formats `n` in ASCII decimal directly into `buf[off..]` (caller guarantees >= 24 bytes), returns length.
-pub fn fmt_i64_into_range(buf: ByteBuf, off: i64, n: i64) -> i64 {
-    var pos: i64 = 0
-    var v = n
-    if v == 0 {
-        let _ = buf_set(buf, off, 48)
-        return 1
-    }
-    if v < 0 {
-        let _ = buf_set(buf, off, 45)
-        pos = 1
-        v = 0 - v
-    }
-    let start = pos
-    while v > 0 {
-        let d = v % 10
-        v = v / 10
-        let _ = buf_set(buf, off + pos, 48 + d)
-        pos = pos + 1
-    }
-    var lo = start
-    var hi = pos - 1
-    while lo < hi {
-        let tmp = buf_get(buf, off + lo)
-        let _ = buf_set(buf, off + lo, buf_get(buf, off + hi))
-        let _ = buf_set(buf, off + hi, tmp)
-        lo = lo + 1
-        hi = hi - 1
-    }
-    return pos
-}
-
-/// Increments integer key `rbuf[ko..ko+kl]` by 1 in-place (zero allocation!) and returns new value.
-pub fn kv_incr_range(kv: RespKv, rbuf: ByteBuf, ko: i64, kl: i64) -> i64 {
-    let cur_cap = arr_get(kv.meta, 0)
-    let cur_len = arr_get(kv.meta, 1)
-    let cur_used = arr_get(kv.meta, 2)
-    if (cur_used + 1) * 10 >= cur_cap * 7 {
-        let nc = if cur_len * 2 >= cur_cap {
-            cur_cap * 2
+pub fn kv_incr_range(inout kv: RespKv, rbuf: ByteBuf, ko: i64, kl: i64) -> i64 {
+    if (kv.used + 1) * 10 >= kv.cap * 7 {
+        let nc = if kv.count * 2 >= kv.cap {
+            kv.cap * 2
         } else {
-            cur_cap
+            kv.cap
         }
-        let _ = kv_rehash(kv, nc)
+        let _ = kv_rehash(inout kv, nc)
     }
-    let cap = arr_get(kv.meta, 0)
-    let states = arr_get(kv.tables, 0)
-    let hashes = arr_get(kv.tables, 1)
-    let k_offs = arr_get(kv.tables, 2)
-    let k_lens = arr_get(kv.tables, 3)
-    let v_offs = arr_get(kv.tables, 4)
-    let v_lens = arr_get(kv.tables, 5)
-    let v_caps = arr_get(kv.tables, 6)
-    let h = buf_hash_range(rbuf, ko, kl)
+    let cap = kv.cap
+    let h = kv_hash_buf(rbuf, ko, kl)
     let mask = cap - 1
+    let states = kv.states.as_mut_slice()
+    let hashes = kv.hashes.as_mut_slice()
+    let k_offs = kv.k_offs.as_mut_slice()
+    let k_lens = kv.k_lens.as_mut_slice()
+    let v_offs = kv.v_offs.as_mut_slice()
+    let v_lens = kv.v_lens.as_mut_slice()
+    let v_caps = kv.v_caps.as_mut_slice()
+    let v_ints = kv.v_ints.as_mut_slice()
+    let v_is_int = kv.v_is_int.as_mut_slice()
     var slot = h & mask
     var first_tomb: i64 = -1
     var probes: i64 = 0
-    while probes < cap {
-        let st = arr_get(states, slot)
+    while probes < cap && slot >= 0 && slot < states.len() && slot < hashes.len() && slot < k_offs.len() && slot < k_lens.len() && slot < v_offs.len() && slot < v_lens.len() && slot < v_caps.len() && slot < v_ints.len() && slot < v_is_int.len() {
+        let st = states[slot]
         if st == 0 {
             let dst = if first_tomb >= 0 {
                 first_tomb
             } else {
-                let _ = arr_set(kv.meta, 2, arr_get(kv.meta, 2) + 1)
+                kv.used = kv.used + 1
                 slot
             }
             let arena_ko = buf_len(kv.arena)
-            let _ = buf_append_range(kv.arena, rbuf, ko, kl)
-            let arena_vo = buf_len(kv.arena)
-            // Reserve 24 bytes in-place so all subsequent INCRs write zero new arena bytes.
-            let _ = buf_resize(kv.arena, arena_vo + 24)
-            let _ = buf_set(kv.arena, arena_vo, 49)
-            let _ = arr_set(states, dst, 1)
-            let _ = arr_set(hashes, dst, h)
-            let _ = arr_set(k_offs, dst, arena_ko)
-            let _ = arr_set(k_lens, dst, kl)
-            let _ = arr_set(v_offs, dst, arena_vo)
-            let _ = arr_set(v_lens, dst, 1)
-            let _ = arr_set(v_caps, dst, 24)
-            let _ = arr_set(kv.meta, 1, arr_get(kv.meta, 1) + 1)
+            let _ = buf_push_buf(kv.arena, rbuf, ko, kl)
+            if dst >= 0 && dst < states.len() && dst < hashes.len() && dst < k_offs.len() && dst < k_lens.len() && dst < v_offs.len() && dst < v_lens.len() && dst < v_caps.len() && dst < v_ints.len() && dst < v_is_int.len() {
+                states[dst] = 1
+                hashes[dst] = h
+                k_offs[dst] = arena_ko
+                k_lens[dst] = kl
+                v_offs[dst] = 0
+                v_lens[dst] = 0
+                v_caps[dst] = 0
+                v_ints[dst] = 1
+                v_is_int[dst] = 1
+            }
+            kv.count = kv.count + 1
             return 1
         }
         if st == 2 {
             if first_tomb < 0 {
                 first_tomb = slot
             }
-        } else if arr_get(hashes, slot) == h && arr_get(k_lens, slot) == kl {
-            if buf_range_eq(kv.arena, arr_get(k_offs, slot), rbuf, ko, kl) == 1 {
-                let avo = arr_get(v_offs, slot)
-                let avl = arr_get(v_lens, slot)
-                let next_v = parse_signed_range(kv.arena, avo, avl) + 1
-                let cap_v = arr_get(v_caps, slot)
-                if cap_v >= 24 {
-                    let nlen = fmt_i64_into_range(kv.arena, avo, next_v)
-                    let _ = arr_set(v_lens, slot, nlen)
+        } else if hashes[slot] == h && k_lens[slot] == kl {
+            if buf_cmp(kv.arena, k_offs[slot], rbuf, ko, kl) == 0 {
+                let next_v = if v_is_int[slot] == 1 {
+                    v_ints[slot] + 1
                 } else {
-                    let new_vo = buf_len(kv.arena)
-                    let _ = buf_resize(kv.arena, new_vo + 24)
-                    let nlen = fmt_i64_into_range(kv.arena, new_vo, next_v)
-                    let _ = arr_set(v_offs, slot, new_vo)
-                    let _ = arr_set(v_lens, slot, nlen)
-                    let _ = arr_set(v_caps, slot, 24)
+                    parse_signed_slice(kv.arena.as_slice(), v_offs[slot], v_lens[slot]) + 1
                 }
+                v_ints[slot] = next_v
+                v_is_int[slot] = 1
                 return next_v
             }
         }
-        slot = (slot + 1) & mask
+        slot = slot + 1 & mask
         probes = probes + 1
     }
     return 1
 }
 
-/// Deletes key `rbuf[ko..ko+kl]`, returning 1 if removed or 0 if absent.
-pub fn kv_del_range(kv: RespKv, rbuf: ByteBuf, ko: i64, kl: i64) -> i64 {
-    let h = buf_hash_range(rbuf, ko, kl)
+pub fn kv_del_range(inout kv: RespKv, rbuf: ByteBuf, ko: i64, kl: i64) -> i64 {
+    let h = kv_hash_buf(rbuf, ko, kl)
     let slot = kv_find_slot(kv, rbuf, ko, kl, h)
     if slot < 0 {
         return 0
     }
-    let _ = arr_set(arr_get(kv.tables, 0), slot, 2)
-    let _ = arr_set(kv.meta, 1, arr_get(kv.meta, 1) - 1)
+    let _ = arr_set(kv.states, slot, 2)
+    kv.count = kv.count - 1
     return 1
 }
 
-/// Parses a non-negative ASCII integer from `buf[pos..end]` stopping at `\r\n`.
-/// Writes the new offset (past `\r\n`) into `out_next[0]`, or returns -1 if incomplete / -2 if malformed.
-pub fn parse_resp_int(buf: ByteBuf, pos: i64, end: i64, out_next: SliceMut<i64>) -> i64 {
+pub fn parse_resp_int(buf: Slice<u8>, pos: i64, end: i64, out_next: SliceMut<i64>) -> i64 {
+    if pos < 0 {
+        return -2
+    }
     var i = pos
     var acc: i64 = 0
     var digits: i64 = 0
-    while i < end {
-        let ch = buf_get(buf, i)
-        if ch == 13 {
-            if i + 1 >= end {
-                return -1
+    let lim = if end <= buf.len() {
+        end
+    } else {
+        buf.len()
+    }
+    while i < lim {
+        if i >= 0 && i < buf.len() {
+            let ch = buf[i]
+            if ch == 13 {
+                if i + 1 >= lim {
+                    return -1
+                }
+                if i + 1 >= 0 && i + 1 < buf.len() && buf[i + 1] != 10 {
+                    return -2
+                }
+                if digits == 0 {
+                    return -2
+                }
+                if out_next.len() > 0 {
+                    out_next[0] = i + 2
+                }
+                return acc
             }
-            if buf_get(buf, i + 1) != 10 {
+            if ch < 48 || ch > 57 {
                 return -2
             }
-            if digits == 0 {
-                return -2
-            }
-            if out_next.len() > 0 {
-                out_next[0] = i + 2
-            }
-            return acc
+            acc = acc * 10 + (ch - 48)
+            digits = digits + 1
         }
-        if ch < 48 || ch > 57 {
-            return -2
-        }
-        acc = acc * 10 + (ch - 48)
-        digits = digits + 1
         i = i + 1
     }
     return -1
 }
 
-/// Appends `\r\n` without crossing FFI.
 pub fn resp_push_crlf(out: ByteBuf) -> i64 {
-    let _ = buf_push(out, 13)
-    let _ = buf_push(out, 10)
+    let _ = buf_push_str(out, "\r\n")
     return 0
 }
 
-/// Appends `+OK\r\n` without crossing FFI.
 pub fn resp_push_ok(out: ByteBuf) -> i64 {
-    let _ = buf_push(out, 43)
-    let _ = buf_push(out, 79)
-    let _ = buf_push(out, 75)
-    let _ = buf_push(out, 13)
-    let _ = buf_push(out, 10)
+    let _ = buf_push_str(out, "+OK\r\n")
     return 0
 }
 
-/// Appends `+PONG\r\n` without crossing FFI.
 pub fn resp_push_pong(out: ByteBuf) -> i64 {
-    let _ = buf_push(out, 43)
-    let _ = buf_push(out, 80)
-    let _ = buf_push(out, 79)
-    let _ = buf_push(out, 78)
-    let _ = buf_push(out, 71)
-    let _ = buf_push(out, 13)
-    let _ = buf_push(out, 10)
+    let _ = buf_push_str(out, "+PONG\r\n")
     return 0
 }
 
-/// Appends `$-1\r\n` without crossing FFI.
 pub fn resp_push_nil(out: ByteBuf) -> i64 {
-    let _ = buf_push(out, 36)
-    let _ = buf_push(out, 45)
-    let _ = buf_push(out, 49)
-    let _ = buf_push(out, 13)
-    let _ = buf_push(out, 10)
+    let _ = buf_push_str(out, "$-1\r\n")
     return 0
 }
 
-/// Appends a RESP2 bulk string `$len\r\nsrc[off..off+len]\r\n` directly from a `ByteBuf`.
 pub fn resp_write_bulk_range(out: ByteBuf, src: ByteBuf, off: i64, len: i64) -> i64 {
     let _ = buf_push(out, 36)
     let _ = buf_push_i64(out, len)
@@ -533,7 +492,32 @@ pub fn resp_write_bulk_range(out: ByteBuf, src: ByteBuf, off: i64, len: i64) -> 
     return 0
 }
 
-/// Appends a RESP2 integer `:n\r\n` to `out`.
+pub fn resp_write_bulk_int(out: ByteBuf, v: i64) -> i64 {
+    var digits: i64 = 1
+    var t = v
+    if t < 0 {
+        digits = digits + 1
+        t = 0 - t
+    }
+    while t >= 10 {
+        digits = digits + 1
+        t = t / 10
+    }
+    let _ = buf_push(out, 36)
+    let _ = buf_push_i64(out, digits)
+    let _ = resp_push_crlf(out)
+    let _ = buf_push_i64(out, v)
+    let _ = resp_push_crlf(out)
+    return 0
+}
+
+pub fn resp_write_kv_slot(out: ByteBuf, kv: RespKv, slot: i64) -> i64 {
+    if arr_get(kv.v_is_int, slot) == 1 {
+        return resp_write_bulk_int(out, arr_get(kv.v_ints, slot))
+    }
+    return resp_write_bulk_range(out, kv.arena, arr_get(kv.v_offs, slot), arr_get(kv.v_lens, slot))
+}
+
 pub fn resp_write_int(out: ByteBuf, n: i64) -> i64 {
     let _ = buf_push(out, 58)
     let _ = buf_push_i64(out, n)
@@ -541,33 +525,19 @@ pub fn resp_write_int(out: ByteBuf, n: i64) -> i64 {
     return 0
 }
 
-/// Parses and executes ONE complete RESP2 array command from `rbuf[pos..end]`, appending its
-/// response to `out`.
-/// Returns:
-///   > pos : new byte offset in `rbuf` (command executed)
-///   -1    : incomplete frame (need more bytes from TCP)
-///   -2    : protocol error
-///   -3    : client sent QUIT (wrote `+OK\r\n`, caller should close socket)
-pub fn exec_one_resp(
-    rbuf: ByteBuf,
-    pos: i64,
-    end: i64,
-    out: ByteBuf,
-    kv: RespKv,
-    arg_offs: SliceMut<i64>,
-    arg_lens: SliceMut<i64>,
-    tmp_next: SliceMut<i64>,
-) -> i64 {
-    if pos >= end {
+pub fn exec_one_resp(rbuf: ByteBuf, rbuf_s: Slice<u8>, pos: i64, end: i64, out: ByteBuf, inout kv: RespKv, arg_offs: SliceMut<i64>, arg_lens: SliceMut<i64>, tmp_next: SliceMut<i64>) -> i64 {
+    if pos < 0 || pos >= end || end > rbuf_s.len() {
         return -1
     }
     if arg_offs.len() < 32 || arg_lens.len() < 32 || tmp_next.len() < 1 {
         return -2
     }
-    if buf_get(rbuf, pos) != 42 {
-        return -2
+    if pos >= 0 && pos < rbuf_s.len() {
+        if rbuf_s[pos] != 42 {
+            return -2
+        }
     }
-    let argc = parse_resp_int(rbuf, pos + 1, end, tmp_next)
+    let argc = parse_resp_int(rbuf_s, pos + 1, end, tmp_next)
     if argc < 0 {
         return argc
     }
@@ -577,22 +547,27 @@ pub fn exec_one_resp(
     var cur: i64 = tmp_next[0]
     var ai: i64 = 0
     while ai < argc {
-        if cur >= end {
+        if cur < 0 || cur >= end || cur >= rbuf_s.len() {
             return -1
         }
-        if buf_get(rbuf, cur) != 36 {
-            return -2
+        if cur >= 0 && cur < rbuf_s.len() {
+            if rbuf_s[cur] != 36 {
+                return -2
+            }
         }
-        let blen = parse_resp_int(rbuf, cur + 1, end, tmp_next)
+        let blen = parse_resp_int(rbuf_s, cur + 1, end, tmp_next)
         if blen < 0 {
             return blen
         }
         cur = tmp_next[0]
-        if cur + blen + 2 > end {
+        if cur < 0 || cur + blen + 2 > end || cur + blen + 2 > rbuf_s.len() {
             return -1
         }
-        if buf_get(rbuf, cur + blen) != 13 || buf_get(rbuf, cur + blen + 1) != 10 {
-            return -2
+        let cr_pos = cur + blen
+        if cr_pos >= 0 && cr_pos + 1 < rbuf_s.len() {
+            if rbuf_s[cr_pos] != 13 || rbuf_s[cr_pos + 1] != 10 {
+                return -2
+            }
         }
         if ai >= 0 && ai < arg_offs.len() && ai < arg_lens.len() {
             arg_offs[ai] = cur
@@ -601,61 +576,51 @@ pub fn exec_one_resp(
         cur = cur + blen + 2
         ai = ai + 1
     }
-
     let c_off = arg_offs[0]
     let c_len = arg_lens[0]
-
-    // Fast zero-FFI ASCII case-insensitive command dispatch by length + first bytes
-    if c_len == 3 {
-        let b0 = buf_get(rbuf, c_off) | 32
-        let b1 = buf_get(rbuf, c_off + 1) | 32
-        let b2 = buf_get(rbuf, c_off + 2) | 32
-        // SET
+    if c_len == 3 && c_off >= 0 && c_off + 3 <= rbuf_s.len() {
+        let b0 = rbuf_s[c_off] | 32
+        let b1 = rbuf_s[c_off + 1] | 32
+        let b2 = rbuf_s[c_off + 2] | 32
         if b0 == 115 && b1 == 101 && b2 == 116 && argc >= 3 {
-            let _ = kv_set_range(kv, rbuf, arg_offs[1], arg_lens[1], arg_offs[2], arg_lens[2])
+            let _ = kv_set_range(inout kv, rbuf, arg_offs[1], arg_lens[1], arg_offs[2], arg_lens[2])
             let _ = resp_push_ok(out)
             return cur
         }
-        // GET
         if b0 == 103 && b1 == 101 && b2 == 116 && argc == 2 {
             let ko = arg_offs[1]
             let kl = arg_lens[1]
-            let h = buf_hash_range(rbuf, ko, kl)
+            let h = kv_hash_buf(rbuf, ko, kl)
             let slot = kv_find_slot(kv, rbuf, ko, kl, h)
             if slot >= 0 {
-                let v_offs = arr_get(kv.tables, 4)
-                let v_lens = arr_get(kv.tables, 5)
-                let _ = resp_write_bulk_range(out, kv.arena, arr_get(v_offs, slot), arr_get(v_lens, slot))
+                let _ = resp_write_kv_slot(out, kv, slot)
             } else {
                 let _ = resp_push_nil(out)
             }
             return cur
         }
-        // DEL
         if b0 == 100 && b1 == 101 && b2 == 108 && argc >= 2 {
             var deleted: i64 = 0
             var di: i64 = 1
             while di < argc {
                 if di >= 0 && di < arg_offs.len() && di < arg_lens.len() {
-                    deleted = deleted + kv_del_range(kv, rbuf, arg_offs[di], arg_lens[di])
+                    deleted = deleted + kv_del_range(inout kv, rbuf, arg_offs[di], arg_lens[di])
                 }
                 di = di + 1
             }
             let _ = resp_write_int(out, deleted)
             return cur
         }
-    } else if c_len == 4 {
-        let b0 = buf_get(rbuf, c_off) | 32
-        let b1 = buf_get(rbuf, c_off + 1) | 32
-        let b2 = buf_get(rbuf, c_off + 2) | 32
-        let b3 = buf_get(rbuf, c_off + 3) | 32
-        // INCR
+    } else if c_len == 4 && c_off >= 0 && c_off + 4 <= rbuf_s.len() {
+        let b0 = rbuf_s[c_off] | 32
+        let b1 = rbuf_s[c_off + 1] | 32
+        let b2 = rbuf_s[c_off + 2] | 32
+        let b3 = rbuf_s[c_off + 3] | 32
         if b0 == 105 && b1 == 110 && b2 == 99 && b3 == 114 && argc == 2 {
-            let next_v = kv_incr_range(kv, rbuf, arg_offs[1], arg_lens[1])
+            let next_v = kv_incr_range(inout kv, rbuf, arg_offs[1], arg_lens[1])
             let _ = resp_write_int(out, next_v)
             return cur
         }
-        // PING
         if b0 == 112 && b1 == 105 && b2 == 110 && b3 == 103 {
             if argc == 1 {
                 let _ = resp_push_pong(out)
@@ -664,31 +629,21 @@ pub fn exec_one_resp(
             }
             return cur
         }
-        // QUIT
         if b0 == 113 && b1 == 117 && b2 == 105 && b3 == 116 {
             let _ = resp_push_ok(out)
             return -3
         }
-        // MSET
-        if b0 == 109 && b1 == 115 && b2 == 101 && b3 == 116 && argc >= 3 && ((argc - 1) & 1) == 0 {
+        if b0 == 109 && b1 == 115 && b2 == 101 && b3 == 116 && argc >= 3 && argc - 1 & 1 == 0 {
             var mi: i64 = 1
             while mi + 1 < argc {
                 if mi >= 0 && mi + 1 < arg_offs.len() && mi + 1 < arg_lens.len() {
-                    let _ = kv_set_range(
-                        kv,
-                        rbuf,
-                        arg_offs[mi],
-                        arg_lens[mi],
-                        arg_offs[mi + 1],
-                        arg_lens[mi + 1],
-                    )
+                    let _ = kv_set_range(inout kv, rbuf, arg_offs[mi], arg_lens[mi], arg_offs[mi + 1], arg_lens[mi + 1])
                 }
                 mi = mi + 2
             }
             let _ = resp_push_ok(out)
             return cur
         }
-        // MGET
         if b0 == 109 && b1 == 103 && b2 == 101 && b3 == 116 && argc >= 2 {
             let _ = buf_push(out, 42)
             let _ = buf_push_i64(out, argc - 1)
@@ -698,12 +653,10 @@ pub fn exec_one_resp(
                 if gi >= 0 && gi < arg_offs.len() && gi < arg_lens.len() {
                     let ko = arg_offs[gi]
                     let kl = arg_lens[gi]
-                    let h = buf_hash_range(rbuf, ko, kl)
+                    let h = kv_hash_buf(rbuf, ko, kl)
                     let slot = kv_find_slot(kv, rbuf, ko, kl, h)
                     if slot >= 0 {
-                        let v_offs = arr_get(kv.tables, 4)
-                        let v_lens = arr_get(kv.tables, 5)
-                        let _ = resp_write_bulk_range(out, kv.arena, arr_get(v_offs, slot), arr_get(v_lens, slot))
+                        let _ = resp_write_bulk_range(out, kv.arena, arr_get(kv.v_offs, slot), arr_get(kv.v_lens, slot))
                     } else {
                         let _ = resp_push_nil(out)
                     }
@@ -712,16 +665,15 @@ pub fn exec_one_resp(
             }
             return cur
         }
-    } else if c_len == 6 {
-        let b0 = buf_get(rbuf, c_off) | 32
-        let b1 = buf_get(rbuf, c_off + 1) | 32
-        let b2 = buf_get(rbuf, c_off + 2) | 32
-        let b3 = buf_get(rbuf, c_off + 3) | 32
-        let b4 = buf_get(rbuf, c_off + 4) | 32
-        let b5 = buf_get(rbuf, c_off + 5) | 32
-        // DBSIZE
+    } else if c_len == 6 && c_off >= 0 && c_off + 6 <= rbuf_s.len() {
+        let b0 = rbuf_s[c_off] | 32
+        let b1 = rbuf_s[c_off + 1] | 32
+        let b2 = rbuf_s[c_off + 2] | 32
+        let b3 = rbuf_s[c_off + 3] | 32
+        let b4 = rbuf_s[c_off + 4] | 32
+        let b5 = rbuf_s[c_off + 5] | 32
         if b0 == 100 && b1 == 98 && b2 == 115 && b3 == 105 && b4 == 122 && b5 == 101 {
-            let _ = resp_write_int(out, arr_get(kv.meta, 1))
+            let _ = resp_write_int(out, kv.count)
             return cur
         }
     }
@@ -729,27 +681,404 @@ pub fn exec_one_resp(
     return cur
 }
 
-/// Processes all pipelined commands buffered in `rbuf`, compacting any partial tail.
-/// Returns number of commands executed (or negative if QUIT/error).
-pub fn process_pipeline(
-    rbuf: ByteBuf,
-    out: ByteBuf,
-    kv: RespKv,
-    arg_offs: SliceMut<i64>,
-    arg_lens: SliceMut<i64>,
-    tmp_next: SliceMut<i64>,
-) -> i64 {
-    let end = buf_len(rbuf)
+pub fn out_write_i64(out_m: SliceMut<u8>, pos: i64, n: i64) -> i64 {
+    var p = pos
+    var v = n
+    if p < 0 || p + 24 > out_m.len() {
+        return p
+    }
+    if v == 0 {
+        if p >= 0 && p < out_m.len() {
+            out_m[p] = 48
+        }
+        return p + 1
+    }
+    if v < 0 {
+        if p >= 0 && p < out_m.len() {
+            out_m[p] = 45
+        }
+        p = p + 1
+        v = 0 - v
+    }
+    let start = p
+    while v > 0 {
+        let d = v % 10
+        v = v / 10
+        if p >= 0 && p < out_m.len() {
+            out_m[p] = 48 + d
+        }
+        p = p + 1
+    }
+    var lo = start
+    var hi = p - 1
+    while lo < hi {
+        if lo >= 0 && lo < out_m.len() && hi >= 0 && hi < out_m.len() {
+            let tmp = out_m[lo]
+            out_m[lo] = out_m[hi]
+            out_m[hi] = tmp
+        }
+        lo = lo + 1
+        hi = hi - 1
+    }
+    return p
+}
+
+pub fn slice_eq_range(a: Slice<u8>, ao: i64, b: Slice<u8>, bo: i64, len: i64) -> i64 {
+    if ao < 0 || bo < 0 || len < 0 || ao + len > a.len() || bo + len > b.len() {
+        return 0
+    }
+    for i in 0..len {
+        let ai = ao + i
+        let bi = bo + i
+        if ai >= 0 && ai < a.len() && bi >= 0 && bi < b.len() {
+            if a[ai] != b[bi] {
+                return 0
+            }
+        }
+    }
+    return 1
+}
+
+pub fn process_pipeline_into(rbuf: ByteBuf, out: ByteBuf, inout kv: RespKv, arg_offs: SliceMut<i64>, arg_lens: SliceMut<i64>, tmp_next: SliceMut<i64>, init_olen: i64) -> i64 {
+    let rbuf_s = rbuf.as_slice()
+    let end = rbuf_s.len()
+    var out_cap = buf_len(out)
+    let need_cap = init_olen + end * 2 + 256
+    if out_cap < need_cap {
+        out_cap = need_cap
+        let _ = buf_resize(out, out_cap)
+    }
+    var out_m = out.as_mut_slice()
+    var opos = init_olen
+    var states = kv.states.as_mut_slice()
+    var hashes = kv.hashes.as_mut_slice()
+    var k_offs = kv.k_offs.as_mut_slice()
+    var k_lens = kv.k_lens.as_mut_slice()
+    var v_offs = kv.v_offs.as_mut_slice()
+    var v_lens = kv.v_lens.as_mut_slice()
+    var v_caps = kv.v_caps.as_mut_slice()
+    var v_ints = kv.v_ints.as_mut_slice()
+    var v_is_int = kv.v_is_int.as_mut_slice()
+    var arena_m = kv.arena.as_mut_slice()
+    var arena_s = kv.arena.as_slice()
+    var cap = kv.cap
+    var mask = cap - 1
     var pos: i64 = 0
     var cmds: i64 = 0
     var quit: i64 = 0
     while pos < end {
-        let next = exec_one_resp(rbuf, pos, end, out, kv, arg_offs, arg_lens, tmp_next)
+        if opos + 128 > out_m.len() {
+            out_cap = out_m.len() * 2 + 256
+            let _ = buf_resize(out, out_cap)
+            out_m = out.as_mut_slice()
+        }
+        var fast_done = false
+        if pos >= 0 && pos + 13 <= end && pos + 13 <= rbuf_s.len() {
+            if rbuf_s[pos] == 42 {
+                let argc_ch = rbuf_s[pos + 1]
+                if argc_ch >= 49 && argc_ch <= 51 && rbuf_s[pos + 2] == 13 && rbuf_s[pos + 3] == 10 && rbuf_s[pos + 4] == 36 {
+                    let argc = argc_ch - 48
+                    let cl_ch = rbuf_s[pos + 5]
+                    if (cl_ch == 51 || cl_ch == 52) && rbuf_s[pos + 6] == 13 && rbuf_s[pos + 7] == 10 {
+                        let c_len = cl_ch - 48
+                        let c_off = pos + 8
+                        let c_end = c_off + c_len
+                        let after_cmd = c_end + 2
+                        if c_off >= 0 && c_end >= 0 && c_off + 4 <= rbuf_s.len() && after_cmd <= end && after_cmd <= rbuf_s.len() && c_end + 1 < rbuf_s.len() {
+                            if rbuf_s[c_end] == 13 && rbuf_s[c_end + 1] == 10 {
+                                if argc == 1 && c_len == 4 {
+                                    let b0 = rbuf_s[c_off] | 32
+                                    let b1 = rbuf_s[c_off + 1] | 32
+                                    let b2 = rbuf_s[c_off + 2] | 32
+                                    let b3 = rbuf_s[c_off + 3] | 32
+                                    if b0 == 112 && b1 == 105 && b2 == 110 && b3 == 103 && opos >= 0 && opos + 7 <= out_m.len() {
+                                        out_m[opos] = 43
+                                        out_m[opos + 1] = 80
+                                        out_m[opos + 2] = 79
+                                        out_m[opos + 3] = 78
+                                        out_m[opos + 4] = 71
+                                        out_m[opos + 5] = 13
+                                        out_m[opos + 6] = 10
+                                        opos = opos + 7
+                                        pos = after_cmd
+                                        cmds = cmds + 1
+                                        fast_done = true
+                                    }
+                                } else if argc == 2 && after_cmd >= 0 && after_cmd + 4 <= end && after_cmd + 4 <= rbuf_s.len() {
+                                    if rbuf_s[after_cmd] == 36 {
+                                        var kl: i64 = -1
+                                        var ko: i64 = 0
+                                        let d0 = rbuf_s[after_cmd + 1]
+                                        if d0 >= 48 && d0 <= 57 && rbuf_s[after_cmd + 2] == 13 && rbuf_s[after_cmd + 3] == 10 {
+                                            kl = d0 - 48
+                                            ko = after_cmd + 4
+                                        } else {
+                                            kl = parse_resp_int(rbuf_s, after_cmd + 1, end, tmp_next)
+                                            if kl >= 0 && tmp_next.len() > 0 {
+                                                ko = tmp_next[0]
+                                            }
+                                        }
+                                        if kl >= 0 {
+                                            let k_end = ko + kl
+                                            let after_k = k_end + 2
+                                            if ko >= 0 && k_end >= 0 && after_k <= end && after_k <= rbuf_s.len() && k_end + 1 < rbuf_s.len() {
+                                                if rbuf_s[k_end] == 13 && rbuf_s[k_end + 1] == 10 {
+                                                    let b0 = rbuf_s[c_off] | 32
+                                                    let b1 = rbuf_s[c_off + 1] | 32
+                                                    let b2 = rbuf_s[c_off + 2] | 32
+                                                    if c_len == 3 && b0 == 103 && b1 == 101 && b2 == 116 {
+                                                        let h0 = buf_hash_wyhash(rbuf, ko, kl)
+                                                        let h = if h0 == 0 {
+                                                            1
+                                                        } else {
+                                                            h0
+                                                        }
+                                                        var slot = h & mask
+                                                        var probes: i64 = 0
+                                                        var found: i64 = -1
+                                                        while probes < cap && slot >= 0 && slot < states.len() && slot < hashes.len() && slot < k_lens.len() && slot < k_offs.len() {
+                                                            let st = states[slot]
+                                                            if st == 0 {
+                                                                break
+                                                            }
+                                                            if st == 1 && hashes[slot] == h && k_lens[slot] == kl {
+                                                                if slice_eq_range(arena_s, k_offs[slot], rbuf_s, ko, kl) == 1 {
+                                                                    found = slot
+                                                                    break
+                                                                }
+                                                            }
+                                                            slot = slot + 1 & mask
+                                                            probes = probes + 1
+                                                        }
+                                                        if found >= 0 && found < v_is_int.len() && found < v_offs.len() && found < v_lens.len() && found < v_ints.len() {
+                                                            if v_is_int[found] == 0 {
+                                                                let avo = v_offs[found]
+                                                                let avl = v_lens[found]
+                                                                if opos + avl + 32 > out_m.len() {
+                                                                    out_cap = opos + avl + 256
+                                                                    let _ = buf_resize(out, out_cap)
+                                                                    out_m = out.as_mut_slice()
+                                                                }
+                                                                if avl >= 0 && opos >= 0 && opos + 2 <= out_m.len() && opos + avl + 28 <= out_m.len() && avo >= 0 && avo + avl <= arena_s.len() {
+                                                                    if avl < 10 && opos + 4 <= out_m.len() {
+                                                                        out_m[opos] = 36
+                                                                        out_m[opos + 1] = 48 + avl
+                                                                        out_m[opos + 2] = 13
+                                                                        out_m[opos + 3] = 10
+                                                                        opos = opos + 4
+                                                                    } else {
+                                                                        out_m[opos] = 36
+                                                                        opos = out_write_i64(out_m, opos + 1, avl)
+                                                                        if opos >= 0 && opos + 2 <= out_m.len() {
+                                                                            out_m[opos] = 13
+                                                                            out_m[opos + 1] = 10
+                                                                            opos = opos + 2
+                                                                        }
+                                                                    }
+                                                                    if opos >= 0 && opos + avl + 2 <= out_m.len() {
+                                                                        for j in 0..avl {
+                                                                            let di = opos + j
+                                                                            let si = avo + j
+                                                                            if di >= 0 && di < out_m.len() && si >= 0 && si < arena_s.len() {
+                                                                                out_m[di] = arena_s[si]
+                                                                            }
+                                                                        }
+                                                                        opos = opos + avl
+                                                                        if opos >= 0 && opos + 2 <= out_m.len() {
+                                                                            out_m[opos] = 13
+                                                                            out_m[opos + 1] = 10
+                                                                            opos = opos + 2
+                                                                        }
+                                                                    }
+                                                                }
+                                                                pos = after_k
+                                                                cmds = cmds + 1
+                                                                fast_done = true
+                                                            }
+                                                        } else if opos >= 0 && opos + 5 <= out_m.len() {
+                                                            out_m[opos] = 36
+                                                            out_m[opos + 1] = 45
+                                                            out_m[opos + 2] = 49
+                                                            out_m[opos + 3] = 13
+                                                            out_m[opos + 4] = 10
+                                                            opos = opos + 5
+                                                            pos = after_k
+                                                            cmds = cmds + 1
+                                                            fast_done = true
+                                                        }
+                                                    } else if c_len == 4 && b0 == 105 && b1 == 110 && b2 == 99 && rbuf_s[c_off + 3] | 32 == 114 {
+                                                        let h0 = buf_hash_wyhash(rbuf, ko, kl)
+                                                        let h = if h0 == 0 {
+                                                            1
+                                                        } else {
+                                                            h0
+                                                        }
+                                                        var slot = h & mask
+                                                        var probes: i64 = 0
+                                                        while probes < cap && slot >= 0 && slot < states.len() && slot < hashes.len() && slot < k_lens.len() && slot < k_offs.len() && slot < v_is_int.len() && slot < v_ints.len() {
+                                                            let st = states[slot]
+                                                            if st == 0 {
+                                                                break
+                                                            }
+                                                            if st == 1 && hashes[slot] == h && k_lens[slot] == kl && v_is_int[slot] == 1 {
+                                                                if slice_eq_range(arena_s, k_offs[slot], rbuf_s, ko, kl) == 1 {
+                                                                    let nv = v_ints[slot] + 1
+                                                                    v_ints[slot] = nv
+                                                                    if opos >= 0 && opos + 28 <= out_m.len() {
+                                                                        out_m[opos] = 58
+                                                                        opos = out_write_i64(out_m, opos + 1, nv)
+                                                                        if opos >= 0 && opos + 2 <= out_m.len() {
+                                                                            out_m[opos] = 13
+                                                                            out_m[opos + 1] = 10
+                                                                            opos = opos + 2
+                                                                        }
+                                                                    }
+                                                                    pos = after_k
+                                                                    cmds = cmds + 1
+                                                                    fast_done = true
+                                                                    break
+                                                                }
+                                                            }
+                                                            slot = slot + 1 & mask
+                                                            probes = probes + 1
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if argc == 3 && c_len == 3 && after_cmd >= 0 && after_cmd + 4 <= end && after_cmd + 4 <= rbuf_s.len() {
+                                    if rbuf_s[after_cmd] == 36 {
+                                        let b0 = rbuf_s[c_off] | 32
+                                        let b1 = rbuf_s[c_off + 1] | 32
+                                        let b2 = rbuf_s[c_off + 2] | 32
+                                        if b0 == 115 && b1 == 101 && b2 == 116 {
+                                            var kl: i64 = -1
+                                            var ko: i64 = 0
+                                            let d0 = rbuf_s[after_cmd + 1]
+                                            if d0 >= 48 && d0 <= 57 && rbuf_s[after_cmd + 2] == 13 && rbuf_s[after_cmd + 3] == 10 {
+                                                kl = d0 - 48
+                                                ko = after_cmd + 4
+                                            } else {
+                                                kl = parse_resp_int(rbuf_s, after_cmd + 1, end, tmp_next)
+                                                if kl >= 0 && tmp_next.len() > 0 {
+                                                    ko = tmp_next[0]
+                                                }
+                                            }
+                                            if kl >= 0 {
+                                                let k_end = ko + kl
+                                                let after_k = k_end + 2
+                                                if ko >= 0 && k_end >= 0 && after_k >= 0 && after_k + 4 <= end && after_k + 4 <= rbuf_s.len() && k_end + 1 < rbuf_s.len() {
+                                                    if rbuf_s[k_end] == 13 && rbuf_s[k_end + 1] == 10 && rbuf_s[after_k] == 36 {
+                                                        var vl: i64 = -1
+                                                        var vo: i64 = 0
+                                                        let v0 = rbuf_s[after_k + 1]
+                                                        if v0 >= 48 && v0 <= 57 && rbuf_s[after_k + 2] == 13 && rbuf_s[after_k + 3] == 10 {
+                                                            vl = v0 - 48
+                                                            vo = after_k + 4
+                                                        } else {
+                                                            vl = parse_resp_int(rbuf_s, after_k + 1, end, tmp_next)
+                                                            if vl >= 0 && tmp_next.len() > 0 {
+                                                                vo = tmp_next[0]
+                                                            }
+                                                        }
+                                                        if vl >= 0 {
+                                                            let v_end = vo + vl
+                                                            let after_v = v_end + 2
+                                                            if vo >= 0 && v_end >= 0 && after_v <= end && after_v <= rbuf_s.len() && v_end + 1 < rbuf_s.len() {
+                                                                if rbuf_s[v_end] == 13 && rbuf_s[v_end + 1] == 10 {
+                                                                    let h0 = buf_hash_wyhash(rbuf, ko, kl)
+                                                                    let h = if h0 == 0 {
+                                                                        1
+                                                                    } else {
+                                                                        h0
+                                                                    }
+                                                                    var slot = h & mask
+                                                                    var probes: i64 = 0
+                                                                    while probes < cap && slot >= 0 && slot < states.len() && slot < hashes.len() && slot < k_lens.len() && slot < k_offs.len() && slot < v_caps.len() && slot < v_offs.len() && slot < v_lens.len() && slot < v_is_int.len() {
+                                                                        let st = states[slot]
+                                                                        if st == 0 {
+                                                                            break
+                                                                        }
+                                                                        if st == 1 && hashes[slot] == h && k_lens[slot] == kl && vl <= v_caps[slot] {
+                                                                            if slice_eq_range(arena_s, k_offs[slot], rbuf_s, ko, kl) == 1 {
+                                                                                let avo = v_offs[slot]
+                                                                                if avo >= 0 && avo + vl <= arena_m.len() && vo + vl <= rbuf_s.len() {
+                                                                                    for j in 0..vl {
+                                                                                        let di = avo + j
+                                                                                        let si = vo + j
+                                                                                        if di >= 0 && di < arena_m.len() && si >= 0 && si < rbuf_s.len() {
+                                                                                            arena_m[di] = rbuf_s[si]
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                                v_lens[slot] = vl
+                                                                                v_is_int[slot] = 0
+                                                                                if opos >= 0 && opos + 5 <= out_m.len() {
+                                                                                    out_m[opos] = 43
+                                                                                    out_m[opos + 1] = 79
+                                                                                    out_m[opos + 2] = 75
+                                                                                    out_m[opos + 3] = 13
+                                                                                    out_m[opos + 4] = 10
+                                                                                    opos = opos + 5
+                                                                                }
+                                                                                pos = after_v
+                                                                                cmds = cmds + 1
+                                                                                fast_done = true
+                                                                                break
+                                                                            }
+                                                                        }
+                                                                        slot = slot + 1 & mask
+                                                                        probes = probes + 1
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if fast_done {
+            continue
+        }
+        let _ = buf_resize(out, opos)
+        let next = exec_one_resp(rbuf, rbuf_s, pos, end, out, inout kv, arg_offs, arg_lens, tmp_next)
+        opos = buf_len(out)
+        if opos + 256 > out_cap {
+            out_cap = opos + 512
+        }
+        let _ = buf_resize(out, out_cap)
+        out_m = out.as_mut_slice()
+        states = kv.states.as_mut_slice()
+        hashes = kv.hashes.as_mut_slice()
+        k_offs = kv.k_offs.as_mut_slice()
+        k_lens = kv.k_lens.as_mut_slice()
+        v_offs = kv.v_offs.as_mut_slice()
+        v_lens = kv.v_lens.as_mut_slice()
+        v_caps = kv.v_caps.as_mut_slice()
+        v_ints = kv.v_ints.as_mut_slice()
+        v_is_int = kv.v_is_int.as_mut_slice()
+        arena_m = kv.arena.as_mut_slice()
+        arena_s = kv.arena.as_slice()
+        cap = kv.cap
+        mask = cap - 1
         if next == -1 {
             break
         }
         if next == -2 {
+            let _ = buf_resize(out, opos)
             let _ = buf_push_str(out, "-ERR protocol error\r\n")
+            if tmp_next.len() > 1 {
+                tmp_next[1] = buf_len(out)
+            }
             let _ = buf_clear(rbuf)
             return -2
         }
@@ -762,10 +1091,12 @@ pub fn process_pipeline(
         pos = next
         cmds = cmds + 1
     }
+    if tmp_next.len() > 1 {
+        tmp_next[1] = opos
+    }
     if pos == end {
         let _ = buf_clear(rbuf)
     } else if pos > 0 {
-        // Shift partial trailing frame to front of `rbuf`
         let rem = end - pos
         for i in 0..rem {
             let _ = buf_set(rbuf, i, buf_get(rbuf, pos + i))
@@ -778,33 +1109,41 @@ pub fn process_pipeline(
     return cmds
 }
 
-pub fn serve_client(fd: i64, kv: RespKv) -> i64 {
+pub fn process_pipeline(rbuf: ByteBuf, out: ByteBuf, inout kv: RespKv, arg_offs: SliceMut<i64>, arg_lens: SliceMut<i64>, tmp_next: SliceMut<i64>) -> i64 {
+    let init_olen = buf_len(out)
+    let rc = process_pipeline_into(rbuf, out, inout kv, arg_offs, arg_lens, tmp_next, init_olen)
+    if rc != -2 && tmp_next.len() > 1 {
+        let _ = buf_resize(out, tmp_next[1])
+    }
+    return rc
+}
+
+pub fn serve_client(fd: i64, inout kv: RespKv) -> i64 {
     let _ = net_tcp_set_timeout(fd, 5000)
     let rbuf = bytebuf_new(65536)
     let out = bytebuf_new(65536)
+    let _ = buf_resize(out, 65536)
     let arg_offs = intarr_new(32)
     let arg_lens = intarr_new(32)
     let tmp_next = intarr_new(2)
     let _ = arr_resize(arg_offs, 32)
     let _ = arr_resize(arg_lens, 32)
     let _ = arr_resize(tmp_next, 2)
-
+    let arg_offs_m = arg_offs.as_mut_slice()
+    let arg_lens_m = arg_lens.as_mut_slice()
+    let tmp_next_m = tmp_next.as_mut_slice()
     var total_cmds: i64 = 0
     while true {
         let n = net_read_buf(fd, rbuf, 32768)
         if n <= 0 {
             break
         }
-        let _ = buf_clear(out)
-        let rc = process_pipeline(
-            rbuf,
-            out,
-            kv,
-            arg_offs.as_mut_slice(),
-            arg_lens.as_mut_slice(),
-            tmp_next.as_mut_slice(),
-        )
-        let olen = buf_len(out)
+        let rc = process_pipeline_into(rbuf, out, inout kv, arg_offs_m, arg_lens_m, tmp_next_m, 0)
+        let olen = if tmp_next_m.len() > 1 {
+            tmp_next_m[1]
+        } else {
+            0
+        }
         if olen > 0 {
             var sent: i64 = 0
             while sent < olen {
@@ -827,7 +1166,7 @@ pub fn serve_client(fd: i64, kv: RespKv) -> i64 {
 }
 
 pub fn run_server_loop(lfd: i64, max_conns: i64) -> i64 {
-    let kv = kv_new(128)
+    var kv = kv_new(128)
     var handled: i64 = 0
     var cmds: i64 = 0
     while max_conns <= 0 || handled < max_conns {
@@ -835,7 +1174,7 @@ pub fn run_server_loop(lfd: i64, max_conns: i64) -> i64 {
         if fd < 0 {
             continue
         }
-        cmds = cmds + serve_client(fd, kv)
+        cmds = cmds + serve_client(fd, inout kv)
         handled = handled + 1
     }
     let _ = kv_free(kv)
@@ -846,11 +1185,11 @@ pub fn build_resp_batch(dst: ByteBuf, batch_size: i64) -> i64 {
     let _ = buf_clear(dst)
     for i in 0..batch_size {
         let slot = (i >> 2) & 15
-        if (i & 3) == 0 {
+        if i & 3 == 0 {
             let _ = buf_push_str(dst, f"*3\r\n$3\r\nSET\r\n$5\r\nk_{slot:03}\r\n$6\r\nval123\r\n")
-        } else if (i & 3) == 1 {
+        } else if i & 3 == 1 {
             let _ = buf_push_str(dst, f"*2\r\n$3\r\nGET\r\n$5\r\nk_{slot:03}\r\n")
-        } else if (i & 3) == 2 {
+        } else if i & 3 == 2 {
             let _ = buf_push_str(dst, f"*2\r\n$4\r\nINCR\r\n$5\r\nc_{slot:03}\r\n")
         } else {
             let _ = buf_push_str(dst, "*1\r\n$4\r\nPING\r\n")
@@ -864,37 +1203,30 @@ pub fn count_resp_lines(buf: ByteBuf) -> i64 {
 }
 
 pub fn run_benchmarks() -> i64 {
-    // 1. In-process RESP2 pipeline microbenchmark (200,000 SET/GET/INCR/PING commands)
-    let kv = kv_new(128)
+    var kv = kv_new(128)
     let arg_offs = intarr_new(32)
     let arg_lens = intarr_new(32)
     let tmp_next = intarr_new(2)
     let _ = arr_resize(arg_offs, 32)
     let _ = arr_resize(arg_lens, 32)
     let _ = arr_resize(tmp_next, 2)
-
     let batch = bytebuf_new(8192)
     let rbuf = bytebuf_new(8192)
     let out = bytebuf_new(8192)
+    let _ = buf_resize(out, 8192)
+    let arg_offs_m = arg_offs.as_mut_slice()
+    let arg_lens_m = arg_lens.as_mut_slice()
+    let tmp_next_m = tmp_next.as_mut_slice()
     let batch_n: i64 = 64
     let _ = build_resp_batch(batch, batch_n)
     let blen = buf_len(batch)
-
     let iters: i64 = 3125
     let t0 = time_mono_us()
     var done_inproc: i64 = 0
     for _r in 0..iters {
         let _ = buf_clear(rbuf)
         let _ = buf_append_range(rbuf, batch, 0, blen)
-        let _ = buf_clear(out)
-        done_inproc = done_inproc + process_pipeline(
-            rbuf,
-            out,
-            kv,
-            arg_offs.as_mut_slice(),
-            arg_lens.as_mut_slice(),
-            tmp_next.as_mut_slice(),
-        )
+        done_inproc = done_inproc + process_pipeline_into(rbuf, out, inout kv, arg_offs_m, arg_lens_m, tmp_next_m, 0)
     }
     let t1 = time_mono_us()
     let inproc_us = if t1 > t0 {
@@ -902,10 +1234,8 @@ pub fn run_benchmarks() -> i64 {
     } else {
         1
     }
-    let inproc_ops = (done_inproc * 1000000) / inproc_us
+    let inproc_ops = done_inproc * 1000000 / inproc_us
     let _ = kv_free(kv)
-
-    // 2. Real loopback TCP pipelined server + client benchmark (64,000 commands over Linux TCP)
     let lfd = net_tcp_listen("127.0.0.1", 0, 128)
     if lfd < 0 {
         let _ = stdout_write("error: failed to bind ephemeral TCP port\n")
@@ -913,7 +1243,6 @@ pub fn run_benchmarks() -> i64 {
     }
     let port = net_tcp_port(lfd)
     let srv_thread = thread_spawn(|| run_server_loop(lfd, 1))
-
     let cfd = net_tcp_connect("127.0.0.1", port, 5000)
     if cfd < 0 {
         let _ = stdout_write("error: failed to connect to loopback Mini-Redis\n")
@@ -921,12 +1250,10 @@ pub fn run_benchmarks() -> i64 {
         return 1
     }
     let _ = net_tcp_set_timeout(cfd, 5000)
-
     let expected_lines_per_batch: i64 = 80
     let tcp_batches: i64 = 1000
     let total_tcp_cmds = tcp_batches * batch_n
     let resp_buf = bytebuf_new(8192)
-
     let t2 = time_mono_us()
     for _b in 0..tcp_batches {
         var sent: i64 = 0
@@ -952,13 +1279,12 @@ pub fn run_benchmarks() -> i64 {
     let srv_cmds = thread_join(srv_thread)
     let t3 = time_mono_us()
     let _ = net_close(lfd)
-
     let tcp_us = if t3 > t2 {
         t3 - t2
     } else {
         1
     }
-    let tcp_ops = (total_tcp_cmds * 1000000) / tcp_us
+    let tcp_ops = total_tcp_cmds * 1000000 / tcp_us
     let _ = stdout_write("=== Example 64: Pure-.tek Mini-Redis RESP2 Server Benchmark ===\n")
     let _ = stdout_write(f"inproc_resp_pipeline: {done_inproc} cmds in {inproc_us} us ({inproc_ops} ops/sec)\n")
     let _ = stdout_write(f"tcp_loopback_pipe64:  {total_tcp_cmds} cmds (srv={srv_cmds}) in {tcp_us} us ({tcp_ops} ops/sec)\n")
@@ -967,7 +1293,7 @@ pub fn run_benchmarks() -> i64 {
 }
 
 pub fn main() -> i64 {
-    let args = RedisArgs::parse()
+    let args = RedisArgs.parse()
     if args.benchmark {
         return run_benchmarks()
     }
@@ -985,39 +1311,23 @@ pub fn main() -> i64 {
 }
 
 test "mini_redis_resp_commands_and_partial_frame" {
-    let kv = kv_new(32)
+    var kv = kv_new(32)
     let arg_offs = intarr_new(32)
     let arg_lens = intarr_new(32)
     let tmp_next = intarr_new(2)
     let _ = arr_resize(arg_offs, 32)
     let _ = arr_resize(arg_lens, 32)
     let _ = arr_resize(tmp_next, 2)
-
     let rbuf = bytebuf_new(512)
     let out = bytebuf_new(512)
     let _ = buf_push_str(rbuf, "*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n*2\r\n$4\r\nINCR\r\n$3\r\ncnt\r\n*2\r\n$4\r\nINCR\r\n$3\r\ncnt\r\n*1\r\n$6\r\nDBSIZE\r\n*1\r\n$4\r\nPI")
-    let n = process_pipeline(
-        rbuf,
-        out,
-        kv,
-        arg_offs.as_mut_slice(),
-        arg_lens.as_mut_slice(),
-        tmp_next.as_mut_slice(),
-    )
+    let n = process_pipeline(rbuf, out, inout kv, arg_offs.as_mut_slice(), arg_lens.as_mut_slice(), tmp_next.as_mut_slice())
     assert_eq(n, 5)
     assert_str_eq(buf_to_str(out, 0, buf_len(out)), "+OK\r\n$3\r\nbar\r\n:1\r\n:2\r\n:2\r\n")
-    // Partial trailing `*1\r\n$4\r\nPI` must remain buffered in `rbuf`!
     assert_eq(buf_len(rbuf), 10)
     let _ = buf_push_str(rbuf, "NG\r\n")
     let _ = buf_clear(out)
-    let n2 = process_pipeline(
-        rbuf,
-        out,
-        kv,
-        arg_offs.as_mut_slice(),
-        arg_lens.as_mut_slice(),
-        tmp_next.as_mut_slice(),
-    )
+    let n2 = process_pipeline(rbuf, out, inout kv, arg_offs.as_mut_slice(), arg_lens.as_mut_slice(), tmp_next.as_mut_slice())
     assert_eq(n2, 1)
     assert_str_eq(buf_to_str(out, 0, buf_len(out)), "+PONG\r\n")
     let _ = kv_free(kv)

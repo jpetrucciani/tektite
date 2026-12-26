@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
@@ -39,6 +39,133 @@ struct EnumVal {
 static STR_SLAB: OnceLock<RwLock<Vec<Option<Arc<String>>>>> = OnceLock::new();
 static STR_SLAB_LEN: AtomicUsize = AtomicUsize::new(0);
 static STR_SLAB_FREE_GEN: AtomicU64 = AtomicU64::new(1);
+
+// Lock-free C11 fast-string bridge symbols (matching `stdlib_abi.rs` and `full_str_fast.h`)
+// so `RuntimeTier::{CoreSlim,CoreWeb,Core}` binaries also use the zero-lock 0x7E / 0x7D C11 bump arenas!
+const CSTR_HANDLE_TAG: u64 = 0x7E;
+const CSTR_MT_HANDLE_TAG: u64 = 0x7D;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct TkRtStrView {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct TkRtSvecView {
+    pub ptr: *const i64,
+    pub len: usize,
+    pub epoch: u32,
+    pub alive: u32,
+}
+
+#[repr(C)]
+pub struct TkMtCstrTable {
+    pub chunks: [AtomicPtr<TkRtStrView>; 512],
+    pub len: AtomicUsize,
+}
+
+#[unsafe(no_mangle)]
+pub static TK_RT_STR_CHUNKS: [AtomicPtr<TkRtStrView>; 2048] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; 2048];
+#[unsafe(no_mangle)]
+pub static TK_RT_STR_LEN: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+pub static TK_RT_STR_FAST_OK: AtomicU64 = AtomicU64::new(1);
+#[unsafe(no_mangle)]
+pub static TK_RT_CSTR_CHUNKS: [AtomicPtr<TkRtStrView>; 2048] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; 2048];
+#[unsafe(no_mangle)]
+pub static TK_RT_CSTR_LEN: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+pub static TK_RT_MTCSTR_TABLES: [AtomicPtr<TkMtCstrTable>; 4096] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; 4096];
+#[unsafe(no_mangle)]
+pub static TK_RT_SVEC_CHUNKS: [AtomicPtr<TkRtSvecView>; 512] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; 512];
+#[unsafe(no_mangle)]
+pub static TK_RT_SVEC_LEN: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+pub static TK_RT_SVEC_FAST_OK: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn is_cstr_handle(id: i64) -> bool {
+    if id <= 0 {
+        return false;
+    }
+    let tag = (id as u64) >> 56;
+    tag == CSTR_HANDLE_TAG || tag == CSTR_MT_HANDLE_TAG
+}
+
+#[inline]
+fn lookup_cstr_slice<'a>(id: i64) -> Option<&'a str> {
+    if id <= 0 {
+        return None;
+    }
+    let tag = (id as u64) >> 56;
+    if tag == CSTR_HANDLE_TAG {
+        let slot = (id as u64 & 0x00FF_FFFF_FFFF_FFFF) as usize;
+        if slot == 0 || slot > TK_RT_CSTR_LEN.load(Ordering::Acquire) {
+            return None;
+        }
+        let idx = slot - 1;
+        let cidx = idx >> 12;
+        if cidx >= 2048 {
+            return None;
+        }
+        let ch = TK_RT_CSTR_CHUNKS[cidx].load(Ordering::Acquire);
+        if ch.is_null() {
+            return None;
+        }
+        let v = unsafe { *ch.add(idx & 4095) };
+        if v.ptr.is_null() {
+            return None;
+        }
+        let bytes = if v.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(v.ptr, v.len) }
+        };
+        return std::str::from_utf8(bytes).ok();
+    }
+    if tag == CSTR_MT_HANDLE_TAG {
+        let tid = (((id as u64) >> 32) & 0xFFF) as usize;
+        let slot = ((id as u64) & 0xFFFF_FFFF) as usize;
+        if tid == 0 || tid >= 4096 || slot == 0 {
+            return None;
+        }
+        let tbl_ptr = TK_RT_MTCSTR_TABLES[tid].load(Ordering::Acquire);
+        if tbl_ptr.is_null() {
+            return None;
+        }
+        let tbl = unsafe { &*tbl_ptr };
+        let idx = slot - 1;
+        if idx >= tbl.len.load(Ordering::Acquire) {
+            return None;
+        }
+        let cidx = idx >> 12;
+        if cidx >= 512 {
+            return None;
+        }
+        let ch = tbl.chunks[cidx].load(Ordering::Acquire);
+        if ch.is_null() {
+            return None;
+        }
+        let v = unsafe { *ch.add(idx & 4095) };
+        if v.ptr.is_null() {
+            return None;
+        }
+        let bytes = if v.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(v.ptr, v.len) }
+        };
+        return std::str::from_utf8(bytes).ok();
+    }
+    None
+}
 
 type GlobalStrCache = (u64, Vec<Option<Arc<String>>>);
 
@@ -234,6 +361,9 @@ fn insert_str_with(f: impl FnOnce(&mut String)) -> i64 {
     insert_str_global(buf)
 }
 fn with_str<R>(id: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
+    if is_cstr_handle(id) {
+        return lookup_cstr_slice(id).map(f);
+    }
     if id < 0 {
         let idx = (-1 - id) as usize;
         return TL_STRS.with(|cell| {
@@ -258,6 +388,14 @@ fn with_str<R>(id: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
 fn with_str2<R>(a: i64, b: i64, f: impl FnOnce(&str, &str) -> R) -> Option<R> {
     if a == 0 || b == 0 {
         return None;
+    }
+    if is_cstr_handle(a) {
+        let sa = lookup_cstr_slice(a)?;
+        return with_str(b, |sb| f(sa, sb));
+    }
+    if is_cstr_handle(b) {
+        let sb = lookup_cstr_slice(b)?;
+        return with_str(a, |sa| f(sa, sb));
     }
     if a > 0 || b > 0 {
         ensure_global_str_cache();
@@ -317,6 +455,9 @@ fn with_str2<R>(a: i64, b: i64, f: impl FnOnce(&str, &str) -> R) -> Option<R> {
 fn with_str3<R>(a: i64, b: i64, c: i64, f: impl FnOnce(&str, &str, &str) -> R) -> Option<R> {
     if a == 0 || b == 0 || c == 0 {
         return None;
+    }
+    if is_cstr_handle(a) || is_cstr_handle(b) || is_cstr_handle(c) {
+        return with_str(a, |sa| with_str2(b, c, |sb, sc| f(sa, sb, sc))).flatten();
     }
     if a > 0 || b > 0 || c > 0 {
         ensure_global_str_cache();
@@ -703,8 +844,8 @@ pub extern "C" fn tk_rt_eprint_str(id: i64) -> i64 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_str_free(id: i64) -> i64 {
-    if id <= 0 {
-        return 0;
+    if id <= 0 || is_cstr_handle(id) {
+        return i64::from(is_cstr_handle(id));
     }
     if let Ok(mut t) = str_slab().write()
         && let Some(slot) = t.get_mut((id - 1) as usize)

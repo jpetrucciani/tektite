@@ -256,6 +256,18 @@ impl Formatter {
                 self.out
                     .push_str(&format!("budget(max_heap_allocs = {max_heap_allocs})"));
             }
+            Attr::Inline(InlineHint::Inline | InlineHint::None, _) => {
+                self.out.push_str("#[inline]");
+            }
+            Attr::Inline(InlineHint::Always, _) => {
+                self.out.push_str("#[inline(always)]");
+            }
+            Attr::Inline(InlineHint::Never, _) => {
+                self.out.push_str("#[inline(never)]");
+            }
+            Attr::Hot(_) => self.out.push_str("#[hot]"),
+            Attr::Cold(_) => self.out.push_str("#[cold]"),
+            Attr::ThreadedDispatch(_) => self.out.push_str("#[threaded_dispatch]"),
         }
     }
 
@@ -756,7 +768,14 @@ impl Formatter {
                 type_args,
                 args,
             } => {
+                let needs_parens = needs_postfix_parens(callee);
+                if needs_parens {
+                    self.out.push('(');
+                }
                 self.fmt_expr(callee);
+                if needs_parens {
+                    self.out.push(')');
+                }
                 if !type_args.is_empty() {
                     self.out.push('<');
                     for (i, ta) in type_args.iter().enumerate() {
@@ -772,7 +791,14 @@ impl Formatter {
                 self.out.push(')');
             }
             ExprKind::Field { base, field } => {
+                let needs_parens = needs_postfix_parens(base);
+                if needs_parens {
+                    self.out.push('(');
+                }
                 self.fmt_expr(base);
+                if needs_parens {
+                    self.out.push(')');
+                }
                 let _ = write!(self.out, ".{field}");
             }
             ExprKind::MethodCall {
@@ -781,10 +807,7 @@ impl Formatter {
                 type_args,
                 args,
             } => {
-                let needs_parens = matches!(
-                    receiver.kind,
-                    ExprKind::Binary { .. } | ExprKind::Unary { .. }
-                );
+                let needs_parens = needs_postfix_parens(receiver);
                 if needs_parens {
                     self.out.push('(');
                 }
@@ -808,17 +831,38 @@ impl Formatter {
                 self.out.push(')');
             }
             ExprKind::Index { base, index } => {
+                let needs_parens = needs_postfix_parens(base);
+                if needs_parens {
+                    self.out.push('(');
+                }
                 self.fmt_expr(base);
+                if needs_parens {
+                    self.out.push(')');
+                }
                 self.out.push('[');
                 self.fmt_expr(index);
                 self.out.push(']');
             }
             ExprKind::Try(e) => {
+                let needs_parens = needs_postfix_parens(e);
+                if needs_parens {
+                    self.out.push('(');
+                }
                 self.fmt_expr(e);
+                if needs_parens {
+                    self.out.push(')');
+                }
                 self.out.push('?');
             }
             ExprKind::Unwrap(e) => {
+                let needs_parens = needs_postfix_parens(e);
+                if needs_parens {
+                    self.out.push('(');
+                }
                 self.fmt_expr(e);
+                if needs_parens {
+                    self.out.push(')');
+                }
                 self.out.push('!');
             }
             ExprKind::Catch {
@@ -826,7 +870,14 @@ impl Formatter {
                 binding,
                 handler,
             } => {
+                let needs_parens = needs_postfix_parens(expr);
+                if needs_parens {
+                    self.out.push('(');
+                }
                 self.fmt_expr(expr);
+                if needs_parens {
+                    self.out.push(')');
+                }
                 self.out.push_str(" catch ");
                 match handler {
                     CatchHandler::Block(b) => self.fmt_block(b),
@@ -845,11 +896,66 @@ impl Formatter {
                     UnaryOp::Sink => "sink ",
                 };
                 self.out.push_str(prefix);
+                let needs_parens = matches!(op, UnaryOp::Not | UnaryOp::Neg)
+                    && (matches!(
+                        expr.kind,
+                        ExprKind::Binary { .. }
+                            | ExprKind::Range { .. }
+                            | ExprKind::Closure { .. }
+                            | ExprKind::Catch { .. }
+                    ) || (matches!(op, UnaryOp::Neg)
+                        && matches!(
+                            expr.kind,
+                            ExprKind::Unary {
+                                op: UnaryOp::Neg,
+                                ..
+                            }
+                        )));
+                if needs_parens {
+                    self.out.push('(');
+                }
                 self.fmt_expr(expr);
+                if needs_parens {
+                    self.out.push(')');
+                }
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                let l_parens = matches!(lhs.kind, ExprKind::Binary { op: lop, .. } if prec(lop) < prec(*op) || needs_clarifying_parens(*op, lop));
-                let r_parens = matches!(rhs.kind, ExprKind::Binary { op: rop, .. } if prec(rop) <= prec(*op) || needs_clarifying_parens(*op, rop));
+                let l_parens = match &lhs.kind {
+                    ExprKind::Binary { op: lop, .. } => {
+                        prec(*lop) < prec(*op)
+                            || needs_clarifying_parens(*op, *lop)
+                            || (*op == BinaryOp::Coalesce && *lop == BinaryOp::Coalesce)
+                    }
+                    ExprKind::Range { .. }
+                    | ExprKind::Closure {
+                        body: ClosureBody::Expr(_),
+                        ..
+                    }
+                    | ExprKind::Catch {
+                        handler: CatchHandler::Expr(_),
+                        ..
+                    } => true,
+                    _ => false,
+                };
+                let r_parens = match &rhs.kind {
+                    ExprKind::Binary { op: rop, .. } => {
+                        if *op == BinaryOp::Coalesce && *rop == BinaryOp::Coalesce {
+                            false
+                        } else {
+                            prec(*rop) <= prec(*op) || needs_clarifying_parens(*op, *rop)
+                        }
+                    }
+                    ExprKind::Range { .. }
+                    | ExprKind::Closure {
+                        body: ClosureBody::Expr(_),
+                        ..
+                    }
+                    | ExprKind::Catch {
+                        handler: CatchHandler::Expr(_),
+                        ..
+                    } => true,
+                    _ => false,
+                };
                 if l_parens {
                     self.out.push('(');
                 }
@@ -892,9 +998,42 @@ impl Formatter {
                 end,
                 inclusive,
             } => {
+                let l_parens = matches!(
+                    start.kind,
+                    ExprKind::Binary { op, .. } if prec(op) <= 3
+                ) || matches!(
+                    start.kind,
+                    ExprKind::Range { .. }
+                        | ExprKind::Closure {
+                            body: ClosureBody::Expr(_),
+                            ..
+                        }
+                        | ExprKind::Catch {
+                            handler: CatchHandler::Expr(_),
+                            ..
+                        }
+                );
+                if l_parens {
+                    self.out.push('(');
+                }
                 self.fmt_expr(start);
+                if l_parens {
+                    self.out.push(')');
+                }
                 self.out.push_str(if *inclusive { "..=" } else { ".." });
-                let r_parens = matches!(end.kind, ExprKind::Binary { .. });
+                let r_parens = matches!(
+                    end.kind,
+                    ExprKind::Binary { .. }
+                        | ExprKind::Range { .. }
+                        | ExprKind::Closure {
+                            body: ClosureBody::Expr(_),
+                            ..
+                        }
+                        | ExprKind::Catch {
+                            handler: CatchHandler::Expr(_),
+                            ..
+                        }
+                );
                 if r_parens {
                     self.out.push('(');
                 }
@@ -1014,6 +1153,21 @@ const fn prec(op: BinaryOp) -> u8 {
     }
 }
 
+/// Parenthesize expressions that bind looser than postfix operators (`.`, `()`, `[]`, `?`, `!`, `catch`).
+fn needs_postfix_parens(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::Binary { .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Range { .. }
+            | ExprKind::Closure { .. }
+            | ExprKind::Catch {
+                handler: CatchHandler::Expr(_),
+                ..
+            }
+    )
+}
+
 /// Parenthesize mixed bitwise and shift/arithmetic combinations so formatted code
 /// never conflicts with `tektite lint` (`W022`) and remains unambiguous to readers.
 const fn needs_clarifying_parens(parent: BinaryOp, child: BinaryOp) -> bool {
@@ -1030,4 +1184,53 @@ const fn needs_clarifying_parens(parent: BinaryOp, child: BinaryOp) -> bool {
             )
             | (BinaryOp::BitAnd, BinaryOp::Shl | BinaryOp::Shr)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse;
+    use tektite_diag::DiagBag;
+    use tektite_span::FileId;
+
+    fn fmt_str(src: &str) -> String {
+        let mut diags = DiagBag::new();
+        let prog = parse(FileId(0), src, &mut diags);
+        assert!(!diags.has_errors(), "parse failed for `{src}`");
+        format_program(&prog)
+    }
+
+    #[test]
+    fn gap017_preserves_unary_and_postfix_precedence_parens() {
+        let src = r#"fn f(a: i64, b: i64, c: bool) -> bool {
+    let x = !(a == 1 && b == 2)
+    let y = -(a + b)
+    let z = -(-a)
+    let w = (a + b) * 3
+    let u = !(c || a == 0)
+    let v = (a == 1) == (b == 2)
+    return x && u && v && y == z + w
+}
+"#;
+        let out1 = fmt_str(src);
+        assert!(
+            out1.contains("let x = !(a == 1 && b == 2)"),
+            "GAP-017 regression: unary ! dropped parens:\n{out1}"
+        );
+        assert!(
+            out1.contains("let y = -(a + b)"),
+            "unary - dropped parens:\n{out1}"
+        );
+        assert!(
+            out1.contains("let z = -(-a)"),
+            "double unary - dropped parens:\n{out1}"
+        );
+        assert!(
+            out1.contains("let u = !(c || a == 0)"),
+            "unary ! around || dropped parens:\n{out1}"
+        );
+        // Must be strictly idempotent on second pass.
+        let out2 = fmt_str(&out1);
+        assert_eq!(out1, out2, "formatter not idempotent:\n{out1}\n---\n{out2}");
+    }
 }

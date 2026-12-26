@@ -274,8 +274,17 @@ impl<T> SlabTable<T> {
 static VEC_TABLE: OnceLock<Mutex<SlabTable<Vec<i64>>>> = OnceLock::new();
 static MAP_TABLE: OnceLock<Mutex<SlabTable<HashMap<i64, i64>>>> = OnceLock::new();
 static SVEC_HANDLE_TABLE: OnceLock<Mutex<SlabTable<Vec<i64>>>> = OnceLock::new();
-static STR_SLAB: OnceLock<RwLock<Vec<Option<Arc<str>>>>> = OnceLock::new();
-static STR_SLAB_LEN: AtomicUsize = AtomicUsize::new(0);
+struct StrSlabSlot {
+    val: Option<Arc<str>>,
+    epoch: u32,
+}
+
+struct StrSlab {
+    slots: Vec<StrSlabSlot>,
+    free_list: Vec<usize>,
+}
+
+static STR_SLAB: OnceLock<RwLock<StrSlab>> = OnceLock::new();
 static STR_SLAB_FREE_GEN: AtomicU64 = AtomicU64::new(1);
 static EMPTY_STR_HANDLE: OnceLock<i64> = OnceLock::new();
 static TK_RT_MULTITHREADED: std::sync::atomic::AtomicBool =
@@ -318,14 +327,34 @@ pub static TK_RT_STR_LEN: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 pub static TK_RT_STR_FAST_OK: AtomicU64 = AtomicU64::new(1);
 
-/// C11-allocated lock-free string chunks (`0x7E`-tagged handles published by `full_str_fast.h`),
+/// C11-allocated lock-free string chunks (`0x7E` single-thread / pre-spawn + `0x7D` per-thread MT),
 /// readable directly from Rust `with_str` / `with_str2` / `with_str3` with zero FFI / RwLock!
 const CSTR_HANDLE_TAG: u64 = 0x7E;
+const CSTR_MT_HANDLE_TAG: u64 = 0x7D;
+const TK_RT_MTCSTR_MAX_CHUNKS: usize = 512;
+const TK_RT_MTCSTR_MAX_THREADS: usize = 4096;
+
+#[repr(C)]
+pub struct TkMtCstrTable {
+    pub chunks: [std::sync::atomic::AtomicPtr<TkRtStrView>; TK_RT_MTCSTR_MAX_CHUNKS],
+    pub len: AtomicUsize,
+}
+
 #[unsafe(no_mangle)]
 pub static TK_RT_CSTR_CHUNKS: [std::sync::atomic::AtomicPtr<TkRtStrView>; TK_RT_STR_MAX_CHUNKS] =
     [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; TK_RT_STR_MAX_CHUNKS];
 #[unsafe(no_mangle)]
 pub static TK_RT_CSTR_LEN: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+pub static TK_RT_MTCSTR_TABLES: [std::sync::atomic::AtomicPtr<TkMtCstrTable>;
+    TK_RT_MTCSTR_MAX_THREADS] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; TK_RT_MTCSTR_MAX_THREADS];
+
+#[inline]
+fn is_cstr_handle(id: i64) -> bool {
+    let tag = (id as u64) >> 56;
+    tag == CSTR_HANDLE_TAG || tag == CSTR_MT_HANDLE_TAG
+}
 
 #[unsafe(no_mangle)]
 pub static TK_RT_SVEC_CHUNKS: [std::sync::atomic::AtomicPtr<TkRtSvecView>; TK_RT_SVEC_MAX_CHUNKS] =
@@ -473,73 +502,156 @@ pub(crate) fn svec_to_vec(id: i64) -> Vec<String> {
 static PIPE_TABLE: OnceLock<Mutex<HashMap<i64, RingPipe>>> = OnceLock::new();
 static NEXT_HANDLE_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
 
-type GlobalStrCache = (u64, Vec<Option<Arc<str>>>);
+const TL_STR_CACHE_SIZE: usize = 256;
+const TL_STR_CACHE_MASK: usize = TL_STR_CACHE_SIZE - 1;
 
-thread_local! {
-    static TL_GLOBAL_STRS: RefCell<GlobalStrCache> = const { RefCell::new((0, Vec::new())) };
+struct TlStrEntry {
+    free_gen: u64,
+    id: i64,
+    val: Option<Arc<str>>,
 }
 
-fn str_slab() -> &'static RwLock<Vec<Option<Arc<str>>>> {
-    STR_SLAB.get_or_init(|| RwLock::new(Vec::with_capacity(256)))
+thread_local! {
+    /// Fixed-size O(1) direct-mapped TLS cache for `STR_SLAB` lookups.
+    /// Invalidation on `str_free`/`str_arena_reset` only checks `STR_SLAB_FREE_GEN`
+    /// per accessed slot — NEVER copying or clearing the global table!
+    static TL_STR_CACHE: RefCell<Box<[TlStrEntry]>> = RefCell::new(
+        (0..TL_STR_CACHE_SIZE)
+            .map(|_| TlStrEntry {
+                free_gen: 0,
+                id: 0,
+                val: None,
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+}
+
+fn str_slab() -> &'static RwLock<StrSlab> {
+    STR_SLAB.get_or_init(|| {
+        RwLock::new(StrSlab {
+            slots: Vec::with_capacity(256),
+            free_list: Vec::new(),
+        })
+    })
 }
 
 #[inline]
-fn ensure_global_str_cache() {
-    let free_gen = STR_SLAB_FREE_GEN.load(Ordering::Acquire);
-    let global_len = STR_SLAB_LEN.load(Ordering::Acquire);
-    let up_to_date = TL_GLOBAL_STRS.with(|cell| {
+fn decode_str_handle(id: i64) -> Option<(usize, u32)> {
+    if id <= 0 {
+        return None;
+    }
+    let raw = id as u64;
+    if (raw >> 56) != 0 {
+        return None;
+    }
+    let lo = (raw & 0xFFFF_FFFF) as usize;
+    let idx = lo.checked_sub(1)?;
+    let epoch = ((raw >> 32) & 0x00FF_FFFF) as u32;
+    Some((idx, epoch))
+}
+
+#[inline]
+fn encode_str_handle(idx: usize, epoch: u32) -> i64 {
+    (((u64::from(epoch & 0x00FF_FFFF)) << 32) | ((idx + 1) as u64)) as i64
+}
+
+#[inline]
+fn get_str_arc(id: i64) -> Option<Arc<str>> {
+    let (idx, epoch) = decode_str_handle(id)?;
+    let fg = STR_SLAB_FREE_GEN.load(Ordering::Acquire);
+    let slot_idx = (id as usize) & TL_STR_CACHE_MASK;
+    if let Some(hit) = TL_STR_CACHE.with(|cell| {
         let c = cell.borrow();
-        c.0 == free_gen && c.1.len() == global_len
+        let e = &c[slot_idx];
+        if e.id == id && e.free_gen == fg {
+            e.val.clone()
+        } else {
+            None
+        }
+    }) {
+        return Some(hit);
+    }
+    let arc = str_slab().read().ok().and_then(|t| {
+        let s = t.slots.get(idx)?;
+        if s.epoch == epoch {
+            s.val.clone()
+        } else {
+            None
+        }
+    })?;
+    let _ = TL_STR_CACHE.try_with(|cell| {
+        let mut c = cell.borrow_mut();
+        c[slot_idx] = TlStrEntry {
+            free_gen: fg,
+            id,
+            val: Some(arc.clone()),
+        };
     });
-    if up_to_date {
-        return;
-    }
-    if let Ok(t) = str_slab().read() {
-        let fg = STR_SLAB_FREE_GEN.load(Ordering::Acquire);
-        TL_GLOBAL_STRS.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if cache.0 == fg && cache.1.len() <= t.len() {
-                let start = cache.1.len();
-                cache.1.extend(t[start..].iter().cloned());
-            } else {
-                cache.1.clear();
-                cache.1.extend(t.iter().cloned());
-                cache.0 = fg;
-            }
-        });
-    }
+    Some(arc)
 }
 
 #[inline]
 fn lookup_cstr_slice<'a>(id: i64) -> Option<&'a str> {
     let raw = id as u64;
-    if (raw >> 56) != CSTR_HANDLE_TAG {
-        return None;
+    let tag = raw >> 56;
+    if tag == CSTR_HANDLE_TAG {
+        let slot = (raw & 0x00FF_FFFF_FFFF_FFFF) as usize;
+        if slot == 0 {
+            return None;
+        }
+        let idx = slot - 1;
+        let count = TK_RT_CSTR_LEN.load(Ordering::Acquire);
+        if idx >= count {
+            return None;
+        }
+        let cidx = idx >> TK_RT_STR_CHUNK_SHIFT;
+        if cidx >= TK_RT_STR_MAX_CHUNKS {
+            return None;
+        }
+        let chunk = TK_RT_CSTR_CHUNKS[cidx].load(Ordering::Acquire);
+        if chunk.is_null() {
+            return None;
+        }
+        let view = unsafe { *chunk.add(idx & (TK_RT_STR_CHUNK_SIZE - 1)) };
+        if view.ptr.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(view.ptr, view.len) };
+        return std::str::from_utf8(bytes).ok();
     }
-    let slot = (raw & 0x00FF_FFFF_FFFF_FFFF) as usize;
-    if slot == 0 {
-        return None;
+    if tag == CSTR_MT_HANDLE_TAG {
+        let tid = ((raw >> 32) & 0xFFF) as usize;
+        let slot = (raw & 0xFFFF_FFFF) as usize;
+        if tid == 0 || tid >= TK_RT_MTCSTR_MAX_THREADS || slot == 0 {
+            return None;
+        }
+        let tbl_ptr = TK_RT_MTCSTR_TABLES[tid].load(Ordering::Acquire);
+        if tbl_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `full_str_fast.h` publishes immutable `TkMtCstrTable` chunks before updating `len` with `Release` and keeps them alive until process exit.
+        let tbl = unsafe { &*tbl_ptr };
+        let idx = slot - 1;
+        if idx >= tbl.len.load(Ordering::Acquire) {
+            return None;
+        }
+        let cidx = idx >> TK_RT_STR_CHUNK_SHIFT;
+        if cidx >= TK_RT_MTCSTR_MAX_CHUNKS {
+            return None;
+        }
+        let chunk = tbl.chunks[cidx].load(Ordering::Acquire);
+        if chunk.is_null() {
+            return None;
+        }
+        let view = unsafe { *chunk.add(idx & (TK_RT_STR_CHUNK_SIZE - 1)) };
+        if view.ptr.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(view.ptr, view.len) };
+        return std::str::from_utf8(bytes).ok();
     }
-    let idx = slot - 1;
-    let count = TK_RT_CSTR_LEN.load(Ordering::Acquire);
-    if idx >= count {
-        return None;
-    }
-    let cidx = idx >> TK_RT_STR_CHUNK_SHIFT;
-    if cidx >= TK_RT_STR_MAX_CHUNKS {
-        return None;
-    }
-    let chunk = TK_RT_CSTR_CHUNKS[cidx].load(Ordering::Acquire);
-    if chunk.is_null() {
-        return None;
-    }
-    // SAFETY: `full_str_fast.h` publishes valid UTF-8 immutable bump bytes before updating `TK_RT_CSTR_LEN` with `Release`.
-    let view = unsafe { *chunk.add(idx & (TK_RT_STR_CHUNK_SIZE - 1)) };
-    if view.ptr.is_null() {
-        return None;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(view.ptr, view.len) };
-    std::str::from_utf8(bytes).ok()
+    None
 }
 
 #[inline]
@@ -547,15 +659,11 @@ fn with_str<R>(id: i64, f: impl FnOnce(&str) -> R) -> Option<R> {
     if id <= 0 {
         return None;
     }
-    if ((id as u64) >> 56) == CSTR_HANDLE_TAG {
+    if is_cstr_handle(id) {
         return lookup_cstr_slice(id).map(f);
     }
-    ensure_global_str_cache();
-    TL_GLOBAL_STRS.with(|cell| {
-        let cache = cell.borrow();
-        let s: &str = cache.1.get((id - 1) as usize)?.as_deref()?;
-        Some(f(s))
-    })
+    let arc = get_str_arc(id)?;
+    Some(f(&arc))
 }
 
 #[inline]
@@ -563,26 +671,21 @@ fn with_str2<R>(a: i64, b: i64, f: impl FnOnce(&str, &str) -> R) -> Option<R> {
     if a <= 0 || b <= 0 {
         return None;
     }
-    let a_c = ((a as u64) >> 56) == CSTR_HANDLE_TAG;
-    let b_c = ((b as u64) >> 56) == CSTR_HANDLE_TAG;
-    if a_c && b_c {
-        return Some(f(lookup_cstr_slice(a)?, lookup_cstr_slice(b)?));
-    }
-    ensure_global_str_cache();
-    TL_GLOBAL_STRS.with(|cell| {
-        let cache = cell.borrow();
-        let sa: &str = if a_c {
-            lookup_cstr_slice(a)?
-        } else {
-            cache.1.get((a - 1) as usize)?.as_deref()?
-        };
-        let sb: &str = if b_c {
-            lookup_cstr_slice(b)?
-        } else {
-            cache.1.get((b - 1) as usize)?.as_deref()?
-        };
-        Some(f(sa, sb))
-    })
+    let a_c = is_cstr_handle(a);
+    let b_c = is_cstr_handle(b);
+    let a_arc = if a_c { None } else { Some(get_str_arc(a)?) };
+    let b_arc = if b_c { None } else { Some(get_str_arc(b)?) };
+    let sa: &str = if a_c {
+        lookup_cstr_slice(a)?
+    } else {
+        a_arc.as_deref()?
+    };
+    let sb: &str = if b_c {
+        lookup_cstr_slice(b)?
+    } else {
+        b_arc.as_deref()?
+    };
+    Some(f(sa, sb))
 }
 
 #[inline]
@@ -590,36 +693,28 @@ fn with_str3<R>(a: i64, b: i64, c: i64, f: impl FnOnce(&str, &str, &str) -> R) -
     if a <= 0 || b <= 0 || c <= 0 {
         return None;
     }
-    let a_c = ((a as u64) >> 56) == CSTR_HANDLE_TAG;
-    let b_c = ((b as u64) >> 56) == CSTR_HANDLE_TAG;
-    let c_c = ((c as u64) >> 56) == CSTR_HANDLE_TAG;
-    if a_c && b_c && c_c {
-        return Some(f(
-            lookup_cstr_slice(a)?,
-            lookup_cstr_slice(b)?,
-            lookup_cstr_slice(c)?,
-        ));
-    }
-    ensure_global_str_cache();
-    TL_GLOBAL_STRS.with(|cell| {
-        let cache = cell.borrow();
-        let sa: &str = if a_c {
-            lookup_cstr_slice(a)?
-        } else {
-            cache.1.get((a - 1) as usize)?.as_deref()?
-        };
-        let sb: &str = if b_c {
-            lookup_cstr_slice(b)?
-        } else {
-            cache.1.get((b - 1) as usize)?.as_deref()?
-        };
-        let sc: &str = if c_c {
-            lookup_cstr_slice(c)?
-        } else {
-            cache.1.get((c - 1) as usize)?.as_deref()?
-        };
-        Some(f(sa, sb, sc))
-    })
+    let a_c = is_cstr_handle(a);
+    let b_c = is_cstr_handle(b);
+    let c_c = is_cstr_handle(c);
+    let a_arc = if a_c { None } else { Some(get_str_arc(a)?) };
+    let b_arc = if b_c { None } else { Some(get_str_arc(b)?) };
+    let c_arc = if c_c { None } else { Some(get_str_arc(c)?) };
+    let sa: &str = if a_c {
+        lookup_cstr_slice(a)?
+    } else {
+        a_arc.as_deref()?
+    };
+    let sb: &str = if b_c {
+        lookup_cstr_slice(b)?
+    } else {
+        b_arc.as_deref()?
+    };
+    let sc: &str = if c_c {
+        lookup_cstr_slice(c)?
+    } else {
+        c_arc.as_deref()?
+    };
+    Some(f(sa, sb, sc))
 }
 
 fn alloc_handle() -> i64 {
@@ -976,14 +1071,23 @@ pub extern "C" fn tk_rt_str_free(id: i64) -> i64 {
     if id <= 0 {
         return 0;
     }
-    if ((id as u64) >> 56) == CSTR_HANDLE_TAG {
+    if is_cstr_handle(id) {
         return 1;
     }
+    let Some((idx, epoch)) = decode_str_handle(id) else {
+        return 0;
+    };
     if let Ok(mut t) = str_slab().write()
-        && let Some(slot) = t.get_mut((id - 1) as usize)
-        && slot.take().is_some()
+        && let Some(slot) = t.slots.get_mut(idx)
+        && slot.epoch == epoch
+        && slot.val.take().is_some()
     {
-        clear_str_view((id - 1) as usize);
+        slot.epoch = (slot.epoch.wrapping_add(1)) & 0x00FF_FFFF;
+        if slot.epoch == 0 {
+            slot.epoch = 1;
+        }
+        clear_str_view(idx);
+        t.free_list.push(idx);
         STR_SLAB_FREE_GEN.fetch_add(1, Ordering::Release);
         return 1;
     }
@@ -1040,12 +1144,103 @@ pub extern "C" fn tk_rt_rfork_attenuate(parent_bits: i64, child_bits: i64) -> i6
 
 use crate::simd_json::JsonTape;
 
+const SQL_BATCH_SIZE: usize = 100;
+
+#[derive(Clone, Copy)]
+enum SqlBatchVal {
+    I64(i64),
+    F64(f64),
+    Text(u32, u32),
+    Null,
+}
+
+struct SqlInsertBatch {
+    prefix: String,
+    arity: usize,
+    batch_raw: *mut rusqlite::ffi::sqlite3_stmt,
+    buffered_rows: usize,
+    vals: Vec<SqlBatchVal>,
+    text_arena: Vec<u8>,
+}
+
+// SAFETY: Serialized by `SQLITE_POOL_LOCK` (or single-threaded mode).
+unsafe impl Send for SqlInsertBatch {}
+
+impl Drop for SqlInsertBatch {
+    fn drop(&mut self) {
+        if !self.batch_raw.is_null() {
+            unsafe {
+                rusqlite::ffi::sqlite3_finalize(self.batch_raw);
+            }
+            self.batch_raw = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Detect simple single-statement `INSERT [OR ...] INTO ... VALUES (?1, ?2, ..., ?K)` with `1 <= K <= 16`
+/// and no `RETURNING` clause so bulk transactional inserts can be transparently batched in 64-row chunks.
+fn parse_batchable_insert(sql: &str) -> Option<(String, usize)> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.contains(';') {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if !upper.starts_with("INSERT ") || upper.contains("RETURNING") {
+        return None;
+    }
+    let v_pos = upper.rfind("VALUES")?;
+    let before = &trimmed.as_bytes()[..v_pos];
+    if before.is_empty()
+        || (!before[before.len() - 1].is_ascii_whitespace() && before[before.len() - 1] != b')')
+    {
+        return None;
+    }
+    let after = trimmed[v_pos + 6..].trim();
+    if !after.starts_with('(') || !after.ends_with(')') {
+        return None;
+    }
+    let inner = &after[1..after.len() - 1];
+    let mut arity = 0usize;
+    for part in inner.split(',') {
+        let tok = part.trim();
+        arity += 1;
+        if arity > 16 {
+            return None;
+        }
+        let expected = format!("?{arity}");
+        if tok != "?" && tok != expected {
+            return None;
+        }
+    }
+    if arity == 0 {
+        return None;
+    }
+    let prefix = format!("{} ", trimmed[..v_pos + 6].trim_end());
+    Some((prefix, arity))
+}
+
 struct PreparedSqlStmt {
     db_id: i64,
+    db_raw: *mut rusqlite::ffi::sqlite3,
     raw: *mut rusqlite::ffi::sqlite3_stmt,
     col_count: i32,
     json_col_prefixes: Vec<String>,
     has_row: bool,
+    is_reset: bool,
+    bindings_clean: bool,
+    /// Bitmask of parameter indices `1..=63` bound with temporary caller `SQLITE_STATIC` pointers
+    /// that must be cleared (via `sqlite3_bind_null`) before any subsequent `sqlite3_step` that
+    /// does not overwrite them. Bit 0 is set if any index >= 64 was bound statically.
+    dangling_static_mask: u64,
+    insert_batch: Option<SqlInsertBatch>,
+}
+
+#[repr(C)]
+pub struct TkSqlBindOp {
+    pub kind: i32,
+    pub idx: i32,
+    pub val: i64,
+    pub ptr: *const u8,
 }
 
 // SAFETY: Every access to `PreparedSqlStmt::raw` is strictly serialized by `SQLITE_POOL: Mutex<SqlitePool>`.
@@ -1063,20 +1258,495 @@ impl Drop for PreparedSqlStmt {
     }
 }
 
-struct SqlitePool {
-    dbs: HashMap<i64, rusqlite::Connection>,
-    stmts: SlabTable<PreparedSqlStmt>,
+struct RawSqliteDb {
+    raw: *mut rusqlite::ffi::sqlite3,
 }
 
-static SQLITE_POOL: OnceLock<Mutex<SqlitePool>> = OnceLock::new();
+// SAFETY: Every access to `RawSqliteDb::raw` is serialized by `SQLITE_POOL_LOCK` (or
+// compile-time proven single-threaded execution via `SQLITE_SINGLE_THREADED`).
+unsafe impl Send for RawSqliteDb {}
+
+impl Drop for RawSqliteDb {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                rusqlite::ffi::sqlite3_close(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+impl RawSqliteDb {
+    fn open(path: &str) -> Option<Self> {
+        let c_path = std::ffi::CString::new(path).ok()?;
+        let mut raw: *mut rusqlite::ffi::sqlite3 = std::ptr::null_mut();
+        let flags = rusqlite::ffi::SQLITE_OPEN_READWRITE
+            | rusqlite::ffi::SQLITE_OPEN_CREATE
+            | rusqlite::ffi::SQLITE_OPEN_NOMUTEX;
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_open_v2(c_path.as_ptr(), &mut raw, flags, std::ptr::null())
+        };
+        if rc != rusqlite::ffi::SQLITE_OK || raw.is_null() {
+            if !raw.is_null() {
+                unsafe {
+                    rusqlite::ffi::sqlite3_close(raw);
+                }
+            }
+            return None;
+        }
+        Some(Self { raw })
+    }
+
+    #[inline]
+    fn handle(&self) -> *mut rusqlite::ffi::sqlite3 {
+        self.raw
+    }
+
+    fn exec_batch(&self, sql: &str) -> bool {
+        let Ok(c_sql) = std::ffi::CString::new(sql) else {
+            return false;
+        };
+        let mut errmsg: *mut std::ffi::c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_exec(
+                self.raw,
+                c_sql.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+                &mut errmsg,
+            )
+        };
+        if !errmsg.is_null() {
+            unsafe {
+                rusqlite::ffi::sqlite3_free(errmsg.cast());
+            }
+        }
+        rc == rusqlite::ffi::SQLITE_OK
+    }
+
+    fn query_i64(&self, sql: &str) -> Option<i64> {
+        let mut stmt: *mut rusqlite::ffi::sqlite3_stmt = std::ptr::null_mut();
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_prepare_v2(
+                self.raw,
+                sql.as_ptr().cast(),
+                sql.len().min(i32::MAX as usize) as i32,
+                &mut stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != rusqlite::ffi::SQLITE_OK || stmt.is_null() {
+            if !stmt.is_null() {
+                unsafe {
+                    rusqlite::ffi::sqlite3_finalize(stmt);
+                }
+            }
+            return None;
+        }
+        let val = unsafe {
+            if rusqlite::ffi::sqlite3_step(stmt) == rusqlite::ffi::SQLITE_ROW {
+                Some(rusqlite::ffi::sqlite3_column_int64(stmt, 0))
+            } else {
+                None
+            }
+        };
+        unsafe {
+            rusqlite::ffi::sqlite3_finalize(stmt);
+        }
+        val
+    }
+
+    fn query_str(&self, sql: &str) -> Option<String> {
+        let mut stmt: *mut rusqlite::ffi::sqlite3_stmt = std::ptr::null_mut();
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_prepare_v2(
+                self.raw,
+                sql.as_ptr().cast(),
+                sql.len().min(i32::MAX as usize) as i32,
+                &mut stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != rusqlite::ffi::SQLITE_OK || stmt.is_null() {
+            if !stmt.is_null() {
+                unsafe {
+                    rusqlite::ffi::sqlite3_finalize(stmt);
+                }
+            }
+            return None;
+        }
+        let val = unsafe {
+            if rusqlite::ffi::sqlite3_step(stmt) == rusqlite::ffi::SQLITE_ROW {
+                let ptr = rusqlite::ffi::sqlite3_column_text(stmt, 0);
+                let len = rusqlite::ffi::sqlite3_column_bytes(stmt, 0).max(0) as usize;
+                if ptr.is_null() || len == 0 {
+                    Some(String::new())
+                } else {
+                    let bytes = std::slice::from_raw_parts(ptr, len);
+                    Some(String::from_utf8_lossy(bytes).into_owned())
+                }
+            } else {
+                None
+            }
+        };
+        unsafe {
+            rusqlite::ffi::sqlite3_finalize(stmt);
+        }
+        val
+    }
+
+    fn query_rows_pipe(&self, sql: &str) -> String {
+        let mut stmt: *mut rusqlite::ffi::sqlite3_stmt = std::ptr::null_mut();
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_prepare_v2(
+                self.raw,
+                sql.as_ptr().cast(),
+                sql.len().min(i32::MAX as usize) as i32,
+                &mut stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != rusqlite::ffi::SQLITE_OK || stmt.is_null() {
+            if !stmt.is_null() {
+                unsafe {
+                    rusqlite::ffi::sqlite3_finalize(stmt);
+                }
+            }
+            return String::new();
+        }
+        let col_count = unsafe { rusqlite::ffi::sqlite3_column_count(stmt) }.max(0);
+        let mut lines = Vec::new();
+        unsafe {
+            while rusqlite::ffi::sqlite3_step(stmt) == rusqlite::ffi::SQLITE_ROW {
+                let mut cols = Vec::with_capacity(col_count as usize);
+                for c in 0..col_count {
+                    let ty = rusqlite::ffi::sqlite3_column_type(stmt, c);
+                    let cell = match ty {
+                        rusqlite::ffi::SQLITE_NULL => "null".to_string(),
+                        rusqlite::ffi::SQLITE_INTEGER => {
+                            rusqlite::ffi::sqlite3_column_int64(stmt, c).to_string()
+                        }
+                        rusqlite::ffi::SQLITE_FLOAT => {
+                            format!("{}", rusqlite::ffi::sqlite3_column_double(stmt, c))
+                        }
+                        rusqlite::ffi::SQLITE_TEXT => {
+                            let ptr = rusqlite::ffi::sqlite3_column_text(stmt, c);
+                            let len = rusqlite::ffi::sqlite3_column_bytes(stmt, c).max(0) as usize;
+                            if ptr.is_null() || len == 0 {
+                                String::new()
+                            } else {
+                                String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len))
+                                    .into_owned()
+                            }
+                        }
+                        rusqlite::ffi::SQLITE_BLOB => {
+                            let len = rusqlite::ffi::sqlite3_column_bytes(stmt, c).max(0) as usize;
+                            format!("<{len}B>")
+                        }
+                        _ => String::new(),
+                    };
+                    cols.push(cell);
+                }
+                lines.push(cols.join("|"));
+            }
+            rusqlite::ffi::sqlite3_finalize(stmt);
+        }
+        lines.join("\n")
+    }
+
+    fn query_json(&self, sql: &str) -> String {
+        let mut stmt: *mut rusqlite::ffi::sqlite3_stmt = std::ptr::null_mut();
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_prepare_v2(
+                self.raw,
+                sql.as_ptr().cast(),
+                sql.len().min(i32::MAX as usize) as i32,
+                &mut stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != rusqlite::ffi::SQLITE_OK || stmt.is_null() {
+            if !stmt.is_null() {
+                unsafe {
+                    rusqlite::ffi::sqlite3_finalize(stmt);
+                }
+            }
+            return "[]".to_string();
+        }
+        let col_count = unsafe { rusqlite::ffi::sqlite3_column_count(stmt) }.max(0);
+        let mut prefs = Vec::with_capacity(col_count as usize);
+        for i in 0..col_count {
+            let name_ptr = unsafe { rusqlite::ffi::sqlite3_column_name(stmt, i) };
+            let cn = if name_ptr.is_null() {
+                ""
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(name_ptr) }
+                    .to_str()
+                    .unwrap_or("")
+            };
+            let mut p = String::with_capacity(cn.len() + 4);
+            p.push(if i == 0 { '{' } else { ',' });
+            push_json_escaped(&mut p, cn);
+            p.push(':');
+            prefs.push(p);
+        }
+        let mut tmp = PreparedSqlStmt {
+            db_id: 0,
+            db_raw: std::ptr::null_mut(),
+            raw: stmt,
+            col_count,
+            json_col_prefixes: prefs,
+            has_row: false,
+            is_reset: true,
+            bindings_clean: true,
+            dangling_static_mask: 0,
+            insert_batch: None,
+        };
+        let mut out = String::with_capacity(4096);
+        unsafe {
+            sqlite_drain_json_rows(&mut tmp, &mut out);
+        }
+        out
+    }
+}
+
+struct SqlitePool {
+    dbs: HashMap<i64, RawSqliteDb>,
+    stmts: SlabTable<PreparedSqlStmt>,
+    json_scratch: String,
+    /// Handle of the single prepared statement (if any) currently holding buffered insert rows.
+    /// Zero in the common case so flush checks are a single integer compare.
+    pending_batch_stmt_id: i64,
+}
+
+impl SqlitePool {
+    #[inline]
+    fn flush_pending_batch(&mut self) -> i64 {
+        let sid = self.pending_batch_stmt_id;
+        if sid == 0 {
+            return 0;
+        }
+        self.pending_batch_stmt_id = 0;
+        let Some(ps) = self.stmts.get_mut(&sid) else {
+            return 0;
+        };
+        sqlite_flush_stmt_batch(ps)
+    }
+}
+
+fn sqlite_flush_stmt_batch(ps: &mut PreparedSqlStmt) -> i64 {
+    let Some(ref mut batch) = ps.insert_batch else {
+        return 0;
+    };
+    let rows = batch.buffered_rows;
+    if rows == 0 {
+        return 0;
+    }
+    let arity = batch.arity;
+    unsafe {
+        if rows == SQL_BATCH_SIZE {
+            if batch.batch_raw.is_null() && !ps.db_raw.is_null() {
+                let mut sql =
+                    String::with_capacity(batch.prefix.len() + SQL_BATCH_SIZE * arity * 4 + 64);
+                sql.push_str(&batch.prefix);
+                for r in 0..SQL_BATCH_SIZE {
+                    if r > 0 {
+                        sql.push(',');
+                    }
+                    sql.push('(');
+                    for c in 0..arity {
+                        if c > 0 {
+                            sql.push(',');
+                        }
+                        use std::fmt::Write as _;
+                        let _ = write!(sql, "?{}", r * arity + c + 1);
+                    }
+                    sql.push(')');
+                }
+                let mut raw_b: *mut rusqlite::ffi::sqlite3_stmt = std::ptr::null_mut();
+                let rc = rusqlite::ffi::sqlite3_prepare_v3(
+                    ps.db_raw,
+                    sql.as_ptr().cast(),
+                    sql.len().min(i32::MAX as usize) as i32,
+                    rusqlite::ffi::SQLITE_PREPARE_PERSISTENT,
+                    &mut raw_b,
+                    std::ptr::null_mut(),
+                );
+                if rc == rusqlite::ffi::SQLITE_OK && !raw_b.is_null() {
+                    batch.batch_raw = raw_b;
+                } else if !raw_b.is_null() {
+                    rusqlite::ffi::sqlite3_finalize(raw_b);
+                }
+            }
+            if !batch.batch_raw.is_null() {
+                let braw = batch.batch_raw;
+                let static_dtor = rusqlite::ffi::SQLITE_STATIC();
+                let arena = batch.text_arena.as_ptr();
+                for (i, &val) in batch.vals.iter().enumerate() {
+                    let pidx = (i + 1) as i32;
+                    match val {
+                        SqlBatchVal::I64(v) => {
+                            let _ = rusqlite::ffi::sqlite3_bind_int64(braw, pidx, v);
+                        }
+                        SqlBatchVal::F64(f) => {
+                            let _ = rusqlite::ffi::sqlite3_bind_double(braw, pidx, f);
+                        }
+                        SqlBatchVal::Text(off, len) => {
+                            let ptr = if len == 0 {
+                                c"".as_ptr()
+                            } else {
+                                arena.add(off as usize).cast()
+                            };
+                            let _ = rusqlite::ffi::sqlite3_bind_text(
+                                braw,
+                                pidx,
+                                ptr,
+                                len as i32,
+                                static_dtor,
+                            );
+                        }
+                        SqlBatchVal::Null => {
+                            let _ = rusqlite::ffi::sqlite3_bind_null(braw, pidx);
+                        }
+                    }
+                }
+                let rc = rusqlite::ffi::sqlite3_step(braw);
+                rusqlite::ffi::sqlite3_reset(braw);
+                if rc == rusqlite::ffi::SQLITE_DONE {
+                    batch.buffered_rows = 0;
+                    batch.vals.clear();
+                    batch.text_arena.clear();
+                    return 0;
+                }
+            }
+        }
+        // Remainder (< SQL_BATCH_SIZE) or error-replay fallback: execute row-by-row via `ps.raw`.
+        let raw = ps.raw;
+        let static_dtor = rusqlite::ffi::SQLITE_STATIC();
+        let arena = batch.text_arena.as_ptr();
+        let mut status = 0i64;
+        for r in 0..rows {
+            let base = r * arity;
+            for c in 0..arity {
+                let pidx = (c + 1) as i32;
+                match batch.vals[base + c] {
+                    SqlBatchVal::I64(v) => {
+                        let _ = rusqlite::ffi::sqlite3_bind_int64(raw, pidx, v);
+                    }
+                    SqlBatchVal::F64(f) => {
+                        let _ = rusqlite::ffi::sqlite3_bind_double(raw, pidx, f);
+                    }
+                    SqlBatchVal::Text(off, len) => {
+                        let ptr = if len == 0 {
+                            c"".as_ptr()
+                        } else {
+                            arena.add(off as usize).cast()
+                        };
+                        let _ = rusqlite::ffi::sqlite3_bind_text(
+                            raw,
+                            pidx,
+                            ptr,
+                            len as i32,
+                            static_dtor,
+                        );
+                    }
+                    SqlBatchVal::Null => {
+                        let _ = rusqlite::ffi::sqlite3_bind_null(raw, pidx);
+                    }
+                }
+            }
+            let rc = rusqlite::ffi::sqlite3_step(raw);
+            rusqlite::ffi::sqlite3_reset(raw);
+            if rc != rusqlite::ffi::SQLITE_DONE && rc != rusqlite::ffi::SQLITE_ROW {
+                status = -3;
+            }
+        }
+        // Clear any temporary SQLITE_STATIC pointers left bound to `ps.raw` after replay.
+        rusqlite::ffi::sqlite3_clear_bindings(raw);
+        ps.dangling_static_mask = 0;
+        ps.is_reset = true;
+        ps.bindings_clean = true;
+        batch.buffered_rows = 0;
+        batch.vals.clear();
+        batch.text_arena.clear();
+        status
+    }
+}
+
+struct SyncUnsafePool(std::cell::UnsafeCell<Option<SqlitePool>>);
+// SAFETY: Accessed either under `SQLITE_POOL_LOCK` (multi-threaded) or exclusively by the
+// single OS thread when `TK_RT_SINGLE_THREADED` was set once before `main()`.
+unsafe impl Sync for SyncUnsafePool {}
+
+static SQLITE_POOL_DATA: SyncUnsafePool = SyncUnsafePool(std::cell::UnsafeCell::new(None));
+static SQLITE_POOL_LOCK: Mutex<()> = Mutex::new(());
+static SQLITE_SINGLE_THREADED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Called once at startup before `tk_fn_main()` when the compiler proves the binary is
+/// strictly single-threaded (zero `thread_spawn` / server / async workers).
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_set_single_threaded(flag: i64) {
+    SQLITE_SINGLE_THREADED.store(flag != 0, Ordering::Release);
+}
 
 #[inline]
-fn sqlite_pool() -> &'static Mutex<SqlitePool> {
-    SQLITE_POOL.get_or_init(|| {
-        Mutex::new(SqlitePool {
+fn init_sqlite_pool_inner(slot: &mut Option<SqlitePool>) -> &mut SqlitePool {
+    slot.get_or_insert_with(|| {
+        // Disable global `mem0.mutex` memory accounting inside SQLite (safe no-op if already initialized).
+        // When compile-time proven single-threaded, also disable SQLite's internal mutexes completely!
+        unsafe {
+            if SQLITE_SINGLE_THREADED.load(Ordering::Relaxed) {
+                let _ = rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_SINGLETHREAD);
+            }
+            let _ = rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS, 0i32);
+        }
+        SqlitePool {
             dbs: HashMap::new(),
             stmts: SlabTable::with_tag(6),
-        })
+            json_scratch: String::with_capacity(16384),
+            pending_batch_stmt_id: 0,
+        }
+    })
+}
+
+struct SqlitePoolGuard {
+    _lock: Option<std::sync::MutexGuard<'static, ()>>,
+    ptr: *mut SqlitePool,
+}
+
+impl std::ops::Deref for SqlitePoolGuard {
+    type Target = SqlitePool;
+    #[inline]
+    fn deref(&self) -> &SqlitePool {
+        // SAFETY: `ptr` points to the initialized `SqlitePool` protected either by `_lock`
+        // or by compile-time proven single-threaded execution (`SQLITE_SINGLE_THREADED`).
+        unsafe { &*self.ptr }
+    }
+}
+
+impl std::ops::DerefMut for SqlitePoolGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut SqlitePool {
+        // SAFETY: Exclusive mutable access guaranteed by `_lock` or single-threaded mode.
+        unsafe { &mut *self.ptr }
+    }
+}
+
+#[inline]
+fn sqlite_pool_lock() -> Result<SqlitePoolGuard, ()> {
+    if SQLITE_SINGLE_THREADED.load(Ordering::Relaxed) {
+        let slot = unsafe { &mut *SQLITE_POOL_DATA.0.get() };
+        let ptr = init_sqlite_pool_inner(slot) as *mut SqlitePool;
+        return Ok(SqlitePoolGuard { _lock: None, ptr });
+    }
+    let guard = SQLITE_POOL_LOCK.lock().map_err(|_| ())?;
+    let slot = unsafe { &mut *SQLITE_POOL_DATA.0.get() };
+    let ptr = init_sqlite_pool_inner(slot) as *mut SqlitePool;
+    Ok(SqlitePoolGuard {
+        _lock: Some(guard),
+        ptr,
     })
 }
 
@@ -1117,6 +1787,32 @@ fn push_i64_fast(out: &mut String, n: i64) {
 }
 
 #[inline]
+fn push_json_escaped_bytes(out: &mut String, bytes: &[u8]) {
+    let mut needs_slow = false;
+    for &b in bytes {
+        if b < 0x20 || b == b'"' || b == b'\\' || b >= 0x80 {
+            needs_slow = true;
+            break;
+        }
+    }
+    if !needs_slow {
+        // SAFETY: all bytes are verified 0x20..0x7F valid ASCII UTF-8 with no JSON escapes.
+        unsafe {
+            let v = out.as_mut_vec();
+            v.reserve(bytes.len() + 2);
+            v.push(b'"');
+            v.extend_from_slice(bytes);
+            v.push(b'"');
+        }
+        return;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => push_json_escaped(out, s),
+        Err(_) => push_json_escaped(out, &String::from_utf8_lossy(bytes)),
+    }
+}
+
+#[inline]
 fn push_json_escaped(out: &mut String, s: &str) {
     out.push('"');
     let bytes = s.as_bytes();
@@ -1144,79 +1840,6 @@ fn push_json_escaped(out: &mut String, s: &str) {
         out.push_str(&s[start..]);
     }
     out.push('"');
-}
-
-#[inline]
-fn push_sqlite_val_json(out: &mut String, v: rusqlite::types::ValueRef<'_>) {
-    use std::fmt::Write as _;
-    match v {
-        rusqlite::types::ValueRef::Null => out.push_str("null"),
-        rusqlite::types::ValueRef::Integer(i) => push_i64_fast(out, i),
-        rusqlite::types::ValueRef::Real(f) => {
-            if f.is_finite() {
-                let _ = write!(out, "{f}");
-            } else {
-                out.push_str("null");
-            }
-        }
-        rusqlite::types::ValueRef::Text(t) => match std::str::from_utf8(t) {
-            Ok(s) => push_json_escaped(out, s),
-            Err(_) => push_json_escaped(out, &String::from_utf8_lossy(t)),
-        },
-        rusqlite::types::ValueRef::Blob(b) => {
-            out.push('"');
-            for byte in b {
-                let _ = write!(out, "{byte:02x}");
-            }
-            out.push('"');
-        }
-    }
-}
-
-fn query_stmt_to_json(
-    conn: &rusqlite::Connection,
-    sql: &str,
-    params: &[rusqlite::types::Value],
-) -> String {
-    let Ok(mut stmt) = conn.prepare_cached(sql) else {
-        return "[]".to_string();
-    };
-    let col_count = stmt.column_count();
-    let col_prefixes: Vec<String> = (0..col_count)
-        .map(|i| {
-            let mut p = String::with_capacity(24);
-            p.push(if i == 0 { '{' } else { ',' });
-            push_json_escaped(&mut p, stmt.column_name(i).unwrap_or(""));
-            p.push(':');
-            p
-        })
-        .collect();
-    let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params.iter())) else {
-        return "[]".to_string();
-    };
-    let mut out = String::with_capacity(4096);
-    out.push('[');
-    let mut first_row = true;
-    while let Ok(Some(row)) = rows.next() {
-        if !first_row {
-            out.push(',');
-        }
-        first_row = false;
-        for (c, pref) in col_prefixes.iter().enumerate() {
-            out.push_str(pref);
-            match row.get_ref(c) {
-                Ok(v) => push_sqlite_val_json(&mut out, v),
-                Err(_) => out.push_str("null"),
-            }
-        }
-        if col_prefixes.is_empty() {
-            out.push_str("{}");
-        } else {
-            out.push('}');
-        }
-    }
-    out.push(']');
-    out
 }
 
 pub(crate) fn get_str_cloned(id: i64) -> Option<String> {
@@ -1259,13 +1882,20 @@ fn insert_str_static_arc(arc: Arc<str>) -> i64 {
     if let Ok(mut t) = str_slab().write() {
         let ptr = arc.as_ptr();
         let slen = arc.len();
-        let idx = t.len();
-        t.push(Some(arc));
-        let len = t.len();
+        if let Some(idx) = t.free_list.pop() {
+            let epoch = t.slots[idx].epoch;
+            t.slots[idx].val = Some(arc);
+            return encode_str_handle(idx, epoch);
+        }
+        let idx = t.slots.len();
+        t.slots.push(StrSlabSlot {
+            val: Some(arc),
+            epoch: 0,
+        });
+        let len = t.slots.len();
         publish_str_view(idx, ptr, slen);
-        STR_SLAB_LEN.store(len, Ordering::Release);
         TK_RT_STR_LEN.store(len, Ordering::Release);
-        return len as i64;
+        return encode_str_handle(idx, 0);
     }
     0
 }
@@ -1446,17 +2076,19 @@ pub extern "C" fn tk_rt_sqlite_open_str(path_id: i64) -> i64 {
     let Some(p) = get_str_cloned(path_id) else {
         return -1;
     };
-    let conn = if p == ":memory:" {
-        rusqlite::Connection::open_in_memory()
-    } else {
-        rusqlite::Connection::open(&p)
-    };
-    let Ok(c) = conn else {
+    // Ensure SQLITE_CONFIG_SINGLETHREAD + SQLITE_CONFIG_MEMSTATUS=0 run before first open.
+    let _ = sqlite_pool_lock();
+    let Some(c) = RawSqliteDb::open(&p) else {
         return -1;
     };
-    let _ = c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+    let init_pragmas = if p == ":memory:" || p.is_empty() {
+        "PRAGMA locking_mode=EXCLUSIVE; PRAGMA page_size=16384; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;"
+    } else {
+        "PRAGMA page_size=16384; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;"
+    };
+    let _ = c.exec_batch(init_pragmas);
     let id = alloc_handle();
-    if let Ok(mut pool) = sqlite_pool().lock() {
+    if let Ok(mut pool) = sqlite_pool_lock() {
         pool.dbs.insert(id, c);
     }
     id
@@ -1465,17 +2097,14 @@ pub extern "C" fn tk_rt_sqlite_open_str(path_id: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_exec_str(db_id: i64, sql_id: i64) -> i64 {
     with_str(sql_id, |sql| {
-        let Ok(pool) = sqlite_pool().lock() else {
+        let Ok(mut pool) = sqlite_pool_lock() else {
             return -1;
         };
+        pool.flush_pending_batch();
         let Some(conn) = pool.dbs.get(&db_id) else {
             return -2;
         };
-        if conn.execute_batch(sql).is_ok() {
-            0
-        } else {
-            -3
-        }
+        if conn.exec_batch(sql) { 0 } else { -3 }
     })
     .unwrap_or(-1)
 }
@@ -1483,21 +2112,22 @@ pub extern "C" fn tk_rt_sqlite_exec_str(db_id: i64, sql_id: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_query_i64_str(db_id: i64, sql_id: i64) -> i64 {
     with_str(sql_id, |sql| {
-        let Ok(pool) = sqlite_pool().lock() else {
+        let Ok(mut pool) = sqlite_pool_lock() else {
             return -1;
         };
+        pool.flush_pending_batch();
         let Some(conn) = pool.dbs.get(&db_id) else {
             return -2;
         };
-        conn.query_row(sql, [], |row| row.get::<_, i64>(0))
-            .unwrap_or(-3)
+        conn.query_i64(sql).unwrap_or(-3)
     })
     .unwrap_or(-1)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_close(db_id: i64) -> i64 {
-    i64::from(sqlite_pool().lock().ok().is_some_and(|mut pool| {
+    i64::from(sqlite_pool_lock().ok().is_some_and(|mut pool| {
+        pool.flush_pending_batch();
         // Finalize any still-open prepared statements for this DB before closing the connection.
         let mut freed = 0usize;
         for slot in &mut pool.stmts.slots {
@@ -1821,13 +2451,14 @@ pub extern "C" fn tk_rt_fs_mkdir_all(path_id: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_query_json(db_id: i64, sql_id: i64) -> i64 {
     let json = with_str(sql_id, |sql| {
-        let Ok(pool) = sqlite_pool().lock() else {
+        let Ok(mut pool) = sqlite_pool_lock() else {
             return "[]".to_string();
         };
+        pool.flush_pending_batch();
         let Some(conn) = pool.dbs.get(&db_id) else {
             return "[]".to_string();
         };
-        query_stmt_to_json(conn, sql, &[])
+        conn.query_json(sql)
     })
     .unwrap_or_else(|| "[]".to_string());
     insert_str(json)
@@ -1836,20 +2467,23 @@ pub extern "C" fn tk_rt_sqlite_query_json(db_id: i64, sql_id: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_prepare(db_id: i64, sql_id: i64) -> i64 {
     with_str(sql_id, |sql| {
-        let Ok(mut pool) = sqlite_pool().lock() else {
+        let Ok(mut pool) = sqlite_pool_lock() else {
             return -1;
         };
+        pool.flush_pending_batch();
         let Some(conn) = pool.dbs.get(&db_id) else {
             return -2;
         };
+        let db_raw = conn.handle();
         let mut raw: *mut rusqlite::ffi::sqlite3_stmt = std::ptr::null_mut();
-        // SAFETY: `conn.handle()` is a live SQLite connection serialized by `SQLITE_POOL`,
+        // SAFETY: `db_raw` is a live SQLite connection serialized by `SQLITE_POOL`,
         // and `sql` is a valid byte slice of length `sql.len()`.
         let rc = unsafe {
-            rusqlite::ffi::sqlite3_prepare_v2(
-                conn.handle(),
+            rusqlite::ffi::sqlite3_prepare_v3(
+                db_raw,
                 sql.as_ptr().cast(),
                 sql.len().min(i32::MAX as usize) as i32,
+                rusqlite::ffi::SQLITE_PREPARE_PERSISTENT,
                 &mut raw,
                 std::ptr::null_mut(),
             )
@@ -1880,15 +2514,57 @@ pub extern "C" fn tk_rt_sqlite_prepare(db_id: i64, sql_id: i64) -> i64 {
             p.push(':');
             prefs.push(p);
         }
+        let insert_batch = if col_count == 0 {
+            parse_batchable_insert(sql).map(|(prefix, arity)| SqlInsertBatch {
+                prefix,
+                arity,
+                batch_raw: std::ptr::null_mut(),
+                buffered_rows: 0,
+                vals: Vec::with_capacity(SQL_BATCH_SIZE * arity),
+                text_arena: Vec::with_capacity(SQL_BATCH_SIZE * 64),
+            })
+        } else {
+            None
+        };
         pool.stmts.alloc(PreparedSqlStmt {
             db_id,
+            db_raw,
             raw,
             col_count,
             json_col_prefixes: prefs,
             has_row: false,
+            is_reset: true,
+            bindings_clean: true,
+            dangling_static_mask: 0,
+            insert_batch,
         })
     })
     .unwrap_or(-1)
+}
+
+#[inline]
+unsafe fn sqlite_clear_dangling_static(ps: &mut PreparedSqlStmt, newly_bound_mask: u64) {
+    let stale = ps.dangling_static_mask & !newly_bound_mask;
+    if stale == 0 {
+        return;
+    }
+    if (stale & 1) != 0 {
+        // Fallback when an index >= 64 was statically bound.
+        unsafe {
+            rusqlite::ffi::sqlite3_clear_bindings(ps.raw);
+        }
+        ps.dangling_static_mask = 0;
+        return;
+    }
+    let mut rem = stale;
+    while rem != 0 {
+        let bit = rem.trailing_zeros();
+        unsafe {
+            let _ = rusqlite::ffi::sqlite3_bind_null(ps.raw, bit as i32);
+        }
+        rem &= rem - 1;
+    }
+    ps.dangling_static_mask &= newly_bound_mask;
 }
 
 #[unsafe(no_mangle)]
@@ -1896,9 +2572,13 @@ pub extern "C" fn tk_rt_sqlite_bind_i64(stmt_id: i64, idx: i64, val: i64) -> i64
     if idx <= 0 || idx > i64::from(i32::MAX) {
         return -1;
     }
-    if let Ok(pool) = sqlite_pool().lock()
-        && let Some(ps) = pool.stmts.get(&stmt_id)
+    if let Ok(mut pool) = sqlite_pool_lock()
+        && let Some(ps) = pool.stmts.get_mut(&stmt_id)
     {
+        ps.bindings_clean = false;
+        if idx < 64 {
+            ps.dangling_static_mask &= !(1u64 << (idx as u32));
+        }
         // SAFETY: `ps.raw` is a live prepared statement serialized by `SQLITE_POOL`.
         let rc = unsafe { rusqlite::ffi::sqlite3_bind_int64(ps.raw, idx as i32, val) };
         return if rc == rusqlite::ffi::SQLITE_OK {
@@ -1915,9 +2595,13 @@ pub extern "C" fn tk_rt_sqlite_bind_f64_bits(stmt_id: i64, idx: i64, bits: i64) 
     if idx <= 0 || idx > i64::from(i32::MAX) {
         return -1;
     }
-    if let Ok(pool) = sqlite_pool().lock()
-        && let Some(ps) = pool.stmts.get(&stmt_id)
+    if let Ok(mut pool) = sqlite_pool_lock()
+        && let Some(ps) = pool.stmts.get_mut(&stmt_id)
     {
+        ps.bindings_clean = false;
+        if idx < 64 {
+            ps.dangling_static_mask &= !(1u64 << (idx as u32));
+        }
         let rc = unsafe {
             rusqlite::ffi::sqlite3_bind_double(ps.raw, idx as i32, f64::from_bits(bits as u64))
         };
@@ -1935,9 +2619,13 @@ fn sqlite_bind_raw_bytes(stmt_id: i64, idx: i64, bytes: &[u8]) -> i64 {
     if idx <= 0 || idx > i64::from(i32::MAX) {
         return -1;
     }
-    if let Ok(pool) = sqlite_pool().lock()
-        && let Some(ps) = pool.stmts.get(&stmt_id)
+    if let Ok(mut pool) = sqlite_pool_lock()
+        && let Some(ps) = pool.stmts.get_mut(&stmt_id)
     {
+        ps.bindings_clean = false;
+        if idx < 64 {
+            ps.dangling_static_mask &= !(1u64 << (idx as u32));
+        }
         let ptr = if bytes.is_empty() {
             c"".as_ptr()
         } else {
@@ -1987,11 +2675,34 @@ pub unsafe extern "C" fn tk_rt_sqlite_bind_str_raw(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_bind_buf(
+    stmt_id: i64,
+    idx: i64,
+    buf_h: i64,
+    off: i64,
+    len: i64,
+) -> i64 {
+    if off < 0 || len <= 0 {
+        return sqlite_bind_raw_bytes(stmt_id, idx, b"");
+    }
+    let Ok(tbl) = buf_table().lock() else {
+        return -2;
+    };
+    let Some(v) = tbl.get(&buf_h) else {
+        return sqlite_bind_raw_bytes(stmt_id, idx, b"");
+    };
+    let st = (off as usize).min(v.len());
+    let end = st.saturating_add(len as usize).min(v.len());
+    let slice = &v[st..end];
+    sqlite_bind_raw_bytes(stmt_id, idx, slice)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_bind_null(stmt_id: i64, idx: i64) -> i64 {
     if idx <= 0 || idx > i64::from(i32::MAX) {
         return -1;
     }
-    if let Ok(pool) = sqlite_pool().lock()
+    if let Ok(pool) = sqlite_pool_lock()
         && let Some(ps) = pool.stmts.get(&stmt_id)
     {
         let rc = unsafe { rusqlite::ffi::sqlite3_bind_null(ps.raw, idx as i32) };
@@ -2006,13 +2717,18 @@ pub extern "C" fn tk_rt_sqlite_bind_null(stmt_id: i64, idx: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_step(stmt_id: i64) -> i64 {
-    let Ok(mut pool) = sqlite_pool().lock() else {
+    let Ok(mut pool) = sqlite_pool_lock() else {
         return -1;
     };
+    pool.flush_pending_batch();
     let Some(ps) = pool.stmts.get_mut(&stmt_id) else {
         return -2;
     };
     // SAFETY: `ps.raw` is a live prepared statement serialized by `SQLITE_POOL`.
+    unsafe {
+        sqlite_clear_dangling_static(ps, 0);
+    }
+    ps.is_reset = false;
     let rc = unsafe { rusqlite::ffi::sqlite3_step(ps.raw) };
     if rc == rusqlite::ffi::SQLITE_ROW {
         ps.has_row = true;
@@ -2028,8 +2744,7 @@ pub extern "C" fn tk_rt_sqlite_step(stmt_id: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_col_count(stmt_id: i64) -> i64 {
-    sqlite_pool()
-        .lock()
+    sqlite_pool_lock()
         .ok()
         .and_then(|pool| pool.stmts.get(&stmt_id).map(|ps| i64::from(ps.col_count)))
         .unwrap_or(0)
@@ -2040,8 +2755,7 @@ pub extern "C" fn tk_rt_sqlite_col_type(stmt_id: i64, col: i64) -> i64 {
     if col < 0 {
         return 0;
     }
-    sqlite_pool()
-        .lock()
+    sqlite_pool_lock()
         .ok()
         .and_then(|pool| {
             let ps = pool.stmts.get(&stmt_id)?;
@@ -2065,8 +2779,7 @@ pub extern "C" fn tk_rt_sqlite_col_i64(stmt_id: i64, col: i64) -> i64 {
     if col < 0 {
         return 0;
     }
-    sqlite_pool()
-        .lock()
+    sqlite_pool_lock()
         .ok()
         .and_then(|pool| {
             let ps = pool.stmts.get(&stmt_id)?;
@@ -2083,8 +2796,7 @@ pub extern "C" fn tk_rt_sqlite_col_f64_bits(stmt_id: i64, col: i64) -> i64 {
     if col < 0 {
         return 0.0f64.to_bits() as i64;
     }
-    sqlite_pool()
-        .lock()
+    sqlite_pool_lock()
         .ok()
         .and_then(|pool| {
             let ps = pool.stmts.get(&stmt_id)?;
@@ -2102,8 +2814,7 @@ pub extern "C" fn tk_rt_sqlite_col_str(stmt_id: i64, col: i64) -> i64 {
     if col < 0 {
         return empty_str_handle();
     }
-    let text = sqlite_pool()
-        .lock()
+    let text = sqlite_pool_lock()
         .ok()
         .and_then(|pool| {
             let ps = pool.stmts.get(&stmt_id)?;
@@ -2140,14 +2851,117 @@ pub extern "C" fn tk_rt_sqlite_col_str(stmt_id: i64, col: i64) -> i64 {
     insert_str(text)
 }
 
+/// Zero-copy copy of a SQLite column's UTF-8 text (or raw blob bytes) into caller buffer `dst_ptr`.
+/// Returns `-1` on invalid statement/column or SQL NULL, otherwise returns the exact byte length `n`.
+/// If `n <= cap` and `dst_ptr` is non-null, writes all `n` bytes directly into `dst_ptr`.
+/// If `n > cap`, writes nothing so the caller can grow its `TkBuf` once and re-invoke.
+///
+/// # Safety
+/// If `cap > 0` and `dst_ptr` is non-null, `dst_ptr` must be writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_sqlite_col_copy_raw(
+    stmt_id: i64,
+    col: i64,
+    dst_ptr: *mut u8,
+    cap: i64,
+) -> i64 {
+    if col < 0 {
+        return -1;
+    }
+    let Ok(pool) = sqlite_pool_lock() else {
+        return -1;
+    };
+    let Some(ps) = pool.stmts.get(&stmt_id) else {
+        return -1;
+    };
+    if !ps.has_row || col >= i64::from(ps.col_count) {
+        return -1;
+    }
+    let c = col as i32;
+    let ty = unsafe { rusqlite::ffi::sqlite3_column_type(ps.raw, c) };
+    if ty == rusqlite::ffi::SQLITE_NULL {
+        return -1;
+    }
+    let (ptr, len) = if ty == rusqlite::ffi::SQLITE_BLOB {
+        let p = unsafe { rusqlite::ffi::sqlite3_column_blob(ps.raw, c) }.cast::<u8>();
+        let l = unsafe { rusqlite::ffi::sqlite3_column_bytes(ps.raw, c) }.max(0) as usize;
+        (p, l)
+    } else {
+        let p = unsafe { rusqlite::ffi::sqlite3_column_text(ps.raw, c) };
+        let l = unsafe { rusqlite::ffi::sqlite3_column_bytes(ps.raw, c) }.max(0) as usize;
+        (p, l)
+    };
+    if len == 0 || ptr.is_null() {
+        return 0;
+    }
+    if !dst_ptr.is_null() && cap >= len as i64 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr, dst_ptr, len);
+        }
+    }
+    len as i64
+}
+
+/// Append a SQLite column's UTF-8 text (or blob bytes) directly into `ByteBuf` `dst_buf`,
+/// returning the byte length appended (or `-1` on SQL NULL / invalid handle).
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sqlite_col_to_buf(stmt_id: i64, col: i64, dst_buf: i64) -> i64 {
+    if col < 0 {
+        return -1;
+    }
+    let Ok(pool) = sqlite_pool_lock() else {
+        return -1;
+    };
+    let Some(ps) = pool.stmts.get(&stmt_id) else {
+        return -1;
+    };
+    if !ps.has_row || col >= i64::from(ps.col_count) {
+        return -1;
+    }
+    let c = col as i32;
+    let ty = unsafe { rusqlite::ffi::sqlite3_column_type(ps.raw, c) };
+    if ty == rusqlite::ffi::SQLITE_NULL {
+        return -1;
+    }
+    let (ptr, len) = if ty == rusqlite::ffi::SQLITE_BLOB {
+        let p = unsafe { rusqlite::ffi::sqlite3_column_blob(ps.raw, c) }.cast::<u8>();
+        let l = unsafe { rusqlite::ffi::sqlite3_column_bytes(ps.raw, c) }.max(0) as usize;
+        (p, l)
+    } else {
+        let p = unsafe { rusqlite::ffi::sqlite3_column_text(ps.raw, c) };
+        let l = unsafe { rusqlite::ffi::sqlite3_column_bytes(ps.raw, c) }.max(0) as usize;
+        (p, l)
+    };
+    if len == 0 || ptr.is_null() {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    if let Ok(mut tbl) = buf_table().lock()
+        && let Some(v) = tbl.get_mut(&dst_buf)
+    {
+        v.extend_from_slice(bytes);
+        return len as i64;
+    }
+    -1
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_reset(stmt_id: i64) -> i64 {
-    if let Ok(mut pool) = sqlite_pool().lock()
+    if let Ok(mut pool) = sqlite_pool_lock()
         && let Some(ps) = pool.stmts.get_mut(&stmt_id)
     {
-        unsafe {
-            rusqlite::ffi::sqlite3_reset(ps.raw);
-            rusqlite::ffi::sqlite3_clear_bindings(ps.raw);
+        if !ps.is_reset {
+            unsafe {
+                rusqlite::ffi::sqlite3_reset(ps.raw);
+            }
+            ps.is_reset = true;
+        }
+        if !ps.bindings_clean || ps.dangling_static_mask != 0 {
+            unsafe {
+                rusqlite::ffi::sqlite3_clear_bindings(ps.raw);
+            }
+            ps.bindings_clean = true;
+            ps.dangling_static_mask = 0;
         }
         ps.has_row = false;
         return 0;
@@ -2155,110 +2969,325 @@ pub extern "C" fn tk_rt_sqlite_reset(stmt_id: i64) -> i64 {
     -2
 }
 
+#[inline]
+unsafe fn sqlite_apply_bind_ops(
+    ps: &mut PreparedSqlStmt,
+    ops: &[TkSqlBindOp],
+    use_static_text: bool,
+) {
+    let text_dtor = if use_static_text {
+        rusqlite::ffi::SQLITE_STATIC()
+    } else {
+        rusqlite::ffi::SQLITE_TRANSIENT()
+    };
+    let raw = ps.raw;
+    let mut bound_mask: u64 = 0;
+    let mut static_text_mask: u64 = 0;
+    for op in ops {
+        if op.idx <= 0 {
+            continue;
+        }
+        let bit = if op.idx < 64 {
+            1u64 << (op.idx as u32)
+        } else {
+            1u64
+        };
+        bound_mask |= bit;
+        unsafe {
+            match op.kind {
+                0 => {
+                    let _ = rusqlite::ffi::sqlite3_bind_int64(raw, op.idx, op.val);
+                }
+                1 => {
+                    let _ = rusqlite::ffi::sqlite3_bind_double(
+                        raw,
+                        op.idx,
+                        f64::from_bits(op.val as u64),
+                    );
+                }
+                2 => {
+                    if use_static_text {
+                        static_text_mask |= bit;
+                    }
+                    let len = op.val.clamp(0, i64::from(i32::MAX)) as i32;
+                    let ptr = if op.ptr.is_null() || len == 0 {
+                        c"".as_ptr()
+                    } else {
+                        op.ptr.cast()
+                    };
+                    let _ = rusqlite::ffi::sqlite3_bind_text(raw, op.idx, ptr, len, text_dtor);
+                }
+                _ => {
+                    let _ = rusqlite::ffi::sqlite3_bind_null(raw, op.idx);
+                }
+            }
+        }
+    }
+    if (ps.dangling_static_mask & !bound_mask) != 0 {
+        unsafe {
+            sqlite_clear_dangling_static(ps, bound_mask);
+        }
+    }
+    ps.dangling_static_mask = (ps.dangling_static_mask & !bound_mask) | static_text_mask;
+}
+
+/// Fused prepared-statement bind + step (+ optional reset) in a single `SQLITE_POOL` lock.
+/// When `do_reset != 0`, text bindings safely use `SQLITE_STATIC` and record `dangling_static_mask`
+/// so steady-state loops overwrite every slot with zero `sqlite3_bind_null` overhead while any
+/// un-overwritten slot is guaranteed to be cleared before any subsequent `sqlite3_step`.
+///
+/// # Safety
+/// If `n_ops > 0`, `ops` must point to `n_ops` valid `TkSqlBindOp` entries whose string pointers
+/// remain readable for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_sqlite_exec_bound(
+    stmt_id: i64,
+    ops: *const TkSqlBindOp,
+    n_ops: i64,
+    do_reset: i64,
+) -> i64 {
+    let Ok(mut pool) = sqlite_pool_lock() else {
+        return -1;
+    };
+    if pool.pending_batch_stmt_id != 0 && pool.pending_batch_stmt_id != stmt_id {
+        pool.flush_pending_batch();
+    }
+    let op_slice = if !ops.is_null() && n_ops > 0 {
+        unsafe { std::slice::from_raw_parts(ops, n_ops as usize) }
+    } else {
+        &[]
+    };
+    let reset = do_reset != 0;
+    let Some(ps) = pool.stmts.get_mut(&stmt_id) else {
+        return -2;
+    };
+    // Transparent transaction-scoped multi-row INSERT batching:
+    // Only engages when inside an explicit transaction (`sqlite3_get_autocommit == 0`),
+    // `do_reset != 0`, and all `1..=arity` positional params are bound in `op_slice`.
+    if reset
+        && let Some(ref mut batch) = ps.insert_batch
+        && op_slice.len() == batch.arity
+        && !ps.db_raw.is_null()
+        && unsafe { rusqlite::ffi::sqlite3_get_autocommit(ps.db_raw) == 0 }
+    {
+        let arity = batch.arity;
+        let mut row_vals = [SqlBatchVal::Null; 16];
+        let mut mask = 0u32;
+        let mut ok = true;
+        for op in op_slice {
+            if op.idx <= 0 || (op.idx as usize) > arity {
+                ok = false;
+                break;
+            }
+            let ci = (op.idx - 1) as usize;
+            mask |= 1u32 << ci;
+            row_vals[ci] = match op.kind {
+                0 => SqlBatchVal::I64(op.val),
+                1 => SqlBatchVal::F64(f64::from_bits(op.val as u64)),
+                2 => {
+                    let len = op.val.clamp(0, i64::from(i32::MAX)) as usize;
+                    let off = batch.text_arena.len() as u32;
+                    if !op.ptr.is_null() && len > 0 {
+                        let bytes = unsafe { std::slice::from_raw_parts(op.ptr, len) };
+                        batch.text_arena.extend_from_slice(bytes);
+                    }
+                    SqlBatchVal::Text(off, len as u32)
+                }
+                _ => SqlBatchVal::Null,
+            };
+        }
+        if ok && mask == ((1u32 << arity) - 1) {
+            batch.vals.extend_from_slice(&row_vals[..arity]);
+            batch.buffered_rows += 1;
+            if batch.buffered_rows == SQL_BATCH_SIZE {
+                let rc = sqlite_flush_stmt_batch(ps);
+                pool.pending_batch_stmt_id = 0;
+                return rc;
+            }
+            pool.pending_batch_stmt_id = stmt_id;
+            return 0;
+        }
+    }
+    if pool.pending_batch_stmt_id == stmt_id {
+        pool.flush_pending_batch();
+    }
+    let Some(ps) = pool.stmts.get_mut(&stmt_id) else {
+        return -2;
+    };
+    unsafe {
+        sqlite_apply_bind_ops(ps, op_slice, reset);
+        let rc = rusqlite::ffi::sqlite3_step(ps.raw);
+        let res = if rc == rusqlite::ffi::SQLITE_ROW {
+            ps.has_row = !reset;
+            1
+        } else if rc == rusqlite::ffi::SQLITE_DONE {
+            ps.has_row = false;
+            0
+        } else {
+            ps.has_row = false;
+            -3
+        };
+        if reset {
+            rusqlite::ffi::sqlite3_reset(ps.raw);
+            ps.is_reset = true;
+            ps.bindings_clean = op_slice.is_empty();
+        } else {
+            ps.is_reset = false;
+            ps.bindings_clean = false;
+        }
+        res
+    }
+}
+
+#[inline]
+unsafe fn sqlite_drain_json_rows(ps: &mut PreparedSqlStmt, json_scratch: &mut String) {
+    json_scratch.clear();
+    json_scratch.push('[');
+    let mut first_row = true;
+    unsafe {
+        while rusqlite::ffi::sqlite3_step(ps.raw) == rusqlite::ffi::SQLITE_ROW {
+            if !first_row {
+                json_scratch.push(',');
+            }
+            first_row = false;
+            for (c_idx, pref) in ps.json_col_prefixes.iter().enumerate() {
+                json_scratch.push_str(pref);
+                let c = c_idx as i32;
+                let ty = rusqlite::ffi::sqlite3_column_type(ps.raw, c);
+                match ty {
+                    rusqlite::ffi::SQLITE_INTEGER => {
+                        push_i64_fast(json_scratch, rusqlite::ffi::sqlite3_column_int64(ps.raw, c));
+                    }
+                    rusqlite::ffi::SQLITE_FLOAT => {
+                        let f = rusqlite::ffi::sqlite3_column_double(ps.raw, c);
+                        if f.is_finite() {
+                            use std::fmt::Write as _;
+                            let _ = write!(json_scratch, "{f}");
+                        } else {
+                            json_scratch.push_str("null");
+                        }
+                    }
+                    rusqlite::ffi::SQLITE_TEXT => {
+                        let ptr = rusqlite::ffi::sqlite3_column_text(ps.raw, c);
+                        let len = rusqlite::ffi::sqlite3_column_bytes(ps.raw, c).max(0) as usize;
+                        if ptr.is_null() || len == 0 {
+                            json_scratch.push_str("\"\"");
+                        } else {
+                            let bytes = std::slice::from_raw_parts(ptr, len);
+                            push_json_escaped_bytes(json_scratch, bytes);
+                        }
+                    }
+                    rusqlite::ffi::SQLITE_BLOB => {
+                        let ptr = rusqlite::ffi::sqlite3_column_blob(ps.raw, c).cast::<u8>();
+                        let len = rusqlite::ffi::sqlite3_column_bytes(ps.raw, c).max(0) as usize;
+                        json_scratch.push('"');
+                        if !ptr.is_null() && len > 0 {
+                            for byte in std::slice::from_raw_parts(ptr, len) {
+                                use std::fmt::Write as _;
+                                let _ = write!(json_scratch, "{byte:02x}");
+                            }
+                        }
+                        json_scratch.push('"');
+                    }
+                    _ => json_scratch.push_str("null"),
+                }
+            }
+            if ps.json_col_prefixes.is_empty() {
+                json_scratch.push_str("{}");
+            } else {
+                json_scratch.push('}');
+            }
+        }
+        rusqlite::ffi::sqlite3_reset(ps.raw);
+    }
+    ps.has_row = false;
+    ps.is_reset = true;
+    json_scratch.push(']');
+}
+
+/// Fused prepared-statement bind + JSON query + reset in a single `SQLITE_POOL` lock.
+///
+/// # Safety
+/// If `n_ops > 0`, `ops` must point to `n_ops` valid `TkSqlBindOp` entries whose string pointers
+/// remain readable for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_sqlite_query_json_bound(
+    stmt_id: i64,
+    ops: *const TkSqlBindOp,
+    n_ops: i64,
+    do_reset: i64,
+) -> i64 {
+    let Ok(mut pool) = sqlite_pool_lock() else {
+        return insert_str_slice("[]");
+    };
+    pool.flush_pending_batch();
+    let SqlitePool {
+        stmts,
+        json_scratch,
+        ..
+    } = &mut *pool;
+    let Some(ps) = stmts.get_mut(&stmt_id) else {
+        return insert_str_slice("[]");
+    };
+    let op_slice = if !ops.is_null() && n_ops > 0 {
+        unsafe { std::slice::from_raw_parts(ops, n_ops as usize) }
+    } else {
+        &[]
+    };
+    let clear_after = do_reset != 0;
+    unsafe {
+        sqlite_apply_bind_ops(ps, op_slice, true);
+        sqlite_drain_json_rows(ps, json_scratch);
+        if clear_after {
+            ps.bindings_clean = op_slice.is_empty();
+        }
+    }
+    insert_str_slice(json_scratch)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_finalize(stmt_id: i64) -> i64 {
-    i64::from(
-        sqlite_pool()
-            .lock()
-            .ok()
-            .is_some_and(|mut pool| pool.stmts.remove(&stmt_id).is_some()),
-    )
+    i64::from(sqlite_pool_lock().ok().is_some_and(|mut pool| {
+        if pool.pending_batch_stmt_id == stmt_id {
+            pool.flush_pending_batch();
+        }
+        pool.stmts.remove(&stmt_id).is_some()
+    }))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_stmt_query_json(stmt_id: i64) -> i64 {
-    let json = {
-        let Ok(mut pool) = sqlite_pool().lock() else {
-            return insert_str("[]".to_string());
-        };
-        let Some(ps) = pool.stmts.get_mut(&stmt_id) else {
-            return insert_str("[]".to_string());
-        };
-        let mut out = String::with_capacity(4096);
-        out.push('[');
-        let mut first_row = true;
-        // SAFETY: `ps.raw` is a live prepared statement serialized by `SQLITE_POOL`.
-        unsafe {
-            while rusqlite::ffi::sqlite3_step(ps.raw) == rusqlite::ffi::SQLITE_ROW {
-                if !first_row {
-                    out.push(',');
-                }
-                first_row = false;
-                for (c_idx, pref) in ps.json_col_prefixes.iter().enumerate() {
-                    out.push_str(pref);
-                    let c = c_idx as i32;
-                    let ty = rusqlite::ffi::sqlite3_column_type(ps.raw, c);
-                    match ty {
-                        rusqlite::ffi::SQLITE_INTEGER => {
-                            push_i64_fast(&mut out, rusqlite::ffi::sqlite3_column_int64(ps.raw, c));
-                        }
-                        rusqlite::ffi::SQLITE_FLOAT => {
-                            let f = rusqlite::ffi::sqlite3_column_double(ps.raw, c);
-                            if f.is_finite() {
-                                use std::fmt::Write as _;
-                                let _ = write!(out, "{f}");
-                            } else {
-                                out.push_str("null");
-                            }
-                        }
-                        rusqlite::ffi::SQLITE_TEXT => {
-                            let ptr = rusqlite::ffi::sqlite3_column_text(ps.raw, c);
-                            let len =
-                                rusqlite::ffi::sqlite3_column_bytes(ps.raw, c).max(0) as usize;
-                            if ptr.is_null() || len == 0 {
-                                out.push_str("\"\"");
-                            } else {
-                                let bytes = std::slice::from_raw_parts(ptr, len);
-                                match std::str::from_utf8(bytes) {
-                                    Ok(s) => push_json_escaped(&mut out, s),
-                                    Err(_) => {
-                                        push_json_escaped(&mut out, &String::from_utf8_lossy(bytes))
-                                    }
-                                }
-                            }
-                        }
-                        rusqlite::ffi::SQLITE_BLOB => {
-                            let ptr = rusqlite::ffi::sqlite3_column_blob(ps.raw, c).cast::<u8>();
-                            let len =
-                                rusqlite::ffi::sqlite3_column_bytes(ps.raw, c).max(0) as usize;
-                            out.push('"');
-                            if !ptr.is_null() && len > 0 {
-                                for byte in std::slice::from_raw_parts(ptr, len) {
-                                    use std::fmt::Write as _;
-                                    let _ = write!(out, "{byte:02x}");
-                                }
-                            }
-                            out.push('"');
-                        }
-                        _ => out.push_str("null"),
-                    }
-                }
-                if ps.json_col_prefixes.is_empty() {
-                    out.push_str("{}");
-                } else {
-                    out.push('}');
-                }
-            }
-            rusqlite::ffi::sqlite3_reset(ps.raw);
-        }
-        ps.has_row = false;
-        out.push(']');
-        out
+    let Ok(mut pool) = sqlite_pool_lock() else {
+        return insert_str_slice("[]");
     };
-    insert_str(json)
+    pool.flush_pending_batch();
+    let SqlitePool {
+        stmts,
+        json_scratch,
+        ..
+    } = &mut *pool;
+    let Some(ps) = stmts.get_mut(&stmt_id) else {
+        return insert_str_slice("[]");
+    };
+    // SAFETY: `ps.raw` is a live prepared statement serialized by `SQLITE_POOL`.
+    unsafe {
+        sqlite_clear_dangling_static(ps, 0);
+        sqlite_drain_json_rows(ps, json_scratch);
+    }
+    insert_str_slice(json_scratch)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_query_str(db_id: i64, sql_id: i64) -> i64 {
     let val = with_str(sql_id, |sql| {
-        let Ok(pool) = sqlite_pool().lock() else {
+        let Ok(mut pool) = sqlite_pool_lock() else {
             return String::new();
         };
+        pool.flush_pending_batch();
         let Some(conn) = pool.dbs.get(&db_id) else {
             return String::new();
         };
-        conn.query_row(sql, [], |row| row.get::<_, String>(0))
-            .unwrap_or_default()
+        conn.query_str(sql).unwrap_or_default()
     })
     .unwrap_or_default();
     insert_str(val)
@@ -2266,42 +3295,18 @@ pub extern "C" fn tk_rt_sqlite_query_str(db_id: i64, sql_id: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sqlite_query_rows_str(db_id: i64, sql_id: i64) -> i64 {
-    let Some(sql) = get_str_cloned(sql_id) else {
-        return insert_str(String::new());
-    };
-    let Ok(pool) = sqlite_pool().lock() else {
-        return insert_str(String::new());
-    };
-    let Some(conn) = pool.dbs.get(&db_id) else {
-        return insert_str(String::new());
-    };
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return insert_str(String::new());
-    };
-    let col_count = stmt.column_count();
-    let mut lines = Vec::new();
-    if let Ok(mut rows) = stmt.query([]) {
-        while let Ok(Some(row)) = rows.next() {
-            let mut cols = Vec::with_capacity(col_count);
-            for c in 0..col_count {
-                let cell = row
-                    .get_ref(c)
-                    .map(|v| match v {
-                        rusqlite::types::ValueRef::Null => "null".to_string(),
-                        rusqlite::types::ValueRef::Integer(i) => i.to_string(),
-                        rusqlite::types::ValueRef::Real(f) => format!("{f}"),
-                        rusqlite::types::ValueRef::Text(t) => {
-                            String::from_utf8_lossy(t).into_owned()
-                        }
-                        rusqlite::types::ValueRef::Blob(b) => format!("<{}B>", b.len()),
-                    })
-                    .unwrap_or_default();
-                cols.push(cell);
-            }
-            lines.push(cols.join("|"));
-        }
-    }
-    insert_str(lines.join("\n"))
+    let out = with_str(sql_id, |sql| {
+        let Ok(mut pool) = sqlite_pool_lock() else {
+            return String::new();
+        };
+        pool.flush_pending_batch();
+        let Some(conn) = pool.dbs.get(&db_id) else {
+            return String::new();
+        };
+        conn.query_rows_pipe(sql)
+    })
+    .unwrap_or_default();
+    insert_str(out)
 }
 
 /// Runtime panic with exact `.tek` line number for readable dev/test diagnostics.
@@ -3795,24 +4800,548 @@ pub extern "C" fn tk_rt_web_match_id(r: i64, method: i64, path: i64) -> i64 {
 pub extern "C" fn tk_rt_web_params_json() -> i64 {
     insert_str(tektite_runtime_core::app_platform_core::web_params_json())
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_router_add_id(
+    r: i64,
+    method_id: i64,
+    pattern: i64,
+    route_id: i64,
+) -> i64 {
+    with_str(pattern, |p| {
+        tektite_runtime_core::app_platform_core::web_router_add_id(r, method_id, p, route_id)
+    })
+    .unwrap_or(0)
+}
+
+/// Zero-allocation raw-pointer router matcher used by C11 `--release` `web_router_match_buf`.
+///
+/// # Safety
+/// `path_ptr` must be readable for `path_len` bytes when `path_len > 0`;
+/// `out_spans_ptr` must be writable for `max_spans` `i64` elements when non-null;
+/// `out_written` must be writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_web_router_match_raw(
+    r: i64,
+    method_id: i64,
+    path_ptr: *const u8,
+    path_len: i64,
+    out_spans_ptr: *mut i64,
+    max_spans: i64,
+    out_written: *mut i64,
+) -> i64 {
+    let path = if !path_ptr.is_null() && path_len > 0 {
+        unsafe { std::slice::from_raw_parts(path_ptr, path_len as usize) }
+    } else {
+        b""
+    };
+    let mut stack_spans = [0i64; 32];
+    let target: &mut [i64] = if !out_spans_ptr.is_null() && max_spans > 0 {
+        unsafe { std::slice::from_raw_parts_mut(out_spans_ptr, (max_spans as usize).min(64)) }
+    } else {
+        &mut stack_spans[..]
+    };
+    let (route_id, written) =
+        tektite_runtime_core::app_platform_core::web_router_match_spans(r, method_id, path, target);
+    if !out_written.is_null() {
+        unsafe {
+            *out_written = written as i64;
+        }
+    }
+    route_id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_router_match_buf(
+    r: i64,
+    method_id: i64,
+    path_buf: i64,
+    off: i64,
+    len: i64,
+    out_spans_arr: i64,
+) -> i64 {
+    if off < 0 || len < 0 {
+        return -1;
+    }
+    let path_copy = buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let v = t.get(&path_buf)?;
+            let st = (off as usize).min(v.len());
+            let end = st.saturating_add(len as usize).min(v.len());
+            Some(v[st..end].to_vec())
+        })
+        .unwrap_or_default();
+    let mut spans = [0i64; 32];
+    let (route_id, written) = tektite_runtime_core::app_platform_core::web_router_match_spans(
+        r, method_id, &path_copy, &mut spans,
+    );
+    if out_spans_arr != 0
+        && let Ok(mut tbl) = arr_table().lock()
+        && let Some(a) = tbl.get_mut(&out_spans_arr)
+    {
+        a.clear();
+        if route_id >= 0 && written > 0 {
+            a.extend_from_slice(&spans[..written]);
+        }
+    }
+    route_id
+}
+
+/// Capability-gated (`proc_exec` or `SysRaw`) project builder invoking `tektite build`.
+/// Returns process exit code (`0` on success, non-zero on build failure, `-1` if `tektite` not found).
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tektite_build_project(
+    dir_str: i64,
+    out_bin_str: i64,
+    release: i64,
+    is_static: i64,
+) -> i64 {
+    let Some(dir) = get_str_cloned(dir_str) else {
+        return -1;
+    };
+    let Some(out_bin) = get_str_cloned(out_bin_str) else {
+        return -1;
+    };
+    // Harden against CLI option injection or NUL bytes in paths.
+    if dir.is_empty()
+        || dir.starts_with('-')
+        || dir.contains('\0')
+        || out_bin.starts_with('-')
+        || out_bin.contains('\0')
+    {
+        return -1;
+    }
+    let bin = std::env::var("TEKTITE_BIN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "tektite".to_string());
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("build");
+    if release != 0 {
+        cmd.arg("--release");
+    }
+    if is_static != 0 {
+        cmd.arg("--static");
+    }
+    if !out_bin.is_empty() {
+        cmd.arg("-o").arg(&out_bin);
+    }
+    cmd.arg(&dir);
+    match cmd.status() {
+        Ok(st) => i64::from(st.code().unwrap_or(1)),
+        Err(_) => -1,
+    }
+}
 
 // ============================================================================
 // Linear-Time Native Regular Expressions (`regex_*`, Thompson NFA/DFA — zero ReDoS)
 // ============================================================================
-static REGEX_TABLE: OnceLock<RwLock<SlabTable<Arc<regex::Regex>>>> = OnceLock::new();
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
+enum FastRegexAtom {
+    Lit(Vec<u8>),
+    Class {
+        table: [u8; 256],
+        min: usize,
+        max: usize,
+    },
+}
+
+enum FastRegexFirst {
+    Lit(Vec<u8>),
+    Class {
+        table: Box<[u8; 256]>,
+        min: usize,
+        max: usize,
+    },
+}
+
+/// General, linear-time, zero-backtracking ASCII sequence matcher for literal- or
+/// character-class-anchored regexes whose variable-length character classes are strictly
+/// disjoint from the next atom's leading byte set. Any non-matching feature or non-ASCII
+/// byte falls back seamlessly to `regex::Regex` for 100% exact Unicode/NFA semantics.
+struct FastLinearRegex {
+    first: FastRegexFirst,
+    rest: Vec<FastRegexAtom>,
+    needs_ascii_check: bool,
+}
+
+impl FastLinearRegex {
+    fn try_compile(pat: &str) -> Option<Self> {
+        let bytes = pat.as_bytes();
+        if bytes.is_empty() || bytes.iter().any(|&b| b >= 0x80) {
+            return None;
+        }
+        let mut atoms: Vec<FastRegexAtom> = Vec::new();
+        let mut needs_ascii_check = false;
+        let mut paren_depth: usize = 0;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match b {
+                b'|' | b'^' | b'$' => return None,
+                b'(' => {
+                    paren_depth += 1;
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'?' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                            i += 2;
+                        } else {
+                            return None;
+                        }
+                    }
+                    continue;
+                }
+                b')' => {
+                    if paren_depth == 0 {
+                        return None;
+                    }
+                    paren_depth -= 1;
+                    i += 1;
+                    if i < bytes.len() && matches!(bytes[i], b'+' | b'*' | b'?' | b'{') {
+                        return None;
+                    }
+                    continue;
+                }
+                b'+' | b'*' | b'?' | b'{' | b'}' => return None,
+                _ => {}
+            }
+
+            let mut is_class = false;
+            let mut tbl = [0u8; 256];
+            let mut lit_byte = 0u8;
+
+            if b == b'\\' {
+                if i + 1 >= bytes.len() {
+                    return None;
+                }
+                let esc = bytes[i + 1];
+                i += 2;
+                match esc {
+                    b'd' => {
+                        is_class = true;
+                        needs_ascii_check = true;
+                        for c in b'0'..=b'9' {
+                            tbl[c as usize] = 1;
+                        }
+                    }
+                    b's' => {
+                        is_class = true;
+                        needs_ascii_check = true;
+                        for &c in b" \t\n\r\x0c\x0b" {
+                            tbl[c as usize] = 1;
+                        }
+                    }
+                    b'w' => {
+                        is_class = true;
+                        needs_ascii_check = true;
+                        for c in b'a'..=b'z' {
+                            tbl[c as usize] = 1;
+                        }
+                        for c in b'A'..=b'Z' {
+                            tbl[c as usize] = 1;
+                        }
+                        for c in b'0'..=b'9' {
+                            tbl[c as usize] = 1;
+                        }
+                        tbl[b'_' as usize] = 1;
+                    }
+                    b't' => lit_byte = b'\t',
+                    b'n' => lit_byte = b'\n',
+                    b'r' => lit_byte = b'\r',
+                    b'.' | b'-' | b'/' | b':' | b'_' | b'=' | b'[' | b']' | b'(' | b')' | b'+'
+                    | b'*' | b'?' | b'\\' | b'^' | b'$' | b'{' | b'}' | b'|' => lit_byte = esc,
+                    _ => return None,
+                }
+            } else if b == b'.' {
+                is_class = true;
+                needs_ascii_check = true;
+                for c in 0u8..128u8 {
+                    if c != b'\n' {
+                        tbl[c as usize] = 1;
+                    }
+                }
+                i += 1;
+            } else if b == b'[' {
+                is_class = true;
+                i += 1;
+                if i >= bytes.len() {
+                    return None;
+                }
+                let negated = bytes[i] == b'^';
+                if negated {
+                    needs_ascii_check = true;
+                    i += 1;
+                }
+                let mut any = false;
+                while i < bytes.len() && (bytes[i] != b']' || !any) {
+                    let c1 = if bytes[i] == b'\\' {
+                        if i + 1 >= bytes.len() {
+                            return None;
+                        }
+                        let e = bytes[i + 1];
+                        i += 2;
+                        match e {
+                            b't' => b'\t',
+                            b'n' => b'\n',
+                            b'r' => b'\r',
+                            b'-' | b']' | b'[' | b'\\' | b'^' | b'/' | b'.' | b'_' => e,
+                            _ => return None,
+                        }
+                    } else {
+                        let c = bytes[i];
+                        i += 1;
+                        c
+                    };
+                    if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] != b']' {
+                        i += 1;
+                        let c2 = if bytes[i] == b'\\' {
+                            if i + 1 >= bytes.len() {
+                                return None;
+                            }
+                            let e = bytes[i + 1];
+                            i += 2;
+                            e
+                        } else {
+                            let c = bytes[i];
+                            i += 1;
+                            c
+                        };
+                        if c1 > c2 || c2 >= 0x80 {
+                            return None;
+                        }
+                        for c in c1..=c2 {
+                            tbl[c as usize] = 1;
+                        }
+                    } else {
+                        if c1 >= 0x80 {
+                            return None;
+                        }
+                        tbl[c1 as usize] = 1;
+                    }
+                    any = true;
+                }
+                if i >= bytes.len() || bytes[i] != b']' {
+                    return None;
+                }
+                i += 1;
+                if negated {
+                    for slot in tbl.iter_mut().take(128) {
+                        *slot = u8::from(*slot == 0);
+                    }
+                }
+            } else {
+                lit_byte = b;
+                i += 1;
+            }
+
+            let mut min = 1usize;
+            let mut max = 1usize;
+            if i < bytes.len() {
+                match bytes[i] {
+                    b'+' => {
+                        min = 1;
+                        max = usize::MAX;
+                        i += 1;
+                    }
+                    b'*' => {
+                        min = 0;
+                        max = usize::MAX;
+                        i += 1;
+                    }
+                    b'?' => {
+                        min = 0;
+                        max = 1;
+                        i += 1;
+                    }
+                    b'{' => return None,
+                    _ => {}
+                }
+                if i < bytes.len() && bytes[i] == b'?' {
+                    return None;
+                }
+            }
+
+            if !is_class && min == 1 && max == 1 {
+                if let Some(FastRegexAtom::Lit(v)) = atoms.last_mut() {
+                    v.push(lit_byte);
+                } else {
+                    atoms.push(FastRegexAtom::Lit(vec![lit_byte]));
+                }
+            } else {
+                if !is_class {
+                    tbl[lit_byte as usize] = 1;
+                }
+                atoms.push(FastRegexAtom::Class {
+                    table: tbl,
+                    min,
+                    max,
+                });
+            }
+        }
+        if paren_depth != 0 || atoms.is_empty() {
+            return None;
+        }
+        for idx in 0..atoms.len() {
+            if let FastRegexAtom::Class {
+                table, min, max, ..
+            } = &atoms[idx]
+                && min != max
+                && idx + 1 < atoms.len()
+            {
+                match &atoms[idx + 1] {
+                    FastRegexAtom::Lit(next_lit) => {
+                        if next_lit.is_empty() || table[next_lit[0] as usize] != 0 {
+                            return None;
+                        }
+                    }
+                    FastRegexAtom::Class {
+                        table: next_tbl,
+                        min: next_min,
+                        ..
+                    } => {
+                        if *next_min == 0 {
+                            return None;
+                        }
+                        for c in 0usize..256usize {
+                            if table[c] != 0 && next_tbl[c] != 0 {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let first = match atoms.remove(0) {
+            FastRegexAtom::Lit(lit) => {
+                if lit.is_empty() {
+                    return None;
+                }
+                FastRegexFirst::Lit(lit)
+            }
+            FastRegexAtom::Class { table, min, max } => {
+                if min == 0 {
+                    return None;
+                }
+                FastRegexFirst::Class {
+                    table: Box::new(table),
+                    min,
+                    max,
+                }
+            }
+        };
+        Some(Self {
+            first,
+            rest: atoms,
+            needs_ascii_check,
+        })
+    }
+
+    #[inline]
+    fn match_rest(&self, hay: &[u8], mut cur: usize) -> Option<usize> {
+        let hay_len = hay.len();
+        for atom in &self.rest {
+            match atom {
+                FastRegexAtom::Lit(lit) => {
+                    let l = lit.len();
+                    if cur + l > hay_len || &hay[cur..cur + l] != lit.as_slice() {
+                        return None;
+                    }
+                    cur += l;
+                }
+                FastRegexAtom::Class { table, min, max } => {
+                    let mut count = 0usize;
+                    while cur < hay_len && count < *max && table[hay[cur] as usize] != 0 {
+                        cur += 1;
+                        count += 1;
+                    }
+                    if count < *min {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(cur)
+    }
+
+    #[inline]
+    fn find_at(&self, hay: &[u8], start: usize) -> Option<Option<(usize, usize)>> {
+        if self.needs_ascii_check && hay[start..].iter().any(|&b| b >= 0x80) {
+            return None;
+        }
+        let hay_len = hay.len();
+        match &self.first {
+            FastRegexFirst::Lit(fl) => {
+                let fl0 = fl[0];
+                let fl_len = fl.len();
+                let mut search_pos = start;
+                while search_pos + fl_len <= hay_len {
+                    let Some(rel) = memchr::memchr(fl0, &hay[search_pos..=hay_len - fl_len]) else {
+                        return Some(None);
+                    };
+                    let cand = search_pos + rel;
+                    if (fl_len == 1 || hay[cand + 1..cand + fl_len] == fl[1..])
+                        && let Some(end) = self.match_rest(hay, cand + fl_len)
+                    {
+                        return Some(Some((cand, end)));
+                    }
+                    search_pos = cand + 1;
+                }
+                Some(None)
+            }
+            FastRegexFirst::Class { table, min, max } => {
+                let mut search_pos = start;
+                while search_pos < hay_len {
+                    while search_pos < hay_len && table[hay[search_pos] as usize] == 0 {
+                        search_pos += 1;
+                    }
+                    if search_pos >= hay_len {
+                        return Some(None);
+                    }
+                    let cand = search_pos;
+                    let mut cur = cand;
+                    let mut count = 0usize;
+                    while cur < hay_len && count < *max && table[hay[cur] as usize] != 0 {
+                        cur += 1;
+                        count += 1;
+                    }
+                    if count >= *min
+                        && let Some(end) = self.match_rest(hay, cur)
+                    {
+                        return Some(Some((cand, end)));
+                    }
+                    if self.rest.is_empty() || count < *min {
+                        search_pos = cur.max(cand + 1);
+                    } else {
+                        search_pos = cand + 1;
+                    }
+                }
+                Some(None)
+            }
+        }
+    }
+}
+
+struct CompiledRegex {
+    re: regex::Regex,
+    fast: Option<FastLinearRegex>,
+}
+
+static REGEX_TABLE: OnceLock<RwLock<SlabTable<Arc<CompiledRegex>>>> = OnceLock::new();
 static REGEX_GEN: AtomicU64 = AtomicU64::new(1);
 
-type TlRegexCache = (u64, i64, Option<Arc<regex::Regex>>);
+type TlRegexCache = (u64, i64, Option<Arc<CompiledRegex>>);
 thread_local! {
     static TL_REGEX_LAST: RefCell<TlRegexCache> = const { RefCell::new((0, 0, None)) };
 }
 
-fn regex_table() -> &'static RwLock<SlabTable<Arc<regex::Regex>>> {
+fn regex_table() -> &'static RwLock<SlabTable<Arc<CompiledRegex>>> {
     REGEX_TABLE.get_or_init(|| RwLock::new(SlabTable::with_tag(0x52)))
 }
 
 #[inline]
-fn with_regex<R>(re_id: i64, f: impl FnOnce(&regex::Regex) -> R) -> Option<R> {
+fn with_regex<R>(re_id: i64, f: impl FnOnce(&CompiledRegex) -> R) -> Option<R> {
     let cur_gen = REGEX_GEN.load(Ordering::Acquire);
     let mut f_opt = Some(f);
     let fast = TL_REGEX_LAST.with(|cell| {
@@ -3840,18 +5369,20 @@ fn with_regex<R>(re_id: i64, f: impl FnOnce(&regex::Regex) -> R) -> Option<R> {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_regex_compile(pat: i64) -> i64 {
     let compiled = with_str(pat, |p| {
-        regex::RegexBuilder::new(p)
+        let re = regex::RegexBuilder::new(p)
             .size_limit(4 * 1024 * 1024)
             .build()
-            .ok()
+            .ok()?;
+        let fast = FastLinearRegex::try_compile(p);
+        Some(CompiledRegex { re, fast })
     })
     .flatten();
-    let Some(re) = compiled else {
+    let Some(cre) = compiled else {
         return 0;
     };
     let id = regex_table()
         .write()
-        .map(|mut t| t.alloc(Arc::new(re)))
+        .map(|mut t| t.alloc(Arc::new(cre)))
         .unwrap_or(0);
     if id != 0 {
         REGEX_GEN.fetch_add(1, Ordering::Release);
@@ -3861,8 +5392,16 @@ pub extern "C" fn tk_rt_regex_compile(pat: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_regex_is_match(re_id: i64, text: i64) -> i64 {
-    with_regex(re_id, |re| {
-        with_str(text, |s| i64::from(re.is_match(s))).unwrap_or(0)
+    with_regex(re_id, |cre| {
+        with_str(text, |s| {
+            if let Some(ref fast) = cre.fast
+                && let Some(res) = fast.find_at(s.as_bytes(), 0)
+            {
+                return i64::from(res.is_some());
+            }
+            i64::from(cre.re.is_match(s))
+        })
+        .unwrap_or(0)
     })
     .unwrap_or(0)
 }
@@ -3875,16 +5414,24 @@ pub unsafe extern "C" fn tk_rt_regex_is_match_raw(re_id: i64, ptr: *const u8, le
         return 0;
     }
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-    let Ok(s) = std::str::from_utf8(bytes) else {
-        return 0;
-    };
-    with_regex(re_id, |re| i64::from(re.is_match(s))).unwrap_or(0)
+    with_regex(re_id, |cre| {
+        if let Some(ref fast) = cre.fast
+            && let Some(res) = fast.find_at(bytes, 0)
+        {
+            return i64::from(res.is_some());
+        }
+        let Ok(s) = std::str::from_utf8(bytes) else {
+            return 0;
+        };
+        i64::from(cre.re.is_match(s))
+    })
+    .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_regex_find(re_id: i64, text: i64) -> i64 {
-    let found = with_regex(re_id, |re| {
-        with_str(text, |s| re.find(s).map(|m| m.as_str().to_string())).flatten()
+    let found = with_regex(re_id, |cre| {
+        with_str(text, |s| cre.re.find(s).map(|m| m.as_str().to_string())).flatten()
     })
     .flatten();
     match found {
@@ -3895,19 +5442,64 @@ pub extern "C" fn tk_rt_regex_find(re_id: i64, text: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_regex_find_bounds(re_id: i64, text: i64, start: i64) -> i64 {
-    with_regex(re_id, |re| {
+    with_regex(re_id, |cre| {
         with_str(text, |s| {
             let mut off = (start.max(0) as usize).min(s.len());
             while off < s.len() && !s.is_char_boundary(off) {
                 off += 1;
             }
-            re.find_at(s, off).map_or(-1, |m| {
+            if let Some(ref fast) = cre.fast
+                && let Some(res) = fast.find_at(s.as_bytes(), off)
+            {
+                return res.map_or(-1, |(a, b)| ((a as i64) << 32) | ((b as i64) & 0xFFFF_FFFF));
+            }
+            cre.re.find_at(s, off).map_or(-1, |m| {
                 ((m.start() as i64) << 32) | ((m.end() as i64) & 0xFFFF_FFFF)
             })
         })
         .unwrap_or(-1)
     })
     .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_find_bounds_buf(
+    re_id: i64,
+    buf_h: i64,
+    off: i64,
+    len: i64,
+    start: i64,
+) -> i64 {
+    if off < 0 || len < 0 {
+        return -1;
+    }
+    let Ok(tbl) = buf_table().lock() else {
+        return -1;
+    };
+    let Some(v) = tbl.get(&buf_h) else {
+        return -1;
+    };
+    let st = (off as usize).min(v.len());
+    let end = st.saturating_add(len as usize).min(v.len());
+    let bytes = &v[st..end];
+    unsafe { tk_rt_regex_find_bounds_raw(re_id, bytes.as_ptr(), bytes.len() as i64, start) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_is_match_buf(re_id: i64, buf_h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len < 0 {
+        return 0;
+    }
+    let Ok(tbl) = buf_table().lock() else {
+        return 0;
+    };
+    let Some(v) = tbl.get(&buf_h) else {
+        return 0;
+    };
+    let st = (off as usize).min(v.len());
+    let end = st.saturating_add(len as usize).min(v.len());
+    let bytes = &v[st..end];
+    unsafe { tk_rt_regex_is_match_raw(re_id, bytes.as_ptr(), bytes.len() as i64) }
 }
 
 /// # Safety
@@ -3923,26 +5515,281 @@ pub unsafe extern "C" fn tk_rt_regex_find_bounds_raw(
         return -1;
     }
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-    let Ok(s) = std::str::from_utf8(bytes) else {
-        return -1;
-    };
-    with_regex(re_id, |re| {
-        let mut off = (start.max(0) as usize).min(s.len());
-        while off < s.len() && !s.is_char_boundary(off) {
-            off += 1;
+    with_regex(re_id, |cre| {
+        let off = (start.max(0) as usize).min(bytes.len());
+        if let Some(ref fast) = cre.fast
+            && let Some(res) = fast.find_at(bytes, off)
+        {
+            return res.map_or(-1, |(a, b)| ((a as i64) << 32) | ((b as i64) & 0xFFFF_FFFF));
         }
-        re.find_at(s, off).map_or(-1, |m| {
+        let Ok(s) = std::str::from_utf8(bytes) else {
+            return -1;
+        };
+        let mut off2 = off;
+        while off2 < s.len() && !s.is_char_boundary(off2) {
+            off2 += 1;
+        }
+        cre.re.find_at(s, off2).map_or(-1, |m| {
             ((m.start() as i64) << 32) | ((m.end() as i64) & 0xFFFF_FFFF)
         })
     })
     .unwrap_or(-1)
 }
 
+/// Batch find-all match bounds (`[start0, end0, start1, end1, ...]`) in a single FFI crossing.
+///
+/// # Safety
+/// If `len > 0`, `ptr` must point to `len` readable bytes.
+/// If `out_cap > 0`, `out_pairs` must point to `out_cap` writable `i64` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_regex_find_all_bounds_raw(
+    re_id: i64,
+    ptr: *const u8,
+    len: i64,
+    out_pairs: *mut i64,
+    out_cap: i64,
+) -> i64 {
+    if ptr.is_null() || len < 0 || out_pairs.is_null() || out_cap < 2 {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    let out = unsafe { std::slice::from_raw_parts_mut(out_pairs, out_cap as usize) };
+    let max_matches = (out_cap as usize) / 2;
+    with_regex(re_id, |cre| {
+        let mut count = 0usize;
+        if let Some(ref fast) = cre.fast {
+            let mut pos = 0usize;
+            let mut fast_ok = true;
+            while count < max_matches && pos <= bytes.len() {
+                match fast.find_at(bytes, pos) {
+                    Some(Some((a, b))) => {
+                        out[count * 2] = a as i64;
+                        out[count * 2 + 1] = b as i64;
+                        count += 1;
+                        pos = if b > pos { b } else { pos + 1 };
+                    }
+                    Some(None) => break,
+                    None => {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+            }
+            if fast_ok {
+                return count as i64;
+            }
+            count = 0;
+        }
+        let Ok(s) = std::str::from_utf8(bytes) else {
+            return 0;
+        };
+        for m in cre.re.find_iter(s) {
+            if count >= max_matches {
+                break;
+            }
+            out[count * 2] = m.start() as i64;
+            out[count * 2 + 1] = m.end() as i64;
+            count += 1;
+        }
+        count as i64
+    })
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// `src_ptr`, `repl_ptr`, and `dst_ptr` must be valid for `src_len`, `repl_len`, and `dst_cap` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_regex_replace_all_raw(
+    re_id: i64,
+    src_ptr: *const u8,
+    src_len: i64,
+    repl_ptr: *const u8,
+    repl_len: i64,
+    dst_ptr: *mut u8,
+    dst_cap: i64,
+) -> i64 {
+    if src_len < 0 || repl_len < 0 || dst_cap < 0 {
+        return -1;
+    }
+    let src_bytes: &[u8] = if src_len == 0 || src_ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(src_ptr, src_len as usize) }
+    };
+    let repl_bytes: &[u8] = if repl_len == 0 || repl_ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(repl_ptr, repl_len as usize) }
+    };
+    let Ok(s) = std::str::from_utf8(src_bytes) else {
+        return -1;
+    };
+    let Ok(r) = std::str::from_utf8(repl_bytes) else {
+        return -1;
+    };
+    with_regex(re_id, |cre| {
+        // Fast literal-replacement path when `FastLinearRegex` applies and replacement has no `$` backrefs.
+        if let Some(ref fast) = cre.fast
+            && !repl_bytes.contains(&b'$')
+        {
+            let mut out: Vec<u8> = Vec::with_capacity(src_bytes.len());
+            let mut last = 0usize;
+            let mut pos = 0usize;
+            let mut fast_ok = true;
+            while pos <= src_bytes.len() {
+                match fast.find_at(src_bytes, pos) {
+                    Some(Some((a, b))) => {
+                        out.extend_from_slice(&src_bytes[last..a]);
+                        out.extend_from_slice(repl_bytes);
+                        last = b;
+                        pos = if b > pos { b } else { pos + 1 };
+                    }
+                    Some(None) => break,
+                    None => {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+            }
+            if fast_ok {
+                out.extend_from_slice(&src_bytes[last..]);
+                let n = out.len();
+                if n <= dst_cap as usize && !dst_ptr.is_null() && n > 0 {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(out.as_ptr(), dst_ptr, n);
+                    }
+                }
+                return n as i64;
+            }
+        }
+        let replaced = cre.re.replace_all(s, r);
+        let rb = replaced.as_bytes();
+        let n = rb.len();
+        if n <= dst_cap as usize && !dst_ptr.is_null() && n > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(rb.as_ptr(), dst_ptr, n);
+            }
+        }
+        n as i64
+    })
+    .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tk_rt_regex_replace_all_buf(
+    re_id: i64,
+    src_h: i64,
+    off: i64,
+    len: i64,
+    repl_h: i64,
+    roff: i64,
+    rlen: i64,
+    dst_h: i64,
+) -> i64 {
+    if off < 0 || len < 0 || roff < 0 || rlen < 0 {
+        return -1;
+    }
+    let slices = buf_table().lock().ok().and_then(|t| {
+        let sb = t.get(&src_h)?;
+        let st = (off as usize).min(sb.len());
+        let se = st.saturating_add(len as usize).min(sb.len());
+        let rb = t.get(&repl_h)?;
+        let rst = (roff as usize).min(rb.len());
+        let rse = rst.saturating_add(rlen as usize).min(rb.len());
+        Some((sb[st..se].to_vec(), rb[rst..rse].to_vec()))
+    });
+    let Some((src_bytes, repl_bytes)) = slices else {
+        return -1;
+    };
+    let Ok(s) = std::str::from_utf8(&src_bytes) else {
+        return -1;
+    };
+    let Ok(r) = std::str::from_utf8(&repl_bytes) else {
+        return -1;
+    };
+    let out = with_regex(re_id, |cre| cre.re.replace_all(s, r).into_owned());
+    let Some(out) = out else {
+        return -1;
+    };
+    let n = out.len() as i64;
+    if let Ok(mut t) = buf_table().lock()
+        && let Some(d) = t.get_mut(&dst_h)
+    {
+        d.extend_from_slice(out.as_bytes());
+        return n;
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_find_all_bounds_buf(
+    re_id: i64,
+    buf_h: i64,
+    off: i64,
+    len: i64,
+    out_arr_h: i64,
+) -> i64 {
+    if off < 0 || len < 0 {
+        return 0;
+    }
+    let bytes = buf_table().lock().ok().and_then(|t| {
+        let v = t.get(&buf_h)?;
+        let st = (off as usize).min(v.len());
+        let end = st.saturating_add(len as usize).min(v.len());
+        Some(v[st..end].to_vec())
+    });
+    let Some(bytes) = bytes else {
+        return 0;
+    };
+    let mut pairs: Vec<i64> = Vec::new();
+    let n = with_regex(re_id, |cre| {
+        if let Some(ref fast) = cre.fast {
+            let mut pos = 0usize;
+            let mut fast_ok = true;
+            while pos <= bytes.len() {
+                match fast.find_at(&bytes, pos) {
+                    Some(Some((a, b))) => {
+                        pairs.push(a as i64);
+                        pairs.push(b as i64);
+                        pos = if b > pos { b } else { pos + 1 };
+                    }
+                    Some(None) => break,
+                    None => {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+            }
+            if fast_ok {
+                return (pairs.len() / 2) as i64;
+            }
+            pairs.clear();
+        }
+        let Ok(s) = std::str::from_utf8(&bytes) else {
+            return 0;
+        };
+        for m in cre.re.find_iter(s) {
+            pairs.push(m.start() as i64);
+            pairs.push(m.end() as i64);
+        }
+        (pairs.len() / 2) as i64
+    })
+    .unwrap_or(0);
+    if let Ok(mut at) = arr_table().lock()
+        && let Some(arr) = at.get_mut(&out_arr_h)
+    {
+        arr.clear();
+        arr.extend_from_slice(&pairs);
+    }
+    n
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_regex_captures_json(re_id: i64, text: i64) -> i64 {
-    let json = with_regex(re_id, |re| {
+    let json = with_regex(re_id, |cre| {
         with_str(text, |s| {
-            let caps = re.captures(s)?;
+            let caps = cre.re.captures(s)?;
             let mut out = String::from("[");
             for i in 0..caps.len() {
                 if i > 0 {
@@ -3970,10 +5817,10 @@ pub extern "C" fn tk_rt_regex_captures_json(re_id: i64, text: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_regex_find_all_json(re_id: i64, text: i64) -> i64 {
-    let json = with_regex(re_id, |re| {
+    let json = with_regex(re_id, |cre| {
         with_str(text, |s| {
             let mut out = String::from("[");
-            for (i, m) in re.find_iter(s).enumerate() {
+            for (i, m) in cre.re.find_iter(s).enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
@@ -3992,8 +5839,8 @@ pub extern "C" fn tk_rt_regex_find_all_json(re_id: i64, text: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_regex_replace(re_id: i64, text: i64, rep: i64) -> i64 {
-    let res = with_regex(re_id, |re| {
-        with_str2(text, rep, |s, r| match re.replace(s, r) {
+    let res = with_regex(re_id, |cre| {
+        with_str2(text, rep, |s, r| match cre.re.replace(s, r) {
             std::borrow::Cow::Borrowed(_) => None,
             std::borrow::Cow::Owned(o) => Some(o),
         })
@@ -4008,8 +5855,8 @@ pub extern "C" fn tk_rt_regex_replace(re_id: i64, text: i64, rep: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_regex_replace_all(re_id: i64, text: i64, rep: i64) -> i64 {
-    let res = with_regex(re_id, |re| {
-        with_str2(text, rep, |s, r| match re.replace_all(s, r) {
+    let res = with_regex(re_id, |cre| {
+        with_str2(text, rep, |s, r| match cre.re.replace_all(s, r) {
             std::borrow::Cow::Borrowed(_) => None,
             std::borrow::Cow::Owned(o) => Some(o),
         })
@@ -4516,11 +6363,17 @@ pub extern "C" fn tk_rt_str_arena_reset(mark: i64) -> i64 {
     if let Ok(mut t) = str_slab().write() {
         let mut removed = 0i64;
         for id in to_remove {
-            if id > 0
-                && let Some(slot) = t.get_mut((id - 1) as usize)
-                && slot.take().is_some()
+            if let Some((idx, epoch)) = decode_str_handle(id)
+                && let Some(slot) = t.slots.get_mut(idx)
+                && slot.epoch == epoch
+                && slot.val.take().is_some()
             {
-                clear_str_view((id - 1) as usize);
+                slot.epoch = (slot.epoch.wrapping_add(1)) & 0x00FF_FFFF;
+                if slot.epoch == 0 {
+                    slot.epoch = 1;
+                }
+                clear_str_view(idx);
+                t.free_list.push(idx);
                 removed += 1;
             }
         }
@@ -5307,6 +7160,156 @@ pub extern "C" fn tk_rt_buf_fill(h: i64, off: i64, len: i64, val: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_find_byte_range(h: i64, needle: i64, start: i64, end: i64) -> i64 {
+    let Ok(t) = buf_table().lock() else {
+        return -1;
+    };
+    let Some(v) = t.get(&h) else {
+        return -1;
+    };
+    let st = start.max(0) as usize;
+    let en = (end.max(0) as usize).min(v.len());
+    if st >= en {
+        return -1;
+    }
+    memchr::memchr(needle as u8, &v[st..en]).map_or(-1, |pos| (st + pos) as i64)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_parse_i64_range(h: i64, off: i64, len: i64, defv: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return defv;
+    }
+    let Ok(t) = buf_table().lock() else {
+        return defv;
+    };
+    let Some(v) = t.get(&h) else {
+        return defv;
+    };
+    let st = off as usize;
+    if st >= v.len() {
+        return defv;
+    }
+    let en = st.saturating_add(len as usize).min(v.len());
+    let Ok(s) = std::str::from_utf8(&v[st..en]) else {
+        return defv;
+    };
+    s.trim().parse::<i64>().unwrap_or(defv)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_dot_f64_range_bits(
+    ah: i64,
+    aoff: i64,
+    bh: i64,
+    boff: i64,
+    len: i64,
+) -> i64 {
+    if aoff < 0 || boff < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(t) = arr_table().lock() else {
+        return 0;
+    };
+    let (Some(a), Some(b)) = (t.get(&ah), t.get(&bh)) else {
+        return 0;
+    };
+    let ao = aoff as usize;
+    let bo = boff as usize;
+    if ao >= a.len() || bo >= b.len() {
+        return 0;
+    }
+    let n = (len as usize).min(a.len() - ao).min(b.len() - bo);
+    let mut sum = 0.0_f64;
+    for i in 0..n {
+        sum += f64::from_bits(a[ao + i] as u64) * f64::from_bits(b[bo + i] as u64);
+    }
+    sum.to_bits() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_parse_f64_range_bits(h: i64, off: i64, len: i64, def_bits: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return def_bits;
+    }
+    let Ok(t) = buf_table().lock() else {
+        return def_bits;
+    };
+    let Some(v) = t.get(&h) else {
+        return def_bits;
+    };
+    let st = off as usize;
+    if st >= v.len() {
+        return def_bits;
+    }
+    let en = st.saturating_add(len as usize).min(v.len());
+    let Ok(s) = std::str::from_utf8(&v[st..en]) else {
+        return def_bits;
+    };
+    match s.trim().parse::<f64>() {
+        Ok(val) => val.to_bits() as i64,
+        Err(_) => def_bits,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_push_f64_bits(dst_h: i64, bits: i64) -> i64 {
+    let d = f64::from_bits(bits as u64);
+    let s = if d.is_nan() {
+        "NaN".to_string()
+    } else {
+        format!("{d}")
+    };
+    let bytes = s.as_bytes();
+    if let Ok(mut t) = buf_table().lock()
+        && let Some(dst) = t.get_mut(&dst_h)
+    {
+        dst.extend_from_slice(bytes);
+        return bytes.len() as i64;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_copy_range(
+    dst_h: i64,
+    dst_off: i64,
+    src_h: i64,
+    src_off: i64,
+    len: i64,
+) -> i64 {
+    if dst_off < 0 || src_off < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(mut t) = buf_table().lock() else {
+        return 0;
+    };
+    let Some(src_slice) = t.get(&src_h).and_then(|s| {
+        let so = src_off as usize;
+        if so >= s.len() {
+            return None;
+        }
+        let n = (len as usize).min(s.len() - so);
+        Some(s[so..so + n].to_vec())
+    }) else {
+        return 0;
+    };
+    let n = src_slice.len();
+    if let Some(d) = t.get_mut(&dst_h) {
+        let doff = dst_off as usize;
+        if doff > d.len() {
+            return 0;
+        }
+        if doff + n > d.len() {
+            d.resize(doff + n, 0);
+        }
+        d[doff..doff + n].copy_from_slice(&src_slice);
+        return n as i64;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_buf_push_buf(dst_h: i64, src_h: i64, off: i64, len: i64) -> i64 {
     if let Ok(mut t) = buf_table().lock() {
         let slice = if off >= 0 && len > 0 {
@@ -5535,6 +7538,100 @@ pub extern "C" fn tk_rt_buf_count_byte(h: i64, needle: i64) -> i64 {
             Some(memchr::memchr_iter(needle as u8, v).count() as i64)
         })
         .unwrap_or(0)
+}
+
+#[inline]
+fn wymix64(a: u64, b: u64) -> u64 {
+    let r = u128::from(a).wrapping_mul(u128::from(b));
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
+#[inline]
+fn wyhash_bytes(p: &[u8]) -> i64 {
+    const S0: u64 = 0xa076_1d64_78bd_642f;
+    const S1: u64 = 0xe703_7ed1_a0b4_28db;
+    const S2: u64 = 0x8ebc_6af0_9c88_c6e3;
+    const S3: u64 = 0x5899_65cc_7537_4cc3;
+    let r64 = |s: &[u8]| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+    let r32 = |s: &[u8]| u64::from(u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+    let n = p.len();
+    let mut seed = S0 ^ wymix64(S0, S1);
+    let (a, b2) = if n <= 16 {
+        if n >= 4 {
+            let k = (n >> 3) << 2;
+            (
+                (r32(&p[..4]) << 32) | r32(&p[k..k + 4]),
+                (r32(&p[n - 4..]) << 32) | r32(&p[n - 4 - k..n - k]),
+            )
+        } else if n > 0 {
+            (
+                (u64::from(p[0]) << 16) | (u64::from(p[n >> 1]) << 8) | u64::from(p[n - 1]),
+                0,
+            )
+        } else {
+            (0, 0)
+        }
+    } else {
+        let mut i = n;
+        let mut q = p;
+        if i > 48 {
+            let (mut see1, mut see2) = (seed, seed);
+            while i > 48 {
+                seed = wymix64(r64(&q[0..8]) ^ S1, r64(&q[8..16]) ^ seed);
+                see1 = wymix64(r64(&q[16..24]) ^ S2, r64(&q[24..32]) ^ see1);
+                see2 = wymix64(r64(&q[32..40]) ^ S3, r64(&q[40..48]) ^ see2);
+                q = &q[48..];
+                i -= 48;
+            }
+            seed ^= see1 ^ see2;
+        }
+        while i > 16 {
+            seed = wymix64(r64(&q[0..8]) ^ S1, r64(&q[8..16]) ^ seed);
+            q = &q[16..];
+            i -= 16;
+        }
+        (r64(&p[n - 16..n - 8]), r64(&p[n - 8..n]))
+    };
+    wymix64(S1 ^ (n as u64), wymix64(a ^ S1, b2 ^ seed)) as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_hash_fnv64(h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return 14_695_981_039_346_656_037u64 as i64;
+    }
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let v = t.get(&h)?;
+            let st = (off as usize).min(v.len());
+            let end = st.saturating_add(len as usize).min(v.len());
+            let mut hash: u64 = 14_695_981_039_346_656_037;
+            for &b in &v[st..end] {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(1_099_511_628_211);
+            }
+            Some(hash as i64)
+        })
+        .unwrap_or(14_695_981_039_346_656_037u64 as i64)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_hash_wyhash(h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return wyhash_bytes(b"");
+    }
+    buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let v = t.get(&h)?;
+            let st = (off as usize).min(v.len());
+            let end = st.saturating_add(len as usize).min(v.len());
+            Some(wyhash_bytes(&v[st..end]))
+        })
+        .unwrap_or_else(|| wyhash_bytes(b""))
 }
 
 #[unsafe(no_mangle)]
@@ -6512,7 +8609,8 @@ pub unsafe extern "C" fn tk_rt_crypto_sha256_raw(
     }) else {
         return 0;
     };
-    out.copy_from_slice(&tektite_runtime_core::coreutils_core::sha256_bytes_raw(inp));
+    let digest = ring::digest::digest(&ring::digest::SHA256, inp);
+    out.copy_from_slice(digest.as_ref());
     32
 }
 
@@ -6529,7 +8627,8 @@ pub unsafe extern "C" fn tk_rt_crypto_sha512_raw(
     }) else {
         return 0;
     };
-    out.copy_from_slice(&tektite_runtime_core::crypto_kdf_ed25519::sha512_bytes(inp));
+    let digest = ring::digest::digest(&ring::digest::SHA512, inp);
+    out.copy_from_slice(digest.as_ref());
     64
 }
 
@@ -6567,7 +8666,9 @@ pub unsafe extern "C" fn tk_rt_crypto_hmac_sha256_raw(
     ) else {
         return 0;
     };
-    out.copy_from_slice(&tektite_runtime_core::crypto_pq_ssh::hmac_sha256_raw(k, m));
+    let rk = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, k);
+    let tag = ring::hmac::sign(&rk, m);
+    out.copy_from_slice(tag.as_ref());
     32
 }
 
@@ -7020,6 +9121,43 @@ pub unsafe extern "C" fn tk_rt_crypto_poly1305_mac_raw(
     1
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_connect(
+    host_id: i64,
+    port: i64,
+    ca_id: i64,
+    cert_id: i64,
+    key_id: i64,
+    timeout_ms: i64,
+) -> i64 {
+    tk_rt_tls_connect_jit(host_id, port, ca_id, cert_id, key_id, timeout_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_set_timeout(handle: i64, timeout_ms: i64) -> i64 {
+    tk_rt_tls_set_timeout_jit(handle, timeout_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_kx_group(handle: i64) -> i64 {
+    tk_rt_tls_kx_group_jit(handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_close(handle: i64) -> i64 {
+    tk_rt_tls_close_jit(handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_last_error() -> i64 {
+    tk_rt_tls_last_error_jit()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_tls_fd(handle: i64) -> i64 {
+    tk_rt_tls_fd_jit(handle)
+}
+
 /// # Safety
 /// Caller must pass valid non-overlapping pointers for the declared byte lengths.
 #[unsafe(no_mangle)]
@@ -7045,8 +9183,79 @@ pub extern "C" fn tk_rt_crypto_sha256_buf(in_h: i64, out_h: i64) -> i64 {
     let Some(inp) = jit_buf_clone(in_h) else {
         return 0;
     };
-    let d = tektite_runtime_core::coreutils_core::sha256_bytes_raw(&inp);
-    if jit_buf_append(out_h, &d) { 32 } else { 0 }
+    let d = ring::digest::digest(&ring::digest::SHA256, &inp);
+    if jit_buf_append(out_h, d.as_ref()) {
+        32
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_sha256_range(in_h: i64, off: i64, len: i64, out_h: i64) -> i64 {
+    if off < 0 || len < 0 {
+        return 0;
+    }
+    let Some(inp) = jit_buf_clone(in_h) else {
+        return 0;
+    };
+    let st = (off as usize).min(inp.len());
+    let n = (len as usize).min(inp.len() - st);
+    let d = ring::digest::digest(&ring::digest::SHA256, &inp[st..st + n]);
+    if jit_buf_append(out_h, d.as_ref()) {
+        32
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_sha256_hex_range(in_h: i64, off: i64, len: i64, out_h: i64) -> i64 {
+    if off < 0 || len < 0 {
+        return 0;
+    }
+    let Some(inp) = jit_buf_clone(in_h) else {
+        return 0;
+    };
+    let st = (off as usize).min(inp.len());
+    let n = (len as usize).min(inp.len() - st);
+    let d = ring::digest::digest(&ring::digest::SHA256, &inp[st..st + n]);
+    const HX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = [0u8; 64];
+    for (i, &b) in d.as_ref().iter().enumerate() {
+        hex[i * 2] = HX[(b >> 4) as usize];
+        hex[i * 2 + 1] = HX[(b & 15) as usize];
+    }
+    if jit_buf_append(out_h, &hex) { 64 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_hmac_sha256_range(
+    key_h: i64,
+    koff: i64,
+    klen: i64,
+    msg_h: i64,
+    moff: i64,
+    mlen: i64,
+    out_h: i64,
+) -> i64 {
+    if koff < 0 || klen < 0 || moff < 0 || mlen < 0 {
+        return 0;
+    }
+    let (Some(kb), Some(mb)) = (jit_buf_clone(key_h), jit_buf_clone(msg_h)) else {
+        return 0;
+    };
+    let kst = (koff as usize).min(kb.len());
+    let kn = (klen as usize).min(kb.len() - kst);
+    let mst = (moff as usize).min(mb.len());
+    let mn = (mlen as usize).min(mb.len() - mst);
+    let rk = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &kb[kst..kst + kn]);
+    let tag = ring::hmac::sign(&rk, &mb[mst..mst + mn]);
+    if jit_buf_append(out_h, tag.as_ref()) {
+        32
+    } else {
+        0
+    }
 }
 
 #[unsafe(no_mangle)]

@@ -10,7 +10,6 @@ use arrow_array::{
     Array, Float64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray, UInt32Array,
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use rayon::prelude::*;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -105,32 +104,33 @@ pub fn run_sqlite_parquet_join(
     }
     let dim_rows = dim_map.len();
     let n_sectors = sectors.len();
+    // Fast zero-SipHash lookup table for compact dimension tables (<= 32 symbols).
+    let small_dim: Option<Vec<(Vec<u8>, usize)>> = if dim_map.len() <= 32 {
+        Some(
+            dim_map
+                .iter()
+                .map(|(k, &v)| (k.as_bytes().to_vec(), v))
+                .collect(),
+        )
+    } else {
+        None
+    };
 
-    // 2. Stream projected Arrow RecordBatches directly (skip `ts`, zero intermediate Utf8View copy!)
+    // 2. Inspect Parquet metadata ONCE and decode/join Row Groups across lightweight
+    // `std::thread::scope` workers (avoids 48-thread Rayon pool init in short-lived CLIs).
     let file = File::open(trades_parquet).map_err(DataFrameError::from)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(DataFrameError::from)?;
     let arrow_schema = builder.schema().clone();
+    let num_row_groups = builder.metadata().num_row_groups();
     let mut proj_indices = Vec::with_capacity(3);
     for col in ["symbol", "px", "qty"] {
         if let Ok(idx) = arrow_schema.index_of(col) {
             proj_indices.push(idx);
         }
     }
-    let mask = parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), proj_indices);
-    let reader = builder
-        .with_projection(mask)
-        .with_batch_size(65_536)
-        .build()
-        .map_err(DataFrameError::from)?;
-    let batches: Vec<RecordBatch> = reader
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(DataFrameError::from)?;
-    let fact_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
 
-    // 3. Parallel Arrow batch hash-join + sector aggregation (zero heap allocs per row)
-    let partials: Vec<Vec<(u64, f64, u64)>> = batches
-        .par_iter()
-        .map(|b| -> Result<Vec<(u64, f64, u64)>, DataFrameError> {
+    let process_batch =
+        |b: &RecordBatch, acc: &mut [(u64, f64, u64)]| -> Result<usize, DataFrameError> {
             let n = b.num_rows();
             let schema = b.schema();
             let sym_idx = schema
@@ -156,21 +156,52 @@ pub fn run_sqlite_parquet_join(
                 .ok_or_else(|| DataFrameError::Schema("missing UInt32 qty".into()))?;
             let px_vals = px_arr.values();
             let qty_vals = qty_arr.values();
+            let no_nulls =
+                sym_col.null_count() == 0 && px_arr.null_count() == 0 && qty_arr.null_count() == 0;
 
-            let mut acc = vec![(0u64, 0.0f64, 0u64); n_sectors];
+            #[inline]
+            fn lookup_sid(
+                s: &str,
+                small_dim: &Option<Vec<(Vec<u8>, usize)>>,
+                dim_map: &HashMap<String, usize>,
+            ) -> Option<usize> {
+                if let Some(tbl) = small_dim {
+                    let sb = s.as_bytes();
+                    for (k, sid) in tbl {
+                        if k.len() == sb.len() && k.as_slice() == sb {
+                            return Some(*sid);
+                        }
+                    }
+                    None
+                } else {
+                    dim_map.get(s).copied()
+                }
+            }
 
             macro_rules! probe_sym_array {
                 ($arr:expr) => {
-                    for row in 0..n {
-                        if $arr.is_null(row) || px_arr.is_null(row) || qty_arr.is_null(row) {
-                            continue;
+                    if no_nulls {
+                        for row in 0..n {
+                            if let Some(sid) = lookup_sid($arr.value(row), &small_dim, &dim_map) {
+                                let q = u64::from(qty_vals[row]);
+                                let entry = &mut acc[sid];
+                                entry.0 += q;
+                                entry.1 += px_vals[row] * (q as f64);
+                                entry.2 += 1;
+                            }
                         }
-                        if let Some(&sid) = dim_map.get($arr.value(row)) {
-                            let q = u64::from(qty_vals[row]);
-                            let entry = &mut acc[sid];
-                            entry.0 += q;
-                            entry.1 += px_vals[row] * (q as f64);
-                            entry.2 += 1;
+                    } else {
+                        for row in 0..n {
+                            if $arr.is_null(row) || px_arr.is_null(row) || qty_arr.is_null(row) {
+                                continue;
+                            }
+                            if let Some(sid) = lookup_sid($arr.value(row), &small_dim, &dim_map) {
+                                let q = u64::from(qty_vals[row]);
+                                let entry = &mut acc[sid];
+                                entry.0 += q;
+                                entry.1 += px_vals[row] * (q as f64);
+                                entry.2 += 1;
+                            }
                         }
                     }
                 };
@@ -185,9 +216,121 @@ pub fn run_sqlite_parquet_join(
             } else {
                 return Err(DataFrameError::Schema("unsupported symbol dtype".into()));
             }
-            Ok(acc)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+            Ok(n)
+        };
+
+    type SectorAgg = (u64, f64, u64);
+    let (fact_rows, partials): (usize, Vec<Vec<SectorAgg>>) = if num_row_groups > 1 {
+        let n_workers = num_row_groups.min(
+            std::thread::available_parallelism()
+                .map_or(4, |c| c.get())
+                .min(8),
+        );
+        let chunk_rgs = num_row_groups.div_ceil(n_workers);
+        let rg_results: Vec<Result<(usize, Vec<SectorAgg>), DataFrameError>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(n_workers);
+                for w in 0..n_workers {
+                    let lo = w * chunk_rgs;
+                    if lo >= num_row_groups {
+                        break;
+                    }
+                    let hi = (lo + chunk_rgs).min(num_row_groups);
+                    let rgs: Vec<usize> = (lo..hi).collect();
+                    let proj_ref = &proj_indices;
+                    let proc_ref = &process_batch;
+                    handles.push(scope.spawn(
+                        move || -> Result<(usize, Vec<SectorAgg>), DataFrameError> {
+                            let f = File::open(trades_parquet).map_err(DataFrameError::from)?;
+                            let bld = ParquetRecordBatchReaderBuilder::try_new(f)
+                                .map_err(DataFrameError::from)?;
+                            let m = parquet::arrow::ProjectionMask::roots(
+                                bld.parquet_schema(),
+                                proj_ref.clone(),
+                            );
+                            let rdr = bld
+                                .with_projection(m)
+                                .with_row_groups(rgs)
+                                .with_batch_size(65_536)
+                                .build()
+                                .map_err(DataFrameError::from)?;
+                            let mut acc = vec![(0u64, 0.0f64, 0u64); n_sectors];
+                            let mut rows = 0usize;
+                            for batch in rdr {
+                                let batch = batch.map_err(DataFrameError::from)?;
+                                rows += proc_ref(&batch, &mut acc)?;
+                            }
+                            Ok((rows, acc))
+                        },
+                    ));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(DataFrameError::Schema("join worker panicked".into()))
+                        })
+                    })
+                    .collect()
+            });
+        let mut total_r = 0usize;
+        let mut parts = Vec::with_capacity(rg_results.len());
+        for res in rg_results {
+            let (r, a) = res?;
+            total_r += r;
+            parts.push(a);
+        }
+        (total_r, parts)
+    } else {
+        let mask = parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), proj_indices);
+        let reader = builder
+            .with_projection(mask)
+            .with_batch_size(65_536)
+            .build()
+            .map_err(DataFrameError::from)?;
+        let batches: Vec<RecordBatch> = reader
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(DataFrameError::from)?;
+        let total_r: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let n_workers = batches.len().min(
+            std::thread::available_parallelism()
+                .map_or(4, |c| c.get())
+                .min(8),
+        );
+        let parts: Vec<Vec<SectorAgg>> = if n_workers <= 1 {
+            let mut acc = vec![(0u64, 0.0f64, 0u64); n_sectors];
+            for b in &batches {
+                process_batch(b, &mut acc)?;
+            }
+            vec![acc]
+        } else {
+            let chunk = batches.len().div_ceil(n_workers);
+            let res_list: Vec<Result<Vec<SectorAgg>, DataFrameError>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(n_workers);
+                    for slice in batches.chunks(chunk) {
+                        let proc_ref = &process_batch;
+                        handles.push(scope.spawn(move || {
+                            let mut acc = vec![(0u64, 0.0f64, 0u64); n_sectors];
+                            for b in slice {
+                                proc_ref(b, &mut acc)?;
+                            }
+                            Ok(acc)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                Err(DataFrameError::Schema("join worker panicked".into()))
+                            })
+                        })
+                        .collect()
+                });
+            res_list.into_iter().collect::<Result<Vec<_>, _>>()?
+        };
+        (total_r, parts)
+    };
 
     let mut merged: BTreeMap<String, (u64, f64, u64)> = BTreeMap::new();
     for part in partials {

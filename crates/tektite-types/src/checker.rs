@@ -27,6 +27,11 @@ pub struct CapabilityPolicy {
     /// Used when imported dependency modules have stricter capability grants than the root package.
     #[serde(default)]
     pub per_file_sys_raw: BTreeMap<u32, bool>,
+    /// Optional per-file `proc_exec` policy overrides (keyed by `FileId::0`).
+    /// Lets packages declare `capabilities = ["proc_exec"]` to invoke subprocesses without
+    /// granting full `SysRaw` / `trusted` privileges.
+    #[serde(default)]
+    pub per_file_proc_exec: BTreeMap<u32, bool>,
 }
 
 impl CapabilityPolicy {
@@ -36,6 +41,14 @@ impl CapabilityPolicy {
             .get(&file.0)
             .copied()
             .unwrap_or(self.allow_sys_raw)
+    }
+
+    #[must_use]
+    pub fn allow_proc_exec_for(&self, file: tektite_span::FileId) -> bool {
+        self.per_file_proc_exec
+            .get(&file.0)
+            .copied()
+            .unwrap_or_else(|| self.declared_capabilities.contains("proc_exec"))
     }
 }
 
@@ -113,13 +126,16 @@ pub fn check_module(
     );
     env.enum_has_payload.insert("Result".to_string());
 
-    // Record imported non-builtin-std module namespaces so qualified calls `mod::missing()`
-    // produce `E0220` instead of silently returning `Ty::Unknown`.
+    // Record imported module namespaces so qualified calls `mod::missing()`
+    // produce `E0220` and valid `std::*` module prefixes are recognized in `Ident`.
     for imp in &module.imports {
-        if imp.path.first().map(String::as_str) != Some("std")
-            && let Some(ns) = imp.alias.as_ref().or_else(|| imp.path.last())
-        {
-            env.imported_namespaces.insert(ns.clone());
+        let is_std = imp.path.first().map(String::as_str) == Some("std");
+        for ns in imp.alias.iter().chain(imp.path.last()) {
+            if is_std {
+                env.std_namespaces.insert(ns.clone());
+            } else {
+                env.imported_namespaces.insert(ns.clone());
+            }
         }
     }
 
@@ -970,6 +986,24 @@ impl<'a> FnChecker<'a> {
                 Category::Capability,
                 format!(
                     "calling `{intrinsic}` in `{}` requires a `trusted {{ ... }}` block and `SysRaw` capability (`capabilities = [\"sys_raw\"]` in `tektite.toml`)",
+                    self.fn_name
+                ),
+                span,
+            ));
+        }
+        self.require_effect("SysRaw", span);
+    }
+
+    fn require_proc_exec_or_sys_raw(&mut self, intrinsic: &str, span: Span) {
+        if self.policy.allow_proc_exec_for(self.fn_sig_span.file) {
+            return;
+        }
+        if !self.in_trusted {
+            self.diags.push(Diagnostic::error(
+                "E0602",
+                Category::Capability,
+                format!(
+                    "calling `{intrinsic}` in `{}` requires either scoped `capabilities = [\"proc_exec\"]` in `tektite.toml` or a `trusted {{ ... }}` block with `SysRaw` capability",
                     self.fn_name
                 ),
                 span,
@@ -1938,8 +1972,40 @@ impl<'a> FnChecker<'a> {
                         | "sys"
                         | "desc"
                         | "asc"
+                        | "StrMap"
+                        | "StrVec"
+                        | "Bytes"
+                        | "Self"
+                        | "_"
+                        | "MemFs"
+                        | "Loopback"
+                        | "Deterministic"
+                        | "Option"
+                        | "Result"
+                        | "Some"
+                        | "Ok"
+                        | "Err"
+                        | "std"
+                        | "SysRaw"
+                        | "ProcExec"
+                        | "Console"
+                        | "FileSystem"
+                        | "InMemoryDb"
+                        | "SystemClock"
                 ) {
                     return Ty::Unknown;
+                }
+                if self.env.imported_namespaces.contains(name)
+                    || self.env.std_namespaces.contains(name)
+                    || self.env.effects.contains_key(name)
+                {
+                    return Ty::Unknown;
+                }
+                if self.env.enums.contains_key(name) {
+                    return Ty::Enum(name.clone());
+                }
+                if self.env.extern_fns.contains_key(name) {
+                    return Ty::I64;
                 }
                 if name == "None" {
                     return Ty::Option(Box::new(Ty::Unknown));
@@ -1997,6 +2063,14 @@ impl<'a> FnChecker<'a> {
                         ));
                     }
                     return Ty::I64;
+                }
+                if !name.starts_with("__") {
+                    self.diags.push(Diagnostic::error(
+                        "E0221",
+                        Category::Name,
+                        format!("undefined identifier `{name}`"),
+                        expr.span,
+                    ));
                 }
                 Ty::Unknown
             }
@@ -2265,7 +2339,12 @@ impl<'a> FnChecker<'a> {
                         self.inferred_effects.insert(eff.to_string());
                     }
                     match fname.as_str() {
-                        "f64" | "str_to_f64" | "f64_from_bits" | "sqlite_col_f64" => {
+                        "f64"
+                        | "str_to_f64"
+                        | "f64_from_bits"
+                        | "sqlite_col_f64"
+                        | "buf_parse_f64_range"
+                        | "arr_dot_f64_range" => {
                             return Ty::F64;
                         }
                         "f32" => return Ty::F32,
@@ -2537,9 +2616,12 @@ impl<'a> FnChecker<'a> {
                         | "git_head_branch"
                         | "git_head_commit"
                         | "git_blob_hash" => return Ty::Str,
+                        "proc_exec_stdout" => {
+                            self.require_proc_exec_or_sys_raw(fname, expr.span);
+                            return Ty::Str;
+                        }
                         "sys_mount_9p_cmd"
                         | "sys_resolve_beneath_path"
-                        | "proc_exec_stdout"
                         | "sys_nix_closure"
                         | "sys_write_resolv_conf" => {
                             self.require_sys_raw_trusted(fname, expr.span);
@@ -2600,6 +2682,8 @@ impl<'a> FnChecker<'a> {
                         | "sqlite_bind_f64"
                         | "sqlite_bind_f64_bits"
                         | "sqlite_bind_str"
+                        | "sqlite_bind_buf"
+                        | "sqlite_col_to_buf"
                         | "sqlite_bind_null"
                         | "sqlite_step"
                         | "sqlite_col_count"
@@ -3009,12 +3093,20 @@ impl<'a> FnChecker<'a> {
                         | "web_hub_bridge_pg"
                         | "web_route_id"
                         | "web_match_id"
+                        | "web_router_route_id"
+                        | "web_router_match_id"
+                        | "web_router_add_id"
+                        | "web_router_match_buf"
                         | "http_client_fetch"
                         | "http_resp_status"
                         | "http_resp_free"
                         | "regex_compile"
                         | "regex_is_match"
+                        | "regex_is_match_buf"
                         | "regex_find_bounds"
+                        | "regex_find_bounds_buf"
+                        | "regex_find_all_bounds_buf"
+                        | "regex_replace_all_buf"
                         | "regex_free"
                         | "web_ws_accept"
                         | "web_ws_send"
@@ -3134,6 +3226,14 @@ impl<'a> FnChecker<'a> {
                         | "buf_clear"
                         | "buf_resize"
                         | "buf_fill"
+                        | "buf_copy_range"
+                        | "buf_find_byte_range"
+                        | "buf_parse_i64_range"
+                        | "buf_parse_f64_range_bits"
+                        | "arr_dot_f64_range_bits"
+                        | "buf_push_f64"
+                        | "buf_push_f64_bits"
+                        | "buf_sha256_hex_range"
                         | "buf_push_buf"
                         | "buf_push_str"
                         | "buf_push_i64"
@@ -3147,6 +3247,8 @@ impl<'a> FnChecker<'a> {
                         | "buf_find_byte"
                         | "buf_rfind_byte"
                         | "buf_count_byte"
+                        | "buf_hash_fnv64"
+                        | "buf_hash_wyhash"
                         | "buf_cmp"
                         | "buf_find_sub"
                         | "buf_from_str"
@@ -3192,6 +3294,8 @@ impl<'a> FnChecker<'a> {
                         | "crypto_random_buf"
                         | "crypto_ct_eq_buf"
                         | "crypto_sha256_buf"
+                        | "crypto_sha256_range"
+                        | "crypto_hmac_sha256_range"
                         | "crypto_sha512_buf"
                         | "crypto_sha3_256_buf"
                         | "crypto_hmac_sha256_buf"
@@ -3232,6 +3336,19 @@ impl<'a> FnChecker<'a> {
                             }
                             return Ty::I64;
                         }
+                        "proc_exec_code"
+                        | "proc_spawn"
+                        | "proc_stdin_fd"
+                        | "proc_stdout_fd"
+                        | "proc_stderr_fd"
+                        | "proc_close_stdin"
+                        | "proc_pid"
+                        | "proc_try_wait"
+                        | "proc_kill"
+                        | "tektite_build_project" => {
+                            self.require_proc_exec_or_sys_raw(fname, expr.span);
+                            return Ty::I64;
+                        }
                         "swiss_dispatch"
                         | "swiss_kill"
                         | "swiss_xargs"
@@ -3241,7 +3358,6 @@ impl<'a> FnChecker<'a> {
                         | "sys_materialize_closure"
                         | "sys_pty_exec"
                         | "sys_kill"
-                        | "proc_exec_code"
                         | "proc_spawn_pipe"
                         | "proc_chronic"
                         | "proc_ifne"
@@ -3258,14 +3374,6 @@ impl<'a> FnChecker<'a> {
                         | "fd_pair_left"
                         | "fd_pair_right"
                         | "fd_poll"
-                        | "proc_spawn"
-                        | "proc_stdin_fd"
-                        | "proc_stdout_fd"
-                        | "proc_stderr_fd"
-                        | "proc_close_stdin"
-                        | "proc_pid"
-                        | "proc_try_wait"
-                        | "proc_kill"
                         | "pty_spawn"
                         | "pty_master_fd"
                         | "pty_resize"
@@ -3304,6 +3412,18 @@ impl<'a> FnChecker<'a> {
                             ));
                         }
                         self.require_effect("SysRaw", expr.span);
+                        if args.len() != ext.params.len() {
+                            self.diags.push(Diagnostic::error(
+                                "E0222",
+                                Category::Type,
+                                format!(
+                                    "wrong number of arguments to `{fname}`: expected {}, found {}",
+                                    ext.params.len(),
+                                    args.len()
+                                ),
+                                expr.span,
+                            ));
+                        }
                         self.check_call_refinements_with(&pre_call_solver, &ext, args, expr.span);
                         self.propagate_inout_call_ensures(&pre_call_solver, &ext, args);
                         return ext.ret_ty;
@@ -3325,6 +3445,19 @@ impl<'a> FnChecker<'a> {
                         // Propagate callee effects
                         for eff in &finfo.needs {
                             self.require_effect(eff, expr.span);
+                        }
+                        // Enforce argument count (`E0222`)
+                        if args.len() != finfo.params.len() {
+                            self.diags.push(Diagnostic::error(
+                                "E0222",
+                                Category::Type,
+                                format!(
+                                    "wrong number of arguments to `{fname}`: expected {}, found {}",
+                                    finfo.params.len(),
+                                    args.len()
+                                ),
+                                expr.span,
+                            ));
                         }
                         // Build generic substitution map from explicit `<T, ...>` + argument inference
                         let mut subst: BTreeMap<String, Ty> = BTreeMap::new();
@@ -3477,6 +3610,18 @@ impl<'a> FnChecker<'a> {
                         }
                         for eff in &finfo.needs {
                             self.require_effect(eff, expr.span);
+                        }
+                        if args.len() != finfo.params.len() {
+                            self.diags.push(Diagnostic::error(
+                                "E0222",
+                                Category::Type,
+                                format!(
+                                    "wrong number of arguments to `{ns}::{method}`: expected {}, found {}",
+                                    finfo.params.len(),
+                                    args.len()
+                                ),
+                                expr.span,
+                            ));
                         }
                         return finfo.ret_ty;
                     }
@@ -3813,6 +3958,18 @@ impl<'a> FnChecker<'a> {
                         if let Some(fi) = self.env.functions.get(&mangled).cloned() {
                             for eff in &fi.needs {
                                 self.require_effect(eff, expr.span);
+                            }
+                            let expected = fi.params.len().saturating_sub(1);
+                            if args.len() != expected {
+                                self.diags.push(Diagnostic::error(
+                                    "E0222",
+                                    Category::Type,
+                                    format!(
+                                        "wrong number of arguments to `{sname}.{mname}`: expected {expected}, found {}",
+                                        args.len()
+                                    ),
+                                    expr.span,
+                                ));
                             }
                             return fi.ret_ty;
                         }

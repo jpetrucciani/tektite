@@ -548,6 +548,15 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                     kh.update(&fid.to_le_bytes());
                     kh.update(&[u8::from(*allowed)]);
                 }
+                kh.update(if policy.declared_capabilities.contains("proc_exec") {
+                    b"\x01"
+                } else {
+                    b"\x00"
+                });
+                for (fid, allowed) in &policy.per_file_proc_exec {
+                    kh.update(&fid.to_le_bytes());
+                    kh.update(&[u8::from(*allowed)]);
+                }
                 for (k, v) in &dep_opts.dep_overrides {
                     kh.update(b"\0dep:");
                     kh.update(k.as_bytes());
@@ -3143,6 +3152,7 @@ fn embedded_std_module(sub_path: &str) -> Option<&'static str> {
         "image" => Some(include_str!("../../../std/image.tek")),
         "lz4" => Some(include_str!("../../../std/lz4.tek")),
         "regex" => Some(include_str!("../../../std/regex.tek")),
+        "s3" => Some(include_str!("../../../std/s3.tek")),
         "md" => Some(include_str!("../../../std/md.tek")),
         "msgpack" => Some(include_str!("../../../std/msgpack.tek")),
         "net" => Some(include_str!("../../../std/net.tek")),
@@ -3419,6 +3429,9 @@ fn resolve_local_imports(
         let fid = sources.add_path(&found, mod_src.clone());
         if let Some(allowed) = child_sys_raw {
             policy.per_file_sys_raw.insert(fid.0, allowed);
+            if !allowed {
+                policy.per_file_proc_exec.insert(fid.0, false);
+            }
         }
         let parsed = parse(fid, &mod_src, diags);
         let child_dir = found.parent().unwrap_or(base_dir);

@@ -1,5 +1,4 @@
 //! std::regex — Guaranteed linear-time (`O(n)`) regular expressions (zero ReDoS).
-
 pub fn compile(pattern: Str) -> i64 {
     return regex_compile(pattern)
 }
@@ -8,12 +7,24 @@ pub fn is_match(re: i64, text: Str) -> bool {
     return regex_is_match(re, text) == 1
 }
 
+pub fn is_match_buf(re: i64, buf: ByteBuf, off: i64, len: i64) -> bool {
+    return regex_is_match_buf(re, buf, off, len) == 1
+}
+
 pub fn find(re: i64, text: Str) -> Str {
     return regex_find(re, text)
 }
 
 pub fn find_bounds(re: i64, text: Str, start: i64) -> i64 {
     return regex_find_bounds(re, text, start)
+}
+
+pub fn find_bounds_buf(re: i64, buf: ByteBuf, off: i64, len: i64, start: i64) -> i64 {
+    return regex_find_bounds_buf(re, buf, off, len, start)
+}
+
+pub fn find_all_bounds_buf(re: i64, buf: ByteBuf, off: i64, len: i64, out_arr: IntArr) -> i64 {
+    return regex_find_all_bounds_buf(re, buf, off, len, out_arr)
 }
 
 pub fn captures_json(re: i64, text: Str) -> Str {
@@ -30,6 +41,19 @@ pub fn replace(re: i64, text: Str, rep: Str) -> Str {
 
 pub fn replace_all(re: i64, text: Str, rep: Str) -> Str {
     return regex_replace_all(re, text, rep)
+}
+
+pub fn replace_all_buf(
+    re: i64,
+    src: ByteBuf,
+    off: i64,
+    len: i64,
+    repl: ByteBuf,
+    roff: i64,
+    rlen: i64,
+    dst: ByteBuf,
+) -> i64 {
+    return regex_replace_all_buf(re, src, off, len, repl, roff, rlen, dst)
 }
 
 pub fn sub(re: i64, text: Str, rep: Str) -> Str {

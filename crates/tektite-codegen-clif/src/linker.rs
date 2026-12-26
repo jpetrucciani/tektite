@@ -747,7 +747,7 @@ pub fn should_use_march_native_for_host() -> bool {
 /// Automatically disabled for cross-targets, static musl binaries, Nix builds (`NIX_BUILD_TOP`),
 /// or when `TEKTITE_CPU=generic` so portable/cached builds never emit builder-only ISA instructions.
 fn should_use_march_native(is_cross_target: bool, is_true_static_musl: bool) -> bool {
-    if is_cross_target || is_true_static_musl {
+    if is_cross_target {
         return false;
     }
     if let Ok(cpu) = std::env::var("TEKTITE_CPU") {
@@ -758,6 +758,9 @@ fn should_use_march_native(is_cross_target: bool, is_true_static_musl: bool) -> 
         if v.eq_ignore_ascii_case("native") {
             return true;
         }
+    }
+    if is_true_static_musl {
+        return false;
     }
     std::env::var_os("NIX_BUILD_TOP").is_none()
 }
@@ -957,17 +960,39 @@ int main(int argc, char** argv) {{
         return pure_linker::build_standalone_file(mir, out_path, target, opt_speed);
     }
 
-    if let Some((c_src, tier)) = c_release::try_emit_c11_executable(mir)
-        && (opt_speed
-            || tier != c_release::RuntimeTier::None
-            || link_opts.debug_info
-            || link_opts.static_link
-            || is_cross_target
-            || !mir.const_arrays.is_empty()
-            || c_src.contains("tk_buf_slots")
-            || c_src.contains("TK_NATIVE_STR")
-            || c_src.contains("TK_USES_THREADS"))
+    let want_sharded = opt_speed
+        && link_opts.sanitize.is_none()
+        && std::env::var("TEKTITE_SANITIZE").is_err()
+        && std::env::var("TEKTITE_KEEP_C").is_err()
+        && std::env::var("TEKTITE_NO_SHARD").is_err();
+    let max_shards = if want_sharded {
+        std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(2, 32)
+    } else {
+        1
+    };
+
+    if let Some(c_unit) = c_release::try_emit_c11_executable_sharded(mir, max_shards)
+        && {
+            let hdr = c_unit
+                .sharded
+                .as_ref()
+                .map_or(c_unit.c_source.as_str(), |s| s.common_header.as_str());
+            opt_speed
+                || c_unit.tier != c_release::RuntimeTier::None
+                || link_opts.debug_info
+                || link_opts.static_link
+                || is_cross_target
+                || !mir.const_arrays.is_empty()
+                || hdr.contains("tk_buf_slots")
+                || hdr.contains("TK_NATIVE_STR")
+                || hdr.contains("TK_USES_THREADS")
+        }
     {
+        let tier = c_unit.tier;
+        let c_src = c_unit.c_source;
+        let sharded_units = c_unit.sharded;
         let eff_target = explicit_target.as_deref().unwrap_or(host_triple);
         let target_is_macos = eff_target.contains("apple-darwin");
         let target_is_windows = eff_target.contains("windows");
@@ -1075,60 +1100,503 @@ int main(int argc, char** argv) {{
         }
 
         if tier == c_release::RuntimeTier::None || rt_lib.is_some() {
-            let uses_threads = c_src.contains("TK_USES_THREADS");
-            let c_path = out_path.with_extension("rel.c");
-            std::fs::write(&c_path, c_src)?;
+            let hdr_ref = sharded_units
+                .as_ref()
+                .map_or(c_src.as_str(), |s| s.common_header.as_str());
+            let uses_threads = hdr_ref.contains("TK_USES_THREADS");
 
             let mut used_zig = false;
-            let mut cmd = if let Some(explicit_cc) = find_target_override_cc(eff_target) {
-                let mut c = Command::new(explicit_cc);
+            let (cc_prog, cc_base_args, link_mode_args): (
+                std::ffi::OsString,
+                Vec<String>,
+                Vec<String>,
+            ) = if let Some(explicit_cc) = find_target_override_cc(eff_target) {
+                let mut largs = Vec::new();
                 if target_is_musl && (link_opts.static_link || is_cross_target) {
-                    c.arg("-static");
+                    largs.push("-static".to_string());
                 }
-                c
+                (explicit_cc.into_os_string(), Vec::new(), largs)
             } else if let Some(ref mcc) = host_musl_cc {
-                let mut c = Command::new(mcc);
-                if musl_supports_static_pie(mcc) {
-                    c.args(["-static-pie", "-fPIE", "-Wl,-z,relro,-z,now"]);
+                let largs = if musl_supports_static_pie(mcc) {
+                    vec![
+                        "-static-pie".to_string(),
+                        "-fPIE".to_string(),
+                        "-Wl,-z,relro,-z,now".to_string(),
+                    ]
                 } else {
-                    c.arg("-static");
-                }
-                c
+                    vec!["-static".to_string()]
+                };
+                (mcc.clone().into_os_string(), Vec::new(), largs)
             } else if is_cross_target || (target_is_musl && zig_bin.is_some()) {
                 if let Some(ref zig) = zig_bin
                     && let Some(zig_target) = rust_triple_to_zig_target(eff_target)
                 {
                     used_zig = true;
-                    let mut c = Command::new(zig);
-                    c.args(["cc", "-target", zig_target]);
+                    let mut largs = Vec::new();
                     if target_is_musl {
-                        c.arg("-static");
+                        largs.push("-static".to_string());
                     }
-                    c
+                    (
+                        zig.clone().into_os_string(),
+                        vec![
+                            "cc".to_string(),
+                            "-target".to_string(),
+                            zig_target.to_string(),
+                        ],
+                        largs,
+                    )
                 } else if target_is_windows && let Some(mingw) = find_mingw_cc(eff_target) {
-                    Command::new(mingw)
+                    (mingw.into_os_string(), Vec::new(), Vec::new())
                 } else {
-                    let _ = std::fs::remove_file(&c_path);
                     return Err(CodegenError::Linker(format!(
                         "no cross-compiler found for `{eff_target}`; install `zig` (recommended, supports Linux/macOS/Windows from any host) or set `TEKTITE_CC_{}`",
                         eff_target.to_ascii_uppercase().replace('-', "_")
                     )));
                 }
             } else {
-                let mut c = Command::new("cc");
+                let mut largs = Vec::new();
                 if link_opts.static_link
                     && target_is_linux
                     && sanitize_spec.is_none()
                     && rt_lib.is_none()
                 {
-                    c.arg("-static");
+                    largs.push("-static".to_string());
                 }
-                c
+                (std::ffi::OsString::from("cc"), Vec::new(), largs)
             };
 
             let force_debug = link_opts.debug_info
                 || sanitize_spec.is_some()
                 || std::env::var("TEKTITE_DEBUG").is_ok_and(|v| v == "1");
+            let ipacp_bug =
+                !used_zig && opt_speed && gcc_has_ipacp_max_expr_bug(cc_prog.as_os_str());
+            let use_march_native =
+                opt_speed && should_use_march_native(is_cross_target, is_true_static_musl);
+
+            // Parallel multi-TU sharded C11 compilation + BLAKE3 per-shard object cache!
+            // Also caches single-TU `--release` objects (so small programs get ~100ms warm builds).
+            let cached_single_tu = if sharded_units.is_none()
+                && opt_speed
+                && !link_opts.lto
+                && sanitize_spec.is_none()
+                && link_opts.pgo_gen.is_none()
+                && link_opts.pgo_use.is_none()
+                && std::env::var("TEKTITE_KEEP_C").is_err()
+            {
+                Some(c_release::C11ShardedUnits {
+                    common_header: String::new(),
+                    shards: vec![c_src.clone()],
+                })
+            } else {
+                None
+            };
+            if let Some(su) = sharded_units.or(cached_single_tu) {
+                let mut compile_args: Vec<String> = vec![
+                    "-O3".to_string(),
+                    "-funroll-loops".to_string(),
+                    "-ffunction-sections".to_string(),
+                    "-fdata-sections".to_string(),
+                ];
+                if ipacp_bug {
+                    compile_args.push("-fno-ipa-cp".to_string());
+                }
+                if use_march_native {
+                    compile_args.push("-march=native".to_string());
+                }
+                let use_lto = link_opts.lto && sanitize_spec.is_none();
+                let use_pgo = sanitize_spec.is_none()
+                    && (link_opts.pgo_gen.is_some() || link_opts.pgo_use.is_some());
+                let mut lto_pgo_link_args: Vec<String> = Vec::new();
+                if use_lto {
+                    let fl = if used_zig || target_is_macos {
+                        "-flto=thin".to_string()
+                    } else {
+                        "-flto=auto".to_string()
+                    };
+                    compile_args.push(fl.clone());
+                    lto_pgo_link_args.push(fl);
+                }
+                if sanitize_spec.is_none() {
+                    if let Some(ref pgo_dir) = link_opts.pgo_gen {
+                        let _ = std::fs::create_dir_all(pgo_dir);
+                        let fl = format!("-fprofile-generate={}", pgo_dir.display());
+                        compile_args.push(fl.clone());
+                        lto_pgo_link_args.push(fl);
+                    } else if let Some(ref pgo_dir) = link_opts.pgo_use {
+                        let effective_pgo = prepare_pgo_use_path(pgo_dir);
+                        let fl = format!("-fprofile-use={}", effective_pgo.display());
+                        compile_args.push(fl.clone());
+                        lto_pgo_link_args.push(fl);
+                        if !used_zig && !target_is_macos && !effective_pgo.is_file() {
+                            compile_args.push("-fprofile-correction".to_string());
+                            lto_pgo_link_args.push("-fprofile-correction".to_string());
+                        }
+                    }
+                }
+                if link_mode_args.iter().any(|a| a == "-fPIE") {
+                    compile_args.push("-fPIE".to_string());
+                }
+                if force_debug {
+                    compile_args.push("-g".to_string());
+                }
+
+                let cache_dir = std::env::temp_dir().join("tektite-c11-obj-cache");
+                let _ = std::fs::create_dir_all(&cache_dir);
+                let build_dir = if use_pgo {
+                    // Key deterministic shard build dir by the PGO directory so GCC `.gcda`
+                    // paths match 100% between `--pgo-gen <dir> -o gen_bin` and `--pgo-use <dir> -o final_bin`.
+                    let pgo_ref = link_opts
+                        .pgo_gen
+                        .as_ref()
+                        .or(link_opts.pgo_use.as_ref())
+                        .map(|p| p.to_string_lossy())
+                        .unwrap_or_default();
+                    let pgo_key = blake3::hash(pgo_ref.as_bytes()).to_hex();
+                    let d = std::env::temp_dir().join(format!("tk_pgo_shards_{}", &pgo_key[..16]));
+                    let _ = std::fs::remove_dir_all(&d);
+                    d
+                } else {
+                    let build_nonce = format!(
+                        "tk_shards_{}_{}",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_nanos())
+                    );
+                    std::env::temp_dir().join(build_nonce)
+                };
+                std::fs::create_dir_all(&build_dir)?;
+                if !su.common_header.is_empty() {
+                    std::fs::write(build_dir.join("tk_common.h"), &su.common_header)?;
+                }
+
+                let cc_fp = exe_fingerprint(cc_prog.as_os_str()).unwrap_or_default();
+                let mut key_hasher = blake3::Hasher::new();
+                key_hasher.update(COMPILER_CACHE_VERSION.as_bytes());
+                key_hasher.update(b"\0shard-v2\0");
+                key_hasher.update(eff_target.as_bytes());
+                key_hasher.update(b"\0");
+                key_hasher.update(cc_fp.as_bytes());
+                for a in cc_base_args.iter().chain(compile_args.iter()) {
+                    key_hasher.update(b"\0");
+                    key_hasher.update(a.as_bytes());
+                }
+                key_hasher.update(b"\0HDR\0");
+                key_hasher.update(su.common_header.as_bytes());
+                let base_key = key_hasher.finalize();
+
+                let pid = std::process::id();
+                let compile_one =
+                    |idx: usize, shard_src: &str| -> Result<(PathBuf, String), CodegenError> {
+                        let mut sh = blake3::Hasher::new();
+                        sh.update(base_key.as_bytes());
+                        sh.update(b"\0SHARD\0");
+                        sh.update(shard_src.as_bytes());
+                        let obj_hex = sh.finalize().to_hex().to_string();
+                        let cached_obj = if use_pgo {
+                            build_dir.join(format!("shard_{idx}.o"))
+                        } else {
+                            cache_dir.join(format!("{obj_hex}.o"))
+                        };
+                        if !use_pgo
+                            && cached_obj.is_file()
+                            && std::fs::metadata(&cached_obj).is_ok_and(|m| m.len() > 0)
+                        {
+                            return Ok((cached_obj, obj_hex));
+                        }
+                        let shard_c = build_dir.join(format!("shard_{idx}.c"));
+                        std::fs::write(&shard_c, shard_src)?;
+                        let tmp_obj = if use_pgo {
+                            cached_obj.clone()
+                        } else {
+                            cache_dir.join(format!("{obj_hex}.{pid}.{idx}.tmp.o"))
+                        };
+                        let mut scmd = Command::new(&cc_prog);
+                        scmd.args(&cc_base_args);
+                        scmd.args(&compile_args);
+                        scmd.arg("-I");
+                        scmd.arg(&build_dir);
+                        scmd.arg("-c");
+                        scmd.arg(&shard_c);
+                        scmd.arg("-o");
+                        scmd.arg(&tmp_obj);
+                        let st = scmd.status()?;
+                        if !st.success() {
+                            let _ = std::fs::remove_file(&tmp_obj);
+                            return Err(CodegenError::Linker(format!(
+                                "C11 shard {idx} compilation failed with {st}"
+                            )));
+                        }
+                        if !use_pgo && std::fs::rename(&tmp_obj, &cached_obj).is_err() {
+                            let _ = std::fs::remove_file(&tmp_obj);
+                            if !cached_obj.is_file() {
+                                return Err(CodegenError::Linker(format!(
+                                    "failed to store compiled shard object `{}`",
+                                    cached_obj.display()
+                                )));
+                            }
+                        }
+                        Ok((cached_obj, obj_hex))
+                    };
+
+                let obj_results: Result<Vec<(PathBuf, String)>, CodegenError> =
+                    if su.shards.len() <= 1 {
+                        su.shards
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, s)| compile_one(idx, s))
+                            .collect()
+                    } else {
+                        let n_shards = su.shards.len();
+                        let n_workers = n_shards.min(
+                            std::thread::available_parallelism()
+                                .map_or(4, |n| n.get())
+                                .min(16),
+                        );
+                        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                        type ShardCompileSlot = Option<Result<(PathBuf, String), CodegenError>>;
+                        let slots: std::sync::Mutex<Vec<ShardCompileSlot>> =
+                            std::sync::Mutex::new((0..n_shards).map(|_| None).collect());
+                        std::thread::scope(|scope| {
+                            for _ in 0..n_workers {
+                                let next_ref = &next_idx;
+                                let slots_ref = &slots;
+                                let shards_ref = &su.shards;
+                                let compile_ref = &compile_one;
+                                scope.spawn(move || {
+                                    loop {
+                                        let i = next_ref
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if i >= n_shards {
+                                            break;
+                                        }
+                                        let res = compile_ref(i, &shards_ref[i]);
+                                        if let Ok(mut guard) = slots_ref.lock() {
+                                            guard[i] = Some(res);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        let mut out_vec = Vec::with_capacity(n_shards);
+                        for item in slots.into_inner().unwrap_or_default() {
+                            match item {
+                                Some(Ok(v)) => out_vec.push(v),
+                                Some(Err(e)) => return Err(e),
+                                None => {
+                                    return Err(CodegenError::Linker(
+                                        "C11 shard worker did not produce an object".to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(out_vec)
+                    };
+
+                if !use_pgo {
+                    let _ = std::fs::remove_dir_all(&build_dir);
+                }
+                let obj_pairs = obj_results?;
+                let obj_paths: Vec<PathBuf> = obj_pairs.iter().map(|(p, _)| p.clone()).collect();
+
+                // Content-addressed linked executable cache (avoids re-running GNU ld on warm builds).
+                let bin_cache_dir = std::env::temp_dir().join("tektite-c11-bin-cache");
+                let _ = std::fs::create_dir_all(&bin_cache_dir);
+                let mut lkh = blake3::Hasher::new();
+                lkh.update(COMPILER_CACHE_VERSION.as_bytes());
+                lkh.update(b"\0link-v1\0");
+                lkh.update(eff_target.as_bytes());
+                lkh.update(b"\0");
+                lkh.update(cc_fp.as_bytes());
+                lkh.update(&[
+                    u8::from(force_debug),
+                    u8::from(uses_threads),
+                    u8::from(is_true_static_musl),
+                    u8::from(used_zig),
+                    u8::from(use_lto),
+                ]);
+                for a in cc_base_args.iter().chain(link_mode_args.iter()) {
+                    lkh.update(b"\0");
+                    lkh.update(a.as_bytes());
+                }
+                for (_, hex) in &obj_pairs {
+                    lkh.update(b"\0O:");
+                    lkh.update(hex.as_bytes());
+                }
+                if let Some(ref lib) = rt_lib {
+                    lkh.update(b"\0RT:");
+                    lkh.update(lib.to_string_lossy().as_bytes());
+                    if let Ok(meta) = std::fs::metadata(lib) {
+                        lkh.update(&meta.len().to_le_bytes());
+                        if let Ok(mt) = meta.modified()
+                            && let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH)
+                        {
+                            lkh.update(&dur.as_secs().to_le_bytes());
+                            lkh.update(&dur.subsec_nanos().to_le_bytes());
+                        }
+                    }
+                }
+                for p in &link_opts.ffi_search_paths {
+                    lkh.update(b"\0L:");
+                    lkh.update(p.to_string_lossy().as_bytes());
+                }
+                for l in &link_opts.ffi_libs {
+                    lkh.update(b"\0l:");
+                    lkh.update(l.as_bytes());
+                }
+                if let Ok(extra_paths) = std::env::var("TEKTITE_FFI_SEARCH_PATHS") {
+                    lkh.update(b"\0EL:");
+                    lkh.update(extra_paths.as_bytes());
+                }
+                if let Ok(extra_libs) = std::env::var("TEKTITE_FFI_LIBS") {
+                    lkh.update(b"\0El:");
+                    lkh.update(extra_libs.as_bytes());
+                }
+                let link_hex = lkh.finalize().to_hex();
+                let cached_bin = bin_cache_dir.join(format!("{link_hex}.bin"));
+                if !use_pgo
+                    && cached_bin.is_file()
+                    && std::fs::metadata(&cached_bin).is_ok_and(|m| m.len() > 0)
+                {
+                    if let Some(parent) = out_path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::remove_file(out_path);
+                    if std::fs::copy(&cached_bin, out_path).is_ok() {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            let _ = std::fs::set_permissions(
+                                out_path,
+                                std::fs::Permissions::from_mode(0o755),
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
+
+                let mut lcmd = Command::new(&cc_prog);
+                lcmd.args(&cc_base_args);
+                lcmd.args(&link_mode_args);
+                lcmd.args(&lto_pgo_link_args);
+                if use_lto && use_march_native {
+                    lcmd.arg("-march=native");
+                }
+                if !force_debug {
+                    if target_is_macos {
+                        lcmd.arg("-Wl,-S");
+                    } else {
+                        lcmd.arg("-Wl,--strip-all");
+                    }
+                }
+                if target_is_macos {
+                    lcmd.arg("-Wl,-dead_strip");
+                } else if target_is_linux {
+                    lcmd.arg("-Wl,--as-needed");
+                }
+                lcmd.arg("-o");
+                lcmd.arg(out_path);
+                for op in &obj_paths {
+                    lcmd.arg(op);
+                }
+                if let Some(ref lib) = rt_lib {
+                    if !target_is_macos {
+                        lcmd.arg("-Wl,--gc-sections");
+                    }
+                    lcmd.arg(lib.display().to_string());
+                    if target_is_linux && !is_true_static_musl {
+                        lcmd.args(["-lpthread", "-ldl"]);
+                    } else if target_is_linux && used_zig {
+                        lcmd.arg("-lunwind");
+                    } else if target_is_windows {
+                        if used_zig {
+                            lcmd.arg("-lunwind");
+                        }
+                        lcmd.args([
+                            "-lws2_32",
+                            "-lbcrypt",
+                            "-lapi-ms-win-core-synch-l1-2-0",
+                            "-luserenv",
+                            "-lntdll",
+                            "-ladvapi32",
+                            "-lshell32",
+                            "-lkernel32",
+                        ]);
+                    }
+                } else if target_is_windows {
+                    lcmd.args(["-lws2_32", "-lbcrypt"]);
+                } else if uses_threads && target_is_linux && !is_true_static_musl {
+                    lcmd.arg("-lpthread");
+                }
+                for p in &link_opts.ffi_search_paths {
+                    lcmd.arg(format!("-L{}", p.display()));
+                }
+                for l in &link_opts.ffi_libs {
+                    lcmd.arg(format!("-l{l}"));
+                }
+                if let Ok(extra_paths) = std::env::var("TEKTITE_FFI_SEARCH_PATHS") {
+                    for p in extra_paths
+                        .split(':')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        lcmd.arg(format!("-L{p}"));
+                    }
+                }
+                if let Ok(extra_libs) = std::env::var("TEKTITE_FFI_LIBS") {
+                    for l in extra_libs
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        lcmd.arg(format!("-l{l}"));
+                    }
+                }
+                if !target_is_macos {
+                    lcmd.arg("-lm");
+                }
+                let status = lcmd.status()?;
+                if use_pgo {
+                    let _ = std::fs::remove_dir_all(&build_dir);
+                }
+                if status.success() {
+                    if target_is_macos {
+                        macho_sign::ensure_adhoc_macho_signed_file(out_path).map_err(|e| {
+                            CodegenError::Linker(format!("Mach-O ad-hoc signing failed: {e}"))
+                        })?;
+                    }
+                    if !use_pgo {
+                        let tmp_bin = bin_cache_dir.join(format!("{link_hex}.{pid}.tmp.bin"));
+                        if std::fs::copy(out_path, &tmp_bin).is_ok()
+                            && std::fs::rename(&tmp_bin, &cached_bin).is_err()
+                        {
+                            let _ = std::fs::remove_file(&tmp_bin);
+                        }
+                    }
+                    return Ok(());
+                }
+                if is_cross_target {
+                    return Err(CodegenError::Linker(format!(
+                        "cross-linker failed for `{eff_target}` with {status}"
+                    )));
+                }
+            }
+
+            let c_path = if sanitize_spec.is_none()
+                && let Some(pgo_dir) = link_opts.pgo_gen.as_ref().or(link_opts.pgo_use.as_ref())
+            {
+                let _ = std::fs::create_dir_all(pgo_dir);
+                pgo_dir.join("tk_pgo_unit.rel.c")
+            } else {
+                out_path.with_extension("rel.c")
+            };
+            std::fs::write(&c_path, c_src)?;
+
+            let mut cmd = Command::new(&cc_prog);
+            cmd.args(&cc_base_args);
+            cmd.args(&link_mode_args);
             if opt_speed {
                 // Note: normal `IAdd`/`ISub`/`IMul` emit explicit `(uint64_t)` wrapping ops in C11,
                 // while proven non-overflowing loop IVs emit `IAddNsw` (`v_a + v_b`). Omitting `-fwrapv`
@@ -1147,14 +1615,14 @@ int main(int argc, char** argv) {{
                         "-fdata-sections",
                     ]);
                 }
-                if !used_zig && gcc_has_ipacp_max_expr_bug(cmd.get_program()) {
+                if ipacp_bug {
                     // Workaround for GCC 15/16 `-fipa-cp` miscompilation where a `PASS THROUGH`
                     // jump function with `op max_expr C` (e.g. `cap > 16 ? cap : 16` or
                     // `new_len < 0 ? 0 : new_len`) can be wrongly constant-propagated to `C`
                     // across static callees (deleting the `while (cap < need)` loop in `tk_arr_grow`).
                     cmd.arg("-fno-ipa-cp");
                 }
-                if should_use_march_native(is_cross_target, is_true_static_musl) {
+                if use_march_native {
                     cmd.arg("-march=native");
                 }
                 if link_opts.lto && sanitize_spec.is_none() {

@@ -23,6 +23,8 @@ Tektite formally verifies its highest-risk stateful and concurrent runtime proto
 | 15  | Non-Blocking Pub/Sub SSE Hub Topic Isolation & Backpressure     | `crates/tektite-runtime-core/src/app_platform_core.rs`, `examples/57_fullstack_auth_offline_wasm/`          | Critical | Verified strict topic isolation across tenants (`user:alice`, `user:bob`, `role:admin`), bounded `64 KiB` per-client send queues, non-stalling slow-consumer eviction, and clean disconnected state (`tla/WebHubSseFanout.tla`) |
 | 16  | Multi-Replica SSE Pub/Sub Bridge (Redis / PG `LISTEN/NOTIFY`)   | `crates/tektite-runtime-core/src/app_platform_core.rs`, `crates/tektite-runtime-core/src/wire_db_core.rs`  | Critical | Verified CSPRNG `replica_id` echo-loop suppression, strict cross-tenant isolation across bridged replicas, and bounded `4,096`-frame outgoing bridge queue (`tla/WebHubMultiReplicaBridge.tla`) |
 | 17  | Ephemeral (`_`-Prefixed) vs Persistent WASM Store Reload/Logout | `crates/tektite-runtime-core/src/dom_core.rs`, `examples/57`–`58`                                          | High     | Verified `_`-prefixed ephemeral stores (`_sel`, `_svcs`) never persist to `localStorage` or resurrect across page reloads, while persistent user stores never leak across logout (`tla/WasmEphemeralReload.tla`) |
+| 18  | Lazy POSIX Thread Pool `atexit` Shutdown & Join/Detach Protocol | `crates/tektite-codegen-clif/src/c_runtime/sync_closures.h`                                                | Critical | Verified `tk_pool_shutdown` never blocks on unjoined/detached running workers (no exit deadlock), cleanly joins every idle worker with zero leaks, and clears `busy` before signaling `done_cv` (`tla/WorkerPoolShutdown.tla`, 2 mutation kills) |
+| 19  | Generational `StrSlab` Slot Reuse & `O(1)` Direct-Mapped TLS Cache | `crates/tektite-runtime/src/stdlib_abi.rs`, `crates/tektite-codegen-clif/src/c_runtime/full_str_fast.h` | Critical | Verified strict `O(1)` lookup/eviction after `str_arena_reset` (zero `O(N)` full-table cache copy), zero stale ABA reads across slot reuse, and exact handle-epoch coherence (`tla/StrSlabTlsCache.tla`, 2 mutation kills) |
 
 ---
 
@@ -102,7 +104,7 @@ Tektite formally verifies its highest-risk stateful and concurrent runtime proto
 
 ---
 
-## Models 4–16: Web Framework, Full-Stack WASM, Multi-Replica SSE, Concurrency, Memory Safety & Security (`everystate 0.4.13`)
+## Models 4–19: Web Framework, Full-Stack WASM, Multi-Replica SSE, Concurrency, Memory Safety & Security (`everystate 0.4.13`)
 
 | #   | Passing Spec                              | Mutation-Kill Config                                                                         | Invariants Proved                                                                                                                                                                              |
 | :-- | :---------------------------------------- | :------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -120,6 +122,8 @@ Tektite formally verifies its highest-risk stateful and concurrent runtime proto
 | 15  | `tla/WebHubSseFanout.tla` / `.cfg`        | `tla/WebHubSseFanoutBrokenCrossTopicLeak.cfg`, `tla/WebHubSseFanoutBrokenNoBackpressureEvict.cfg`     | `TopicIsolation`, `BoundedQueues`, `EvictedClean` (`Clients={"c_alice","c_bob","c_admin"}`, `MaxQueue=2`: 901 states / 125 distinct, depth 13)                                                |
 | 16  | `tla/WebHubMultiReplicaBridge.tla` / `.cfg` | `tla/WebHubMultiReplicaBridgeBrokenEchoLoop.cfg`, `tla/WebHubMultiReplicaBridgeBrokenCrossTenant.cfg` | `NoEchoLoop`, `NoCrossTenantBridgeLeak`, `BoundedBridgeOutbox` (`Replicas={"rA","rB"}`, `MaxOutbox=2`: 6,281 states / 712 distinct, depth 11)                                                  |
 | 17  | `tla/WasmEphemeralReload.tla` / `.cfg`      | `tla/WasmEphemeralReloadBrokenPersistEph.cfg`, `tla/WasmEphemeralReloadBrokenLogoutLeak.cfg`           | `NoStaleEphemeralAfterReload`, `NoCrossUserPersistLeak`, `PersistentCoherentWhenAuthed` (`Rows={r1,r2}`, `Docs={d1,d2}`: 155 states / 33 distinct, depth 6)                                   |
+| 18  | `tla/WorkerPoolShutdown.tla` / `.cfg`       | `tla/WorkerPoolShutdownBrokenJoinBusy.cfg`, `tla/WorkerPoolShutdownBrokenBusyOrder.cfg`                | `NoHangOnDetachedExit`, `NoCleanExitLeak`, `NoPrematureFree` (`Workers={1,2}`: 266 states / 150 distinct, depth 13)                                                                            |
+| 19  | `tla/StrSlabTlsCache.tla` / `.cfg`          | `tla/StrSlabTlsCacheBrokenFullCopy.cfg`, `tla/StrSlabTlsCacheBrokenNoEpoch.cfg`                        | `NoStaleRead`, `BoundedLookupWork` (`Slots={1,2}`, `Threads={1,2}`, `MaxEpoch=2`: 1,207,145 states / 102,366 distinct, depth 18)                                                              |
 
 ---
 

@@ -15,7 +15,7 @@
 #include <io.h>
 #include <direct.h>
 #ifdef TK_NEED_NET
-static volatile LONG tk_wsa_ready = 0;
+TK_GLOBAL(volatile LONG tk_wsa_ready, 0);
 static void tk_wsa_init(void) {
     if (InterlockedCompareExchange(&tk_wsa_ready, 0, 0) != 2) {
         if (InterlockedCompareExchange(&tk_wsa_ready, 1, 0) == 0) {
@@ -49,6 +49,7 @@ static void tk_wsa_init(void) {
 #include <netinet/tcp.h>
 #include <netdb.h>
 #include <poll.h>
+#include <sched.h>
 static inline int tk_socket_cloexec(int domain, int type, int proto) {
 #ifdef SOCK_CLOEXEC
     int s = socket(domain, type | SOCK_CLOEXEC, proto);
@@ -72,7 +73,7 @@ extern int64_t tk_rt_str_copy_to_buf(int64_t id, uint8_t* dst, int64_t cap);
 extern int64_t tk_rt_stdout_flush(void);
 #endif
 
-static TK_TLS int64_t tk_c11_live_handles = 0;
+TK_GLOBAL(TK_TLS int64_t tk_c11_live_handles, 0);
 
 typedef struct {
     uint8_t* ptr;
@@ -91,6 +92,9 @@ typedef struct {
     uint32_t gen;
     uint32_t alive;
 } TkArr;
+
+static const TkBuf tk_empty_buf_sentinel = { NULL, 0, 0, 0, 0, 0 };
+static const TkArr tk_empty_arr_sentinel = { NULL, 0, 0, 0, 0, 0 };
 
 static inline void* tk_huge_mmap(size_t bytes, size_t* out_mmap_len) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(__SANITIZE_ADDRESS__)
@@ -117,31 +121,244 @@ static inline void* tk_huge_mmap(size_t bytes, size_t* out_mmap_len) {
     return NULL;
 }
 
+#define TK_SLAB_BACKED ((size_t)1)
+#define TK_POOL_CHUNK_BASE ((size_t)2)
+#define TK_POOL_CHUNK_COUNT 10U
+#define TK_POOL_BIG_BASE ((size_t)12)
+#define TK_POOL_BIG_COUNT 3U
+#define TK_POOL_MAX_TAG ((size_t)14)
+#define TK_POOL_MED_CHUNK_BYTES (2ULL << 20)
+
+TK_GLOBAL(TK_TLS uint8_t** tk_tls_slabs, NULL);
+TK_GLOBAL(TK_TLS uint32_t tk_tls_slab_len, 0U);
+TK_GLOBAL(TK_TLS uint32_t tk_tls_slab_cap, 0U);
+TK_GLOBAL(TK_TLS uint8_t* tk_tls_slab_cur, NULL);
+TK_GLOBAL(TK_TLS size_t tk_tls_slab_rem, 0ULL);
+TK_GLOBAL_NOINIT(TK_TLS int64_t* tk_tls_arr16_fl[256]);
+TK_GLOBAL(TK_TLS uint32_t tk_tls_arr16_fl_len, 0U);
+TK_GLOBAL_NOINIT(TK_TLS uint8_t* tk_tls_buf64_fl[256]);
+TK_GLOBAL(TK_TLS uint32_t tk_tls_buf64_fl_len, 0U);
+
+/* Per-thread power-of-2 pool (512 B .. 2 MiB): eliminates static musl mallocng ctx.lock
+   and kernel mmap_lock/TLB-shootdown cliffs when MT threads grow TkArr/TkBuf past 128 KiB. */
+TK_GLOBAL_NOINIT(TK_TLS void* tk_tls_pool_fl[TK_POOL_CHUNK_COUNT]);
+TK_GLOBAL_NOINIT(TK_TLS uint8_t* tk_tls_med_chunks_inline[64]);
+TK_GLOBAL(TK_TLS uint8_t** tk_tls_med_chunks_extra, NULL);
+TK_GLOBAL(TK_TLS uint32_t tk_tls_med_chunk_len, 0U);
+TK_GLOBAL(TK_TLS uint32_t tk_tls_med_extra_cap, 0U);
+TK_GLOBAL(TK_TLS uint8_t* tk_tls_med_cur, NULL);
+TK_GLOBAL(TK_TLS size_t tk_tls_med_rem, 0ULL);
+TK_GLOBAL_NOINIT(TK_TLS void* tk_tls_big_fl[TK_POOL_BIG_COUNT][4]);
+TK_GLOBAL_NOINIT(TK_TLS uint32_t tk_tls_big_fl_len[TK_POOL_BIG_COUNT]);
+
+#if !defined(__SANITIZE_ADDRESS__)
+static TK_NOINLINE uint8_t* tk_tls_med_chunk_alloc(size_t bytes) {
+    if (__builtin_expect(bytes <= tk_tls_med_rem, 1)) {
+        uint8_t* p = tk_tls_med_cur;
+        tk_tls_med_cur += bytes;
+        tk_tls_med_rem -= bytes;
+        return p;
+    }
+#ifndef _WIN32
+    uint8_t* chunk = (uint8_t*)mmap(NULL, TK_POOL_MED_CHUNK_BYTES, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (chunk == MAP_FAILED) chunk = NULL;
+#else
+    uint8_t* chunk = (uint8_t*)malloc(TK_POOL_MED_CHUNK_BYTES);
+#endif
+    if (!chunk) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    if (tk_tls_med_chunk_len < 64U) {
+        tk_tls_med_chunks_inline[tk_tls_med_chunk_len++] = chunk;
+    } else {
+        uint32_t eidx = tk_tls_med_chunk_len - 64U;
+        if (eidx >= tk_tls_med_extra_cap) {
+            uint32_t ncap = tk_tls_med_extra_cap ? (tk_tls_med_extra_cap * 2U) : 64U;
+            uint8_t** ne = (uint8_t**)realloc(tk_tls_med_chunks_extra, (size_t)ncap * sizeof(uint8_t*));
+            if (!ne) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+            tk_tls_med_chunks_extra = ne;
+            tk_tls_med_extra_cap = ncap;
+        }
+        tk_tls_med_chunks_extra[eidx] = chunk;
+        tk_tls_med_chunk_len++;
+    }
+    tk_tls_med_cur = chunk + bytes;
+    tk_tls_med_rem = TK_POOL_MED_CHUNK_BYTES - bytes;
+    return chunk;
+}
+#endif
+
+static inline void* tk_tls_pool_alloc(size_t nbytes, size_t* out_tag, size_t* out_cap_bytes) {
+#if !defined(__SANITIZE_ADDRESS__)
+    if (nbytes > 0ULL && nbytes <= (2ULL << 20)) {
+        uint32_t cls = 0U;
+        size_t bsz = 512ULL;
+        if (nbytes > 512ULL) {
+            uint64_t v = (uint64_t)(nbytes - 1ULL);
+            uint32_t msb = 63U - (uint32_t)__builtin_clzll(v);
+            cls = msb - 8U;
+            bsz = 512ULL << cls;
+        }
+        if (cls < TK_POOL_CHUNK_COUNT) {
+            void* p = tk_tls_pool_fl[cls];
+            if (__builtin_expect(p != NULL, 1)) {
+                tk_tls_pool_fl[cls] = *(void**)p;
+            } else {
+                p = tk_tls_med_chunk_alloc(bsz);
+            }
+            *out_tag = TK_POOL_CHUNK_BASE + (size_t)cls;
+            *out_cap_bytes = bsz;
+            return p;
+        }
+        uint32_t bcls = cls - TK_POOL_CHUNK_COUNT;
+        if (bcls < TK_POOL_BIG_COUNT) {
+            void* p = NULL;
+            if (tk_tls_big_fl_len[bcls] > 0U) {
+                p = tk_tls_big_fl[bcls][--tk_tls_big_fl_len[bcls]];
+            } else {
+#ifndef _WIN32
+                void* m = mmap(NULL, bsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                p = (m == MAP_FAILED) ? NULL : m;
+#else
+                p = malloc(bsz);
+#endif
+                if (!p) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+            }
+            *out_tag = TK_POOL_BIG_BASE + (size_t)bcls;
+            *out_cap_bytes = bsz;
+            return p;
+        }
+    }
+#else
+    (void)nbytes;
+#endif
+    *out_tag = 0;
+    *out_cap_bytes = nbytes;
+    return NULL;
+}
+
+static inline void tk_buf_arr_release_backing(void* ptr, size_t mlen, int same_owner) {
+    if (!ptr) return;
+    if (mlen == TK_SLAB_BACKED) return;
+    if (mlen >= TK_POOL_CHUNK_BASE && mlen < TK_POOL_CHUNK_BASE + TK_POOL_CHUNK_COUNT) {
+        if (same_owner) {
+            uint32_t cls = (uint32_t)(mlen - TK_POOL_CHUNK_BASE);
+            *(void**)ptr = tk_tls_pool_fl[cls];
+            tk_tls_pool_fl[cls] = ptr;
+        }
+        return;
+    }
+    if (mlen >= TK_POOL_BIG_BASE && mlen <= TK_POOL_MAX_TAG) {
+        uint32_t bcls = (uint32_t)(mlen - TK_POOL_BIG_BASE);
+        if (same_owner && tk_tls_big_fl_len[bcls] < 4U) {
+            tk_tls_big_fl[bcls][tk_tls_big_fl_len[bcls]++] = ptr;
+        } else {
+#ifndef _WIN32
+            munmap(ptr, 524288ULL << bcls);
+#else
+            free(ptr);
+#endif
+        }
+        return;
+    }
+#ifndef _WIN32
+    if (mlen > TK_POOL_MAX_TAG) {
+        munmap(ptr, mlen);
+    } else {
+        free(ptr);
+    }
+#else
+    free(ptr);
+#endif
+}
+
+static TK_NOINLINE uint8_t* tk_tls_slab_refill(size_t bytes) {
+    size_t chunk_sz = 65536ULL;
+    if (bytes > chunk_sz) chunk_sz = bytes;
+    uint8_t* slab = (uint8_t*)malloc(chunk_sz);
+    if (!slab) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    if (tk_tls_slab_len >= tk_tls_slab_cap) {
+        uint32_t ncap = tk_tls_slab_cap ? (tk_tls_slab_cap * 2U) : 16U;
+        uint8_t** ns = (uint8_t**)realloc(tk_tls_slabs, (size_t)ncap * sizeof(uint8_t*));
+        if (!ns) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+        tk_tls_slabs = ns;
+        tk_tls_slab_cap = ncap;
+    }
+    tk_tls_slabs[tk_tls_slab_len++] = slab;
+    tk_tls_slab_cur = slab + bytes;
+    tk_tls_slab_rem = chunk_sz - bytes;
+    return slab;
+}
+
+static inline uint8_t* tk_tls_slab_alloc(size_t bytes) {
+    size_t aligned = (bytes + 15ULL) & ~15ULL;
+    if (__builtin_expect(aligned <= tk_tls_slab_rem, 1)) {
+        uint8_t* p = tk_tls_slab_cur;
+        tk_tls_slab_cur += aligned;
+        tk_tls_slab_rem -= aligned;
+        return p;
+    }
+    return tk_tls_slab_refill(aligned);
+}
+
+#ifdef TK_MT
+TK_GLOBAL(TK_TLS uint64_t tk_buf_local_gen, 1ULL);
+TK_GLOBAL(TK_TLS uint64_t tk_arr_local_gen, 1ULL);
+TK_GLOBAL(_Atomic uint64_t tk_buf_cross_gen, 0ULL);
+TK_GLOBAL(_Atomic uint64_t tk_arr_cross_gen, 0ULL);
+TK_TINY_INLINE uint64_t tk_buf_table_gen_load(void) {
+    return tk_buf_local_gen + atomic_load_explicit(&tk_buf_cross_gen, memory_order_acquire);
+}
+TK_TINY_INLINE uint64_t tk_arr_table_gen_load(void) {
+    return tk_arr_local_gen + atomic_load_explicit(&tk_arr_cross_gen, memory_order_acquire);
+}
+static inline void tk_buf_table_gen_bump_local(void) { tk_buf_local_gen++; }
+static inline void tk_arr_table_gen_bump_local(void) { tk_arr_local_gen++; }
+static inline void tk_buf_table_gen_bump_cross(void) {
+    atomic_fetch_add_explicit(&tk_buf_cross_gen, 1ULL, memory_order_release);
+}
+static inline void tk_arr_table_gen_bump_cross(void) {
+    atomic_fetch_add_explicit(&tk_arr_cross_gen, 1ULL, memory_order_release);
+}
+#else
+TK_GLOBAL(TK_TLS uint64_t tk_buf_table_gen, 1ULL);
+TK_GLOBAL(TK_TLS uint64_t tk_arr_table_gen, 1ULL);
+TK_TINY_INLINE uint64_t tk_buf_table_gen_load(void) { return tk_buf_table_gen; }
+TK_TINY_INLINE uint64_t tk_arr_table_gen_load(void) { return tk_arr_table_gen; }
+static inline void tk_buf_table_gen_bump(void) { tk_buf_table_gen++; }
+static inline void tk_arr_table_gen_bump(void) { tk_arr_table_gen++; }
+#endif
+
 #ifdef TK_MT
 #include <stdatomic.h>
 typedef struct {
     TkBuf* _Atomic chunks[1024];
     _Atomic uint32_t used;
     uint32_t cap;
+    /* Owner-thread-only non-atomic shadow of `used` and `chunks` so GCC can CSE/hoist
+       thread-owned lookups across loops with zero atomics and zero data races. */
+    uint32_t owner_used;
+    TkBuf* owner_chunks[1024];
 } TkMtBufTable;
 typedef struct {
     TkArr* _Atomic chunks[1024];
     _Atomic uint32_t used;
     uint32_t cap;
+    uint32_t owner_used;
+    TkArr* owner_chunks[1024];
 } TkMtArrTable;
-static _Atomic uint32_t tk_global_tid_counter = 0;
-static TkMtBufTable* _Atomic tk_mt_buf_tables[4096];
-static TkMtArrTable* _Atomic tk_mt_arr_tables[4096];
-static TK_TLS uint32_t tk_tls_tid = 0;
-static TK_TLS uint32_t tk_tls_tid_prefix = 0;
-static TK_TLS TkMtBufTable* tk_tls_buf_tbl = NULL;
-static TK_TLS TkMtArrTable* tk_tls_arr_tbl = NULL;
-static TK_TLS uint32_t* tk_buf_free_list = NULL;
-static TK_TLS uint32_t tk_buf_free_len = 0;
-static TK_TLS uint32_t tk_buf_free_cap = 0;
-static TK_TLS uint32_t* tk_arr_free_list = NULL;
-static TK_TLS uint32_t tk_arr_free_len = 0;
-static TK_TLS uint32_t tk_arr_free_cap = 0;
+TK_GLOBAL(_Atomic uint32_t tk_global_tid_counter, 0);
+TK_GLOBAL_NOINIT(TkMtBufTable* _Atomic tk_mt_buf_tables[4096]);
+TK_GLOBAL_NOINIT(TkMtArrTable* _Atomic tk_mt_arr_tables[4096]);
+TK_GLOBAL(TK_TLS uint32_t tk_tls_tid, 0);
+TK_GLOBAL(TK_TLS uint32_t tk_tls_tid_prefix, 0);
+TK_GLOBAL(TK_TLS TkMtBufTable* tk_tls_buf_tbl, NULL);
+TK_GLOBAL(TK_TLS TkMtArrTable* tk_tls_arr_tbl, NULL);
+TK_GLOBAL(TK_TLS uint32_t* tk_buf_free_list, NULL);
+TK_GLOBAL(TK_TLS uint32_t tk_buf_free_len, 0);
+TK_GLOBAL(TK_TLS uint32_t tk_buf_free_cap, 0);
+TK_GLOBAL(TK_TLS uint32_t* tk_arr_free_list, NULL);
+TK_GLOBAL(TK_TLS uint32_t tk_arr_free_len, 0);
+TK_GLOBAL(TK_TLS uint32_t tk_arr_free_cap, 0);
 
 static TK_NOINLINE uint32_t tk_tls_ensure_tid(void) {
     if (__builtin_expect(tk_tls_tid != 0U, 1)) return tk_tls_tid;
@@ -173,6 +390,7 @@ static TK_NOINLINE TkMtBufTable* tk_mt_ensure_buf_tbl(void) {
     TkMtBufTable* tbl = (TkMtBufTable*)calloc(1, sizeof(TkMtBufTable));
     if (!tbl) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
     atomic_init(&tbl->used, 1U);
+    tbl->owner_used = 1U;
     tbl->cap = 0U;
     tk_tls_buf_tbl = tbl;
     atomic_store_explicit(&tk_mt_buf_tables[tid], tbl, memory_order_release);
@@ -185,21 +403,31 @@ static TK_NOINLINE TkMtArrTable* tk_mt_ensure_arr_tbl(void) {
     TkMtArrTable* tbl = (TkMtArrTable*)calloc(1, sizeof(TkMtArrTable));
     if (!tbl) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
     atomic_init(&tbl->used, 1U);
+    tbl->owner_used = 1U;
     tbl->cap = 0U;
     tk_tls_arr_tbl = tbl;
     atomic_store_explicit(&tk_mt_arr_tables[tid], tbl, memory_order_release);
     return tbl;
 }
 
-TK_INLINE TkBuf* tk_buf_lookup(int64_t h) {
+TK_HOT_INLINE TkBuf* tk_buf_lookup(int64_t h) {
     uint64_t uh = (uint64_t)h;
     uint32_t idx = (uint32_t)(uh & 0xFFFFFFFFULL);
     uint32_t gen = (uint32_t)(uh >> 32);
     uint32_t owner_tid = gen >> 20;
     if (__builtin_expect(idx == 0U || owner_tid == 0U || owner_tid >= 4096U, 0)) return NULL;
-    TkMtBufTable* tbl = __builtin_expect(owner_tid == tk_tls_tid && tk_tls_buf_tbl != NULL, 1)
-        ? tk_tls_buf_tbl
-        : atomic_load_explicit(&tk_mt_buf_tables[owner_tid], memory_order_acquire);
+    if (__builtin_expect(owner_tid == tk_tls_tid && tk_tls_buf_tbl != NULL, 1)) {
+        TkMtBufTable* tbl = tk_tls_buf_tbl;
+        if (__builtin_expect(idx >= tbl->owner_used, 0)) return NULL;
+        uint32_t cidx = idx >> 10;
+        if (__builtin_expect(cidx >= 1024U, 0)) return NULL;
+        TkBuf* chunk = tbl->owner_chunks[cidx];
+        if (__builtin_expect(!chunk, 0)) return NULL;
+        TkBuf* b = &chunk[idx & 1023U];
+        if (__builtin_expect(!b->alive || b->gen != gen, 0)) return NULL;
+        return b;
+    }
+    TkMtBufTable* tbl = atomic_load_explicit(&tk_mt_buf_tables[owner_tid], memory_order_acquire);
     if (__builtin_expect(!tbl || idx >= atomic_load_explicit(&tbl->used, memory_order_acquire), 0)) return NULL;
     uint32_t cidx = idx >> 10;
     if (__builtin_expect(cidx >= 1024U, 0)) return NULL;
@@ -217,12 +445,12 @@ static TK_NOIPA int64_t tk_buf_alloc_slot(uint8_t* ptr, int64_t len, int64_t cap
     TkBuf* b;
     if (tk_buf_free_len > 0U) {
         idx = tk_buf_free_list[--tk_buf_free_len];
-        TkBuf* chunk = atomic_load_explicit(&tbl->chunks[idx >> 10], memory_order_relaxed);
+        TkBuf* chunk = tbl->owner_chunks[idx >> 10];
         b = &chunk[idx & 1023U];
         gen = b->gen;
         if ((gen >> 20) != tk_tls_tid || (gen & 0xFFFFFU) == 0U) gen = tk_tls_tid_prefix;
     } else {
-        uint32_t cur = atomic_load_explicit(&tbl->used, memory_order_relaxed);
+        uint32_t cur = tbl->owner_used;
         if (cur >= tbl->cap) {
             uint32_t cidx = cur >> 10;
             if (cidx >= 1024U) {
@@ -231,12 +459,13 @@ static TK_NOIPA int64_t tk_buf_alloc_slot(uint8_t* ptr, int64_t len, int64_t cap
             }
             TkBuf* nchunk = (TkBuf*)calloc(1024U, sizeof(TkBuf));
             if (!nchunk) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+            tbl->owner_chunks[cidx] = nchunk;
             atomic_store_explicit(&tbl->chunks[cidx], nchunk, memory_order_release);
             tbl->cap = (cidx + 1U) << 10;
         }
         idx = cur;
         gen = tk_tls_init_gen();
-        TkBuf* chunk = atomic_load_explicit(&tbl->chunks[idx >> 10], memory_order_relaxed);
+        TkBuf* chunk = tbl->owner_chunks[idx >> 10];
         b = &chunk[idx & 1023U];
         b->ptr = ptr;
         b->len = len;
@@ -244,6 +473,7 @@ static TK_NOIPA int64_t tk_buf_alloc_slot(uint8_t* ptr, int64_t len, int64_t cap
         b->mmap_len = mmap_len;
         b->gen = gen;
         b->alive = 1;
+        tbl->owner_used = cur + 1U;
         atomic_store_explicit(&tbl->used, cur + 1U, memory_order_release);
         tk_c11_live_handles++;
         return (int64_t)((((uint64_t)gen) << 32) | (uint64_t)idx);
@@ -258,15 +488,24 @@ static TK_NOIPA int64_t tk_buf_alloc_slot(uint8_t* ptr, int64_t len, int64_t cap
     return (int64_t)((((uint64_t)gen) << 32) | (uint64_t)idx);
 }
 
-TK_INLINE TkArr* tk_arr_lookup(int64_t h) {
+TK_HOT_INLINE TkArr* tk_arr_lookup(int64_t h) {
     uint64_t uh = (uint64_t)h;
     uint32_t idx = (uint32_t)(uh & 0xFFFFFFFFULL);
     uint32_t gen = (uint32_t)(uh >> 32);
     uint32_t owner_tid = gen >> 20;
     if (__builtin_expect(idx == 0U || owner_tid == 0U || owner_tid >= 4096U, 0)) return NULL;
-    TkMtArrTable* tbl = __builtin_expect(owner_tid == tk_tls_tid && tk_tls_arr_tbl != NULL, 1)
-        ? tk_tls_arr_tbl
-        : atomic_load_explicit(&tk_mt_arr_tables[owner_tid], memory_order_acquire);
+    if (__builtin_expect(owner_tid == tk_tls_tid && tk_tls_arr_tbl != NULL, 1)) {
+        TkMtArrTable* tbl = tk_tls_arr_tbl;
+        if (__builtin_expect(idx >= tbl->owner_used, 0)) return NULL;
+        uint32_t cidx = idx >> 10;
+        if (__builtin_expect(cidx >= 1024U, 0)) return NULL;
+        TkArr* chunk = tbl->owner_chunks[cidx];
+        if (__builtin_expect(!chunk, 0)) return NULL;
+        TkArr* a = &chunk[idx & 1023U];
+        if (__builtin_expect(!a->alive || a->gen != gen, 0)) return NULL;
+        return a;
+    }
+    TkMtArrTable* tbl = atomic_load_explicit(&tk_mt_arr_tables[owner_tid], memory_order_acquire);
     if (__builtin_expect(!tbl || idx >= atomic_load_explicit(&tbl->used, memory_order_acquire), 0)) return NULL;
     uint32_t cidx = idx >> 10;
     if (__builtin_expect(cidx >= 1024U, 0)) return NULL;
@@ -277,19 +516,19 @@ TK_INLINE TkArr* tk_arr_lookup(int64_t h) {
     return a;
 }
 
-static TK_NOIPA int64_t tk_arr_alloc_slot(int64_t* ptr, int64_t len, int64_t cap) {
+static TK_NOIPA int64_t tk_arr_alloc_slot(int64_t* ptr, int64_t len, int64_t cap, size_t mmap_len) {
     TkMtArrTable* tbl = tk_mt_ensure_arr_tbl();
     uint32_t idx;
     uint32_t gen;
     TkArr* a;
     if (tk_arr_free_len > 0U) {
         idx = tk_arr_free_list[--tk_arr_free_len];
-        TkArr* chunk = atomic_load_explicit(&tbl->chunks[idx >> 10], memory_order_relaxed);
+        TkArr* chunk = tbl->owner_chunks[idx >> 10];
         a = &chunk[idx & 1023U];
         gen = a->gen;
         if ((gen >> 20) != tk_tls_tid || (gen & 0xFFFFFU) == 0U) gen = tk_tls_tid_prefix;
     } else {
-        uint32_t cur = atomic_load_explicit(&tbl->used, memory_order_relaxed);
+        uint32_t cur = tbl->owner_used;
         if (cur >= tbl->cap) {
             uint32_t cidx = cur >> 10;
             if (cidx >= 1024U) {
@@ -298,19 +537,21 @@ static TK_NOIPA int64_t tk_arr_alloc_slot(int64_t* ptr, int64_t len, int64_t cap
             }
             TkArr* nchunk = (TkArr*)calloc(1024U, sizeof(TkArr));
             if (!nchunk) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+            tbl->owner_chunks[cidx] = nchunk;
             atomic_store_explicit(&tbl->chunks[cidx], nchunk, memory_order_release);
             tbl->cap = (cidx + 1U) << 10;
         }
         idx = cur;
         gen = tk_tls_init_gen();
-        TkArr* chunk = atomic_load_explicit(&tbl->chunks[idx >> 10], memory_order_relaxed);
+        TkArr* chunk = tbl->owner_chunks[idx >> 10];
         a = &chunk[idx & 1023U];
         a->ptr = ptr;
         a->len = len;
         a->cap = cap;
-        a->mmap_len = 0;
+        a->mmap_len = mmap_len;
         a->gen = gen;
         a->alive = 1;
+        tbl->owner_used = cur + 1U;
         atomic_store_explicit(&tbl->used, cur + 1U, memory_order_release);
         tk_c11_live_handles++;
         return (int64_t)((((uint64_t)gen) << 32) | (uint64_t)idx);
@@ -318,7 +559,7 @@ static TK_NOIPA int64_t tk_arr_alloc_slot(int64_t* ptr, int64_t len, int64_t cap
     a->ptr = ptr;
     a->len = len;
     a->cap = cap;
-    a->mmap_len = 0;
+    a->mmap_len = mmap_len;
     a->gen = gen;
     a->alive = 1;
     tk_c11_live_handles++;
@@ -327,21 +568,21 @@ static TK_NOIPA int64_t tk_arr_alloc_slot(int64_t* ptr, int64_t len, int64_t cap
 #else
 static inline uint32_t tk_tls_init_gen(void) { return 1U; }
 
-static TK_TLS TkBuf* tk_buf_slots = NULL;
-static TK_TLS uint32_t tk_buf_slot_cap = 0;
-static TK_TLS uint32_t tk_buf_slot_used = 1;
-static TK_TLS uint32_t* tk_buf_free_list = NULL;
-static TK_TLS uint32_t tk_buf_free_len = 0;
-static TK_TLS uint32_t tk_buf_free_cap = 0;
+TK_GLOBAL(TK_TLS TkBuf* tk_buf_slots, NULL);
+TK_GLOBAL(TK_TLS uint32_t tk_buf_slot_cap, 0);
+TK_GLOBAL(TK_TLS uint32_t tk_buf_slot_used, 1);
+TK_GLOBAL(TK_TLS uint32_t* tk_buf_free_list, NULL);
+TK_GLOBAL(TK_TLS uint32_t tk_buf_free_len, 0);
+TK_GLOBAL(TK_TLS uint32_t tk_buf_free_cap, 0);
 
-static TK_TLS TkArr* tk_arr_slots = NULL;
-static TK_TLS uint32_t tk_arr_slot_cap = 0;
-static TK_TLS uint32_t tk_arr_slot_used = 1;
-static TK_TLS uint32_t* tk_arr_free_list = NULL;
-static TK_TLS uint32_t tk_arr_free_len = 0;
-static TK_TLS uint32_t tk_arr_free_cap = 0;
+TK_GLOBAL(TK_TLS TkArr* tk_arr_slots, NULL);
+TK_GLOBAL(TK_TLS uint32_t tk_arr_slot_cap, 0);
+TK_GLOBAL(TK_TLS uint32_t tk_arr_slot_used, 1);
+TK_GLOBAL(TK_TLS uint32_t* tk_arr_free_list, NULL);
+TK_GLOBAL(TK_TLS uint32_t tk_arr_free_len, 0);
+TK_GLOBAL(TK_TLS uint32_t tk_arr_free_cap, 0);
 
-TK_INLINE TkBuf* tk_buf_lookup(int64_t h) {
+TK_HOT_INLINE TkBuf* tk_buf_lookup(int64_t h) {
     uint64_t uh = (uint64_t)h;
     uint32_t idx = (uint32_t)(uh & 0xFFFFFFFFULL);
     uint32_t gen = (uint32_t)(uh >> 32);
@@ -370,6 +611,7 @@ static TK_NOIPA int64_t tk_buf_alloc_slot(uint8_t* ptr, int64_t len, int64_t cap
             memset(ns + tk_buf_slot_cap, 0, (size_t)(ncap - tk_buf_slot_cap) * sizeof(TkBuf));
             tk_buf_slots = ns;
             tk_buf_slot_cap = ncap;
+            tk_buf_table_gen_bump();
         }
         idx = tk_buf_slot_used++;
         gen = tk_tls_init_gen();
@@ -385,7 +627,7 @@ static TK_NOIPA int64_t tk_buf_alloc_slot(uint8_t* ptr, int64_t len, int64_t cap
     return (int64_t)((((uint64_t)gen) << 32) | (uint64_t)idx);
 }
 
-TK_INLINE TkArr* tk_arr_lookup(int64_t h) {
+TK_HOT_INLINE TkArr* tk_arr_lookup(int64_t h) {
     uint64_t uh = (uint64_t)h;
     uint32_t idx = (uint32_t)(uh & 0xFFFFFFFFULL);
     uint32_t gen = (uint32_t)(uh >> 32);
@@ -395,7 +637,7 @@ TK_INLINE TkArr* tk_arr_lookup(int64_t h) {
     return a;
 }
 
-static TK_NOIPA int64_t tk_arr_alloc_slot(int64_t* ptr, int64_t len, int64_t cap) {
+static TK_NOIPA int64_t tk_arr_alloc_slot(int64_t* ptr, int64_t len, int64_t cap, size_t mmap_len) {
     uint32_t idx;
     uint32_t gen;
     if (tk_arr_free_len > 0) {
@@ -414,6 +656,7 @@ static TK_NOIPA int64_t tk_arr_alloc_slot(int64_t* ptr, int64_t len, int64_t cap
             memset(ns + tk_arr_slot_cap, 0, (size_t)(ncap - tk_arr_slot_cap) * sizeof(TkArr));
             tk_arr_slots = ns;
             tk_arr_slot_cap = ncap;
+            tk_arr_table_gen_bump();
         }
         idx = tk_arr_slot_used++;
         gen = tk_tls_init_gen();
@@ -422,13 +665,16 @@ static TK_NOIPA int64_t tk_arr_alloc_slot(int64_t* ptr, int64_t len, int64_t cap
     a->ptr = ptr;
     a->len = len;
     a->cap = cap;
-    a->mmap_len = 0;
+    a->mmap_len = mmap_len;
     a->gen = gen;
     a->alive = 1;
     tk_c11_live_handles++;
     return (int64_t)((((uint64_t)gen) << 32) | (uint64_t)idx);
 }
 #endif
+
+static TK_COLD TkBuf* tk_buf_lookup_cold(int64_t h) { return tk_buf_lookup(h); }
+static TK_COLD TkArr* tk_arr_lookup_cold(int64_t h) { return tk_arr_lookup(h); }
 
 static inline int64_t tk_ushr(int64_t x, int64_t n) {
     return (int64_t)((uint64_t)x >> ((uint64_t)n & 63ULL));
@@ -521,21 +767,51 @@ static TK_NOIPA TK_COLD void tk_buf_grow(TkBuf* b, int64_t need) {
         if (next <= cap) { cap = need; break; }
         cap = next;
     }
-#ifndef _WIN32
-    if (b->mmap_len > 0) {
+#ifdef TK_MT
+    int same_owner = ((b->gen >> 20) == tk_tls_tid);
+#else
+    int same_owner = 1;
+#endif
+    size_t old_mlen = b->mmap_len;
+    if (same_owner && (size_t)cap <= (2ULL << 20)) {
+        size_t nmlen = 0;
+        size_t act_bytes = (size_t)cap;
+        uint8_t* np = (uint8_t*)tk_tls_pool_alloc((size_t)cap, &nmlen, &act_bytes);
+        if (np) {
+            if (b->len > 0) memcpy(np, b->ptr, (size_t)b->len);
+            if (old_mlen == TK_SLAB_BACKED) {
+                if (b->cap == 64 && b->ptr && tk_tls_buf64_fl_len < 256U) {
+                    tk_tls_buf64_fl[tk_tls_buf64_fl_len++] = b->ptr;
+                }
+            } else {
+                tk_buf_arr_release_backing(b->ptr, old_mlen, same_owner);
+            }
+            b->ptr = np;
+            b->cap = (int64_t)act_bytes;
+            b->mmap_len = nmlen;
+            b->alive = 1U;
+            return;
+        }
+    }
+    if (old_mlen != 0) {
         size_t nmlen = 0;
         uint8_t* np = (uint8_t*)tk_huge_mmap((size_t)cap, &nmlen);
         if (!np) np = (uint8_t*)malloc((size_t)cap);
         if (!np) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
         if (b->len > 0) memcpy(np, b->ptr, (size_t)b->len);
-        munmap(b->ptr, b->mmap_len);
+        if (old_mlen == TK_SLAB_BACKED) {
+            if (same_owner && b->cap == 64 && b->ptr && tk_tls_buf64_fl_len < 256U) {
+                tk_tls_buf64_fl[tk_tls_buf64_fl_len++] = b->ptr;
+            }
+        } else {
+            tk_buf_arr_release_backing(b->ptr, old_mlen, same_owner);
+        }
         b->ptr = np;
         b->cap = cap;
         b->mmap_len = nmlen;
-        b->alive = (nmlen > 0 && b->len == 0) ? 2U : 1U;
+        b->alive = (nmlen > TK_POOL_MAX_TAG && b->len == 0) ? 2U : 1U;
         return;
     }
-#endif
     uint8_t* np = (uint8_t*)realloc(b->ptr, (size_t)cap);
     if (!np) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
     b->ptr = np;
@@ -545,15 +821,39 @@ static TK_NOIPA TK_COLD void tk_buf_grow(TkBuf* b, int64_t need) {
 
 static TK_NOIPA int64_t tk_buf_new(int64_t cap) {
     if (cap > (1LL << 38)) { fprintf(stderr, "tektite: buffer allocation limit exceeded\n"); exit(1); }
-    int64_t c = cap > 16 ? cap : 16;
+    int64_t c = cap > 64 ? cap : 64;
     size_t mlen = 0;
-    uint8_t* p = (uint8_t*)tk_huge_mmap((size_t)c, &mlen);
-    if (!p) {
-        p = (c >= 131072) ? (uint8_t*)calloc(1, (size_t)c) : (uint8_t*)malloc((size_t)c);
+    uint8_t* p = NULL;
+    int known_zeroed = 0;
+    if (c <= 256) {
+        if (c == 64 && tk_tls_buf64_fl_len > 0U) {
+            p = tk_tls_buf64_fl[--tk_tls_buf64_fl_len];
+        } else {
+            p = tk_tls_slab_alloc((size_t)c);
+        }
+        mlen = TK_SLAB_BACKED;
+    } else if ((size_t)c <= (2ULL << 20)) {
+        size_t act_bytes = (size_t)c;
+        p = (uint8_t*)tk_tls_pool_alloc((size_t)c, &mlen, &act_bytes);
+        if (p) {
+            c = (int64_t)act_bytes;
+        } else {
+            p = (c >= 131072) ? (uint8_t*)calloc(1, (size_t)c) : (uint8_t*)malloc((size_t)c);
+            if (!p) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+            if (c >= 131072) known_zeroed = 1;
+        }
+    } else {
+        p = (uint8_t*)tk_huge_mmap((size_t)c, &mlen);
+        if (p) {
+            known_zeroed = 1;
+        } else {
+            p = (uint8_t*)calloc(1, (size_t)c);
+            if (!p) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+            known_zeroed = 1;
+        }
     }
-    if (!p) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
     int64_t h = tk_buf_alloc_slot(p, 0, c, mlen);
-    if (c >= 131072 || mlen > 0) {
+    if (known_zeroed) {
         TkBuf* b = tk_buf_lookup(h);
         if (b) b->alive = 2;
     }
@@ -563,27 +863,31 @@ static TK_NOIPA int64_t tk_buf_new(int64_t cap) {
 static TK_NOINLINE int64_t tk_buf_free(int64_t h) {
     TkBuf* b = tk_buf_lookup(h);
     if (b) {
-#ifndef _WIN32
-        if (b->mmap_len > 0) {
-            munmap(b->ptr, b->mmap_len);
-        } else {
-            free(b->ptr);
-        }
+#ifdef TK_MT
+        uint32_t owner_tid = (uint32_t)((uint64_t)h >> 52);
+        int same_owner = (owner_tid == tk_tls_tid);
 #else
-        free(b->ptr);
+        int same_owner = 1;
 #endif
+        if (b->mmap_len == TK_SLAB_BACKED) {
+            if (same_owner && b->cap == 64 && b->ptr && tk_tls_buf64_fl_len < 256U) {
+                tk_tls_buf64_fl[tk_tls_buf64_fl_len++] = b->ptr;
+            }
+        } else {
+            tk_buf_arr_release_backing(b->ptr, b->mmap_len, same_owner);
+        }
         b->ptr = NULL;
         b->len = 0;
         b->cap = 0;
         b->mmap_len = 0;
         b->alive = 0;
 #ifdef TK_MT
-        uint32_t owner_tid = (uint32_t)((uint64_t)h >> 52);
         uint32_t next_seq = ((b->gen + 1U) & 0xFFFFFU);
         if (next_seq == 0U) next_seq = 1U;
         b->gen = (owner_tid << 20) | next_seq;
         tk_c11_live_handles--;
-        if (owner_tid == tk_tls_tid) {
+        if (same_owner) {
+            tk_buf_table_gen_bump_local();
             uint32_t idx = (uint32_t)((uint64_t)h & 0xFFFFFFFFULL);
             if (tk_buf_free_len >= tk_buf_free_cap) {
                 uint32_t ncap = tk_buf_free_cap ? (tk_buf_free_cap * 2U) : 256U;
@@ -591,8 +895,11 @@ static TK_NOINLINE int64_t tk_buf_free(int64_t h) {
                 if (nf) { tk_buf_free_list = nf; tk_buf_free_cap = ncap; }
             }
             if (tk_buf_free_len < tk_buf_free_cap) tk_buf_free_list[tk_buf_free_len++] = idx;
+        } else {
+            tk_buf_table_gen_bump_cross();
         }
 #else
+        tk_buf_table_gen_bump();
         b->gen = (b->gen + 1U) ? (b->gen + 1U) : 1U;
         tk_c11_live_handles--;
         uint32_t idx = (uint32_t)((uint64_t)h & 0xFFFFFFFFULL);
@@ -607,7 +914,7 @@ static TK_NOINLINE int64_t tk_buf_free(int64_t h) {
     return 0;
 }
 
-static inline int64_t tk_buf_len(int64_t h) {
+TK_HOT_INLINE int64_t tk_buf_len(int64_t h) {
     TkBuf* b = tk_buf_lookup(h);
     return b ? b->len : 0;
 }
@@ -617,7 +924,7 @@ static inline TkSlice tk_buf_as_slice(int64_t h) {
     return b ? (TkSlice){ b->ptr, b->len } : (TkSlice){ NULL, 0 };
 }
 
-TK_INLINE int64_t tk_buf_get(int64_t h, int64_t idx) {
+TK_HOT_INLINE int64_t tk_buf_get(int64_t h, int64_t idx) {
     TkBuf* b = tk_buf_lookup(h);
     if (__builtin_expect(b && (uint64_t)idx < (uint64_t)b->len, 1)) {
         return (int64_t)b->ptr[idx];
@@ -625,7 +932,7 @@ TK_INLINE int64_t tk_buf_get(int64_t h, int64_t idx) {
     return -1;
 }
 
-TK_INLINE int64_t tk_buf_set(int64_t h, int64_t idx, int64_t val) {
+TK_HOT_INLINE int64_t tk_buf_set(int64_t h, int64_t idx, int64_t val) {
     TkBuf* b = tk_buf_lookup(h);
     if (__builtin_expect(b && (uint64_t)idx < (uint64_t)b->len, 1)) {
         b->ptr[idx] = (uint8_t)val;
@@ -673,7 +980,7 @@ static TK_NOINLINE int64_t tk_buf_fill(int64_t h, int64_t off, int64_t len, int6
     return n;
 }
 
-static TK_NOINLINE int64_t tk_buf_push_buf(int64_t dst_h, int64_t src_h, int64_t off, int64_t len) {
+static inline int64_t tk_buf_push_buf(int64_t dst_h, int64_t src_h, int64_t off, int64_t len) {
     TkBuf* dst = tk_buf_lookup(dst_h);
     TkBuf* src = tk_buf_lookup(src_h);
     if (!dst || !src) return 0;
@@ -686,6 +993,34 @@ static TK_NOINLINE int64_t tk_buf_push_buf(int64_t dst_h, int64_t src_h, int64_t
     } else {
         memmove(dst->ptr + dst->len, src->ptr + off, (size_t)n);
     }
+    dst->len += n;
+    return dst->len;
+}
+
+static inline int64_t tk_buf_copy_range(int64_t dst_h, int64_t dst_off, int64_t src_h, int64_t src_off, int64_t len) {
+    TkBuf* dst = tk_buf_lookup(dst_h);
+    TkBuf* src = tk_buf_lookup(src_h);
+    if (!dst || !src || dst_off < 0 || src_off < 0 || len <= 0 || src_off >= src->len) return 0;
+    int64_t avail = src->len - src_off;
+    int64_t n = len < avail ? len : avail;
+    if (dst_off > dst->len) return 0;
+    int64_t end = dst_off + n;
+    if (__builtin_expect(end > dst->cap, 0)) tk_buf_grow(dst, end);
+    if (dst != src) {
+        memcpy(dst->ptr + dst_off, src->ptr + src_off, (size_t)n);
+    } else {
+        memmove(dst->ptr + dst_off, src->ptr + src_off, (size_t)n);
+    }
+    if (end > dst->len) dst->len = end;
+    return n;
+}
+
+TK_HOT_INLINE int64_t tk_buf_push_bytes_raw(int64_t dst_h, const void* p, int64_t n) {
+    TkBuf* dst = tk_buf_lookup(dst_h);
+    if (__builtin_expect(!dst, 0)) return 0;
+    if (n <= 0) return dst->len;
+    if (__builtin_expect(n > dst->cap - dst->len, 0)) tk_buf_grow(dst, dst->len + n);
+    memcpy(dst->ptr + dst->len, p, (size_t)n);
     dst->len += n;
     return dst->len;
 }
@@ -734,6 +1069,223 @@ static TK_NOINLINE int64_t tk_buf_push_str(int64_t dst_h, int64_t str_id) {
     return dst->len;
 }
 #endif
+
+static inline int64_t tk_buf_parse_i64_raw(const uint8_t* p, int64_t n, int64_t defv) {
+    if (__builtin_expect(!p || n <= 0, 0)) return defv;
+    int64_t st = 0, en = n;
+    while (st < en && (p[st] == ' ' || p[st] == '\t' || p[st] == '\n' || p[st] == '\r')) st++;
+    while (en > st && (p[en - 1] == ' ' || p[en - 1] == '\t' || p[en - 1] == '\n' || p[en - 1] == '\r')) en--;
+    if (st >= en) return defv;
+    int neg = 0;
+    if (p[st] == '-') { neg = 1; st++; }
+    else if (p[st] == '+') { st++; }
+    if (st >= en) return defv;
+    uint64_t acc = 0;
+    uint64_t lim = neg ? 9223372036854775808ULL : 9223372036854775807ULL;
+    for (int64_t i = st; i < en; i++) {
+        uint8_t c = p[i];
+        if (c < '0' || c > '9') return defv;
+        uint64_t d = (uint64_t)(c - '0');
+        if (acc > (lim - d) / 10ULL) return defv;
+        acc = acc * 10ULL + d;
+    }
+    return neg ? (int64_t)(0ULL - acc) : (int64_t)acc;
+}
+
+static inline int64_t tk_buf_parse_i64_range(int64_t h, int64_t off, int64_t len, int64_t defv) {
+    if (off < 0 || len <= 0) return defv;
+    TkBuf* b = tk_buf_lookup(h);
+    if (!b || off >= b->len) return defv;
+    int64_t avail = b->len - off;
+    int64_t n = len < avail ? len : avail;
+    return tk_buf_parse_i64_raw(b->ptr + off, n, defv);
+}
+
+static inline int64_t tk_buf_parse_f64_raw_bits(const uint8_t* p, int64_t n, int64_t def_bits) {
+    if (__builtin_expect(!p || n <= 0, 0)) return def_bits;
+    int64_t st = 0, en = n;
+    while (st < en && (p[st] == ' ' || p[st] == '\t' || p[st] == '\n' || p[st] == '\r')) st++;
+    while (en > st && (p[en - 1] == ' ' || p[en - 1] == '\t' || p[en - 1] == '\n' || p[en - 1] == '\r')) en--;
+    int64_t tlen = en - st;
+    if (tlen <= 0) return def_bits;
+    // Fast IEEE-754 bit-exact inline decimal path for simple [-+]?d{1,15}(.d{0,9})? without exponent
+    {
+        int64_t i = st;
+        int neg = 0;
+        if (p[i] == '-') { neg = 1; i++; }
+        else if (p[i] == '+') { i++; }
+        uint64_t mant = 0;
+        int digits = 0;
+        int frac = 0;
+        int seen_dot = 0;
+        int fast_ok = 1;
+        for (; i < en; i++) {
+            uint8_t c = p[i];
+            if (c >= '0' && c <= '9') {
+                if (++digits > 15) { fast_ok = 0; break; }
+                mant = mant * 10ULL + (uint64_t)(c - '0');
+                if (seen_dot) {
+                    if (++frac > 9) { fast_ok = 0; break; }
+                }
+            } else if (c == '.' && !seen_dot) {
+                seen_dot = 1;
+            } else {
+                fast_ok = 0;
+                break;
+            }
+        }
+        if (__builtin_expect(fast_ok && digits > 0, 1)) {
+            static const double POW10[10] = {
+                1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9
+            };
+            double val = (frac == 0) ? (double)mant : ((double)mant / POW10[frac]);
+            if (neg) val = -val;
+            int64_t bits = 0;
+            memcpy(&bits, &val, 8);
+            return bits;
+        }
+    }
+    char stack_tmp[64];
+    char* tmp = (tlen < 64) ? stack_tmp : (char*)malloc((size_t)tlen + 1);
+    if (!tmp) return def_bits;
+    memcpy(tmp, p + st, (size_t)tlen);
+    tmp[tlen] = '\0';
+    char* endp = NULL;
+    double val = strtod(tmp, &endp);
+    int ok = (endp == tmp + tlen);
+    if (tmp != stack_tmp) free(tmp);
+    if (!ok) return def_bits;
+    int64_t bits = 0;
+    memcpy(&bits, &val, 8);
+    return bits;
+}
+
+static inline int64_t tk_buf_parse_f64_range_bits(int64_t h, int64_t off, int64_t len, int64_t def_bits) {
+    if (off < 0 || len <= 0) return def_bits;
+    TkBuf* b = tk_buf_lookup(h);
+    if (!b || off >= b->len) return def_bits;
+    int64_t avail = b->len - off;
+    int64_t n = len < avail ? len : avail;
+    return tk_buf_parse_f64_raw_bits(b->ptr + off, n, def_bits);
+}
+
+#if (defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
+
+static inline int64_t tk_arr_dot_f64_raw_bits(
+    const int64_t* a, int64_t alen, int64_t aoff,
+    const int64_t* b, int64_t blen, int64_t boff,
+    int64_t len
+) {
+    if (__builtin_expect(!a || !b || aoff < 0 || boff < 0 || len <= 0 || aoff > alen || boff > blen, 0)) {
+        return 0LL;
+    }
+    int64_t av = alen - aoff;
+    int64_t bv = blen - boff;
+    int64_t n = len < av ? len : av;
+    if (bv < n) n = bv;
+    if (__builtin_expect(n <= 0, 0)) return 0LL;
+    const uint8_t* pa = (const uint8_t*)(a + aoff);
+    const uint8_t* pb = (const uint8_t*)(b + boff);
+    double total = 0.0;
+    int64_t i = 0;
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__))
+    __m512d acc0 = _mm512_setzero_pd();
+    __m512d acc1 = _mm512_setzero_pd();
+    __m512d acc2 = _mm512_setzero_pd();
+    __m512d acc3 = _mm512_setzero_pd();
+    for (; i + 32 <= n; i += 32) {
+        acc0 = _mm512_fmadd_pd(_mm512_loadu_pd(pa + (size_t)i * 8), _mm512_loadu_pd(pb + (size_t)i * 8), acc0);
+        acc1 = _mm512_fmadd_pd(_mm512_loadu_pd(pa + (size_t)(i + 8) * 8), _mm512_loadu_pd(pb + (size_t)(i + 8) * 8), acc1);
+        acc2 = _mm512_fmadd_pd(_mm512_loadu_pd(pa + (size_t)(i + 16) * 8), _mm512_loadu_pd(pb + (size_t)(i + 16) * 8), acc2);
+        acc3 = _mm512_fmadd_pd(_mm512_loadu_pd(pa + (size_t)(i + 24) * 8), _mm512_loadu_pd(pb + (size_t)(i + 24) * 8), acc3);
+    }
+    acc0 = _mm512_add_pd(_mm512_add_pd(acc0, acc1), _mm512_add_pd(acc2, acc3));
+    for (; i + 8 <= n; i += 8) {
+        acc0 = _mm512_fmadd_pd(_mm512_loadu_pd(pa + (size_t)i * 8), _mm512_loadu_pd(pb + (size_t)i * 8), acc0);
+    }
+    total = _mm512_reduce_add_pd(acc0);
+#elif defined(__AVX2__) && defined(__FMA__) && (defined(__GNUC__) || defined(__clang__))
+    __m256d acc0 = _mm256_setzero_pd();
+    __m256d acc1 = _mm256_setzero_pd();
+    __m256d acc2 = _mm256_setzero_pd();
+    __m256d acc3 = _mm256_setzero_pd();
+    for (; i + 16 <= n; i += 16) {
+        acc0 = _mm256_fmadd_pd(_mm256_loadu_pd((const double*)(pa + (size_t)i * 8)), _mm256_loadu_pd((const double*)(pb + (size_t)i * 8)), acc0);
+        acc1 = _mm256_fmadd_pd(_mm256_loadu_pd((const double*)(pa + (size_t)(i + 4) * 8)), _mm256_loadu_pd((const double*)(pb + (size_t)(i + 4) * 8)), acc1);
+        acc2 = _mm256_fmadd_pd(_mm256_loadu_pd((const double*)(pa + (size_t)(i + 8) * 8)), _mm256_loadu_pd((const double*)(pb + (size_t)(i + 8) * 8)), acc2);
+        acc3 = _mm256_fmadd_pd(_mm256_loadu_pd((const double*)(pa + (size_t)(i + 12) * 8)), _mm256_loadu_pd((const double*)(pb + (size_t)(i + 12) * 8)), acc3);
+    }
+    acc0 = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
+    for (; i + 4 <= n; i += 4) {
+        acc0 = _mm256_fmadd_pd(_mm256_loadu_pd((const double*)(pa + (size_t)i * 8)), _mm256_loadu_pd((const double*)(pb + (size_t)i * 8)), acc0);
+    }
+    __m128d lo = _mm256_castpd256_pd128(acc0);
+    __m128d hi = _mm256_extractf128_pd(acc0, 1);
+    __m128d s = _mm_add_pd(lo, hi);
+    total = _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)));
+#else
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    for (; i + 4 <= n; i += 4) {
+        double a0, b0, a1, b1, a2, b2, a3, b3;
+        memcpy(&a0, pa + (size_t)i * 8, 8); memcpy(&b0, pb + (size_t)i * 8, 8);
+        memcpy(&a1, pa + (size_t)(i + 1) * 8, 8); memcpy(&b1, pb + (size_t)(i + 1) * 8, 8);
+        memcpy(&a2, pa + (size_t)(i + 2) * 8, 8); memcpy(&b2, pb + (size_t)(i + 2) * 8, 8);
+        memcpy(&a3, pa + (size_t)(i + 3) * 8, 8); memcpy(&b3, pb + (size_t)(i + 3) * 8, 8);
+        s0 += a0 * b0; s1 += a1 * b1; s2 += a2 * b2; s3 += a3 * b3;
+    }
+    total = (s0 + s1) + (s2 + s3);
+#endif
+    for (; i < n; i++) {
+        double va, vb;
+        memcpy(&va, pa + (size_t)i * 8, 8);
+        memcpy(&vb, pb + (size_t)i * 8, 8);
+        total += va * vb;
+    }
+    int64_t bits = 0;
+    memcpy(&bits, &total, 8);
+    return bits;
+}
+
+static inline int64_t tk_arr_dot_f64_range_bits(
+    int64_t ah, int64_t aoff, int64_t bh, int64_t boff, int64_t len
+) {
+    TkArr* a = tk_arr_lookup(ah);
+    TkArr* b = tk_arr_lookup(bh);
+    if (__builtin_expect(!a || !b, 0)) return 0LL;
+    return tk_arr_dot_f64_raw_bits(a->ptr, a->len, aoff, b->ptr, b->len, boff, len);
+}
+
+static inline int64_t tk_buf_push_f64_bits(int64_t dst_h, int64_t bits) {
+    TkBuf* dst = tk_buf_lookup(dst_h);
+    if (!dst) return 0;
+    double d = 0.0;
+    memcpy(&d, &bits, 8);
+    if (d != d) {
+        if (__builtin_expect(3 > dst->cap - dst->len, 0)) tk_buf_grow(dst, dst->len + 3);
+        memcpy(dst->ptr + dst->len, "NaN", 3);
+        dst->len += 3;
+        return 3;
+    }
+    char tmp[48];
+    int n = snprintf(tmp, sizeof(tmp), "%.15g", d);
+    if (n > 0 && (size_t)n < sizeof(tmp)) {
+        char* endp = NULL;
+        double rt = strtod(tmp, &endp);
+        if (rt != d) {
+            n = snprintf(tmp, sizeof(tmp), "%.17g", d);
+        }
+    } else {
+        n = snprintf(tmp, sizeof(tmp), "%.17g", d);
+    }
+    if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(tmp)) n = (int)(sizeof(tmp) - 1);
+    if (__builtin_expect((int64_t)n > dst->cap - dst->len, 0)) tk_buf_grow(dst, dst->len + (int64_t)n);
+    if (n > 0) memcpy(dst->ptr + dst->len, tmp, (size_t)n);
+    dst->len += (int64_t)n;
+    return (int64_t)n;
+}
 
 static inline int64_t tk_buf_push_i64(int64_t dst_h, int64_t v) {
     static const char D2[201] =
@@ -890,6 +1442,38 @@ static inline uint32_t tk_v16_cmpeq3(const uint8_t* p, tk_v16i8 v0, tk_v16i8 v1,
 #endif
 #endif
 
+static inline int64_t tk_buf_find_byte_range(int64_t h, int64_t needle, int64_t start, int64_t end) {
+    TkBuf* b = tk_buf_lookup(h);
+    if (!b) return -1;
+    if (start < 0) start = 0;
+    int64_t n = end < b->len ? end : b->len;
+    if (start >= n) return -1;
+    const uint8_t* p = b->ptr;
+    uint8_t nd = (uint8_t)needle;
+    int64_t i = start;
+#if defined(TK_VEC_AVX512)
+    tk_v64i8 vnd512 = tk_v64_splat(nd);
+    for (; i + 64 <= n; i += 64) {
+        uint64_t m = tk_v64_cmpeq(p + i, vnd512);
+        if (m) return i + __builtin_ctzll(m);
+    }
+#elif defined(TK_VEC_AVX2)
+    tk_v32i8 vnd256 = tk_v32_splat(nd);
+    for (; i + 32 <= n; i += 32) {
+        uint32_t m = tk_v32_cmpeq(p + i, vnd256);
+        if (m) return i + __builtin_ctz(m);
+    }
+#elif defined(TK_VEC_SSE2)
+    tk_v16i8 vnd128 = tk_v16_splat(nd);
+    for (; i + 16 <= n; i += 16) {
+        uint32_t m = tk_v16_cmpeq(p + i, vnd128);
+        if (m) return i + __builtin_ctz(m);
+    }
+#endif
+    const void* hit = memchr(p + i, (int)nd, (size_t)(n - i));
+    return hit ? (int64_t)((const uint8_t*)hit - p) : -1;
+}
+
 static inline int64_t tk_buf_find_byte(int64_t h, int64_t needle, int64_t start) {
     TkBuf* b = tk_buf_lookup(h);
     if (!b) return -1;
@@ -1036,6 +1620,87 @@ static inline int64_t tk_buf_count_byte(int64_t h, int64_t needle) {
     return cnt;
 }
 
+static inline uint64_t tk_wymix(uint64_t a, uint64_t b) {
+    __uint128_t r = (__uint128_t)a * (__uint128_t)b;
+    return (uint64_t)r ^ (uint64_t)(r >> 64);
+}
+
+static inline uint64_t tk_read_u64_le(const uint8_t* p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+static inline uint64_t tk_read_u32_le(const uint8_t* p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return (uint64_t)v;
+}
+
+static inline int64_t tk_buf_hash_fnv64(int64_t h, int64_t off, int64_t len) {
+    TkBuf* b = tk_buf_lookup(h);
+    if (__builtin_expect(!b || off < 0 || len <= 0 || off >= b->len, 0)) {
+        return (int64_t)14695981039346656037ULL;
+    }
+    int64_t avail = b->len - off;
+    int64_t n = len < avail ? len : avail;
+    const uint8_t* p = b->ptr + off;
+    uint64_t hash = 14695981039346656037ULL;
+    for (int64_t i = 0; i < n; i++) {
+        hash ^= (uint64_t)p[i];
+        hash *= 1099511628211ULL;
+    }
+    return (int64_t)hash;
+}
+
+static inline int64_t tk_buf_hash_wyhash(int64_t h, int64_t off, int64_t len) {
+    const uint64_t s0 = 0xa0761d6478bd642fULL;
+    const uint64_t s1 = 0xe7037ed1a0b428dbULL;
+    const uint64_t s2 = 0x8ebc6af09c88c6e3ULL;
+    const uint64_t s3 = 0x589965cc75374cc3ULL;
+    TkBuf* b = tk_buf_lookup(h);
+    int64_t n = 0;
+    const uint8_t* p = NULL;
+    if (__builtin_expect(b && off >= 0 && len > 0 && off < b->len, 1)) {
+        int64_t avail = b->len - off;
+        n = len < avail ? len : avail;
+        p = b->ptr + off;
+    }
+    uint64_t seed = s0 ^ tk_wymix(s0, s1);
+    uint64_t a = 0, b2 = 0;
+    if (__builtin_expect(n <= 16, 1)) {
+        if (n >= 4) {
+            a = (tk_read_u32_le(p) << 32) | tk_read_u32_le(p + ((n >> 3) << 2));
+            b2 = (tk_read_u32_le(p + n - 4) << 32) | tk_read_u32_le(p + n - 4 - ((n >> 3) << 2));
+        } else if (n > 0) {
+            a = (((uint64_t)p[0]) << 16) | (((uint64_t)p[n >> 1]) << 8) | (uint64_t)p[n - 1];
+            b2 = 0;
+        }
+    } else {
+        int64_t i = n;
+        const uint8_t* q = p;
+        if (i > 48) {
+            uint64_t see1 = seed, see2 = seed;
+            do {
+                seed = tk_wymix(tk_read_u64_le(q) ^ s1, tk_read_u64_le(q + 8) ^ seed);
+                see1 = tk_wymix(tk_read_u64_le(q + 16) ^ s2, tk_read_u64_le(q + 24) ^ see1);
+                see2 = tk_wymix(tk_read_u64_le(q + 32) ^ s3, tk_read_u64_le(q + 40) ^ see2);
+                q += 48;
+                i -= 48;
+            } while (i > 48);
+            seed ^= see1 ^ see2;
+        }
+        while (i > 16) {
+            seed = tk_wymix(tk_read_u64_le(q) ^ s1, tk_read_u64_le(q + 8) ^ seed);
+            q += 16;
+            i -= 16;
+        }
+        a = tk_read_u64_le(p + n - 16);
+        b2 = tk_read_u64_le(p + n - 8);
+    }
+    return (int64_t)tk_wymix(s1 ^ (uint64_t)n, tk_wymix(a ^ s1, b2 ^ seed));
+}
+
 #ifdef TK_NEED_CRC32
 #if defined(__PCLMUL__) && defined(__SSE4_1__)
 #include <emmintrin.h>
@@ -1044,9 +1709,9 @@ static inline int64_t tk_buf_count_byte(int64_t h, int64_t needle) {
 #define TK_HAS_PCLMUL_H 1
 #endif
 // --- Hardware PCLMULQDQ (64 B/iter, 15+ GB/s) + Portable Slice-by-8 IEEE 802.3 CRC32 ---
-static uint32_t tk_crc32_s8[8][256];
+TK_GLOBAL_NOINIT(uint32_t tk_crc32_s8[8][256]);
 #ifdef TK_MT
-static _Atomic int tk_crc32_s8_state = 0;
+TK_GLOBAL(_Atomic int tk_crc32_s8_state, 0);
 static TK_NOINLINE void tk_crc32_init_s8(void) {
     int expected = 0;
     if (atomic_compare_exchange_strong_explicit(&tk_crc32_s8_state, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
@@ -1071,7 +1736,7 @@ static inline int tk_crc32_is_ready(void) {
     return atomic_load_explicit(&tk_crc32_s8_state, memory_order_acquire) == 2;
 }
 #else
-static int tk_crc32_s8_ready = 0;
+TK_GLOBAL(int tk_crc32_s8_ready, 0);
 static TK_NOINLINE void tk_crc32_init_s8(void) {
     for (uint32_t i = 0; i < 256; i++) {
         uint32_t c = i;
@@ -1323,14 +1988,22 @@ static inline int64_t tk_slice_to_str(TkSlice s) {
 #endif
 }
 
+static inline int64_t tk_buf_cmp_raw(
+    const uint8_t* ap, int64_t alen, int64_t aoff,
+    const uint8_t* bp, int64_t blen, int64_t boff,
+    int64_t len
+) {
+    if (__builtin_expect(len <= 0, 0)) return 0;
+    if (__builtin_expect(!ap || !bp || aoff < 0 || boff < 0 || aoff > alen || boff > blen || len > alen - aoff || len > blen - boff, 0)) return -1;
+    int r = memcmp(ap + aoff, bp + boff, (size_t)len);
+    return r < 0 ? -1 : (r > 0 ? 1 : 0);
+}
+
 static inline int64_t tk_buf_cmp(int64_t ah, int64_t aoff, int64_t bh, int64_t boff, int64_t len) {
     TkBuf* a = tk_buf_lookup(ah);
     TkBuf* b = tk_buf_lookup(bh);
     if (!a || !b) return -1;
-    if (len <= 0) return 0;
-    if (aoff < 0 || boff < 0 || aoff > a->len || boff > b->len || len > a->len - aoff || len > b->len - boff) return -1;
-    int r = memcmp(a->ptr + aoff, b->ptr + boff, (size_t)len);
-    return r < 0 ? -1 : (r > 0 ? 1 : 0);
+    return tk_buf_cmp_raw(a->ptr, a->len, aoff, b->ptr, b->len, boff, len);
 }
 
 static TK_NOINLINE int64_t tk_buf_find_sub(int64_t hh, int64_t hstart, int64_t hend, int64_t nh, int64_t nstart, int64_t nlen) {
@@ -1445,10 +2118,17 @@ static TK_NOINLINE int64_t tk_buf_from_str(int64_t str_id) {
 
 static TK_NOINLINE int64_t tk_buf_to_str(int64_t h, int64_t off, int64_t len) {
     TkBuf* b = tk_buf_lookup(h);
+#ifdef TK_FULL_STR_FAST
+    if (!b || off < 0 || len <= 0 || off >= b->len) return tk_fstr_new_view((const uint8_t*)"", 0);
+    int64_t avail = b->len - off;
+    int64_t n = len < avail ? len : avail;
+    return tk_fstr_new_utf8(b->ptr + off, n);
+#else
     if (!b || off < 0 || len <= 0 || off >= b->len) return tk_rt_str_intern((const uint8_t*)"", 0);
     int64_t avail = b->len - off;
     int64_t n = len < avail ? len : avail;
     return tk_rt_str_intern(b->ptr + off, (size_t)n);
+#endif
 }
 #endif
 
@@ -1720,20 +2400,49 @@ static TK_NOIPA void tk_arr_grow(TkArr* a, int64_t need) {
         cap = next;
     }
     size_t nbytes = (size_t)cap * sizeof(int64_t);
-#ifndef _WIN32
-    if (a->mmap_len > 0) {
+#ifdef TK_MT
+    int same_owner = ((a->gen >> 20) == tk_tls_tid);
+#else
+    int same_owner = 1;
+#endif
+    size_t old_mlen = a->mmap_len;
+    if (same_owner && nbytes <= (2ULL << 20)) {
+        size_t nmlen = 0;
+        size_t act_bytes = nbytes;
+        int64_t* np = (int64_t*)tk_tls_pool_alloc(nbytes, &nmlen, &act_bytes);
+        if (np) {
+            if (a->len > 0) memcpy(np, a->ptr, (size_t)a->len * sizeof(int64_t));
+            if (old_mlen == TK_SLAB_BACKED) {
+                if (a->cap == 16 && a->ptr && tk_tls_arr16_fl_len < 256U) {
+                    tk_tls_arr16_fl[tk_tls_arr16_fl_len++] = a->ptr;
+                }
+            } else {
+                tk_buf_arr_release_backing(a->ptr, old_mlen, same_owner);
+            }
+            a->ptr = np;
+            a->cap = (int64_t)(act_bytes / sizeof(int64_t));
+            a->mmap_len = nmlen;
+            return;
+        }
+    }
+    if (old_mlen != 0) {
         size_t nmlen = 0;
         int64_t* np = (int64_t*)tk_huge_mmap(nbytes, &nmlen);
         if (!np) np = (int64_t*)malloc(nbytes);
         if (!np) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
         if (a->len > 0) memcpy(np, a->ptr, (size_t)a->len * sizeof(int64_t));
-        munmap(a->ptr, a->mmap_len);
+        if (old_mlen == TK_SLAB_BACKED) {
+            if (same_owner && a->cap == 16 && a->ptr && tk_tls_arr16_fl_len < 256U) {
+                tk_tls_arr16_fl[tk_tls_arr16_fl_len++] = a->ptr;
+            }
+        } else {
+            tk_buf_arr_release_backing(a->ptr, old_mlen, same_owner);
+        }
         a->ptr = np;
         a->cap = cap;
         a->mmap_len = nmlen;
         return;
     }
-#endif
     int64_t* np = (int64_t*)realloc(a->ptr, nbytes);
     if (!np) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
     a->ptr = np;
@@ -1744,41 +2453,59 @@ static TK_NOIPA int64_t tk_arr_new(int64_t cap) {
     if (cap > (1LL << 34)) { fprintf(stderr, "tektite: array allocation limit exceeded\n"); exit(1); }
     int64_t c = cap > 16 ? cap : 16;
     size_t mlen = 0;
-    int64_t* p = (int64_t*)tk_huge_mmap((size_t)c * sizeof(int64_t), &mlen);
-    if (!p) p = (int64_t*)malloc((size_t)c * sizeof(int64_t));
-    if (!p) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
-    int64_t h = tk_arr_alloc_slot(p, 0, c);
-    if (mlen > 0) {
-        TkArr* a = tk_arr_lookup(h);
-        if (a) a->mmap_len = mlen;
+    int64_t* p = NULL;
+    if (c <= 64) {
+        if (c == 16 && tk_tls_arr16_fl_len > 0U) {
+            p = tk_tls_arr16_fl[--tk_tls_arr16_fl_len];
+        } else {
+            p = (int64_t*)tk_tls_slab_alloc((size_t)c * sizeof(int64_t));
+        }
+        mlen = TK_SLAB_BACKED;
+    } else if ((size_t)c * sizeof(int64_t) <= (2ULL << 20)) {
+        size_t act_bytes = (size_t)c * sizeof(int64_t);
+        p = (int64_t*)tk_tls_pool_alloc(act_bytes, &mlen, &act_bytes);
+        if (p) {
+            c = (int64_t)(act_bytes / sizeof(int64_t));
+        } else {
+            p = (int64_t*)malloc((size_t)c * sizeof(int64_t));
+            if (!p) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+        }
+    } else {
+        p = (int64_t*)tk_huge_mmap((size_t)c * sizeof(int64_t), &mlen);
+        if (!p) p = (int64_t*)malloc((size_t)c * sizeof(int64_t));
+        if (!p) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
     }
-    return h;
+    return tk_arr_alloc_slot(p, 0, c, mlen);
 }
 
 static TK_NOINLINE int64_t tk_arr_free(int64_t h) {
     TkArr* a = tk_arr_lookup(h);
     if (a) {
-#ifndef _WIN32
-        if (a->mmap_len > 0) {
-            munmap(a->ptr, a->mmap_len);
-        } else {
-            free(a->ptr);
-        }
+#ifdef TK_MT
+        uint32_t owner_tid = (uint32_t)((uint64_t)h >> 52);
+        int same_owner = (owner_tid == tk_tls_tid);
 #else
-        free(a->ptr);
+        int same_owner = 1;
 #endif
+        if (a->mmap_len == TK_SLAB_BACKED) {
+            if (same_owner && a->cap == 16 && a->ptr && tk_tls_arr16_fl_len < 256U) {
+                tk_tls_arr16_fl[tk_tls_arr16_fl_len++] = a->ptr;
+            }
+        } else {
+            tk_buf_arr_release_backing(a->ptr, a->mmap_len, same_owner);
+        }
         a->ptr = NULL;
         a->len = 0;
         a->cap = 0;
         a->mmap_len = 0;
         a->alive = 0;
 #ifdef TK_MT
-        uint32_t owner_tid = (uint32_t)((uint64_t)h >> 52);
         uint32_t next_seq = ((a->gen + 1U) & 0xFFFFFU);
         if (next_seq == 0U) next_seq = 1U;
         a->gen = (owner_tid << 20) | next_seq;
         tk_c11_live_handles--;
-        if (owner_tid == tk_tls_tid) {
+        if (same_owner) {
+            tk_arr_table_gen_bump_local();
             uint32_t idx = (uint32_t)((uint64_t)h & 0xFFFFFFFFULL);
             if (tk_arr_free_len >= tk_arr_free_cap) {
                 uint32_t ncap = tk_arr_free_cap ? (tk_arr_free_cap * 2U) : 256U;
@@ -1786,8 +2513,11 @@ static TK_NOINLINE int64_t tk_arr_free(int64_t h) {
                 if (nf) { tk_arr_free_list = nf; tk_arr_free_cap = ncap; }
             }
             if (tk_arr_free_len < tk_arr_free_cap) tk_arr_free_list[tk_arr_free_len++] = idx;
+        } else {
+            tk_arr_table_gen_bump_cross();
         }
 #else
+        tk_arr_table_gen_bump();
         a->gen = (a->gen + 1U) ? (a->gen + 1U) : 1U;
         tk_c11_live_handles--;
         uint32_t idx = (uint32_t)((uint64_t)h & 0xFFFFFFFFULL);
@@ -1802,7 +2532,7 @@ static TK_NOINLINE int64_t tk_arr_free(int64_t h) {
     return 0;
 }
 
-static inline int64_t tk_arr_len(int64_t h) {
+TK_HOT_INLINE int64_t tk_arr_len(int64_t h) {
     TkArr* a = tk_arr_lookup(h);
     return a ? a->len : 0;
 }
@@ -1812,23 +2542,31 @@ static inline TkSlice tk_arr_as_slice(int64_t h) {
     return a ? (TkSlice){ (const uint8_t*)a->ptr, a->len } : (TkSlice){ NULL, 0 };
 }
 
-TK_INLINE int64_t tk_arr_get(int64_t h, int64_t idx) {
+TK_HOT_INLINE int64_t tk_arr_get(int64_t h, int64_t idx) {
     TkArr* a = tk_arr_lookup(h);
     if (__builtin_expect(a && (uint64_t)idx < (uint64_t)a->len, 1)) return a->ptr[idx];
     return 0;
 }
 
-TK_INLINE int64_t tk_arr_set(int64_t h, int64_t idx, int64_t val) {
+TK_HOT_INLINE int64_t tk_arr_set(int64_t h, int64_t idx, int64_t val) {
     TkArr* a = tk_arr_lookup(h);
     if (__builtin_expect(a && (uint64_t)idx < (uint64_t)a->len, 1)) a->ptr[idx] = val;
     return 0;
 }
 
-TK_INLINE int64_t tk_arr_push_ptr(TkArr* a, int64_t val) {
-    if (__builtin_expect(!a, 0)) return 0;
-    if (__builtin_expect(a->len >= a->cap, 0)) tk_arr_grow(a, a->len + 1);
+static TK_COLD int64_t tk_arr_push_ptr_slow(TkArr* a, int64_t val) {
+    if (!a) return 0;
+    tk_arr_grow(a, a->len + 1);
     a->ptr[a->len++] = val;
     return a->len;
+}
+
+TK_HOT_INLINE int64_t tk_arr_push_ptr(TkArr* a, int64_t val) {
+    if (__builtin_expect(a && a->len < a->cap, 1)) {
+        a->ptr[a->len++] = val;
+        return a->len;
+    }
+    return tk_arr_push_ptr_slow(a, val);
 }
 
 TK_INLINE int64_t tk_arr_push(int64_t h, int64_t val) {
@@ -2360,7 +3098,7 @@ static TK_NOINLINE int64_t tk_net_tcp_accept(int64_t listen_fd, int64_t timeout_
     return (int64_t)c;
 }
 
-static TK_TLS uint64_t tk_net_hot_ns = 0;
+TK_GLOBAL(TK_TLS uint32_t tk_net_hot_flag, 0);
 
 static inline uint64_t tk_net_mono_ns(void) {
     struct timespec ts;
@@ -2386,34 +3124,40 @@ static TK_NOINLINE int64_t tk_net_read_buf(int64_t fd, int64_t buf_h, int64_t ma
     ssize_t nb = recv((int)fd, dst, (size_t)max_bytes, MSG_DONTWAIT);
     if (nb >= 0) {
         b->len += (int64_t)nb;
-        if (nb > 0) tk_net_hot_ns = tk_net_mono_ns();
+        if (nb > 0) tk_net_hot_flag = 1;
         return (int64_t)nb;
     }
-    if ((errno == EAGAIN || errno == EWOULDBLOCK) && tk_net_hot_ns != 0) {
-        uint64_t t0 = tk_net_mono_ns();
-        if (t0 >= tk_net_hot_ns && (t0 - tk_net_hot_ns) < 5000000ULL) {
-            for (int iter = 0; iter < 512; iter++) {
-                for (int p = 0; p < 16; p++) tk_net_cpu_pause();
-                nb = recv((int)fd, dst, (size_t)max_bytes, MSG_DONTWAIT);
-                if (nb >= 0) {
-                    b->len += (int64_t)nb;
-                    if (nb > 0) tk_net_hot_ns = tk_net_mono_ns();
-                    return (int64_t)nb;
-                }
-                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                    if (errno == ENOTSOCK) break;
-                    return -1;
-                }
-                if ((iter & 7) == 7 && (tk_net_mono_ns() - t0) >= 40000ULL) break;
+    if ((errno == EAGAIN || errno == EWOULDBLOCK) && tk_net_hot_flag) {
+        uint64_t t0 = 0;
+        for (int iter = 0; iter < 512; iter++) {
+            if (iter < 12) {
+                for (int _p = 0; _p < 8; _p++) tk_net_cpu_pause();
+            } else {
+                sched_yield();
+            }
+            nb = recv((int)fd, dst, (size_t)max_bytes, MSG_DONTWAIT);
+            if (nb >= 0) {
+                b->len += (int64_t)nb;
+                return (int64_t)nb;
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                if (errno == ENOTSOCK) break;
+                return -1;
+            }
+            if (iter == 12) {
+                t0 = tk_net_mono_ns();
+            } else if (iter > 12 && (iter & 7) == 7 && (tk_net_mono_ns() - t0) >= 35000ULL) {
+                break;
             }
         }
+        tk_net_hot_flag = 0;
     }
 #endif
     ssize_t n;
     do { n = read((int)fd, dst, (size_t)max_bytes); } while (n < 0 && errno == EINTR);
     if (n < 0) return -1;
     b->len += (int64_t)n;
-    if (n > 0) tk_net_hot_ns = tk_net_mono_ns();
+    if (n > 0) tk_net_hot_flag = 1;
     return (int64_t)n;
 }
 
@@ -2440,7 +3184,7 @@ static TK_NOINLINE int64_t tk_net_write_buf(int64_t fd, int64_t buf_h, int64_t o
         if (n <= 0) return sent > 0 ? sent : -1;
         sent += (int64_t)n;
     }
-    if (sent > 0) tk_net_hot_ns = tk_net_mono_ns();
+    if (sent > 0) tk_net_hot_flag = 1;
     return sent;
 }
 
@@ -2627,6 +3371,27 @@ static inline int64_t tk_time_mono_us(void) {
 }
 
 #define TK_HAS_BUF_ARR 1
+static inline void tk_buf_arr_cleanup_backing(void* ptr, size_t mlen) {
+    if (!ptr || mlen == TK_SLAB_BACKED) return;
+    if (mlen >= TK_POOL_CHUNK_BASE && mlen < TK_POOL_CHUNK_BASE + TK_POOL_CHUNK_COUNT) return;
+    if (mlen >= TK_POOL_BIG_BASE && mlen <= TK_POOL_MAX_TAG) {
+        uint32_t bcls = (uint32_t)(mlen - TK_POOL_BIG_BASE);
+#ifndef _WIN32
+        munmap(ptr, 524288ULL << bcls);
+#else
+        (void)bcls;
+        free(ptr);
+#endif
+        return;
+    }
+#ifndef _WIN32
+    if (mlen > TK_POOL_MAX_TAG) munmap(ptr, mlen);
+    else free(ptr);
+#else
+    free(ptr);
+#endif
+}
+
 static TK_NOINLINE void tk_buf_arr_tls_cleanup(void) {
 #ifdef TK_MT
     if (tk_tls_buf_tbl) {
@@ -2634,22 +3399,17 @@ static TK_NOINLINE void tk_buf_arr_tls_cleanup(void) {
         if (tk_tls_tid > 0U && tk_tls_tid < 4096U) {
             atomic_store_explicit(&tk_mt_buf_tables[tk_tls_tid], NULL, memory_order_release);
         }
-        uint32_t used = atomic_load_explicit(&tbl->used, memory_order_relaxed);
+        uint32_t used = tbl->owner_used;
         uint32_t nchunks = (used + 1023U) >> 10;
         if (nchunks > 1024U) nchunks = 1024U;
         for (uint32_t c = 0; c < nchunks; c++) {
-            TkBuf* chunk = atomic_load_explicit(&tbl->chunks[c], memory_order_relaxed);
+            TkBuf* chunk = tbl->owner_chunks[c];
             if (!chunk) continue;
             uint32_t start = (c == 0U) ? 1U : 0U;
             uint32_t end = ((c + 1U) << 10) <= used ? 1024U : (used & 1023U);
             for (uint32_t j = start; j < end; j++) {
                 if (chunk[j].alive && chunk[j].ptr) {
-#ifndef _WIN32
-                    if (chunk[j].mmap_len > 0) munmap(chunk[j].ptr, chunk[j].mmap_len);
-                    else free(chunk[j].ptr);
-#else
-                    free(chunk[j].ptr);
-#endif
+                    tk_buf_arr_cleanup_backing(chunk[j].ptr, chunk[j].mmap_len);
                 }
             }
             free(chunk);
@@ -2663,22 +3423,17 @@ static TK_NOINLINE void tk_buf_arr_tls_cleanup(void) {
         if (tk_tls_tid > 0U && tk_tls_tid < 4096U) {
             atomic_store_explicit(&tk_mt_arr_tables[tk_tls_tid], NULL, memory_order_release);
         }
-        uint32_t used = atomic_load_explicit(&tbl->used, memory_order_relaxed);
+        uint32_t used = tbl->owner_used;
         uint32_t nchunks = (used + 1023U) >> 10;
         if (nchunks > 1024U) nchunks = 1024U;
         for (uint32_t c = 0; c < nchunks; c++) {
-            TkArr* chunk = atomic_load_explicit(&tbl->chunks[c], memory_order_relaxed);
+            TkArr* chunk = tbl->owner_chunks[c];
             if (!chunk) continue;
             uint32_t start = (c == 0U) ? 1U : 0U;
             uint32_t end = ((c + 1U) << 10) <= used ? 1024U : (used & 1023U);
             for (uint32_t j = start; j < end; j++) {
                 if (chunk[j].alive && chunk[j].ptr) {
-#ifndef _WIN32
-                    if (chunk[j].mmap_len > 0) munmap(chunk[j].ptr, chunk[j].mmap_len);
-                    else free(chunk[j].ptr);
-#else
-                    free(chunk[j].ptr);
-#endif
+                    tk_buf_arr_cleanup_backing(chunk[j].ptr, chunk[j].mmap_len);
                 }
             }
             free(chunk);
@@ -2693,12 +3448,7 @@ static TK_NOINLINE void tk_buf_arr_tls_cleanup(void) {
     if (tk_buf_slots) {
         for (uint32_t i = 1; i < tk_buf_slot_used; i++) {
             if (tk_buf_slots[i].alive && tk_buf_slots[i].ptr) {
-#ifndef _WIN32
-                if (tk_buf_slots[i].mmap_len > 0) munmap(tk_buf_slots[i].ptr, tk_buf_slots[i].mmap_len);
-                else free(tk_buf_slots[i].ptr);
-#else
-                free(tk_buf_slots[i].ptr);
-#endif
+                tk_buf_arr_cleanup_backing(tk_buf_slots[i].ptr, tk_buf_slots[i].mmap_len);
             }
         }
         free(tk_buf_slots); tk_buf_slots = NULL; tk_buf_slot_cap = 0; tk_buf_slot_used = 1;
@@ -2707,16 +3457,47 @@ static TK_NOINLINE void tk_buf_arr_tls_cleanup(void) {
     if (tk_arr_slots) {
         for (uint32_t i = 1; i < tk_arr_slot_used; i++) {
             if (tk_arr_slots[i].alive && tk_arr_slots[i].ptr) {
-#ifndef _WIN32
-                if (tk_arr_slots[i].mmap_len > 0) munmap(tk_arr_slots[i].ptr, tk_arr_slots[i].mmap_len);
-                else free(tk_arr_slots[i].ptr);
-#else
-                free(tk_arr_slots[i].ptr);
-#endif
+                tk_buf_arr_cleanup_backing(tk_arr_slots[i].ptr, tk_arr_slots[i].mmap_len);
             }
         }
         free(tk_arr_slots); tk_arr_slots = NULL; tk_arr_slot_cap = 0; tk_arr_slot_used = 1;
     }
     if (tk_arr_free_list) { free(tk_arr_free_list); tk_arr_free_list = NULL; tk_arr_free_len = 0; tk_arr_free_cap = 0; }
 #endif
+    for (uint32_t bcls = 0; bcls < TK_POOL_BIG_COUNT; bcls++) {
+        for (uint32_t k = 0; k < tk_tls_big_fl_len[bcls]; k++) {
+#ifndef _WIN32
+            munmap(tk_tls_big_fl[bcls][k], 524288ULL << bcls);
+#else
+            free(tk_tls_big_fl[bcls][k]);
+#endif
+        }
+        tk_tls_big_fl_len[bcls] = 0U;
+    }
+    for (uint32_t i = 0; i < tk_tls_med_chunk_len; i++) {
+        uint8_t* ch = (i < 64U) ? tk_tls_med_chunks_inline[i] : tk_tls_med_chunks_extra[i - 64U];
+        if (ch) {
+#ifndef _WIN32
+            munmap(ch, TK_POOL_MED_CHUNK_BYTES);
+#else
+            free(ch);
+#endif
+        }
+    }
+    if (tk_tls_med_chunks_extra) { free(tk_tls_med_chunks_extra); tk_tls_med_chunks_extra = NULL; tk_tls_med_extra_cap = 0U; }
+    tk_tls_med_chunk_len = 0U;
+    tk_tls_med_cur = NULL;
+    tk_tls_med_rem = 0ULL;
+    for (uint32_t cls = 0; cls < TK_POOL_CHUNK_COUNT; cls++) tk_tls_pool_fl[cls] = NULL;
+    if (tk_tls_slabs) {
+        for (uint32_t i = 0; i < tk_tls_slab_len; i++) free(tk_tls_slabs[i]);
+        free(tk_tls_slabs);
+        tk_tls_slabs = NULL;
+        tk_tls_slab_len = 0U;
+        tk_tls_slab_cap = 0U;
+    }
+    tk_tls_slab_cur = NULL;
+    tk_tls_slab_rem = 0ULL;
+    tk_tls_arr16_fl_len = 0U;
+    tk_tls_buf64_fl_len = 0U;
 }

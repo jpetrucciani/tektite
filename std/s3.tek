@@ -1,0 +1,1115 @@
+//! std::s3 — Pure-Tektite S3 Client & AWS Signature Version 4 (SigV4) Library
+//!
+//! Features:
+//! - Persistent HTTP/1.1 keep-alive S3 client over plain TCP or native HTTPS/TLS (`tls_connect`)
+//! - Real AWS SigV4 HMAC-SHA256 request signing (`Authorization: AWS4-HMAC-SHA256 ...`)
+//! - Presigned GET/PUT URL generation (`X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=...`)
+//! - Constant-time SigV4 verification (`sigv4_verify`) for local S3-compatible servers
+//! - Bucket ops, Put/Get/Range/Head/Copy/Delete/Batch-Delete, ListObjectsV2 (prefix, delimiter,
+//!   continuation-token, start-after), and Multipart Uploads (create, upload part, complete, abort).
+
+pub struct S3Creds {
+    pub access_key: Str,
+    pub secret_key: Str,
+    pub session_token: Str,
+    pub region: Str,
+    pub endpoint_url: Str,
+}
+
+pub struct S3Client {
+    pub fd: i64,
+    pub use_tls: i64,
+    pub host: Str,
+    pub port: i64,
+    pub access_key: Str,
+    pub secret_key: Str,
+    pub session_token: Str,
+    pub region: Str,
+    pub tx: ByteBuf,
+    pub rx: ByteBuf,
+    pub last_status: i64,
+    pub last_body_off: i64,
+    pub last_body_len: i64,
+    pub last_etag: Str,
+    pub last_content_type: Str,
+    pub last_version_id: Str,
+}
+
+// ============================================================================
+// Hex, URI-Encoding, Hashing, & AWS SigV4
+// ============================================================================
+
+pub fn push_hex_range(dst: ByteBuf, src: ByteBuf, off: i64, len: i64) -> i64 {
+    for i in 0..len {
+        let _ = buf_push_hex_u8(dst, buf_get(src, off + i))
+    }
+    return len * 2
+}
+
+pub fn sha256_hex_buf(src: ByteBuf, off: i64, len: i64) -> Str {
+    let hex = bytebuf_new(64)
+    let _ = buf_sha256_hex_range(src, off, len, hex)
+    let out = buf_to_str(hex, 0, 64)
+    let _ = buf_free(hex)
+    return out
+}
+
+pub fn sha256_hex_str(s: Str) -> Str {
+    let b = bytebuf_new(str_len(s) + 1)
+    let _ = buf_push_str(b, s)
+    let out = sha256_hex_buf(b, 0, buf_len(b))
+    let _ = buf_free(b)
+    return out
+}
+
+pub fn is_unreserved_byte(c: i64) -> i64 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+        return 1
+    }
+    if c == 45 || c == 95 || c == 46 || c == 126 {
+        return 1
+    }
+    return 0
+}
+
+pub fn hex_upper_char(n: i64) -> i64 {
+    if n < 10 {
+        return 48 + n
+    }
+    return 65 + (n - 10)
+}
+
+/// AWS SigV4 RFC 3986 URI encoding (`encode_slash == 0` preserves `/` for canonical URI paths).
+pub fn uri_encode(s: Str, encode_slash: i64) -> Str {
+    let n = str_len(s)
+    let out = bytebuf_new(n + 16)
+    for i in 0..n {
+        let c = str_byte_at(s, i)
+        if is_unreserved_byte(c) == 1 || (c == 47 && encode_slash == 0) {
+            let _ = buf_push(out, c)
+        } else {
+            let _ = buf_push(out, 37)
+            let _ = buf_push(out, hex_upper_char((c >> 4) & 15))
+            let _ = buf_push(out, hex_upper_char(c & 15))
+        }
+    }
+    let res = buf_to_str(out, 0, buf_len(out))
+    let _ = buf_free(out)
+    return res
+}
+
+/// Convert `time_utc_rfc3339()` (`2026-12-25T23:15:53Z`) to SigV4 basic ISO-8601 (`20261225T231553Z`).
+pub fn amz_date_now() -> Str {
+    let rfc = time_utc_rfc3339()
+    let n = str_len(rfc)
+    let out = bytebuf_new(20)
+    for i in 0..n {
+        let c = str_byte_at(rfc, i)
+        if c == 45 || c == 58 {
+            continue
+        }
+        if c == 46 {
+            let _ = buf_push(out, 90)
+            break
+        }
+        let _ = buf_push(out, c)
+        if buf_len(out) >= 16 {
+            break
+        }
+    }
+    let res = buf_to_str(out, 0, buf_len(out))
+    let _ = buf_free(out)
+    return res
+}
+
+/// Compute 64-char lowercase hex AWS SigV4 signature (`kDate -> kRegion -> kService -> kSigning`).
+pub fn sigv4_sign(
+    secret_key: Str,
+    date_yyyymmdd: Str,
+    region: Str,
+    service: Str,
+    string_to_sign: Str,
+) -> Str {
+    // Pack keys/messages into 2 reusable buffers instead of 8 temporary ByteBufs:
+    // `scratch` holds: [0..k0_len] = "AWS4"+secret, then 32-byte chained keys at offsets
+    // k1..k4/sig; `msg` holds each HMAC input slice cleanly.
+    let k0_len = 4 + str_len(secret_key)
+    let scratch = bytebuf_new(k0_len + 160)
+    let msg = bytebuf_new(str_len(string_to_sign) + 64)
+    let _ = buf_push_str(scratch, "AWS4")
+    let _ = buf_push_str(scratch, secret_key)
+    let _ = buf_push_str(msg, date_yyyymmdd)
+    let k1_off = buf_len(scratch)
+    let _ = crypto_hmac_sha256_range(scratch, 0, k0_len, msg, 0, buf_len(msg), scratch)
+    let _ = buf_clear(msg)
+    let _ = buf_push_str(msg, region)
+    let k2_off = buf_len(scratch)
+    let _ = crypto_hmac_sha256_range(scratch, k1_off, 32, msg, 0, buf_len(msg), scratch)
+    let _ = buf_clear(msg)
+    let _ = buf_push_str(msg, service)
+    let k3_off = buf_len(scratch)
+    let _ = crypto_hmac_sha256_range(scratch, k2_off, 32, msg, 0, buf_len(msg), scratch)
+    let _ = buf_clear(msg)
+    let _ = buf_push_str(msg, "aws4_request")
+    let k4_off = buf_len(scratch)
+    let _ = crypto_hmac_sha256_range(scratch, k3_off, 32, msg, 0, buf_len(msg), scratch)
+    let _ = buf_clear(msg)
+    let _ = buf_push_str(msg, string_to_sign)
+    let sig_off = buf_len(scratch)
+    let _ = crypto_hmac_sha256_range(scratch, k4_off, 32, msg, 0, buf_len(msg), scratch)
+    let _ = buf_clear(msg)
+    let _ = push_hex_range(msg, scratch, sig_off, 32)
+    let out = buf_to_str(msg, 0, 64)
+    let _ = buf_free(scratch)
+    let _ = buf_free(msg)
+    return out
+}
+
+/// Build an AWS SigV4 `Authorization` header value, optionally signing `x-amz-security-token` for STS creds.
+pub fn sigv4_auth_header_with_token(
+    access_key: Str,
+    secret_key: Str,
+    session_token: Str,
+    region: Str,
+    method: Str,
+    canonical_uri: Str,
+    canonical_query: Str,
+    host_hdr: Str,
+    amz_date: Str,
+    payload_sha256: Str,
+) -> Str {
+    let date_short = str_slice(amz_date, 0, 8)
+    let scope = f"{date_short}/{region}/s3/aws4_request"
+    let has_tok = str_len(session_token) > 0
+    let signed_headers = if has_tok {
+        "host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+    } else {
+        "host;x-amz-content-sha256;x-amz-date"
+    }
+    let canon_headers = if has_tok {
+        f"host:{host_hdr}\nx-amz-content-sha256:{payload_sha256}\nx-amz-date:{amz_date}\nx-amz-security-token:{session_token}\n"
+    } else {
+        f"host:{host_hdr}\nx-amz-content-sha256:{payload_sha256}\nx-amz-date:{amz_date}\n"
+    }
+    let canon_req = f"{method}\n{canonical_uri}\n{canonical_query}\n{canon_headers}\n{signed_headers}\n{payload_sha256}"
+    let canon_hash = sha256_hex_str(canon_req)
+    let sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{canon_hash}"
+    let sig = sigv4_sign(secret_key, date_short, region, "s3", sts)
+    return f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+}
+
+/// Build an AWS SigV4 `Authorization` header value for canonical headers `host;x-amz-content-sha256;x-amz-date`.
+pub fn sigv4_auth_header(
+    access_key: Str,
+    secret_key: Str,
+    region: Str,
+    method: Str,
+    canonical_uri: Str,
+    canonical_query: Str,
+    host_hdr: Str,
+    amz_date: Str,
+    payload_sha256: Str,
+) -> Str {
+    return sigv4_auth_header_with_token(
+        access_key,
+        secret_key,
+        "",
+        region,
+        method,
+        canonical_uri,
+        canonical_query,
+        host_hdr,
+        amz_date,
+        payload_sha256,
+    )
+}
+
+/// Constant-time comparison of two hex signatures (returns 1 if equal, 0 otherwise).
+pub fn sigv4_ct_eq(a: Str, b: Str) -> i64 {
+    if str_len(a) != str_len(b) || str_len(a) == 0 {
+        return 0
+    }
+    let ba = bytebuf_new(str_len(a) + 1)
+    let bb = bytebuf_new(str_len(b) + 1)
+    let _ = buf_push_str(ba, a)
+    let _ = buf_push_str(bb, b)
+    let eq = crypto_ct_eq_buf(ba, bb)
+    let _ = buf_free(ba)
+    let _ = buf_free(bb)
+    return eq
+}
+
+/// Generate a SigV4 presigned URL (`GET` or `PUT`) with optional STS `session_token`.
+pub fn presign_url_with_token(
+    scheme: Str,
+    host_hdr: Str,
+    access_key: Str,
+    secret_key: Str,
+    session_token: Str,
+    region: Str,
+    method: Str,
+    bucket: Str,
+    key: Str,
+    expires_secs: i64,
+    amz_date: Str,
+) -> Str {
+    let date_short = str_slice(amz_date, 0, 8)
+    let scope = f"{date_short}/{region}/s3/aws4_request"
+    let cred = uri_encode(f"{access_key}/{scope}", 1)
+    let canon_uri = uri_encode(f"/{bucket}/{key}", 0)
+    // Query parameters MUST be lexicographically sorted for SigV4 canonical query string
+    let canon_q = if str_len(session_token) > 0 {
+        let tok_enc = uri_encode(session_token, 1)
+        f"X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={cred}&X-Amz-Date={amz_date}&X-Amz-Expires={expires_secs}&X-Amz-Security-Token={tok_enc}&X-Amz-SignedHeaders=host"
+    } else {
+        f"X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={cred}&X-Amz-Date={amz_date}&X-Amz-Expires={expires_secs}&X-Amz-SignedHeaders=host"
+    }
+    let canon_req = f"{method}\n{canon_uri}\n{canon_q}\nhost:{host_hdr}\n\nhost\nUNSIGNED-PAYLOAD"
+    let canon_hash = sha256_hex_str(canon_req)
+    let sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{canon_hash}"
+    let sig = sigv4_sign(secret_key, date_short, region, "s3", sts)
+    return f"{scheme}://{host_hdr}{canon_uri}?{canon_q}&X-Amz-Signature={sig}"
+}
+
+/// Generate a SigV4 presigned URL (`GET` or `PUT`) with `UNSIGNED-PAYLOAD` valid for `expires_secs`.
+pub fn presign_url(
+    scheme: Str,
+    host_hdr: Str,
+    access_key: Str,
+    secret_key: Str,
+    region: Str,
+    method: Str,
+    bucket: Str,
+    key: Str,
+    expires_secs: i64,
+    amz_date: Str,
+) -> Str {
+    return presign_url_with_token(
+        scheme,
+        host_hdr,
+        access_key,
+        secret_key,
+        "",
+        region,
+        method,
+        bucket,
+        key,
+        expires_secs,
+        amz_date,
+    )
+}
+
+// ============================================================================
+// Standard AWS Credential Chain (Raw, Env Vars, ~/.aws/credentials & config)
+// ============================================================================
+
+/// Read `key = value` from `[section]` in an AWS INI file (`~/.aws/credentials` or `~/.aws/config`).
+pub fn ini_get_section_key(ini_text: Str, section_name: Str, want_key: Str) -> Str {
+    let n = str_len(ini_text)
+    if n == 0 {
+        return ""
+    }
+    let want_hdr = f"[{section_name}]"
+    let want_kl = str_to_lower(want_key)
+    var in_sec: i64 = 0
+    var pos: i64 = 0
+    while pos < n {
+        let tail = str_slice(ini_text, pos, n)
+        let nl = str_index_of(tail, "\n")
+        let end = if nl >= 0 { pos + nl } else { n }
+        let line = str_trim(str_slice(ini_text, pos, end))
+        if str_len(line) > 0 && !str_starts_with(line, "#") && !str_starts_with(line, ";") {
+            if str_starts_with(line, "[") && str_ends_with(line, "]") {
+                in_sec = if str_eq(line, want_hdr) { 1 } else { 0 }
+            } else if in_sec == 1 {
+                let eq = str_index_of(line, "=")
+                if eq > 0 {
+                    let k = str_to_lower(str_trim(str_slice(line, 0, eq)))
+                    if str_eq(k, want_kl) {
+                        return str_trim(str_slice(line, eq + 1, str_len(line)))
+                    }
+                }
+            }
+        }
+        if nl < 0 {
+            break
+        }
+        pos = end + 1
+    }
+    return ""
+}
+
+pub fn creds_from_raw(
+    access_key: Str,
+    secret_key: Str,
+    session_token: Str,
+    region: Str,
+    endpoint_url: Str,
+) -> S3Creds {
+    let eff_region = if str_len(region) > 0 { region } else { "us-east-1" }
+    return S3Creds {
+        access_key: access_key,
+        secret_key: secret_key,
+        session_token: session_token,
+        region: eff_region,
+        endpoint_url: endpoint_url,
+    }
+}
+
+/// Resolve AWS credentials using the standard SDK precedence:
+/// 1. `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`/`AWS_DEFAULT_REGION`,
+///    `AWS_ENDPOINT_URL_S3`/`AWS_ENDPOINT_URL`
+/// 2. Shared INI files (`AWS_SHARED_CREDENTIALS_FILE` / `~/.aws/credentials`, `AWS_CONFIG_FILE` / `~/.aws/config`)
+///    for `profile` (or `AWS_PROFILE` / `"default"`).
+pub fn creds_from_profile(profile_override: Str) -> S3Creds {
+    var ak = env_get("AWS_ACCESS_KEY_ID")
+    var sk = env_get("AWS_SECRET_ACCESS_KEY")
+    var tok = env_get("AWS_SESSION_TOKEN")
+    var reg = env_get("AWS_REGION")
+    if str_len(reg) == 0 {
+        reg = env_get("AWS_DEFAULT_REGION")
+    }
+    var ep = env_get("AWS_ENDPOINT_URL_S3")
+    if str_len(ep) == 0 {
+        ep = env_get("AWS_ENDPOINT_URL")
+    }
+
+    let prof_env = env_get("AWS_PROFILE")
+    let profile = if str_len(profile_override) > 0 {
+        profile_override
+    } else if str_len(prof_env) > 0 {
+        prof_env
+    } else {
+        "default"
+    }
+
+    let home = env_get("HOME")
+    if str_len(ak) == 0 || str_len(sk) == 0 {
+        let cf_env = env_get("AWS_SHARED_CREDENTIALS_FILE")
+        let cred_path = if str_len(cf_env) > 0 {
+            cf_env
+        } else if str_len(home) > 0 {
+            f"{home}/.aws/credentials"
+        } else {
+            ""
+        }
+        if str_len(cred_path) > 0 && fs_exists_str(cred_path) == 1 {
+            let txt = fs_read_str(cred_path)
+            if str_len(ak) == 0 {
+                ak = ini_get_section_key(txt, profile, "aws_access_key_id")
+            }
+            if str_len(sk) == 0 {
+                sk = ini_get_section_key(txt, profile, "aws_secret_access_key")
+            }
+            if str_len(tok) == 0 {
+                tok = ini_get_section_key(txt, profile, "aws_session_token")
+            }
+        }
+    }
+    if str_len(reg) == 0 || str_len(ep) == 0 {
+        let cfg_env = env_get("AWS_CONFIG_FILE")
+        let cfg_path = if str_len(cfg_env) > 0 {
+            cfg_env
+        } else if str_len(home) > 0 {
+            f"{home}/.aws/config"
+        } else {
+            ""
+        }
+        if str_len(cfg_path) > 0 && fs_exists_str(cfg_path) == 1 {
+            let txt = fs_read_str(cfg_path)
+            let sec = if str_eq(profile, "default") { "default" } else { f"profile {profile}" }
+            if str_len(reg) == 0 {
+                reg = ini_get_section_key(txt, sec, "region")
+            }
+            if str_len(ep) == 0 {
+                ep = ini_get_section_key(txt, sec, "endpoint_url")
+            }
+        }
+    }
+    if str_len(reg) == 0 {
+        reg = "us-east-1"
+    }
+    return S3Creds {
+        access_key: ak,
+        secret_key: sk,
+        session_token: tok,
+        region: reg,
+        endpoint_url: ep,
+    }
+}
+
+pub fn creds_from_env() -> S3Creds {
+    return creds_from_profile("")
+}
+
+/// Connect to an S3 endpoint URL (`http://127.0.0.1:9000`, `https://s3.us-east-1.amazonaws.com`, or empty for AWS default).
+pub fn connect_url(endpoint_url: Str, creds: S3Creds) -> S3Client {
+    let url = if str_len(endpoint_url) > 0 {
+        endpoint_url
+    } else if str_len(creds.endpoint_url) > 0 {
+        creds.endpoint_url
+    } else {
+        f"https://s3.{creds.region}.amazonaws.com"
+    }
+    var use_tls: i64 = 0
+    var rest = url
+    if str_starts_with(url, "https://") {
+        use_tls = 1
+        rest = str_slice(url, 8, str_len(url))
+    } else if str_starts_with(url, "http://") {
+        use_tls = 0
+        rest = str_slice(url, 7, str_len(url))
+    }
+    let sl = str_index_of(rest, "/")
+    let hostport = if sl >= 0 { str_slice(rest, 0, sl) } else { rest }
+    let colon = str_index_of(hostport, ":")
+    var host = hostport
+    var port: i64 = if use_tls == 1 { 443 } else { 80 }
+    if colon > 0 {
+        host = str_slice(hostport, 0, colon)
+        let parsed = str_to_i64(str_slice(hostport, colon + 1, str_len(hostport)), port)
+        if parsed > 0 {
+            port = parsed
+        }
+    }
+    var c = if use_tls == 1 {
+        connect_tls(host, port, creds.access_key, creds.secret_key, creds.region)
+    } else {
+        connect(host, port, creds.access_key, creds.secret_key, creds.region)
+    }
+    c.session_token = creds.session_token
+    return c
+}
+
+/// Connect using standard AWS environment variables and `~/.aws/{credentials,config}` fallback.
+pub fn connect_default() -> S3Client {
+    let creds = creds_from_env()
+    return connect_url(creds.endpoint_url, creds)
+}
+
+// ============================================================================
+// Persistent HTTP/1.1 Keep-Alive S3 Client (TCP + TLS)
+// ============================================================================
+
+pub fn connect(host: Str, port: i64, access_key: Str, secret_key: Str, region: Str) -> S3Client {
+    let fd = net_tcp_connect(host, port, 10000)
+    if fd >= 0 {
+        let _ = net_tcp_set_timeout(fd, 15000)
+    }
+    return S3Client {
+        fd: fd,
+        use_tls: 0,
+        host: host,
+        port: port,
+        access_key: access_key,
+        secret_key: secret_key,
+        session_token: "",
+        region: region,
+        tx: bytebuf_new(131072),
+        rx: bytebuf_new(131072),
+        last_status: 0,
+        last_body_off: 0,
+        last_body_len: 0,
+        last_etag: "",
+        last_content_type: "",
+        last_version_id: "",
+    }
+}
+
+pub fn connect_tls(host: Str, port: i64, access_key: Str, secret_key: Str, region: Str) -> S3Client {
+    let fd = tls_connect(host, port, "", "", "", 10000)
+    if fd >= 0 {
+        let _ = tls_set_timeout(fd, 15000)
+    }
+    return S3Client {
+        fd: fd,
+        use_tls: 1,
+        host: host,
+        port: port,
+        access_key: access_key,
+        secret_key: secret_key,
+        session_token: "",
+        region: region,
+        tx: bytebuf_new(131072),
+        rx: bytebuf_new(131072),
+        last_status: 0,
+        last_body_off: 0,
+        last_body_len: 0,
+        last_etag: "",
+        last_content_type: "",
+        last_version_id: "",
+    }
+}
+
+pub fn close(c: S3Client) -> i64 {
+    if c.fd >= 0 {
+        if c.use_tls == 1 {
+            let _ = tls_close(c.fd)
+        } else {
+            let _ = net_close(c.fd)
+        }
+    }
+    let _ = buf_free(c.tx)
+    let _ = buf_free(c.rx)
+    return 0
+}
+
+pub fn host_header(c: S3Client) -> Str {
+    if (c.use_tls == 0 && c.port == 80) || (c.use_tls == 1 && c.port == 443) {
+        return c.host
+    }
+    return f"{c.host}:{c.port}"
+}
+
+pub fn transport_write_all(c: S3Client, buf: ByteBuf, off: i64, len: i64) -> i64 {
+    var sent: i64 = 0
+    while sent < len {
+        let w = if c.use_tls == 1 {
+            tls_write_buf(c.fd, buf, off + sent, len - sent)
+        } else {
+            net_write_buf(c.fd, buf, off + sent, len - sent)
+        }
+        if w <= 0 {
+            return -1
+        }
+        sent = sent + w
+    }
+    return sent
+}
+
+pub fn transport_read(c: S3Client, dst: ByteBuf, max_bytes: i64) -> i64 {
+    if c.use_tls == 1 {
+        return tls_read_buf(c.fd, dst, max_bytes)
+    }
+    return net_read_buf(c.fd, dst, max_bytes)
+}
+
+pub fn find_hdr_end(buf: ByteBuf, end: i64) -> i64 {
+    var i: i64 = 0
+    while i + 3 < end {
+        let p = buf_find_byte(buf, 13, i)
+        if p < 0 || p + 3 >= end {
+            return -1
+        }
+        if buf_get(buf, p + 1) == 10 && buf_get(buf, p + 2) == 13 && buf_get(buf, p + 3) == 10 {
+            return p
+        }
+        i = p + 1
+    }
+    return -1
+}
+
+pub fn parse_dec(buf: ByteBuf, off: i64, end: i64) -> i64 {
+    var i = off
+    while i < end {
+        let ch = buf_get(buf, i)
+        if ch != 32 && ch != 9 {
+            break
+        }
+        i = i + 1
+    }
+    var acc: i64 = 0
+    var any: i64 = 0
+    while i < end {
+        let ch = buf_get(buf, i)
+        if ch < 48 || ch > 57 {
+            break
+        }
+        acc = acc * 10 + (ch - 48)
+        any = 1
+        i = i + 1
+    }
+    if any == 0 {
+        return -1
+    }
+    return acc
+}
+
+pub fn ci_prefix(buf: ByteBuf, off: i64, end: i64, pat: Str) -> i64 {
+    let plen = str_len(pat)
+    if off < 0 || off + plen > end || off + plen > buf_len(buf) {
+        return 0
+    }
+    for j in 0..plen {
+        if (buf_get(buf, off + j) | 32) != (str_byte_at(pat, j) | 32) {
+            return 0
+        }
+    }
+    return 1
+}
+
+pub fn read_resp(inout c: S3Client, is_head: i64) -> i64 {
+    let _ = buf_clear(c.rx)
+    var hdr_end: i64 = -1
+    while true {
+        let cur = buf_len(c.rx)
+        if cur >= 4 {
+            hdr_end = find_hdr_end(c.rx, cur)
+            if hdr_end >= 0 {
+                break
+            }
+        }
+        let nr = transport_read(c, c.rx, 65536)
+        if nr <= 0 {
+            c.last_status = -1
+            c.last_body_off = 0
+            c.last_body_len = 0
+            return -1
+        }
+    }
+    let status = parse_dec(c.rx, 9, 12)
+    var content_len: i64 = 0
+    var etag: Str = ""
+    var ctype: Str = ""
+    var ver_id: Str = ""
+    let nl0 = buf_find_byte(c.rx, 10, 0)
+    var line = if nl0 >= 0 && nl0 < hdr_end { nl0 + 1 } else { hdr_end }
+    while line < hdr_end {
+        let nl = buf_find_byte(c.rx, 10, line)
+        let le_raw = if nl >= 0 && nl <= hdr_end { nl } else { hdr_end }
+        let le = if le_raw > line && buf_get(c.rx, le_raw - 1) == 13 { le_raw - 1 } else { le_raw }
+        if ci_prefix(c.rx, line, le, "content-length:") == 1 {
+            let cl = parse_dec(c.rx, line + 15, le)
+            if cl >= 0 {
+                content_len = cl
+            }
+        } else if ci_prefix(c.rx, line, le, "etag:") == 1 {
+            var vs = line + 5
+            while vs < le && (buf_get(c.rx, vs) == 32 || buf_get(c.rx, vs) == 9) {
+                vs = vs + 1
+            }
+            etag = buf_to_str(c.rx, vs, le - vs)
+        } else if ci_prefix(c.rx, line, le, "content-type:") == 1 {
+            var vs = line + 13
+            while vs < le && (buf_get(c.rx, vs) == 32 || buf_get(c.rx, vs) == 9) {
+                vs = vs + 1
+            }
+            ctype = buf_to_str(c.rx, vs, le - vs)
+        } else if ci_prefix(c.rx, line, le, "x-amz-version-id:") == 1 {
+            var vs = line + 17
+            while vs < le && (buf_get(c.rx, vs) == 32 || buf_get(c.rx, vs) == 9) {
+                vs = vs + 1
+            }
+            ver_id = buf_to_str(c.rx, vs, le - vs)
+        }
+        line = le_raw + 1
+    }
+    let body_off = hdr_end + 4
+    let expected = if is_head == 1 || status == 204 || status == 304 {
+        body_off
+    } else {
+        body_off + content_len
+    }
+    while buf_len(c.rx) < expected {
+        let need = expected - buf_len(c.rx)
+        let chunk = if need > 262144 { 262144 } else { need }
+        let nr = transport_read(c, c.rx, chunk)
+        if nr <= 0 {
+            break
+        }
+    }
+    c.last_status = status
+    c.last_body_off = body_off
+    c.last_body_len = if is_head == 1 {
+        content_len
+    } else {
+        buf_len(c.rx) - body_off
+    }
+    c.last_etag = etag
+    c.last_content_type = ctype
+    c.last_version_id = ver_id
+    return status
+}
+
+pub fn send_request(
+    inout c: S3Client,
+    method: Str,
+    path: Str,
+    query: Str,
+    extra_headers: Str,
+    body: ByteBuf,
+    body_off: i64,
+    body_len: i64,
+    is_head: i64,
+) -> i64 {
+    let hhdr = host_header(c)
+    let _ = buf_clear(c.tx)
+    let _ = buf_push_str(c.tx, method)
+    let _ = buf_push(c.tx, 32)
+    let _ = buf_push_str(c.tx, path)
+    if str_len(query) > 0 {
+        let _ = buf_push(c.tx, 63)
+        let _ = buf_push_str(c.tx, query)
+    }
+    let _ = buf_push_str(c.tx, " HTTP/1.1\r\nHost: ")
+    let _ = buf_push_str(c.tx, hhdr)
+    if body_len > 0 || str_eq(method, "PUT") || str_eq(method, "POST") {
+        let _ = buf_push_str(c.tx, "\r\nContent-Length: ")
+        let _ = buf_push_i64(c.tx, body_len)
+    }
+    if str_len(c.access_key) > 0 && str_len(c.secret_key) > 0 {
+        let amz_date = amz_date_now()
+        let payload_hash = if body_len > 0 {
+            sha256_hex_buf(body, body_off, body_len)
+        } else {
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+        let auth = sigv4_auth_header_with_token(
+            c.access_key,
+            c.secret_key,
+            c.session_token,
+            c.region,
+            method,
+            path,
+            query,
+            hhdr,
+            amz_date,
+            payload_hash,
+        )
+        let _ = buf_push_str(c.tx, "\r\nx-amz-content-sha256: ")
+        let _ = buf_push_str(c.tx, payload_hash)
+        let _ = buf_push_str(c.tx, "\r\nx-amz-date: ")
+        let _ = buf_push_str(c.tx, amz_date)
+        if str_len(c.session_token) > 0 {
+            let _ = buf_push_str(c.tx, "\r\nx-amz-security-token: ")
+            let _ = buf_push_str(c.tx, c.session_token)
+        }
+        let _ = buf_push_str(c.tx, "\r\nAuthorization: ")
+        let _ = buf_push_str(c.tx, auth)
+    }
+    if str_len(extra_headers) > 0 {
+        let _ = buf_push_str(c.tx, "\r\n")
+        let _ = buf_push_str(c.tx, extra_headers)
+    }
+    let _ = buf_push_str(c.tx, "\r\nConnection: keep-alive\r\n\r\n")
+    if body_len > 0 && body_len <= 4096 {
+        let _ = buf_push_buf(c.tx, body, body_off, body_len)
+        if transport_write_all(c, c.tx, 0, buf_len(c.tx)) < 0 {
+            return -1
+        }
+    } else {
+        if transport_write_all(c, c.tx, 0, buf_len(c.tx)) < 0 {
+            return -1
+        }
+        if body_len > 0 {
+            if transport_write_all(c, body, body_off, body_len) < 0 {
+                return -1
+            }
+        }
+    }
+    return read_resp(inout c, is_head)
+}
+
+pub fn create_bucket(inout c: S3Client, bucket: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "PUT", f"/{bucket}", "", "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn head_bucket(inout c: S3Client, bucket: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "HEAD", f"/{bucket}", "", "", empty, 0, 0, 1)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn delete_bucket(inout c: S3Client, bucket: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "DELETE", f"/{bucket}", "", "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn list_buckets(inout c: S3Client) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "GET", "/", "", "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn put_object(inout c: S3Client, bucket: Str, key: Str, body: ByteBuf, off: i64, len: i64) -> i64 {
+    return send_request(inout c, "PUT", f"/{bucket}/{key}", "", "", body, off, len, 0)
+}
+
+pub fn put_object_with_headers(
+    inout c: S3Client,
+    bucket: Str,
+    key: Str,
+    extra_headers: Str,
+    body: ByteBuf,
+    off: i64,
+    len: i64,
+) -> i64 {
+    return send_request(inout c, "PUT", f"/{bucket}/{key}", "", extra_headers, body, off, len, 0)
+}
+
+pub fn get_object(inout c: S3Client, bucket: Str, key: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "GET", f"/{bucket}/{key}", "", "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn get_object_range(inout c: S3Client, bucket: Str, key: Str, start: i64, end_incl: i64) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "GET", f"/{bucket}/{key}", "", f"Range: bytes={start}-{end_incl}", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn get_object_if_none_match(inout c: S3Client, bucket: Str, key: Str, etag: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "GET", f"/{bucket}/{key}", "", f"If-None-Match: {etag}", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn head_object(inout c: S3Client, bucket: Str, key: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "HEAD", f"/{bucket}/{key}", "", "", empty, 0, 0, 1)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn copy_object(inout c: S3Client, dst_bucket: Str, dst_key: Str, src_bucket: Str, src_key: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "PUT", f"/{dst_bucket}/{dst_key}", "", f"x-amz-copy-source: /{src_bucket}/{src_key}", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn delete_object(inout c: S3Client, bucket: Str, key: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "DELETE", f"/{bucket}/{key}", "", "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn delete_objects_xml(inout c: S3Client, bucket: Str, xml_body: Str) -> i64 {
+    let b = bytebuf_new(str_len(xml_body) + 1)
+    let _ = buf_push_str(b, xml_body)
+    let st = send_request(inout c, "POST", f"/{bucket}", "delete=", "Content-Type: application/xml", b, 0, buf_len(b), 0)
+    let _ = buf_free(b)
+    return st
+}
+
+pub fn list_objects_v2(
+    inout c: S3Client,
+    bucket: Str,
+    prefix: Str,
+    delimiter: Str,
+    max_keys: i64,
+    continuation_token: Str,
+) -> i64 {
+    // Build SigV4-sorted query string: continuation-token, delimiter, list-type, max-keys, prefix
+    let qb = bytebuf_new(256)
+    var sep: i64 = 0
+    if str_len(continuation_token) > 0 {
+        let _ = buf_push_str(qb, "continuation-token=")
+        let _ = buf_push_str(qb, uri_encode(continuation_token, 1))
+        sep = 1
+    }
+    if str_len(delimiter) > 0 {
+        if sep == 1 { let _ = buf_push(qb, 38) }
+        let _ = buf_push_str(qb, "delimiter=")
+        let _ = buf_push_str(qb, uri_encode(delimiter, 1))
+        sep = 1
+    }
+    if sep == 1 { let _ = buf_push(qb, 38) }
+    let _ = buf_push_str(qb, "list-type=2")
+    if max_keys > 0 {
+        let _ = buf_push_str(qb, "&max-keys=")
+        let _ = buf_push_i64(qb, max_keys)
+    }
+    if str_len(prefix) > 0 {
+        let _ = buf_push_str(qb, "&prefix=")
+        let _ = buf_push_str(qb, uri_encode(prefix, 1))
+    }
+    let q = buf_to_str(qb, 0, buf_len(qb))
+    let _ = buf_free(qb)
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "GET", f"/{bucket}", q, "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn create_multipart_upload(inout c: S3Client, bucket: Str, key: Str, content_type: Str) -> Str {
+    let empty = bytebuf_new(1)
+    let hdr = if str_len(content_type) > 0 { f"Content-Type: {content_type}" } else { "" }
+    let st = send_request(inout c, "POST", f"/{bucket}/{key}", "uploads=", hdr, empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    if st != 200 {
+        return ""
+    }
+    let body = buf_to_str(c.rx, c.last_body_off, c.last_body_len)
+    let p0 = str_index_of(body, "<UploadId>")
+    let p1 = str_index_of(body, "</UploadId>")
+    if p0 >= 0 && p1 > p0 + 10 {
+        return str_slice(body, p0 + 10, p1)
+    }
+    return ""
+}
+
+pub fn upload_part(
+    inout c: S3Client,
+    bucket: Str,
+    key: Str,
+    upload_id: Str,
+    part_num: i64,
+    body: ByteBuf,
+    off: i64,
+    len: i64,
+) -> i64 {
+    let q = f"partNumber={part_num}&uploadId={uri_encode(upload_id, 1)}"
+    return send_request(inout c, "PUT", f"/{bucket}/{key}", q, "", body, off, len, 0)
+}
+
+pub fn complete_multipart_upload(inout c: S3Client, bucket: Str, key: Str, upload_id: Str, xml_parts: Str) -> i64 {
+    let b = bytebuf_new(str_len(xml_parts) + 1)
+    let _ = buf_push_str(b, xml_parts)
+    let q = f"uploadId={uri_encode(upload_id, 1)}"
+    let st = send_request(inout c, "POST", f"/{bucket}/{key}", q, "Content-Type: application/xml", b, 0, buf_len(b), 0)
+    let _ = buf_free(b)
+    return st
+}
+
+pub fn abort_multipart_upload(inout c: S3Client, bucket: Str, key: Str, upload_id: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let q = f"uploadId={uri_encode(upload_id, 1)}"
+    let st = send_request(inout c, "DELETE", f"/{bucket}/{key}", q, "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn last_body_str(c: S3Client) -> Str {
+    return buf_to_str(c.rx, c.last_body_off, c.last_body_len)
+}
+
+// ============================================================================
+// Versioning, Object Tagging, Notifications/SQS, & S3 Vectors Helpers
+// ============================================================================
+
+pub fn put_bucket_versioning(inout c: S3Client, bucket: Str, enabled: i64) -> i64 {
+    let status = if enabled == 1 { "Enabled" } else { "Suspended" }
+    let xml = f"<VersioningConfiguration><Status>{status}</Status></VersioningConfiguration>"
+    let b = bytebuf_new(str_len(xml) + 1)
+    let _ = buf_push_str(b, xml)
+    let st = send_request(inout c, "PUT", f"/{bucket}", "versioning=", "Content-Type: application/xml", b, 0, buf_len(b), 0)
+    let _ = buf_free(b)
+    return st
+}
+
+pub fn get_bucket_versioning(inout c: S3Client, bucket: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "GET", f"/{bucket}", "versioning=", "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn get_object_version(inout c: S3Client, bucket: Str, key: Str, version_id: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let q = f"versionId={uri_encode(version_id, 1)}"
+    let st = send_request(inout c, "GET", f"/{bucket}/{key}", q, "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn put_object_tagging(inout c: S3Client, bucket: Str, key: Str, xml_tags: Str) -> i64 {
+    let b = bytebuf_new(str_len(xml_tags) + 1)
+    let _ = buf_push_str(b, xml_tags)
+    let st = send_request(inout c, "PUT", f"/{bucket}/{key}", "tagging=", "Content-Type: application/xml", b, 0, buf_len(b), 0)
+    let _ = buf_free(b)
+    return st
+}
+
+pub fn get_object_tagging(inout c: S3Client, bucket: Str, key: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "GET", f"/{bucket}/{key}", "tagging=", "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn delete_object_tagging(inout c: S3Client, bucket: Str, key: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "DELETE", f"/{bucket}/{key}", "tagging=", "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn put_bucket_notification(inout c: S3Client, bucket: Str, json_cfg: Str) -> i64 {
+    let b = bytebuf_new(str_len(json_cfg) + 1)
+    let _ = buf_push_str(b, json_cfg)
+    let st = send_request(inout c, "PUT", f"/{bucket}", "notification=", "Content-Type: application/json", b, 0, buf_len(b), 0)
+    let _ = buf_free(b)
+    return st
+}
+
+pub fn sqs_create_queue(inout c: S3Client, queue_name: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "PUT", f"/_sqs/{queue_name}", "", "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn sqs_send_message(inout c: S3Client, queue_name: Str, body: Str) -> i64 {
+    let b = bytebuf_new(str_len(body) + 1)
+    let _ = buf_push_str(b, body)
+    let st = send_request(inout c, "POST", f"/_sqs/{queue_name}/messages", "", "Content-Type: application/json", b, 0, buf_len(b), 0)
+    let _ = buf_free(b)
+    return st
+}
+
+pub fn sqs_receive_message(inout c: S3Client, queue_name: Str, visibility_secs: i64) -> i64 {
+    let empty = bytebuf_new(1)
+    let q = f"visibility={visibility_secs}"
+    let st = send_request(inout c, "GET", f"/_sqs/{queue_name}/messages", q, "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn sqs_delete_message(inout c: S3Client, queue_name: Str, receipt_handle: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let q = f"receipt={uri_encode(receipt_handle, 1)}"
+    let st = send_request(inout c, "DELETE", f"/_sqs/{queue_name}/messages", q, "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}
+
+pub fn vector_create_index(inout c: S3Client, vbucket: Str, index_name: Str, dim: i64, metric: Str) -> i64 {
+    let body = f"{{\"dim\":{dim},\"metric\":\"{metric}\"}}"
+    let b = bytebuf_new(str_len(body) + 1)
+    let _ = buf_push_str(b, body)
+    let st = send_request(inout c, "PUT", f"/_vectors/{vbucket}/{index_name}", "", "Content-Type: application/json", b, 0, buf_len(b), 0)
+    let _ = buf_free(b)
+    return st
+}
+
+pub fn vector_put(inout c: S3Client, vbucket: Str, index_name: Str, key: Str, vec_csv: Str, meta_json: Str) -> i64 {
+    let body = if str_len(meta_json) > 0 { f"{vec_csv}\n{meta_json}" } else { vec_csv }
+    let b = bytebuf_new(str_len(body) + 1)
+    let _ = buf_push_str(b, body)
+    let st = send_request(inout c, "PUT", f"/_vectors/{vbucket}/{index_name}/vec/{key}", "", "Content-Type: text/plain", b, 0, buf_len(b), 0)
+    let _ = buf_free(b)
+    return st
+}
+
+pub fn vector_query(inout c: S3Client, vbucket: Str, index_name: Str, vec_csv: Str, top_k: i64, filter_sub: Str) -> i64 {
+    let b = bytebuf_new(str_len(vec_csv) + 1)
+    let _ = buf_push_str(b, vec_csv)
+    let q = if str_len(filter_sub) > 0 {
+        f"filter={uri_encode(filter_sub, 1)}&topK={top_k}"
+    } else {
+        f"topK={top_k}"
+    }
+    let st = send_request(inout c, "POST", f"/_vectors/{vbucket}/{index_name}/query", q, "Content-Type: text/plain", b, 0, buf_len(b), 0)
+    let _ = buf_free(b)
+    return st
+}
+
+pub fn vector_delete(inout c: S3Client, vbucket: Str, index_name: Str, key: Str) -> i64 {
+    let empty = bytebuf_new(1)
+    let st = send_request(inout c, "DELETE", f"/_vectors/{vbucket}/{index_name}/vec/{key}", "", "", empty, 0, 0, 0)
+    let _ = buf_free(empty)
+    return st
+}

@@ -1043,6 +1043,14 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_sqlite_bind_str as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_sqlite_bind_buf",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_bind_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sqlite_col_to_buf",
+            tektite_runtime::stdlib_abi::tk_rt_sqlite_col_to_buf as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_sqlite_bind_null",
             tektite_runtime::stdlib_abi::tk_rt_sqlite_bind_null as *const u8,
         );
@@ -1375,6 +1383,18 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_web_match_id as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_web_router_add_id",
+            tektite_runtime::stdlib_abi::tk_rt_web_router_add_id as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_web_router_match_buf",
+            tektite_runtime::stdlib_abi::tk_rt_web_router_match_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_tektite_build_project",
+            tektite_runtime::stdlib_abi::tk_rt_tektite_build_project as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_web_params_json",
             tektite_runtime::stdlib_abi::tk_rt_web_params_json as *const u8,
         );
@@ -1393,6 +1413,22 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_regex_find_bounds",
             tektite_runtime::stdlib_abi::tk_rt_regex_find_bounds as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_find_bounds_buf",
+            tektite_runtime::stdlib_abi::tk_rt_regex_find_bounds_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_find_all_bounds_buf",
+            tektite_runtime::stdlib_abi::tk_rt_regex_find_all_bounds_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_replace_all_buf",
+            tektite_runtime::stdlib_abi::tk_rt_regex_replace_all_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_is_match_buf",
+            tektite_runtime::stdlib_abi::tk_rt_regex_is_match_buf as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_regex_captures_json",
@@ -2135,6 +2171,34 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_buf_fill as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_buf_copy_range",
+            tektite_runtime::stdlib_abi::tk_rt_buf_copy_range as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_buf_find_byte_range",
+            tektite_runtime::stdlib_abi::tk_rt_buf_find_byte_range as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_buf_push_f64_bits",
+            tektite_runtime::stdlib_abi::tk_rt_buf_push_f64_bits as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_buf_parse_i64_range",
+            tektite_runtime::stdlib_abi::tk_rt_buf_parse_i64_range as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_buf_parse_f64_range_bits",
+            tektite_runtime::stdlib_abi::tk_rt_buf_parse_f64_range_bits as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_dot_f64_range_bits",
+            tektite_runtime::stdlib_abi::tk_rt_arr_dot_f64_range_bits as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_buf_sha256_hex_range",
+            tektite_runtime::stdlib_abi::tk_rt_buf_sha256_hex_range as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_buf_push_buf",
             tektite_runtime::stdlib_abi::tk_rt_buf_push_buf as *const u8,
         );
@@ -2185,6 +2249,14 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_buf_count_byte",
             tektite_runtime::stdlib_abi::tk_rt_buf_count_byte as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_buf_hash_fnv64",
+            tektite_runtime::stdlib_abi::tk_rt_buf_hash_fnv64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_buf_hash_wyhash",
+            tektite_runtime::stdlib_abi::tk_rt_buf_hash_wyhash as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_buf_cmp",
@@ -2349,6 +2421,14 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_crypto_sha256_buf",
             tektite_runtime::stdlib_abi::tk_rt_crypto_sha256_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_crypto_sha256_range",
+            tektite_runtime::stdlib_abi::tk_rt_crypto_sha256_range as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_crypto_hmac_sha256_range",
+            tektite_runtime::stdlib_abi::tk_rt_crypto_hmac_sha256_range as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_crypto_sha512_buf",
@@ -4734,6 +4814,16 @@ impl ClifJit {
                 &[types::I64, types::I64, types::I64],
             ),
             (
+                "sqlite_bind_buf",
+                "tk_rt_sqlite_bind_buf",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "sqlite_col_to_buf",
+                "tk_rt_sqlite_col_to_buf",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
                 "sqlite_bind_null",
                 "tk_rt_sqlite_bind_null",
                 &[types::I64, types::I64],
@@ -5008,6 +5098,38 @@ impl ClifJit {
                 "tk_rt_web_match_id",
                 &[types::I64, types::I64, types::I64],
             ),
+            (
+                "web_router_route_id",
+                "tk_rt_web_route_id",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "web_router_match_id",
+                "tk_rt_web_match_id",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "web_router_add_id",
+                "tk_rt_web_router_add_id",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "web_router_match_buf",
+                "tk_rt_web_router_match_buf",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "tektite_build_project",
+                "tk_rt_tektite_build_project",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
             ("web_params_json", "tk_rt_web_params_json", &[]),
             ("regex_compile", "tk_rt_regex_compile", &[types::I64]),
             (
@@ -5020,6 +5142,35 @@ impl ClifJit {
                 "regex_find_bounds",
                 "tk_rt_regex_find_bounds",
                 &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "regex_find_bounds_buf",
+                "tk_rt_regex_find_bounds_buf",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "regex_find_all_bounds_buf",
+                "tk_rt_regex_find_all_bounds_buf",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "regex_replace_all_buf",
+                "tk_rt_regex_replace_all_buf",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "regex_is_match_buf",
+                "tk_rt_regex_is_match_buf",
+                &[types::I64, types::I64, types::I64, types::I64],
             ),
             (
                 "regex_captures_json",
@@ -5366,6 +5517,41 @@ impl ClifJit {
                 &[types::I64, types::I64, types::I64, types::I64],
             ),
             (
+                "buf_copy_range",
+                "tk_rt_buf_copy_range",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "buf_find_byte_range",
+                "tk_rt_buf_find_byte_range",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "buf_push_f64_bits",
+                "tk_rt_buf_push_f64_bits",
+                &[types::I64, types::I64],
+            ),
+            (
+                "buf_parse_i64_range",
+                "tk_rt_buf_parse_i64_range",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "buf_parse_f64_range_bits",
+                "tk_rt_buf_parse_f64_range_bits",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "arr_dot_f64_range_bits",
+                "tk_rt_arr_dot_f64_range_bits",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "buf_sha256_hex_range",
+                "tk_rt_buf_sha256_hex_range",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
                 "buf_push_buf",
                 "tk_rt_buf_push_buf",
                 &[types::I64, types::I64, types::I64, types::I64],
@@ -5429,6 +5615,16 @@ impl ClifJit {
                 "buf_count_byte",
                 "tk_rt_buf_count_byte",
                 &[types::I64, types::I64],
+            ),
+            (
+                "buf_hash_fnv64",
+                "tk_rt_buf_hash_fnv64",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "buf_hash_wyhash",
+                "tk_rt_buf_hash_wyhash",
+                &[types::I64, types::I64, types::I64],
             ),
             (
                 "buf_cmp",
@@ -5580,6 +5776,24 @@ impl ClifJit {
                 "crypto_sha256_buf",
                 "tk_rt_crypto_sha256_buf",
                 &[types::I64, types::I64],
+            ),
+            (
+                "crypto_sha256_range",
+                "tk_rt_crypto_sha256_range",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "crypto_hmac_sha256_range",
+                "tk_rt_crypto_hmac_sha256_range",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
             ),
             (
                 "crypto_sha512_buf",

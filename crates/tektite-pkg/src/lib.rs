@@ -282,24 +282,27 @@ impl Manifest {
             declared_capabilities: declared,
             allow_sys_raw,
             per_file_sys_raw: BTreeMap::new(),
+            per_file_proc_exec: BTreeMap::new(),
         }
     }
 
     /// Enforce capability ceilings for all dependencies in `lockfile`:
-    /// a dependency declaring `sys_raw` MUST be explicitly granted `allow_capabilities = ["sys_raw"]`
-    /// in the root application's `tektite.toml`.
+    /// a dependency declaring `sys_raw` or `proc_exec` MUST be explicitly granted that capability
+    /// via `allow_capabilities = [...]` in the root application's `tektite.toml`.
     pub fn verify_dependency_capabilities(&self, lockfile: &Lockfile) -> Result<(), PkgError> {
         for pkg in &lockfile.packages {
-            if pkg.capabilities.iter().any(|c| c == "sys_raw") {
-                let granted = self
-                    .dependencies
-                    .get(&pkg.name)
-                    .is_some_and(|d| d.allow_capabilities().iter().any(|c| c == "sys_raw"));
-                if !granted {
-                    return Err(PkgError::CapabilityViolation(format!(
-                        "dependency `{}` requires `sys_raw`, but root package `{}` does not set `allow_capabilities = [\"sys_raw\"]` for it",
-                        pkg.name, self.package.name
-                    )));
+            for cap in ["sys_raw", "proc_exec"] {
+                if pkg.capabilities.iter().any(|c| c == cap) {
+                    let granted = self
+                        .dependencies
+                        .get(&pkg.name)
+                        .is_some_and(|d| d.allow_capabilities().iter().any(|c| c == cap));
+                    if !granted {
+                        return Err(PkgError::CapabilityViolation(format!(
+                            "dependency `{}` requires `{cap}`, but root package `{}` does not set `allow_capabilities = [\"{cap}\"]` for it",
+                            pkg.name, self.package.name
+                        )));
+                    }
                 }
             }
         }

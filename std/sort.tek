@@ -270,17 +270,61 @@ pub fn radix_sort_nonneg(data: SliceMut<i64>) -> i64 {
     if n <= 32 {
         return insertion_sort(data)
     }
-    var max_v: i64 = 0
-    for i in 0..n {
+    var min_v: i64 = data[0]
+    if min_v < 0 {
+        return quicksort(data)
+    }
+    var max_v: i64 = min_v
+    var prev: i64 = min_v
+    var sorted = true
+    for i in 1..n {
         let v = data[i]
         if v < 0 {
             return quicksort(data)
+        }
+        if v < prev {
+            sorted = false
+        }
+        prev = v
+        if v < min_v {
+            min_v = v
         }
         if v > max_v {
             max_v = v
         }
     }
-    if max_v == 0 {
+    if sorted || max_v == min_v {
+        return n
+    }
+    let span = max_v - min_v
+    if span <= 65536 && n >= 2048 {
+        let buckets = span + 1
+        let cnt_arr = intarr_new(buckets)
+        let _ = arr_resize(cnt_arr, buckets)
+        let cnt = cnt_arr.as_mut_slice()
+        for i in 0..n {
+            let b = data[i] - min_v
+            if b >= 0 && b < cnt.len() {
+                cnt[b] = cnt[b] + 1
+            }
+        }
+        var out_idx: i64 = 0
+        for b in 0..buckets {
+            if b < cnt.len() {
+                let c = cnt[b]
+                if c > 0 {
+                    let val = b + min_v
+                    let end = out_idx + c
+                    if end <= n {
+                        for k in out_idx..end {
+                            data[k] = val
+                        }
+                    }
+                    out_idx = end
+                }
+            }
+        }
+        let _ = arr_free(cnt_arr)
         return n
     }
     let tmp_arr = intarr_new(n)
@@ -360,5 +404,7 @@ pub fn radix_sort_nonneg(data: SliceMut<i64>) -> i64 {
             }
         }
     }
+    let _ = arr_free(cnt_arr)
+    let _ = arr_free(tmp_arr)
     return n
 }

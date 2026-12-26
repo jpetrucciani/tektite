@@ -279,6 +279,7 @@ pub struct TypeEnv {
     pub const_strs: BTreeMap<String, String>,
     pub const_arrays: BTreeMap<String, (Ty, Vec<i64>)>,
     pub imported_namespaces: BTreeSet<String>,
+    pub std_namespaces: BTreeSet<String>,
 }
 
 impl TypeEnv {

@@ -25,6 +25,15 @@ pub enum Visibility {
     Pub,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum InlineHint {
+    #[default]
+    None,
+    Inline,
+    Always,
+    Never,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Attr {
     Export(ExportTarget, Span),
@@ -42,6 +51,10 @@ pub enum Attr {
         max_heap_allocs: u64,
         span: Span,
     },
+    Inline(InlineHint, Span),
+    Hot(Span),
+    Cold(Span),
+    ThreadedDispatch(Span),
 }
 
 /// Optional inline `arg(...)` metadata on a `derive(Cli)` struct field.

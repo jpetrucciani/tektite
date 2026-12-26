@@ -78,9 +78,12 @@ fn is_inlinable_leaf(f: &MirFunction, local_names: &BTreeSet<String>) -> bool {
         || f.name.starts_with("__test_")
         || f.name.starts_with("__bench_")
         || f.name.starts_with("__tk_drop_")
+        || f.codegen_hints.cold
+        || f.codegen_hints.inline == tektite_syntax::ast::InlineHint::Never
     {
         return false;
     }
+    let force_inline = f.codegen_hints.inline == tektite_syntax::ast::InlineHint::Always;
     let has_heavy_container = f.params.iter().any(|p| {
         matches!(
             p.ty,
@@ -102,7 +105,9 @@ fn is_inlinable_leaf(f: &MirFunction, local_names: &BTreeSet<String>) -> bool {
                 | MirType::Bytes
         )
     });
-    let (max_blocks, max_insts) = if has_heavy_container {
+    let (max_blocks, max_insts) = if force_inline {
+        (24, 160)
+    } else if has_heavy_container {
         (6, 32)
     } else {
         (18, 96)
@@ -647,59 +652,311 @@ fn inline_call_site(
 }
 
 /// Promote inlined `inout` pointer locals back to direct register `LoadLocal`/`StoreLocal`
-/// when every store to a pointer local comes from a single `AddrOfLocal(_, target)` and the
-/// address never escapes into a remaining `Call`.
+/// when every store to a pointer local comes (directly or transitively) from a single
+/// `AddrOfLocal(_, target)` and the pointer never escapes into a remaining `Call` or
+/// non-promoted local, AND collapse inlined pointer locals that merely forward an immutable
+/// `is_inout_ptr` function parameter (`rec(inout p) -> adv(inout p)`).
 fn promote_inlined_inout_ptrs(func: &mut MirFunction) {
-    // 1. Track every VReg produced by `AddrOfLocal(v, target)`
-    let mut addr_of_vreg: BTreeMap<VReg, LocalId> = BTreeMap::new();
-    let mut escaped_vregs: BTreeSet<VReg> = BTreeSet::new();
-    let mut ptr_local_sources: BTreeMap<LocalId, Vec<Option<LocalId>>> = BTreeMap::new();
+    let param_locals: BTreeSet<LocalId> = func.params.iter().map(|p| p.local).collect();
+    let inout_ptr_locals: BTreeSet<LocalId> = func
+        .locals
+        .iter()
+        .filter(|l| l.is_inout_ptr)
+        .map(|l| l.id)
+        .collect();
+    if inout_ptr_locals.is_empty() {
+        return;
+    }
 
+    // Helper: visit every VReg read by an instruction (other than the ptr operand of LoadPtr/StorePtr
+    // or a StoreLocal into a specific set of locals, when checking escapes).
+    let inst_reads_vreg = |inst: &MirInst, v: VReg| -> bool {
+        match inst {
+            MirInst::StoreLocal(_, s)
+            | MirInst::LoadPtr(_, s, _)
+            | MirInst::UnaryOp(_, _, s)
+            | MirInst::CastIntToFloat(_, s)
+            | MirInst::CastFloatToInt(_, s)
+            | MirInst::F64ToBits(_, s)
+            | MirInst::I64ToF64Bits(_, s)
+            | MirInst::SimdSplatF64(_, s)
+            | MirInst::SimdSplatI64(_, s)
+            | MirInst::SimdLoadF64x2 { idx: s, .. }
+            | MirInst::SimdLoadI64x2 { idx: s, .. }
+            | MirInst::SimdReduceAddF64(_, s)
+            | MirInst::SimdReduceAddI64(_, s)
+            | MirInst::SliceLoad { idx: s, .. }
+            | MirInst::BitStructFieldLoad { base_ptr: s, .. }
+            | MirInst::ConstArrayLoad { idx: s, .. }
+            | MirInst::StructField { base: s, .. }
+            | MirInst::Assume(s)
+            | MirInst::Assert { cond: s, .. }
+            | MirInst::ClockSleep(s)
+            | MirInst::ParquetVwap { min_px: s, .. }
+            | MirInst::PrintInt(s)
+            | MirInst::PrintFloat(s) => *s == v,
+            MirInst::StorePtr(p, val) => *p == v || *val == v,
+            MirInst::SliceStore { idx: a, val: b, .. }
+            | MirInst::BinOp(_, _, a, b)
+            | MirInst::SimdBinOp(_, _, a, b)
+            | MirInst::SliceRangeEq {
+                start: a, end: b, ..
+            }
+            | MirInst::AssertEq { lhs: a, rhs: b, .. } => *a == v || *b == v,
+            MirInst::StructConstruct { fields, .. } => fields.iter().any(|(_, fv)| *fv == v),
+            MirInst::Call { args, .. } => args.contains(&v),
+            _ => false,
+        }
+    };
+    let term_reads_vreg = |term: &Terminator, v: VReg| -> bool {
+        match term {
+            Terminator::Branch { cond, .. } => *cond == v,
+            Terminator::SwitchInt { scrutinee, .. } => *scrutinee == v,
+            Terminator::Return(Some(rv)) => *rv == v,
+            _ => false,
+        }
+    };
+
+    // Pass 1: Collapse inlined non-param `is_inout_ptr` locals that strictly copy an immutable
+    // `is_inout_ptr` parameter (transitively), e.g. `rec(inout p) -> adv(inout p)`.
+    // Only collapse when the local's own address is never taken.
+    let mut addr_taken_locals: BTreeSet<LocalId> = BTreeSet::new();
+    let mut written_params: BTreeSet<LocalId> = BTreeSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                MirInst::AddrOfLocal(_, target) => {
+                    addr_taken_locals.insert(*target);
+                }
+                MirInst::StoreLocal(lid, _) if param_locals.contains(lid) => {
+                    written_params.insert(*lid);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut vreg_load_local: BTreeMap<VReg, LocalId> = BTreeMap::new();
+    let mut ptr_store_srcs: BTreeMap<LocalId, Vec<VReg>> = BTreeMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                MirInst::LoadLocal(v, lid) => {
+                    vreg_load_local.insert(*v, *lid);
+                }
+                MirInst::StoreLocal(lid, src) if inout_ptr_locals.contains(lid) => {
+                    ptr_store_srcs.entry(*lid).or_default().push(*src);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut param_alias: BTreeMap<LocalId, LocalId> = BTreeMap::new();
+    for &pl in &param_locals {
+        if inout_ptr_locals.contains(&pl) && !written_params.contains(&pl) {
+            param_alias.insert(pl, pl);
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (&pl, srcs) in &ptr_store_srcs {
+            if param_locals.contains(&pl)
+                || addr_taken_locals.contains(&pl)
+                || param_alias.contains_key(&pl)
+                || srcs.is_empty()
+            {
+                continue;
+            }
+            let mut root: Option<LocalId> = None;
+            let mut ok = true;
+            for sv in srcs {
+                if let Some(&src_lid) = vreg_load_local.get(sv)
+                    && let Some(&r) = param_alias.get(&src_lid)
+                {
+                    if let Some(prev) = root {
+                        if prev != r {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        root = Some(r);
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && let Some(r) = root {
+                param_alias.insert(pl, r);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let non_param_aliases: BTreeMap<LocalId, LocalId> = param_alias
+        .into_iter()
+        .filter(|(k, _)| !param_locals.contains(k))
+        .collect();
+    if !non_param_aliases.is_empty() {
+        for bb in &mut func.blocks {
+            let mut new_insts = Vec::with_capacity(bb.insts.len());
+            for inst in &bb.insts {
+                match inst {
+                    MirInst::StoreLocal(lid, _) if non_param_aliases.contains_key(lid) => {}
+                    MirInst::LoadLocal(dst, lid) => {
+                        if let Some(&root) = non_param_aliases.get(lid) {
+                            new_insts.push(MirInst::LoadLocal(*dst, root));
+                        } else {
+                            new_insts.push(inst.clone());
+                        }
+                    }
+                    other => new_insts.push(other.clone()),
+                }
+            }
+            bb.insts = new_insts;
+        }
+    }
+
+    // Pass 2: Promote chains of non-param `is_inout_ptr` locals rooted at a single
+    // `AddrOfLocal(_, target)` back to direct `LoadLocal`/`StoreLocal` on `target`!
+    let mut addr_of_vreg: BTreeMap<VReg, LocalId> = BTreeMap::new();
+    vreg_load_local.clear();
+    ptr_store_srcs.clear();
+    addr_taken_locals.clear();
     for bb in &func.blocks {
         for inst in &bb.insts {
             match inst {
                 MirInst::AddrOfLocal(v, target) => {
                     addr_of_vreg.insert(*v, *target);
+                    addr_taken_locals.insert(*target);
                 }
-                MirInst::Call { args, .. } => {
-                    for a in args {
-                        escaped_vregs.insert(*a);
-                    }
+                MirInst::LoadLocal(v, lid) => {
+                    vreg_load_local.insert(*v, *lid);
                 }
-                MirInst::StoreLocal(lid, src) => {
-                    let is_ptr = func
-                        .locals
-                        .iter()
-                        .find(|l| l.id == *lid)
-                        .is_some_and(|l| l.is_inout_ptr);
-                    if is_ptr {
-                        ptr_local_sources
-                            .entry(*lid)
-                            .or_default()
-                            .push(addr_of_vreg.get(src).copied());
-                    }
+                MirInst::StoreLocal(lid, src) if inout_ptr_locals.contains(lid) => {
+                    ptr_store_srcs.entry(*lid).or_default().push(*src);
                 }
                 _ => {}
             }
         }
     }
 
-    // A pointer local is uniquely aliased to `target` if every StoreLocal to it stores `AddrOfLocal(target)`
-    // and it's not a function parameter itself.
-    let param_locals: BTreeSet<LocalId> = func.params.iter().map(|p| p.local).collect();
+    // Fixed-point transitive resolution: `pl -> target` if every StoreLocal to `pl` is either
+    // `AddrOfLocal(target)` or `LoadLocal(prev_pl)` where `prev_pl -> target`.
     let mut ptr_local_to_target: BTreeMap<LocalId, LocalId> = BTreeMap::new();
-    for (pl, srcs) in &ptr_local_sources {
-        if param_locals.contains(pl) || srcs.is_empty() {
-            continue;
+    loop {
+        let mut changed = false;
+        for (&pl, srcs) in &ptr_store_srcs {
+            if param_locals.contains(&pl)
+                || addr_taken_locals.contains(&pl)
+                || ptr_local_to_target.contains_key(&pl)
+                || srcs.is_empty()
+            {
+                continue;
+            }
+            let mut target_opt: Option<LocalId> = None;
+            let mut ok = true;
+            for sv in srcs {
+                let resolved = addr_of_vreg.get(sv).copied().or_else(|| {
+                    vreg_load_local
+                        .get(sv)
+                        .and_then(|src_lid| ptr_local_to_target.get(src_lid).copied())
+                });
+                if let Some(t) = resolved {
+                    if let Some(prev) = target_opt {
+                        if prev != t {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        target_opt = Some(t);
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && let Some(t) = target_opt {
+                ptr_local_to_target.insert(pl, t);
+                changed = true;
+            }
         }
-        if let Some(first) = srcs[0]
-            && srcs.iter().all(|s| *s == Some(first))
-        {
-            ptr_local_to_target.insert(*pl, first);
+        if !changed {
+            break;
         }
     }
     if ptr_local_to_target.is_empty() {
         return;
+    }
+
+    // Iteratively drop any `pl` from `ptr_local_to_target` whose loaded pointer VReg escapes
+    // into any use other than `LoadPtr(_, v, _)`, `StorePtr(v, _)`, or `StoreLocal(dst, v)`
+    // where `dst` is also in `ptr_local_to_target`!
+    loop {
+        let mut bad: BTreeSet<LocalId> = BTreeSet::new();
+        let mut ptr_vreg_owner: BTreeMap<VReg, LocalId> = BTreeMap::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let MirInst::LoadLocal(v, lid) = inst
+                    && ptr_local_to_target.contains_key(lid)
+                {
+                    ptr_vreg_owner.insert(*v, *lid);
+                }
+            }
+        }
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    MirInst::LoadPtr(_, _, _) => {}
+                    MirInst::StorePtr(_, val) => {
+                        if let Some(&owner) = ptr_vreg_owner.get(val) {
+                            bad.insert(owner);
+                        }
+                    }
+                    MirInst::StoreLocal(dst_lid, src) => {
+                        if let Some(&owner) = ptr_vreg_owner.get(src)
+                            && !ptr_local_to_target.contains_key(dst_lid)
+                        {
+                            bad.insert(owner);
+                        }
+                    }
+                    other => {
+                        for (&pv, &owner) in &ptr_vreg_owner {
+                            if inst_reads_vreg(other, pv) {
+                                bad.insert(owner);
+                            }
+                        }
+                    }
+                }
+            }
+            for (&pv, &owner) in &ptr_vreg_owner {
+                if term_reads_vreg(&bb.term, pv) {
+                    bad.insert(owner);
+                }
+            }
+        }
+        // Also drop any `pl` whose source depended on a `bad` local.
+        for (&pl, srcs) in &ptr_store_srcs {
+            if ptr_local_to_target.contains_key(&pl)
+                && srcs.iter().any(|sv| {
+                    vreg_load_local
+                        .get(sv)
+                        .is_some_and(|src_lid| bad.contains(src_lid))
+                })
+            {
+                bad.insert(pl);
+            }
+        }
+        if bad.is_empty() {
+            break;
+        }
+        for pl in bad {
+            ptr_local_to_target.remove(&pl);
+        }
+        if ptr_local_to_target.is_empty() {
+            return;
+        }
     }
 
     // Track `LoadLocal(v, pl)` where `pl -> target`
@@ -714,21 +971,7 @@ fn promote_inlined_inout_ptrs(func: &mut MirFunction) {
         }
     }
 
-    // Check none of those loaded pointer vregs escape into a Call
-    for bb in &func.blocks {
-        for inst in &bb.insts {
-            if let MirInst::Call { args, .. } = inst {
-                for a in args {
-                    if ptr_vreg_to_target.contains_key(a) {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    // Rewrite LoadPtr/StorePtr into direct LoadLocal/StoreLocal and drop dead AddrOfLocal/StoreLocal/LoadLocal
-    let mut used_addr_vregs: BTreeSet<VReg> = BTreeSet::new();
+    // Rewrite LoadPtr/StorePtr into direct LoadLocal/StoreLocal and drop dead StoreLocal/LoadLocal
     for bb in &mut func.blocks {
         let mut new_insts = Vec::with_capacity(bb.insts.len());
         for inst in &bb.insts {
@@ -747,9 +990,7 @@ fn promote_inlined_inout_ptrs(func: &mut MirFunction) {
                         new_insts.push(inst.clone());
                     }
                 }
-                MirInst::StoreLocal(lid, src) if ptr_local_to_target.contains_key(lid) => {
-                    used_addr_vregs.insert(*src);
-                }
+                MirInst::StoreLocal(lid, _) if ptr_local_to_target.contains_key(lid) => {}
                 MirInst::LoadLocal(_, lid) if ptr_local_to_target.contains_key(lid) => {}
                 other => new_insts.push(other.clone()),
             }
@@ -757,12 +998,21 @@ fn promote_inlined_inout_ptrs(func: &mut MirFunction) {
         bb.insts = new_insts;
     }
 
-    // Remove dead AddrOfLocal instructions that were only fed into promoted pointer locals
+    // Remove dead `AddrOfLocal(v, _)` ONLY when `v` has zero remaining reads anywhere in `func`!
+    let mut still_used: BTreeSet<VReg> = BTreeSet::new();
+    for &av in addr_of_vreg.keys() {
+        for bb in &func.blocks {
+            if bb.insts.iter().any(|ins| inst_reads_vreg(ins, av)) || term_reads_vreg(&bb.term, av)
+            {
+                still_used.insert(av);
+                break;
+            }
+        }
+    }
     for bb in &mut func.blocks {
         bb.insts.retain(|inst| {
             if let MirInst::AddrOfLocal(v, _) = inst
-                && used_addr_vregs.contains(v)
-                && !escaped_vregs.contains(v)
+                && !still_used.contains(v)
             {
                 return false;
             }
