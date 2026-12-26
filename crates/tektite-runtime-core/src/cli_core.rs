@@ -72,6 +72,8 @@ pub struct ParsedMatches {
     pub error: String,
 }
 
+// Share key normalization across parsing, help and shell completion code in CLI binaries.
+#[inline(never)]
 fn norm_key(s: &str) -> String {
     s.trim().replace('_', "-")
 }
