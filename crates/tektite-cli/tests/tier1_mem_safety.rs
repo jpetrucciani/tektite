@@ -1,6 +1,9 @@
 //! Tier 1 Memory Safety (TSan + LeakSanitizer `detect_leaks=1` + Overflow/Tombstone/ABA)
 //! and Tier 2 Compiler DoS & LSP JSON-RPC Fuzzing Suite.
 
+#[path = "support/tsan.rs"]
+mod tsan;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -123,7 +126,7 @@ pub fn main() -> i64 needs { Stdout } {
         .output()
         .expect("build tsan");
     if st_tsan.status.success() {
-        let run_tsan = Command::new(&tsan_bin).output().expect("run tsan");
+        let run_tsan = tsan::run(&tsan_bin);
         assert!(
             run_tsan.status.success() && run_tsan.stderr.is_empty(),
             "TSan FAILED (data race detected!):\nstatus={:?}\nstderr={}",
