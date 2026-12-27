@@ -34,12 +34,13 @@ Source (.tek) -> Lexer/Parser (tektite-syntax) -> HIR + BLAKE3 CAS (tektite-hir)
 
 ## 4. Batteries-Included, Tree-Shaken Stdlib
 
-Ships with the compiler across **41 `std/*.tek` modules** (see [Standard Library](/STDLIB)):
+The compiler ships with **62 `std/*.tek` modules**. Selected modules are listed below. See [Standard Library](/STDLIB) for details.
 
 - **CLI & MCP:** `std::cli` (subcommands, env precedence, bash/zsh/fish completions, manpages) and `std::mcp` (JSON-RPC 2.0 MCP server).
 - **Core, Systems & Plan 9:** `std::fs`, `std::io`, `std::sys`, `std::sys_raw`, `std::bytes`, `std::regex`, `std::log`, `std::config`, `std::compress`, `std::crypto`, `std::auth`, `std::ns`, `std::ninep`, `std::ninep_l`, `std::rfork`, `std::pipe`, `std::plumber`, `std::nursery`, `std::chan`, `std::mux`, `std::sim`, `std::trace`, `std::test`.
-- **Networking, Web, TUI & Formats:** `std::net`, `std::net_l3`, `std::http`, `std::web`, `std::web_http`, `std::web_router`, `std::tui`, `std::db`, `std::json`, `std::toml`.
-- **Data:** `std::table`, `std::parquet`, `std::arrow`, `std::csv`, `std::sqlite`, `std::vec`.
+- **Networking, Web, TUI & Formats:** `std::net`, `std::net_l3`, `std::http`, `std::s3` (S3 client and SigV4 signing), `std::web`, `std::web_http`, `std::web_router`, `std::tui`, `std::db`, `std::json`, `std::toml`.
+- **Browser WASM:** `std::dom`, `std::dom_ui`, `std::dom_charts`.
+- **Data:** `std::table`, `std::parquet` (columnar writes and JSON reads), `std::arrow`, `std::csv`, `std::sqlite`, `std::vec`.
 
 Zero-runtime binaries compile to **~15.6 KB** (`< 1 KB` with `--standalone`).
 
