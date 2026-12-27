@@ -1100,8 +1100,14 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                 (t.starts_with("import ") && !t.starts_with("import std::"))
                     || t.starts_with("//! schema:")
             });
-            let shebang_cache_key =
-                format!("sys_raw={}\0{src}", u8::from(run_policy.allow_sys_raw));
+            let policy_key = format!(
+                "sys_raw={}\0proc_exec={}\0",
+                u8::from(run_policy.allow_sys_raw),
+                u8::from(run_policy.declared_capabilities.contains("proc_exec")),
+            );
+            let shebang_cache_key = format!("{policy_key}{src}");
+            let dispatch_path =
+                std::cell::LazyCell::new(|| cli_dispatch_cache_path(&entry, &src, &policy_key));
             let cache = ShebangCache::new(ShebangCache::default_dir());
             if !jit
                 && !no_cache
@@ -1118,7 +1124,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                             .map_err(|e| e.to_string())?;
                         return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
                     }
-                } else if let Some(tag) = lookup_cli_dispatch_cache(&entry, &shebang_cache_key) {
+                } else if let Some(tag) = lookup_cli_dispatch_cache(&dispatch_path) {
                     return dispatch_cached_cli_app(&tag, &args);
                 }
             }
@@ -1137,7 +1143,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                 }
                 if let Some(tag) = detect_cli_app_tag(&unit, !args.is_empty()) {
                     if !no_cache && !jit {
-                        store_cli_dispatch_cache(&entry, &src, tag);
+                        store_cli_dispatch_cache(&dispatch_path, tag);
                     }
                     if tag == "cli_grep" && jit {
                         // Explicit `--jit`: run user's Cranelift-compiled `count_matches` directly
@@ -2815,11 +2821,11 @@ fn resolve_confined_schema_path(base_dir: &Path, rel: &str) -> Result<PathBuf, S
     Ok(canon_target)
 }
 
-/// Content-addressed hash over `.tek` source AND any referenced `//! schema:` files so edits
-/// to either source or external schemas invalidate the dispatch cache immediately.
-fn cli_dispatch_cache_path(entry: &Path, src: &str) -> PathBuf {
+/// Hash policy separately so a first-line `//! schema:` directive remains visible.
+fn cli_dispatch_cache_path(entry: &Path, src: &str, policy_key: &str) -> PathBuf {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"tektite-cli-dispatch-v1:");
+    hasher.update(b"tektite-cli-dispatch-v2:");
+    hasher.update(policy_key.as_bytes());
     hasher.update(src.as_bytes());
     let base_dir = entry.parent().unwrap_or_else(|| Path::new("."));
     for line in src.lines() {
@@ -2844,19 +2850,17 @@ fn cli_dispatch_cache_path(entry: &Path, src: &str) -> PathBuf {
         .join(format!("{hex}.tag"))
 }
 
-fn lookup_cli_dispatch_cache(entry: &Path, src: &str) -> Option<String> {
-    let p = cli_dispatch_cache_path(entry, src);
-    std::fs::read_to_string(p)
+fn lookup_cli_dispatch_cache(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_string())
 }
 
-fn store_cli_dispatch_cache(entry: &Path, src: &str, tag: &str) {
-    let p = cli_dispatch_cache_path(entry, src);
-    if let Some(dir) = p.parent() {
+fn store_cli_dispatch_cache(path: &Path, tag: &str) {
+    if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(p, tag);
+    let _ = std::fs::write(path, tag);
 }
 
 /// Transparently compile any `//! schema: <path>` directives (and `tektite.toml` `[[codegen]]`
