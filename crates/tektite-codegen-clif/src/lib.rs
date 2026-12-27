@@ -4460,8 +4460,16 @@ impl ClifJit {
                 "tk_rt_parquet_writer_push_str",
                 &[types::I64, types::I64, types::I64],
             ),
-            ("parquet_writer_flush", "tk_rt_parquet_writer_flush", &[types::I64]),
-            ("parquet_writer_close", "tk_rt_parquet_writer_close", &[types::I64]),
+            (
+                "parquet_writer_flush",
+                "tk_rt_parquet_writer_flush",
+                &[types::I64],
+            ),
+            (
+                "parquet_writer_close",
+                "tk_rt_parquet_writer_close",
+                &[types::I64],
+            ),
             (
                 "parquet_read_json",
                 "tk_rt_parquet_read_json",

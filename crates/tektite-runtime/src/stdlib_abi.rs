@@ -6193,20 +6193,16 @@ pub extern "C" fn tk_rt_web_ws_send_bin(conn: i64, buf: i64, off: i64, len: i64)
     if off < 0 || len < 0 {
         return 0;
     }
-    let Some(bytes) = buf_table()
-        .lock()
-        .ok()
-        .and_then(|t| {
-            let b = t.get(&buf)?;
-            let s = off as usize;
-            let e = s.saturating_add(len as usize);
-            if e <= b.len() {
-                Some(b[s..e].to_vec())
-            } else {
-                None
-            }
-        })
-    else {
+    let Some(bytes) = buf_table().lock().ok().and_then(|t| {
+        let b = t.get(&buf)?;
+        let s = off as usize;
+        let e = s.saturating_add(len as usize);
+        if e <= b.len() {
+            Some(b[s..e].to_vec())
+        } else {
+            None
+        }
+    }) else {
         return 0;
     };
     tektite_runtime_core::app_platform_core::web_ws_send_bin(conn, &bytes)

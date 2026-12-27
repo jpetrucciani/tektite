@@ -374,7 +374,8 @@ pub fn poll_signal() -> i64 {
 /// Non-destructive, sticky check for whether `SIGINT` (2) or `SIGTERM` (15) has been received.
 #[must_use]
 pub fn shutdown_requested() -> bool {
-    SHUTDOWN_REQUESTED.load(Ordering::SeqCst) || matches!(LAST_SIGNAL.load(Ordering::SeqCst), 2 | 15)
+    SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+        || matches!(LAST_SIGNAL.load(Ordering::SeqCst), 2 | 15)
 }
 
 pub fn tty_cols() -> i64 {

@@ -2551,7 +2551,8 @@ pub extern "C" fn tk_rt_json_get_str(json_id: i64, key_id: i64) -> i64 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_json_get_raw(json_id: i64, key_id: i64) -> i64 {
-    let s = with_str2(json_id, key_id, crate::http_data_core::json_get_raw_value).unwrap_or_default();
+    let s =
+        with_str2(json_id, key_id, crate::http_data_core::json_get_raw_value).unwrap_or_default();
     insert_str(s)
 }
 #[unsafe(no_mangle)]

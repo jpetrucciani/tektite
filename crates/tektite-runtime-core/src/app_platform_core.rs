@@ -6241,7 +6241,9 @@ pub fn web_ws_recv_frame(conn_id: i64) -> (i64, Vec<u8>) {
             if opcode >= 8 && (!fin || len > 125) {
                 return (-1, Vec::new());
             }
-            if len > MAX_WS_FRAME_BYTES || (msg_buf.len() as u64).saturating_add(len) > MAX_WS_FRAME_BYTES {
+            if len > MAX_WS_FRAME_BYTES
+                || (msg_buf.len() as u64).saturating_add(len) > MAX_WS_FRAME_BYTES
+            {
                 return (-1, Vec::new());
             }
             let mut mask = [0u8; 4];

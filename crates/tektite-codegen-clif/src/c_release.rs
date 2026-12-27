@@ -6607,46 +6607,51 @@ fn emit_fn_impl(
                                 _ => {}
                             }
                         }
-                        if read_before_store
-                            || (!stored_in_entry
-                                && body_blocks.iter().any(|&bid| {
-                                    bid != body_entry
-                                        && bid_to_idx.get(&bid).is_some_and(|&i| {
-                                            let mut seen_store = false;
-                                            for inst in &f.blocks[i].insts {
-                                                match inst {
-                                                    MirInst::StoreLocal(l, _) if *l == lid => {
-                                                        seen_store = true;
-                                                    }
-                                                    MirInst::LoadLocal(_, l)
-                                                        if *l == lid && !seen_store =>
-                                                    {
-                                                        let all_preds_write = preds
-                                                            .get(&bid)
-                                                            .is_some_and(|ps| {
-                                                                !ps.is_empty()
-                                                                    && ps.iter().all(|p| {
-                                                                        body_blocks.contains(p)
-                                                                            && bid_to_idx
-                                                                                .get(p)
-                                                                                .is_some_and(
-                                                                                    |&pi| {
-                                                                                        f.blocks[pi].insts.iter().any(|pi_inst| matches!(pi_inst, MirInst::StoreLocal(pl, _) if *pl == lid))
-                                                                                    },
-                                                                                )
-                                                                    })
-                                                            });
-                                                        if !all_preds_write {
-                                                            return true;
-                                                        }
-                                                    }
-                                                    _ => {}
-                                                }
+                        let mut escaped_non_entry_read = false;
+                        if !read_before_store && !stored_in_entry {
+                            for &bid in &body_blocks {
+                                if bid == body_entry {
+                                    continue;
+                                }
+                                let Some(&i) = bid_to_idx.get(&bid) else {
+                                    continue;
+                                };
+                                let mut seen_store = false;
+                                for inst in &f.blocks[i].insts {
+                                    match inst {
+                                        MirInst::StoreLocal(l, _) if *l == lid => {
+                                            seen_store = true;
+                                        }
+                                        MirInst::LoadLocal(_, l) if *l == lid && !seen_store => {
+                                            let all_preds_write =
+                                                preds.get(&bid).is_some_and(|ps| {
+                                                    !ps.is_empty()
+                                                        && ps.iter().all(|p| {
+                                                            if !body_blocks.contains(p) {
+                                                                return false;
+                                                            }
+                                                            let Some(&pi) = bid_to_idx.get(p) else {
+                                                                return false;
+                                                            };
+                                                            f.blocks[pi].insts.iter().any(|pi_inst| {
+                                                                matches!(pi_inst, MirInst::StoreLocal(pl, _) if *pl == lid)
+                                                            })
+                                                        })
+                                                });
+                                            if !all_preds_write {
+                                                escaped_non_entry_read = true;
+                                                break;
                                             }
-                                            false
-                                        })
-                                }))
-                        {
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if escaped_non_entry_read {
+                                    break;
+                                }
+                            }
+                        }
+                        if read_before_store || escaped_non_entry_read {
                             safe = false;
                             break;
                         }
@@ -9357,13 +9362,18 @@ fn emit_fn_impl(
                             && arr_ptr_shadows.contains(&lid)
                         {
                             let call_expr = match callee.as_str() {
-                                "vec_push" => format!("tk_vec_push_ptr(l_{}_arr, v_{})", lid.0, args[1].0),
+                                "vec_push" => {
+                                    format!("tk_vec_push_ptr(l_{}_arr, v_{})", lid.0, args[1].0)
+                                }
                                 "arr_push4" => format!(
                                     "tk_arr_push4_ptr(l_{}_arr, v_{}, v_{}, v_{}, v_{})",
                                     lid.0, args[1].0, args[2].0, args[3].0, args[4].0
                                 ),
                                 "arr_alloc_slice" => {
-                                    format!("tk_arr_alloc_slice_ptr(l_{}_arr, v_{})", lid.0, args[1].0)
+                                    format!(
+                                        "tk_arr_alloc_slice_ptr(l_{}_arr, v_{})",
+                                        lid.0, args[1].0
+                                    )
                                 }
                                 _ => format!("tk_arr_push_ptr(l_{}_arr, v_{})", lid.0, args[1].0),
                             };
@@ -9592,13 +9602,18 @@ fn emit_fn_impl(
                                         || (callee != "arr_push4" && args.len() == 2) =>
                                 {
                                     let call_expr = match callee.as_str() {
-                                        "vec_push" => format!("tk_vec_push_ptr({ta_var}, v_{})", args[1].0),
+                                        "vec_push" => {
+                                            format!("tk_vec_push_ptr({ta_var}, v_{})", args[1].0)
+                                        }
                                         "arr_push4" => format!(
                                             "tk_arr_push4_ptr({ta_var}, v_{}, v_{}, v_{}, v_{})",
                                             args[1].0, args[2].0, args[3].0, args[4].0
                                         ),
                                         "arr_alloc_slice" => {
-                                            format!("tk_arr_alloc_slice_ptr({ta_var}, v_{})", args[1].0)
+                                            format!(
+                                                "tk_arr_alloc_slice_ptr({ta_var}, v_{})",
+                                                args[1].0
+                                            )
                                         }
                                         _ => format!("tk_arr_push_ptr({ta_var}, v_{})", args[1].0),
                                     };

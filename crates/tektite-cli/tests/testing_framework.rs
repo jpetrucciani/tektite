@@ -3893,7 +3893,8 @@ fn main() -> i64 needs {{ Fs }} {{
         .output()
         .expect("run jit v041");
     assert!(
-        jit.status.success() && String::from_utf8_lossy(&jit.stdout).contains("V041_OK:a=hi! b=sum=15"),
+        jit.status.success()
+            && String::from_utf8_lossy(&jit.stdout).contains("V041_OK:a=hi! b=sum=15"),
         "JIT v041 failed:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&jit.stdout),
         String::from_utf8_lossy(&jit.stderr)
@@ -3919,7 +3920,8 @@ fn main() -> i64 needs {{ Fs }} {{
     );
     let r = Command::new(&bin).output().expect("run release v041");
     assert!(
-        r.status.success() && String::from_utf8_lossy(&r.stdout) == String::from_utf8_lossy(&jit.stdout),
+        r.status.success()
+            && String::from_utf8_lossy(&r.stdout) == String::from_utf8_lossy(&jit.stdout),
         "release v041 failed/mismatch:\njit={}\nrel={}\nstderr={}",
         String::from_utf8_lossy(&jit.stdout),
         String::from_utf8_lossy(&r.stdout),

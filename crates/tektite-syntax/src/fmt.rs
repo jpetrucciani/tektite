@@ -1273,12 +1273,18 @@ pub fn greet(name: Str, n: i64) -> Str {
         assert!(out1.contains("/// Line two of struct doc."), "{out1}");
         assert!(out1.contains("/// Timestamp in ms."), "{out1}");
         assert!(out1.contains("/// UTF-8 text frame."), "{out1}");
-        assert!(out1.contains("/// Format greeting with nested quotes"), "{out1}");
+        assert!(
+            out1.contains("/// Format greeting with nested quotes"),
+            "{out1}"
+        );
         assert!(
             out1.contains(r#"f"hi {str_concat("user:", name)} ({f"n={n}"})""#),
             "nested f-string/quotes did not round-trip:\n{out1}"
         );
         let out2 = fmt_str(&out1);
-        assert_eq!(out1, out2, "formatter with docs/nested f-strings not idempotent");
+        assert_eq!(
+            out1, out2,
+            "formatter with docs/nested f-strings not idempotent"
+        );
     }
 }

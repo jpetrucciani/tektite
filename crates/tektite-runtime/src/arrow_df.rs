@@ -1239,9 +1239,9 @@ impl GenericParquetWriter {
             if trimmed.is_empty() {
                 continue;
             }
-            let (name, ty_str) = trimmed
-                .split_once(':')
-                .ok_or_else(|| DataFrameError::Schema(format!("invalid column spec `{trimmed}`")))?;
+            let (name, ty_str) = trimmed.split_once(':').ok_or_else(|| {
+                DataFrameError::Schema(format!("invalid column spec `{trimmed}`"))
+            })?;
             let cname = name.trim();
             if cname.is_empty() {
                 return Err(DataFrameError::Schema("empty column name".into()));
