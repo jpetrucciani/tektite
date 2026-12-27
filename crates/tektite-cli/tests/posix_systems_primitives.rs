@@ -80,6 +80,52 @@ fn build_and_run_both_jit_and_aot(name: &str, tek_src: &str, needs_sys_raw: bool
 
 #[test]
 #[cfg(unix)]
+fn fd_read_results_are_dropped_at_scope_exit() {
+    let input = tempfile::NamedTempFile::new().expect("tempfile");
+    std::fs::write(input.path(), b"abc").expect("write input");
+    let src = format!(
+        r#"
+fn read_bytes(fd: i64) -> i64 needs {{ SysRaw }} {{
+    trusted {{
+        let first = fd_read(fd, 1)
+        let last = fd_pread(fd, 2, 1)
+        let rest = fd_read_exact(fd, 2)
+        assert_eq(bytes_get_u8(first, 0), 97)
+        assert_eq(bytes_get_u8(last, 0), 99)
+        assert_eq(bytes_len(rest), 2)
+    }}
+    return 1
+}}
+
+fn check_cleanup() -> i64 needs {{ SysRaw }} {{
+    trusted {{
+        let fd = fd_open("{path}", 0, 0)
+        assert(fd >= 0)
+        let baseline = rt_live_handles()
+        assert_eq(read_bytes(fd), 1)
+        assert_eq(rt_live_handles(), baseline)
+        assert_eq(fd_close(fd), 0)
+    }}
+    return 1
+}}
+
+test "fd_read_cleanup" {{
+    assert_eq(check_cleanup(), 1)
+}}
+
+pub fn main() -> i64 needs {{ SysRaw }} {{
+    assert_eq(check_cleanup(), 1)
+    let _ = str_print("ALL_OK")
+    return 0
+}}
+"#,
+        path = input.path().display(),
+    );
+    build_and_run_both_jit_and_aot("fd_read_cleanup", &src, true);
+}
+
+#[test]
+#[cfg(unix)]
 fn groups_1_to_7_end_to_end_jit_and_aot() {
     let tmp_work = tempfile::tempdir().expect("work tempdir");
     let work_dir = tmp_work.path().display().to_string();

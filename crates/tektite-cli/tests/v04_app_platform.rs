@@ -1756,6 +1756,7 @@ pub fn main() -> i64 {{
             continue
         }}
         let tag = web_req_tag(conn)
+        let baseline = rt_live_handles()
         if tag.eq("chunked") == 1 {{
             let body = web_req_field(conn, "body", "")
             let _ = web_resp_send(conn, 200, "text/plain", "", f"chunked={{body}}")
@@ -1788,6 +1789,7 @@ pub fn main() -> i64 {{
         }} else {{
             let _ = web_resp_send(conn, 404, "text/plain", "", "nf")
         }}
+        assert_eq(rt_live_handles(), baseline)
         let _ = web_conn_close(conn)
         served = served + 1
     }}

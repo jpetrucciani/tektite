@@ -26,6 +26,7 @@ pub(crate) fn builtin_return_mir_type(fname: &str) -> MirType {
         | "fd_read"
         | "fd_read_exact"
         | "fd_pread"
+        | "web_multipart_bytes"
         | "l3_build_udp"
         | "ws_encode_text"
         | "mux_recv_bytes"
