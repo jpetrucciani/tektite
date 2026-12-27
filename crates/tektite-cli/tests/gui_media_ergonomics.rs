@@ -12,6 +12,12 @@ fn tektite_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tektite"))
 }
 
+fn tektite_cmd() -> Command {
+    let mut cmd = Command::new(tektite_bin());
+    cmd.env("TEKTITE_TEST_FAST_CC", "1");
+    cmd
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -22,7 +28,7 @@ fn workspace_root() -> PathBuf {
 
 fn assert_jit_test_passes(example_rel: &str) {
     let path = workspace_root().join(example_rel);
-    let out = Command::new(tektite_bin())
+    let out = tektite_cmd()
         .args(["test", path.to_str().unwrap()])
         .current_dir(workspace_root())
         .output()
@@ -39,7 +45,7 @@ fn assert_aot_release_runs(example_rel: &str, expected_stdout_sub: Option<&str>)
     let path = workspace_root().join(example_rel);
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = dir.path().join("app_bin");
-    let build = Command::new(tektite_bin())
+    let build = tektite_cmd()
         .args([
             "build",
             path.to_str().unwrap(),
@@ -116,7 +122,7 @@ fn example_55_wasm_compute_module_jit_aot_and_wasm() {
     let path = workspace_root().join("examples/55_wasm_compute_module.tek");
     let dir = tempfile::tempdir().expect("tempdir");
     let wasm = dir.path().join("compute.wasm");
-    let out = Command::new(tektite_bin())
+    let out = tektite_cmd()
         .args([
             "build",
             path.to_str().unwrap(),
@@ -197,7 +203,7 @@ pub fn main() -> i64 {
     .expect("write main.tek");
 
     // 1. JIT run
-    let jit = Command::new(tektite_bin())
+    let jit = tektite_cmd()
         .args(["run", "--jit", main_path.to_str().unwrap()])
         .current_dir(workspace_root())
         .output()
@@ -216,7 +222,7 @@ pub fn main() -> i64 {
 
     // 2. AOT C11 release build & run
     let bin = dir.path().join("ns_bin");
-    let build = Command::new(tektite_bin())
+    let build = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -254,7 +260,7 @@ pub fn main() -> i64 {
         "import mod_a\nimport mod_b\npub fn main() -> i64 { return init() }\n",
     )
     .expect("write ambig.tek");
-    let chk = Command::new(tektite_bin())
+    let chk = tektite_cmd()
         .args(["check", ambig_path.to_str().unwrap()])
         .current_dir(workspace_root())
         .output()
@@ -315,7 +321,7 @@ pub fn main() -> i64 {
     .expect("write ui_interactive.tek");
 
     // 1. JIT
-    let jit = Command::new(tektite_bin())
+    let jit = tektite_cmd()
         .args(["run", "--jit", src_path.to_str().unwrap()])
         .current_dir(workspace_root())
         .output()
@@ -338,7 +344,7 @@ pub fn main() -> i64 {
 
     // 2. AOT C11 release
     let bin = dir.path().join("ui_interactive_bin");
-    let build = Command::new(tektite_bin())
+    let build = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -380,7 +386,7 @@ fn example_56_fullstack_wasm_webapp_builds_serves_and_tests_headless() {
     let dir = tempfile::tempdir().expect("tempdir");
     let wasm_out = dir.path().join("frontend.wasm");
     let frontend = workspace_root().join("examples/56_fullstack_wasm_webapp/frontend.tek");
-    let wbuild = Command::new(tektite_bin())
+    let wbuild = tektite_cmd()
         .args([
             "build",
             frontend.to_str().unwrap(),
@@ -409,7 +415,7 @@ fn example_56_fullstack_wasm_webapp_builds_serves_and_tests_headless() {
     // 3. Compile single-binary full-stack server (`embed_wasm(".../frontend.tek")`)
     let server = workspace_root().join("examples/56_fullstack_wasm_webapp/server.tek");
     let srv_bin = dir.path().join("fullstack_srv");
-    let sbuild = Command::new(tektite_bin())
+    let sbuild = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -603,7 +609,7 @@ fn example_57_fullstack_auth_rbac_csrf_idempotent_offline_sync() {
     let server = dir.join("server.tek");
 
     // 1. Headless unit test of offline-first XSS + AuthZ UI logic (<5ms, zero browser)
-    let ftest = Command::new(tektite_bin())
+    let ftest = tektite_cmd()
         .args(["test", frontend.to_str().unwrap()])
         .current_dir(workspace_root())
         .output()
@@ -618,7 +624,7 @@ fn example_57_fullstack_auth_rbac_csrf_idempotent_offline_sync() {
     // 2. Build single-binary server with compile-time `embed_wasm(".../57.../frontend.tek")`
     let tmp = TempDir::new().expect("tempdir");
     let srv_bin = tmp.path().join("auth-webapp");
-    let sbuild = Command::new(tektite_bin())
+    let sbuild = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -986,7 +992,7 @@ fn example_58_wasm_component_studio_builds_serves_and_tests_headless() {
     let server = dir.join("server.tek");
 
     // 1. Headless unit test of Component Studio WASM logic (<5ms)
-    let ftest = Command::new(tektite_bin())
+    let ftest = tektite_cmd()
         .args(["test", frontend.to_str().unwrap()])
         .current_dir(workspace_root())
         .output()
@@ -1001,7 +1007,7 @@ fn example_58_wasm_component_studio_builds_serves_and_tests_headless() {
     // 2. Build single-binary studio server
     let tmp = TempDir::new().expect("tempdir");
     let srv_bin = tmp.path().join("tek-studio");
-    let sbuild = Command::new(tektite_bin())
+    let sbuild = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -1101,7 +1107,7 @@ fn example_58_wasm_component_studio_builds_serves_and_tests_headless() {
 #[test]
 fn example_59_native_gui_studio_jit_and_aot() {
     let example = workspace_root().join("examples/59_native_gui_studio.tek");
-    let test_out = Command::new(tektite_bin())
+    let test_out = tektite_cmd()
         .args(["test", example.to_str().unwrap()])
         .current_dir(workspace_root())
         .output()
@@ -1115,7 +1121,7 @@ fn example_59_native_gui_studio_jit_and_aot() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = dir.path().join("native_gui_studio");
-    let build = Command::new(tektite_bin())
+    let build = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -1158,7 +1164,7 @@ fn tektite_new_wasm_app_and_native_gui_templates_build_and_test() {
 
     // 1. `--template wasm-app`
     let wasm_dir = dir.path().join("my_wasm_app");
-    let new_w = Command::new(tektite_bin())
+    let new_w = tektite_cmd()
         .args(["new", wasm_dir.to_str().unwrap(), "--template", "wasm-app"])
         .current_dir(workspace_root())
         .output()
@@ -1168,7 +1174,7 @@ fn tektite_new_wasm_app_and_native_gui_templates_build_and_test() {
         "tektite new wasm-app failed: {}",
         String::from_utf8_lossy(&new_w.stderr)
     );
-    let test_w = Command::new(tektite_bin())
+    let test_w = tektite_cmd()
         .args(["test", wasm_dir.join("src/frontend.tek").to_str().unwrap()])
         .current_dir(workspace_root())
         .output()
@@ -1180,7 +1186,7 @@ fn tektite_new_wasm_app_and_native_gui_templates_build_and_test() {
         String::from_utf8_lossy(&test_w.stderr)
     );
     let wasm_bin = dir.path().join("my_wasm_app_bin");
-    let build_w = Command::new(tektite_bin())
+    let build_w = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -1213,7 +1219,7 @@ fn tektite_new_wasm_app_and_native_gui_templates_build_and_test() {
 
     // 2. `--template native-gui`
     let gui_dir = dir.path().join("my_gui_app");
-    let new_g = Command::new(tektite_bin())
+    let new_g = tektite_cmd()
         .args(["new", gui_dir.to_str().unwrap(), "--template", "native-gui"])
         .current_dir(workspace_root())
         .output()
@@ -1223,7 +1229,7 @@ fn tektite_new_wasm_app_and_native_gui_templates_build_and_test() {
         "tektite new native-gui failed: {}",
         String::from_utf8_lossy(&new_g.stderr)
     );
-    let test_g = Command::new(tektite_bin())
+    let test_g = tektite_cmd()
         .args(["test", gui_dir.join("src/main.tek").to_str().unwrap()])
         .current_dir(workspace_root())
         .output()
@@ -1235,7 +1241,7 @@ fn tektite_new_wasm_app_and_native_gui_templates_build_and_test() {
         String::from_utf8_lossy(&test_g.stderr)
     );
     let gui_bin = dir.path().join("my_gui_app_bin");
-    let build_g = Command::new(tektite_bin())
+    let build_g = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -1262,7 +1268,7 @@ fn tektite_new_wasm_app_and_native_gui_templates_build_and_test() {
 
     // 3. Static zero-backend `--target wasm-site` bundle (GitHub Pages / S3 / static hosting)
     let site_dir = dir.path().join("static_site");
-    let build_site = Command::new(tektite_bin())
+    let build_site = tektite_cmd()
         .args([
             "build",
             "--target",
@@ -1319,7 +1325,7 @@ fn wasm_size_perf_bytecode_and_github_pages_drift_guards() {
     let mut studio_wasm_bytes = Vec::new();
     for &(rel, max_bytes) in wasm_cases {
         let out_wasm = dir.path().join(format!("{}.wasm", rel.replace('/', "_")));
-        let b = Command::new(tektite_bin())
+        let b = tektite_cmd()
             .args([
                 "build",
                 "--target",

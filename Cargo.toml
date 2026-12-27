@@ -80,12 +80,18 @@ zip = { version = "2.6", default-features = false, features = ["deflate"] }
 zstd = "0.14"
 
 [profile.release]
+lto = "thin"
+codegen-units = 16
+
+# Maximum-optimization distribution profile used by GitHub Release builds (`--profile dist`).
+[profile.dist]
+inherits = "release"
 lto = "fat"
 codegen-units = 1
 
 # Dedicated panic=abort profile for standalone `libtektite_runtime_core.a` staticlibs:
-# keeps full `-O3` speed while dropping ~200 KB of Rust unwind/gimli backtrace bloat!
+# keeps full `-O3` speed + fat LTO while dropping ~200 KB of Rust unwind/gimli backtrace bloat!
 [profile.release-core]
-inherits = "release"
+inherits = "dist"
 panic = "abort"
 strip = "debuginfo"

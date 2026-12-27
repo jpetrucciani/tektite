@@ -6,6 +6,12 @@ fn tektite_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tektite"))
 }
 
+fn tektite_cmd() -> Command {
+    let mut cmd = Command::new(tektite_bin());
+    cmd.env("TEKTITE_TEST_FAST_CC", "1");
+    cmd
+}
+
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -18,7 +24,7 @@ fn workspace_root() -> PathBuf {
 #[test]
 fn showcase_unit_and_e2e_json_output() {
     let root = workspace_root();
-    let out = Command::new(tektite_bin())
+    let out = tektite_cmd()
         .current_dir(&root)
         .args([
             "test",
@@ -43,7 +49,7 @@ fn showcase_unit_and_e2e_json_output() {
     assert_eq!(json["summary"]["seed"], 77);
 
     // Filter to unit-only and e2e-only
-    let unit_out = Command::new(tektite_bin())
+    let unit_out = tektite_cmd()
         .current_dir(&root)
         .args([
             "test",
@@ -58,7 +64,7 @@ fn showcase_unit_and_e2e_json_output() {
     assert_eq!(ujson["summary"]["passed"], 2);
     assert_eq!(ujson["summary"]["skipped"], 3);
 
-    let e2e_out = Command::new(tektite_bin())
+    let e2e_out = tektite_cmd()
         .current_dir(&root)
         .args([
             "test",
@@ -93,7 +99,7 @@ test "second_should_be_skipped_on_fail_fast" {
     )
     .expect("write");
 
-    let out = Command::new(tektite_bin())
+    let out = tektite_cmd()
         .args([
             "test",
             file.to_str().expect("path"),
@@ -151,7 +157,7 @@ test "golden_json_output" {
     .expect("write");
 
     // 1. Missing snapshot fails cleanly.
-    let miss = Command::new(tektite_bin())
+    let miss = tektite_cmd()
         .args(["test", file.to_str().expect("path"), "--json"])
         .output()
         .expect("miss");
@@ -160,7 +166,7 @@ test "golden_json_output" {
     assert_eq!(mjson["tests"][0]["failure"]["kind"], "assert_snapshot");
 
     // 2. `--update-snapshots` creates snapshot and passes.
-    let upd = Command::new(tektite_bin())
+    let upd = tektite_cmd()
         .args([
             "test",
             file.to_str().expect("path"),
@@ -172,14 +178,14 @@ test "golden_json_output" {
     assert!(upd.status.success());
 
     // 3. Normal run passes and populates BLAKE3 cache.
-    let pass = Command::new(tektite_bin())
+    let pass = tektite_cmd()
         .args(["test", file.to_str().expect("path"), "--changed", "--json"])
         .output()
         .expect("pass");
     assert!(pass.status.success());
 
     // 4. Immediate rerun with `--changed` hits BLAKE3 cache!
-    let cached = Command::new(tektite_bin())
+    let cached = tektite_cmd()
         .args(["test", file.to_str().expect("path"), "--changed", "--json"])
         .output()
         .expect("cached");
@@ -191,7 +197,7 @@ test "golden_json_output" {
     // 5. Mutating the snapshot invalidates the cache and fails with diff!
     let snap_file = td.path().join("__snapshots__/payload_v1.snap");
     std::fs::write(&snap_file, "{\"ok\":false}").expect("corrupt snap");
-    let mismatch = Command::new(tektite_bin())
+    let mismatch = tektite_cmd()
         .args(["test", file.to_str().expect("path"), "--changed", "--json"])
         .output()
         .expect("mismatch");
@@ -211,14 +217,14 @@ fn tektite_new_scaffolds_working_unit_and_e2e_tests() {
     let td = tempfile::tempdir().expect("tempdir");
     let proj = td.path().join("demo_svc");
 
-    let created = Command::new(tektite_bin())
+    let created = tektite_cmd()
         .args(["new", proj.to_str().expect("proj")])
         .output()
         .expect("new");
     assert!(created.status.success());
 
     // Run project-wide auto-discovery from inside the newly scaffolded project!
-    let tested = Command::new(tektite_bin())
+    let tested = tektite_cmd()
         .current_dir(&proj)
         .args(["test", "--json"])
         .output()
@@ -325,7 +331,7 @@ test "all_16_modules_chain_and_runtime_intrinsics" {{
     std::fs::write(src_dir.join("main.tek"), main_code).expect("write main.tek");
 
     for jobs in ["1", "2"] {
-        let out = Command::new(tektite_bin())
+        let out = tektite_cmd()
             .current_dir(&proj)
             .args(["test", ".", "--json", "--jobs", jobs])
             .output()
@@ -409,7 +415,7 @@ test "external_pkg_and_src_prefixed_imports" {
     .expect("write tests/pkg_prefixed_test.tek");
 
     // --- GAP-001: `tektite fmt --check .` & `tektite fmt --write .` ---
-    let fmt_check_fail = Command::new(tektite_bin())
+    let fmt_check_fail = tektite_cmd()
         .current_dir(&proj)
         .args(["fmt", "--check", "."])
         .output()
@@ -424,7 +430,7 @@ test "external_pkg_and_src_prefixed_imports" {
         "expected diff to mention cli.tek, got: {fmt_err}"
     );
 
-    let fmt_write = Command::new(tektite_bin())
+    let fmt_write = tektite_cmd()
         .current_dir(&proj)
         .args(["fmt", "--write", "."])
         .output()
@@ -435,7 +441,7 @@ test "external_pkg_and_src_prefixed_imports" {
         String::from_utf8_lossy(&fmt_write.stderr)
     );
 
-    let fmt_check_ok = Command::new(tektite_bin())
+    let fmt_check_ok = tektite_cmd()
         .current_dir(&proj)
         .args(["fmt", "--check", "."])
         .output()
@@ -447,7 +453,7 @@ test "external_pkg_and_src_prefixed_imports" {
     );
 
     // --- GAP-003: External tests in `tests/` and `tests/unit/` pass `tektite test` ---
-    let ext_test = Command::new(tektite_bin())
+    let ext_test = tektite_cmd()
         .current_dir(&proj)
         .args(["test", ".", "--json"])
         .output()
@@ -464,7 +470,7 @@ test "external_pkg_and_src_prefixed_imports" {
     assert_eq!(ext_json["summary"]["failed"], 0);
 
     // --- GAP-004: `tektite lint .` checks ALL `.tek` files, not just `[[bin]]` entrypoint ---
-    let lint_clean = Command::new(tektite_bin())
+    let lint_clean = tektite_cmd()
         .current_dir(&proj)
         .args(["lint", "--strict-trusted", "--deny-warnings", "."])
         .output()
@@ -478,7 +484,7 @@ test "external_pkg_and_src_prefixed_imports" {
     let bad_probe = proj.join("src/bad_lint_probe.tek");
     std::fs::write(&bad_probe, "pub fn BadName() -> i64 {\n    return 1\n}\n")
         .expect("write bad_lint_probe.tek");
-    let lint_dirty = Command::new(tektite_bin())
+    let lint_dirty = tektite_cmd()
         .current_dir(&proj)
         .args(["lint", "--strict-trusted", "--deny-warnings", "."])
         .output()
@@ -511,7 +517,7 @@ test "unresolved_call_must_fail" {
     )
     .expect("write probe_nonexistent_test.tek");
 
-    let chk_bad = Command::new(tektite_bin())
+    let chk_bad = tektite_cmd()
         .current_dir(&proj)
         .args([
             "check",
@@ -554,7 +560,7 @@ test "unresolved_call_must_fail" {
         "expected all 4 unresolved items reported, got: {msgs:?}"
     );
 
-    let test_bad = Command::new(tektite_bin())
+    let test_bad = tektite_cmd()
         .current_dir(&proj)
         .args(["test", "tests/probe_nonexistent_test.tek"])
         .output()
@@ -605,7 +611,7 @@ pub fn check_all(used_p: i64, unused_p: i64, _ok_unused: i64) -> i64 {
     )
     .expect("write lint_all.tek");
 
-    let out = Command::new(tektite_bin())
+    let out = tektite_cmd()
         .args(["lint", "--json", bad_file.to_str().unwrap()])
         .output()
         .expect("run tektite lint --json");
@@ -698,7 +704,7 @@ pub fn lint_target(a: i64, b: i64, c: i64) -> i64 {
     )
     .expect("write lint_tektite_specific.tek");
 
-    let out = Command::new(tektite_bin())
+    let out = tektite_cmd()
         .args(["lint", "--json", target.to_str().unwrap()])
         .output()
         .expect("run tektite lint --json");
@@ -953,7 +959,7 @@ test "all_gaps_005_to_012_jit" {
     .expect("write src/main.tek");
 
     // 1. Format with `tektite fmt --write .` and verify `tektite lint --deny-warnings .` stays clean (GAP-008!)
-    let fmt_out = Command::new(tektite_bin())
+    let fmt_out = tektite_cmd()
         .current_dir(&proj)
         .args(["fmt", "--write", "."])
         .output()
@@ -963,7 +969,7 @@ test "all_gaps_005_to_012_jit" {
         "fmt failed:\n{}",
         String::from_utf8_lossy(&fmt_out.stderr)
     );
-    let lint_out = Command::new(tektite_bin())
+    let lint_out = tektite_cmd()
         .current_dir(&proj)
         .args(["lint", "--json", "."])
         .output()
@@ -989,7 +995,7 @@ test "all_gaps_005_to_012_jit" {
     );
 
     // 2. Run Cranelift JIT `tektite test .`
-    let test_out = Command::new(tektite_bin())
+    let test_out = tektite_cmd()
         .current_dir(&proj)
         .args(["test", "."])
         .output()
@@ -1003,7 +1009,7 @@ test "all_gaps_005_to_012_jit" {
 
     // 3. Build & execute C11 `--release` AOT binary
     let bin = td.path().join("snek_gaps_bin");
-    let build_out = Command::new(tektite_bin())
+    let build_out = tektite_cmd()
         .current_dir(&proj)
         .args([
             "build",
@@ -1193,7 +1199,7 @@ test "v030_all_jit" {
     .expect("write src/main.tek");
 
     // Verify fmt idempotency on f-string format specs (`f"{pi:.2f}"`, `f"{n:08x}"`, etc.)
-    let fmt1 = Command::new(tektite_bin())
+    let fmt1 = tektite_cmd()
         .current_dir(&proj)
         .args(["fmt", "--write", "src/main.tek"])
         .output()
@@ -1214,7 +1220,7 @@ test "v030_all_jit" {
     );
 
     // Verify Cranelift JIT `tektite test`
-    let jit_out = Command::new(tektite_bin())
+    let jit_out = tektite_cmd()
         .current_dir(&proj)
         .args(["test", "."])
         .output()
@@ -1228,7 +1234,7 @@ test "v030_all_jit" {
 
     // Verify C11 `--release` AOT build & execution
     let bin = td.path().join("v030_bin");
-    let build_out = Command::new(tektite_bin())
+    let build_out = tektite_cmd()
         .current_dir(&proj)
         .args([
             "build",
@@ -1254,7 +1260,7 @@ test "v030_all_jit" {
     );
 
     // Verify `tektite profile --json` reports hot functions & calls
-    let prof_out = Command::new(tektite_bin())
+    let prof_out = tektite_cmd()
         .current_dir(&proj)
         .args(["profile", "--json", "src/main.tek"])
         .output()
@@ -1282,7 +1288,7 @@ test "v030_all_jit" {
         "pub fn bad(s: Slice<u8>) -> i64 {\n    if s.len() > 0 {\n        s[0] = 65\n    }\n    return 0\n}\n",
     )
     .expect("write bad_slice.tek");
-    let bad_out = Command::new(tektite_bin())
+    let bad_out = tektite_cmd()
         .args(["check", "--error-format=json", bad_slice.to_str().unwrap()])
         .output()
         .expect("check bad_slice");
@@ -1310,7 +1316,7 @@ test "v030_all_jit" {
         "import unused_mod\nimport unused_mod\n\npub fn compute(a: i64, b: i64) -> i64 {\n    var k: i64 = a & 15 | b\n    return k\n}\n",
     )
     .expect("write dirty.tek");
-    let fix_out = Command::new(tektite_bin())
+    let fix_out = tektite_cmd()
         .current_dir(&fix_proj)
         .args(["lint", "--fix", "--deny-warnings", "dirty.tek"])
         .output()
@@ -1400,7 +1406,7 @@ pub fn main() -> i64
 "#;
     let reg_path = td.path().join("reg.tek");
     std::fs::write(&reg_path, reg_src).expect("write reg.tek");
-    let reg_run = Command::new(tektite_bin())
+    let reg_run = tektite_cmd()
         .args(["run", "--no-cache", reg_path.to_str().unwrap()])
         .output()
         .expect("run reg.tek");
@@ -1415,7 +1421,7 @@ pub fn main() -> i64
     // 2. Verify Example 60 (50,000-row DataFrame ETL pipeline) lint + test pass cleanly
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let ex60 = repo_root.join("examples/60_dataframe_etl_pipeline.tek");
-    let ex60_lint = Command::new(tektite_bin())
+    let ex60_lint = tektite_cmd()
         .args(["lint", "--deny-warnings", ex60.to_str().unwrap()])
         .output()
         .expect("lint ex60");
@@ -1425,7 +1431,7 @@ pub fn main() -> i64
         String::from_utf8_lossy(&ex60_lint.stdout),
         String::from_utf8_lossy(&ex60_lint.stderr)
     );
-    let ex60_test = Command::new(tektite_bin())
+    let ex60_test = tektite_cmd()
         .args(["test", ex60.to_str().unwrap()])
         .output()
         .expect("test ex60");
@@ -1438,7 +1444,7 @@ pub fn main() -> i64
 
     // 3. Verify Example 61 (10k-row WASM DataGrid) lint + headless test + WASM emission
     let ex61 = repo_root.join("examples/61_wasm_datagrid_10k/frontend.tek");
-    let ex61_lint = Command::new(tektite_bin())
+    let ex61_lint = tektite_cmd()
         .args(["lint", "--deny-warnings", ex61.to_str().unwrap()])
         .output()
         .expect("lint ex61");
@@ -1448,7 +1454,7 @@ pub fn main() -> i64
         String::from_utf8_lossy(&ex61_lint.stdout),
         String::from_utf8_lossy(&ex61_lint.stderr)
     );
-    let ex61_test = Command::new(tektite_bin())
+    let ex61_test = tektite_cmd()
         .args(["test", ex61.to_str().unwrap()])
         .output()
         .expect("test ex61");
@@ -1459,7 +1465,7 @@ pub fn main() -> i64
         String::from_utf8_lossy(&ex61_test.stderr)
     );
     let ex61_wasm = td.path().join("ex61.wasm");
-    let ex61_build = Command::new(tektite_bin())
+    let ex61_build = tektite_cmd()
         .args([
             "build",
             "--target",
@@ -1623,7 +1629,7 @@ pub fn main() -> i64
     std::fs::write(&tek_path, src).expect("write snek_upstream.tek");
 
     // Verify in Cranelift JIT (`tektite run --no-cache`)
-    let jit_out = Command::new(tektite_bin())
+    let jit_out = tektite_cmd()
         .args(["run", "--no-cache", tek_path.to_str().unwrap()])
         .output()
         .expect("run jit");
@@ -1638,7 +1644,7 @@ pub fn main() -> i64
 
     // Verify in C11 `--release` (exercises TK_FULL_STR_FAST + TK_RT_SVEC_CHUNKS + arr_ptr_shadows!)
     let rel_bin = td.path().join("snek_upstream_rel");
-    let build_out = Command::new(tektite_bin())
+    let build_out = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -1806,7 +1812,7 @@ pub fn main() -> i64 {
     let tek_path = td.path().join("wave2.tek");
     std::fs::write(&tek_path, src).expect("write wave2.tek");
 
-    let jit_out = Command::new(tektite_bin())
+    let jit_out = tektite_cmd()
         .args(["run", "--no-cache", tek_path.to_str().unwrap()])
         .output()
         .expect("run jit wave2");
@@ -1818,7 +1824,7 @@ pub fn main() -> i64 {
     );
 
     let rel_bin = td.path().join("wave2_rel");
-    let build_out = Command::new(tektite_bin())
+    let build_out = tektite_cmd()
         .env("TEKTITE_KEEP_C", "1")
         .args([
             "build",
@@ -1892,7 +1898,7 @@ fn realworld_examples_62_to_65_lint_test_and_release_e2e() {
         "examples/64_mini_redis_resp_server.tek",
         "examples/65_parallel_analytics_1m.tek",
     ] {
-        let lint = Command::new(tektite_bin())
+        let lint = tektite_cmd()
             .current_dir(&root)
             .args(["lint", "--deny-warnings", rel])
             .output()
@@ -1911,7 +1917,7 @@ fn realworld_examples_62_to_65_lint_test_and_release_e2e() {
         "examples/64_mini_redis_resp_server.tek",
         "examples/65_parallel_analytics_1m.tek",
     ] {
-        let test = Command::new(tektite_bin())
+        let test = tektite_cmd()
             .current_dir(&root)
             .args(["test", rel])
             .output()
@@ -1959,7 +1965,7 @@ fn realworld_examples_62_to_65_lint_test_and_release_e2e() {
     ];
     for (src, name, args, expect) in cases {
         let bin = td.path().join(name);
-        let build = Command::new(tektite_bin())
+        let build = tektite_cmd()
             .current_dir(&root)
             .args(["build", "--release", "-o", bin.to_str().unwrap(), src])
             .output()
@@ -2004,7 +2010,7 @@ pub fn main() -> i64 { return f(1) }
 "#,
     )
     .expect("write match_typo.tek");
-    let lint_typo = Command::new(tektite_bin())
+    let lint_typo = tektite_cmd()
         .args(["lint", typo_path.to_str().unwrap()])
         .output()
         .expect("lint match_typo");
@@ -2191,7 +2197,7 @@ pub fn main() -> i64 {
     std::fs::write(&tek_path, src).expect("write snek_all_fixes.tek");
 
     // Verify in Cranelift JIT
-    let jit_out = Command::new(tektite_bin())
+    let jit_out = tektite_cmd()
         .args(["run", "--no-cache", tek_path.to_str().unwrap()])
         .output()
         .expect("run jit snek_all_fixes");
@@ -2205,7 +2211,7 @@ pub fn main() -> i64 {
 
     // Verify in C11 --release (RuntimeTier::Full) + inspect generated C11 for jump table & buf shadow
     let rel_bin = td.path().join("snek_all_fixes_rel");
-    let build_out = Command::new(tektite_bin())
+    let build_out = tektite_cmd()
         .env("TEKTITE_KEEP_C", "1")
         .args([
             "build",
@@ -2311,7 +2317,7 @@ fn main() -> i64 {
     let gap015_path = td.path().join("gap015.tek");
     std::fs::write(&gap015_path, gap015_src).expect("write gap015.tek");
 
-    let test_out = Command::new(tektite_bin())
+    let test_out = tektite_cmd()
         .args(["test", gap015_path.to_str().unwrap()])
         .output()
         .expect("tektite test gap015");
@@ -2322,7 +2328,7 @@ fn main() -> i64 {
         String::from_utf8_lossy(&test_out.stderr)
     );
 
-    let jit_out = Command::new(tektite_bin())
+    let jit_out = tektite_cmd()
         .args(["run", "--no-cache", gap015_path.to_str().unwrap()])
         .output()
         .expect("tektite run gap015");
@@ -2335,7 +2341,7 @@ fn main() -> i64 {
     );
 
     let gap015_bin = td.path().join("gap015_rel");
-    let build_out = Command::new(tektite_bin())
+    let build_out = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -2421,7 +2427,7 @@ fn main() -> i64 {
     let sb1_path = td.path().join("sb1_str_slab.tek");
     std::fs::write(&sb1_path, sb1_src).expect("write sb1_str_slab.tek");
     let sb1_bin = td.path().join("sb1_str_slab_rel");
-    let build_sb1 = Command::new(tektite_bin())
+    let build_sb1 = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -2472,7 +2478,7 @@ fn main() -> i64 {
     let sb2_path = td.path().join("sb2_pool_exit.tek");
     std::fs::write(&sb2_path, sb2_src).expect("write sb2_pool_exit.tek");
     let sb2_bin = td.path().join("sb2_pool_exit_rel");
-    let build_sb2 = Command::new(tektite_bin())
+    let build_sb2 = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -2528,7 +2534,7 @@ fn main() -> i64 {
     let sb3_path = td.path().join("sb3_st_arena.tek");
     std::fs::write(&sb3_path, sb3_src).expect("write sb3_st_arena.tek");
     let sb3_bin = td.path().join("sb3_st_arena_rel");
-    let build_sb3 = Command::new(tektite_bin())
+    let build_sb3 = tektite_cmd()
         .env("TEKTITE_KEEP_C", "1")
         .args([
             "build",
@@ -2635,7 +2641,7 @@ fn main() -> i64 {
     let p = td.path().join("v033_features.tek");
     std::fs::write(&p, src).expect("write v033_features.tek");
     // Run via JIT (`tektite run`) AND C11 `--release`!
-    let jit_out = Command::new(tektite_bin())
+    let jit_out = tektite_cmd()
         .args(["run", p.to_str().unwrap()])
         .output()
         .expect("jit run");
@@ -2647,7 +2653,7 @@ fn main() -> i64 {
         String::from_utf8_lossy(&jit_out.stderr)
     );
     let rel_bin = td.path().join("v033_features_rel");
-    let rel_build = Command::new(tektite_bin())
+    let rel_build = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -2686,7 +2692,7 @@ fn main() -> i64 {
         "fn main() -> i64 {\n    let s = proc_exec_stdout(\"echo\", \"PROC_EXEC_SCOPED_OK\")\n    let _ = stdout_write(s)\n    return 0\n}\n",
     )
     .expect("write main ok");
-    let chk_ok = Command::new(tektite_bin())
+    let chk_ok = tektite_cmd()
         .args(["check", proj_ok.to_str().unwrap()])
         .output()
         .expect("check proc_ok");
@@ -2696,7 +2702,7 @@ fn main() -> i64 {
         String::from_utf8_lossy(&chk_ok.stdout),
         String::from_utf8_lossy(&chk_ok.stderr)
     );
-    let lint_strict = Command::new(tektite_bin())
+    let lint_strict = tektite_cmd()
         .args([
             "lint",
             "--strict-trusted",
@@ -2724,7 +2730,7 @@ fn main() -> i64 {
         "fn main() -> i64 {\n    let _ = proc_exec_stdout(\"echo\", \"nope\")\n    return 0\n}\n",
     )
     .expect("write main deny");
-    let chk_deny = Command::new(tektite_bin())
+    let chk_deny = tektite_cmd()
         .args(["check", proj_deny.to_str().unwrap()])
         .output()
         .expect("check proc_deny");
@@ -2866,7 +2872,7 @@ fn main() -> i64 {
     std::fs::write(&p, src).expect("write snek_asks.tek");
 
     // Verify `tektite fmt --check` is idempotent on all new attributes
-    let fmt_out = Command::new(tektite_bin())
+    let fmt_out = tektite_cmd()
         .args(["fmt", p.to_str().unwrap()])
         .output()
         .expect("fmt");
@@ -2883,7 +2889,7 @@ fn main() -> i64 {
     assert!(formatted.contains("#[threaded_dispatch]"));
 
     // Run JIT and C11 `--release` and assert IDENTICAL output (proving exact hash + router + sqlite parity!)
-    let jit_out = Command::new(tektite_bin())
+    let jit_out = tektite_cmd()
         .args(["run", p.to_str().unwrap()])
         .output()
         .expect("jit run");
@@ -2895,7 +2901,7 @@ fn main() -> i64 {
     );
 
     let rel_bin = td.path().join("snek_asks_rel");
-    let rel_build = Command::new(tektite_bin())
+    let rel_build = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -2951,7 +2957,7 @@ fn main() -> i64 {
         ),
     )
     .expect("write builder main");
-    let b_chk = Command::new(tektite_bin())
+    let b_chk = tektite_cmd()
         .args(["check", builder_proj.to_str().unwrap()])
         .output()
         .expect("check builder_app");
@@ -2960,7 +2966,7 @@ fn main() -> i64 {
         "tektite_build_project check failed:\n{}",
         String::from_utf8_lossy(&b_chk.stderr)
     );
-    let b_run = Command::new(tektite_bin())
+    let b_run = tektite_cmd()
         .env("TEKTITE_BIN", tektite_bin())
         .args(["run", builder_proj.to_str().unwrap()])
         .output()
@@ -2982,7 +2988,7 @@ fn main() -> i64 {
 
     // 3. Verify Example 66 Local S3 Service + Keep-Alive Client passes lint (0 warnings) & test
     let ex66 = workspace_root().join("examples/66_local_s3_service.tek");
-    let ex66_lint = Command::new(tektite_bin())
+    let ex66_lint = tektite_cmd()
         .args(["lint", "--deny-warnings", ex66.to_str().unwrap()])
         .output()
         .expect("lint ex66");
@@ -2992,7 +2998,7 @@ fn main() -> i64 {
         String::from_utf8_lossy(&ex66_lint.stdout),
         String::from_utf8_lossy(&ex66_lint.stderr)
     );
-    let ex66_test = Command::new(tektite_bin())
+    let ex66_test = tektite_cmd()
         .args(["test", ex66.to_str().unwrap()])
         .output()
         .expect("test ex66");
@@ -3162,7 +3168,7 @@ fn main() -> i64 {
     .expect("write v040_perf.tek");
 
     // 1. JIT test
-    let t_out = Command::new(tektite_bin())
+    let t_out = tektite_cmd()
         .args(["test", src.to_str().unwrap()])
         .output()
         .expect("tektite test v040_perf.tek");
@@ -3175,7 +3181,7 @@ fn main() -> i64 {
 
     // 2. C11 --release build + run (and verify stack struct promotion fired!)
     let bin = td.path().join("v040_perf_bin");
-    let b_out = Command::new(tektite_bin())
+    let b_out = tektite_cmd()
         .env("TEKTITE_KEEP_C", "1")
         .args([
             "build",
@@ -3215,7 +3221,7 @@ fn v040_snek_wave3_frontend_checks_flat_vm_buf_primitives_and_lite_shani() {
     let bad_ident = td.path().join("bad_ident.tek");
     std::fs::write(&bad_ident, "fn main() -> i64 { return missing_var + 1 }\n")
         .expect("write bad_ident.tek");
-    let bi_out = Command::new(tektite_bin())
+    let bi_out = tektite_cmd()
         .args(["check", bad_ident.to_str().unwrap()])
         .output()
         .expect("check bad_ident");
@@ -3232,7 +3238,7 @@ fn v040_snek_wave3_frontend_checks_flat_vm_buf_primitives_and_lite_shani() {
         "fn add5(a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 { return a + b + c + d + e }\nfn main() -> i64 { return add5(1, 2, 3, 4) }\n",
     )
     .expect("write bad_arity.tek");
-    let ba_out = Command::new(tektite_bin())
+    let ba_out = tektite_cmd()
         .args(["check", bad_arity.to_str().unwrap()])
         .output()
         .expect("check bad_arity");
@@ -3469,7 +3475,7 @@ fn main() -> i64 {
     )
     .expect("write wave3_prims.tek");
 
-    let jt = Command::new(tektite_bin())
+    let jt = tektite_cmd()
         .args(["test", prim_src.to_str().unwrap()])
         .output()
         .expect("jit test wave3_prims");
@@ -3480,7 +3486,7 @@ fn main() -> i64 {
         String::from_utf8_lossy(&jt.stderr)
     );
     let prim_bin = td.path().join("wave3_prims_bin");
-    let pb = Command::new(tektite_bin())
+    let pb = tektite_cmd()
         .env("TEKTITE_KEEP_C", "1")
         .args([
             "build",
@@ -3567,7 +3573,7 @@ fn main() -> i64 {
     )
     .expect("write lite_shani.tek");
     let lite_bin = td.path().join("lite_shani_bin");
-    let lb = Command::new(tektite_bin())
+    let lb = tektite_cmd()
         .env("TEKTITE_KEEP_C", "1")
         .args([
             "build",
@@ -3725,7 +3731,7 @@ fn main() -> i64 {
     )
     .expect("write wave5.tek");
     let bin = td.path().join("wave5_bin");
-    let b = Command::new(tektite_bin())
+    let b = tektite_cmd()
         .env("TEKTITE_KEEP_C", "1")
         .args([
             "build",
@@ -3888,7 +3894,7 @@ fn main() -> i64 needs {{ Fs }} {{
     .expect("write v041_e2e.tek");
 
     // Verify in Cranelift JIT
-    let jit = Command::new(tektite_bin())
+    let jit = tektite_cmd()
         .args(["run", "--no-cache", src.to_str().unwrap()])
         .output()
         .expect("run jit v041");
@@ -3902,7 +3908,7 @@ fn main() -> i64 needs {{ Fs }} {{
 
     // Verify in C11 --release (exact parity!)
     let bin = td.path().join("v041_bin");
-    let b = Command::new(tektite_bin())
+    let b = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -4041,7 +4047,7 @@ fn main() -> i64 {{
     )
     .expect("write ws_bin.tek");
 
-    let jit = Command::new(tektite_bin())
+    let jit = tektite_cmd()
         .args(["run", "--no-cache", src.to_str().unwrap()])
         .output()
         .expect("run jit ws_bin");
@@ -4053,7 +4059,7 @@ fn main() -> i64 {{
     );
 
     let bin = td.path().join("ws_bin_rel");
-    let b = Command::new(tektite_bin())
+    let b = tektite_cmd()
         .args([
             "build",
             "--release",

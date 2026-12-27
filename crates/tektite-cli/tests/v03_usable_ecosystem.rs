@@ -14,6 +14,12 @@ fn tektite_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tektite"))
 }
 
+fn tektite_cmd() -> Command {
+    let mut cmd = Command::new(tektite_bin());
+    cmd.env("TEKTITE_TEST_FAST_CC", "1");
+    cmd
+}
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -25,7 +31,7 @@ fn repo_root() -> PathBuf {
 #[test]
 fn milestone_a_fstr_methods_option_result_closures_and_zero_leak_raii() {
     let ex32 = repo_root().join("examples/32_ergonomics_fstr_methods_raii.tek");
-    let out = Command::new(tektite_bin())
+    let out = tektite_cmd()
         .args(["test", &ex32.display().to_string(), "--json"])
         .output()
         .expect("run ex32 test");
@@ -38,7 +44,7 @@ fn milestone_a_fstr_methods_option_result_closures_and_zero_leak_raii() {
     // Also build and execute native binary of ex32
     let tmp = tempfile::tempdir().expect("tempdir");
     let bin = tmp.path().join("ex32");
-    let build = Command::new(tektite_bin())
+    let build = tektite_cmd()
         .args([
             "build",
             &ex32.display().to_string(),
@@ -62,7 +68,7 @@ fn milestone_a_fstr_methods_option_result_closures_and_zero_leak_raii() {
 #[test]
 fn milestone_b_generics_module_isolation_and_e0217_privacy_error() {
     let ex33 = repo_root().join("examples/33_generics_and_modules/main.tek");
-    let out = Command::new(tektite_bin())
+    let out = tektite_cmd()
         .args(["test", &ex33.display().to_string(), "--json"])
         .output()
         .expect("run ex33 test");
@@ -86,7 +92,7 @@ fn milestone_b_generics_module_isolation_and_e0217_privacy_error() {
     )
     .expect("write caller");
 
-    let bad = Command::new(tektite_bin())
+    let bad = tektite_cmd()
         .args([
             "check",
             &caller.display().to_string(),
@@ -146,7 +152,7 @@ test "real_os_signals_pipes_and_live_tcp_mux" {
     )
     .expect("write sys_test");
 
-    let out = Command::new(tektite_bin())
+    let out = tektite_cmd()
         .args(["test", &sys_test.display().to_string(), "--json"])
         .output()
         .expect("run sys_test");
@@ -159,7 +165,7 @@ test "real_os_signals_pipes_and_live_tcp_mux" {
     // Verify native ELF built with `--debug` contains real `.tek` DWARF line table entries!
     let ws = repo_root().join("examples/46_workspace_multibin");
     let dbg_bin = tmp.path().join("mux_client_dbg");
-    let build = Command::new(tektite_bin())
+    let build = tektite_cmd()
         .args([
             "build",
             "--debug",
@@ -195,13 +201,13 @@ fn milestone_c_git_deps_nix_buildtek_and_live_workspace_and_todo_clis() {
 
     // 1. `tektite new` + `tektite add --git ... --rev ...` writes zero-IFD git lock entry
     let proj = tmp.path().join("git_dep_demo");
-    let new_out = Command::new(tektite_bin())
+    let new_out = tektite_cmd()
         .args(["new", &proj.display().to_string()])
         .output()
         .expect("tektite new");
     assert!(new_out.status.success());
 
-    let add_out = Command::new(tektite_bin())
+    let add_out = tektite_cmd()
         .args([
             "add",
             "mux_proto",
@@ -244,7 +250,7 @@ fn milestone_c_git_deps_nix_buildtek_and_live_workspace_and_todo_clis() {
         ),
     ] {
         let out_bin = tmp.path().join(bin_name);
-        let build = Command::new(tektite_bin())
+        let build = tektite_cmd()
             .args([
                 "build",
                 "--bin",
@@ -276,7 +282,7 @@ fn milestone_c_git_deps_nix_buildtek_and_live_workspace_and_todo_clis() {
     let todo_src = repo_root().join("examples/34_daily_cli_todo.tek");
     let todo_bin = tmp.path().join("todo");
     let todo_db = tmp.path().join("daily.db");
-    let build_todo = Command::new(tektite_bin())
+    let build_todo = tektite_cmd()
         .args([
             "build",
             &todo_src.display().to_string(),
@@ -324,7 +330,7 @@ fn workspace_static_musl_standalone_binaries_and_live_stdio_mux() {
         musl_lib.exists() && cfg!(all(target_os = "linux", target_arch = "x86_64"));
     for (bin_name, out_name) in bins {
         let out_path = tmp.join(out_name);
-        let mut cmd = Command::new(tektite_bin());
+        let mut cmd = tektite_cmd();
         cmd.args(["build", "--release"]);
         if bin_name == "mux-server" && use_explicit_musl_target {
             // Also verify `--target x86_64-unknown-linux-musl` implies static musl linking.
@@ -401,7 +407,7 @@ fn std_cli_clap_grade_static_binaries_completions_subcommands_and_derive() {
 
     // 1. Unit tests inside `examples/35_cli_clap_demo.tek`
     let ex35 = repo_root().join("examples/35_cli_clap_demo.tek");
-    let test_out = Command::new(tektite_bin())
+    let test_out = tektite_cmd()
         .args(["test", ex35.to_str().unwrap()])
         .output()
         .expect("tektite test 35");
@@ -414,7 +420,7 @@ fn std_cli_clap_grade_static_binaries_completions_subcommands_and_derive() {
 
     // 2. Build `derive(Cli)` binary as a 100% static musl ELF and exercise all clap features
     let demo_bin = tmp.join("cli_demo_static");
-    let b1 = Command::new(tektite_bin())
+    let b1 = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -512,7 +518,7 @@ fn std_cli_clap_grade_static_binaries_completions_subcommands_and_derive() {
     let server_bin = tmp.join("mux_server_cli_static");
     let ws_dir = repo_root().join("examples/46_workspace_multibin");
     assert!(
-        Command::new(tektite_bin())
+        tektite_cmd()
             .args([
                 "build",
                 "--release",
@@ -528,7 +534,7 @@ fn std_cli_clap_grade_static_binaries_completions_subcommands_and_derive() {
             .success()
     );
     assert!(
-        Command::new(tektite_bin())
+        tektite_cmd()
             .args([
                 "build",
                 "--release",
@@ -584,7 +590,7 @@ fn std_cli_clap_grade_static_binaries_completions_subcommands_and_derive() {
     let todo_bin = tmp.join("todo_cli");
     let ex34 = repo_root().join("examples/34_daily_cli_todo.tek");
     assert!(
-        Command::new(tektite_bin())
+        tektite_cmd()
             .args([
                 "build",
                 "--release",
@@ -638,7 +644,7 @@ fn argus_and_epimetheus_static_musl_live_http_e2e() {
 
     // 1. Built-in unit tests pass in JIT
     for ex in [&ex36, &ex37] {
-        let t = Command::new(tektite_bin())
+        let t = tektite_cmd()
             .args(["test", ex.to_str().unwrap()])
             .output()
             .expect("tektite test");
@@ -655,7 +661,7 @@ fn argus_and_epimetheus_static_musl_live_http_e2e() {
     let argus_bin = tmp.join("argus_static");
     let epi_bin = tmp.join("epimetheus_static");
     for (src, dst) in [(&ex36, &argus_bin), (&ex37, &epi_bin)] {
-        let out = Command::new(tektite_bin())
+        let out = tektite_cmd()
             .args([
                 "build",
                 "--release",
@@ -958,7 +964,7 @@ fn static_toolkit_musl_symlinks_and_signal_hooks() {
 
     // 1. Run `47_static_toolkit_cli` unit & signal-hook tests
     let toolkit_dir = repo_root().join("examples/47_static_toolkit_cli");
-    let t = Command::new(tektite_bin())
+    let t = tektite_cmd()
         .args(["test", toolkit_dir.to_str().unwrap()])
         .output()
         .expect("tektite test static_toolkit_cli");
@@ -971,7 +977,7 @@ fn static_toolkit_musl_symlinks_and_signal_hooks() {
 
     // 2. Build 100% static musl `tekhash` binary
     let tekhash = tmp.join("tekhash");
-    let b = Command::new(tektite_bin())
+    let b = tektite_cmd()
         .args([
             "build",
             "--release",

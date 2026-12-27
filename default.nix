@@ -40,6 +40,9 @@ let
 
   envVars = {
     NIXUP = "0.0.15";
+  } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
   } // uvEnv.uvEnvVars;
   tools = with pkgs; {
     cli = [
@@ -56,11 +59,14 @@ let
       uvEnv
     ];
     rust = [
+      cargo-nextest
       cargo-zigbuild
       zig
       rust
       pkg-config
       openssl
+    ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+      mold
     ];
     verify = [
       nodejs_22

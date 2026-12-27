@@ -1229,7 +1229,7 @@ pub enum RuntimeTier {
 }
 
 fn is_toolbox_runtime_sym(c_sym: &str) -> bool {
-    c_sym.starts_with("tk_rt_swiss_")
+    c_sym.starts_with("tk_rt_swiss_") || c_sym == "tk_rt_web_listen_tls"
 }
 
 fn is_web_runtime_sym(c_sym: &str) -> bool {

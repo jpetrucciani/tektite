@@ -554,7 +554,8 @@ pub fn build_staticlib(
             let c_path = out_path.with_extension("lib.c");
             std::fs::write(&c_path, &lib.c_source)?;
             let mut cmd = Command::new("cc");
-            cmd.args(["-O3", "-fPIC", "-fwrapv", "-c"]);
+            let (opt_flag, _) = resolve_c11_opt_flags();
+            cmd.args([opt_flag, "-fPIC", "-fwrapv", "-c"]);
             if should_use_march_native(false, false) {
                 cmd.arg("-march=native");
             }
@@ -612,7 +613,8 @@ pub fn build_cdylib(mir: &MirModule, out_path: &Path, opt_speed: bool) -> Result
             let c_path = out_path.with_extension("cdylib.c");
             std::fs::write(&c_path, &lib.c_source)?;
             let mut cmd = Command::new("cc");
-            cmd.args(["-O3", "-shared", "-fPIC", "-fwrapv"]);
+            let (opt_flag, _) = resolve_c11_opt_flags();
+            cmd.args([opt_flag, "-shared", "-fPIC", "-fwrapv"]);
             if should_use_march_native(false, false) {
                 cmd.arg("-march=native");
             }
@@ -743,6 +745,41 @@ pub fn should_use_march_native_for_host() -> bool {
     should_use_march_native(false, false)
 }
 
+/// Resolve the C11 release optimization level.
+/// Defaults to `("-O3", true /* unroll */)`.
+/// `TEKTITE_CC_OPT=0|1|2|3|s|z` (or `-O0`..`-Oz`) overrides explicitly and takes precedence over
+/// `TEKTITE_TEST_FAST_CC=1` (which selects `-O1` without `-funroll-loops` so correctness test
+/// suites compile C11 release outputs 2-3x faster without affecting normal `tektite build --release`
+/// or dedicated `-O3` optimizer/differential tests).
+fn parse_c11_opt_level(opt_env: Option<&str>, fast_cc_env: Option<&str>) -> (&'static str, bool) {
+    if let Some(raw) = opt_env {
+        let v = raw.trim();
+        let v = v.strip_prefix('-').unwrap_or(v);
+        let v = v
+            .strip_prefix('O')
+            .or_else(|| v.strip_prefix('o'))
+            .unwrap_or(v);
+        return match v {
+            "0" => ("-O0", false),
+            "1" => ("-O1", false),
+            "2" => ("-O2", false),
+            "s" | "S" => ("-Os", false),
+            "z" | "Z" => ("-Oz", false),
+            _ => ("-O3", true),
+        };
+    }
+    if fast_cc_env.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        return ("-O1", false);
+    }
+    ("-O3", true)
+}
+
+fn resolve_c11_opt_flags() -> (&'static str, bool) {
+    let opt_env = std::env::var("TEKTITE_CC_OPT").ok();
+    let fast_env = std::env::var("TEKTITE_TEST_FAST_CC").ok();
+    parse_c11_opt_level(opt_env.as_deref(), fast_env.as_deref())
+}
+
 /// Decide whether `-march=native` should be emitted for host release builds.
 /// Automatically disabled for cross-targets, static musl binaries, Nix builds (`NIX_BUILD_TOP`),
 /// or when `TEKTITE_CPU=generic` so portable/cached builds never emit builder-only ISA instructions.
@@ -856,7 +893,8 @@ pub fn build_executable_with_options(
                 _ => unreachable!(),
             };
             std::fs::write(&c_path, c_src)?;
-            let opt_flag = if opt_speed { "-O3" } else { "-O1" };
+            let (rel_opt_flag, _) = resolve_c11_opt_flags();
+            let opt_flag = if opt_speed { rel_opt_flag } else { "-O1" };
             let mut args = vec![opt_flag];
             if opt_speed && should_use_march_native(false, link_opts.static_link) {
                 args.push("-march=native");
@@ -1040,37 +1078,44 @@ int main(int argc, char** argv) {{
         } else {
             None
         };
-        let is_true_static_musl =
-            use_musl && (host_musl_cc.is_some() || (target_is_musl && zig_bin.is_some()));
-
         let find_core_candidates = |names: &[&str], target_sub: Option<&str>| -> Option<PathBuf> {
             names
                 .iter()
                 .find_map(|name| find_named_staticlib(name, opt_speed, target_sub))
         };
+        let core_lib_names: &[&str] = match tier {
+            c_release::RuntimeTier::CoreSlim => &[
+                "libtektite_runtime_core_slim.a",
+                "libtektite_runtime_core_web.a",
+                "libtektite_runtime_core.a",
+            ],
+            c_release::RuntimeTier::CoreWeb => {
+                &["libtektite_runtime_core_web.a", "libtektite_runtime_core.a"]
+            }
+            _ => &["libtektite_runtime_core.a"],
+        };
+        let zig_host_musl = use_musl
+            && !target_is_musl
+            && host_musl_cc.is_none()
+            && zig_bin.is_some()
+            && (tier == c_release::RuntimeTier::None
+                || find_core_candidates(core_lib_names, Some(musl_target_triple)).is_some());
+        let is_true_static_musl = use_musl
+            && (host_musl_cc.is_some() || ((target_is_musl || zig_host_musl) && zig_bin.is_some()));
+
         let rt_lib = match tier {
             c_release::RuntimeTier::None => None,
             c_release::RuntimeTier::CoreSlim
             | c_release::RuntimeTier::CoreWeb
             | c_release::RuntimeTier::Core => {
-                let names: &[&str] = match tier {
-                    c_release::RuntimeTier::CoreSlim => &[
-                        "libtektite_runtime_core_slim.a",
-                        "libtektite_runtime_core_web.a",
-                        "libtektite_runtime_core.a",
-                    ],
-                    c_release::RuntimeTier::CoreWeb => {
-                        &["libtektite_runtime_core_web.a", "libtektite_runtime_core.a"]
-                    }
-                    _ => &["libtektite_runtime_core.a"],
-                };
                 if is_cross_target {
-                    find_core_candidates(names, Some(eff_target))
+                    find_core_candidates(core_lib_names, Some(eff_target))
                 } else if is_true_static_musl {
-                    find_core_candidates(names, Some(musl_target_triple))
-                        .or_else(|| find_core_candidates(names, None))
+                    find_core_candidates(core_lib_names, Some(musl_target_triple))
+                        .or_else(|| find_core_candidates(core_lib_names, None))
                 } else {
-                    find_core_candidates(names, None).or_else(|| find_runtime_staticlib(opt_speed))
+                    find_core_candidates(core_lib_names, None)
+                        .or_else(|| find_runtime_staticlib(opt_speed))
                 }
             }
             c_release::RuntimeTier::Full => {
@@ -1127,13 +1172,18 @@ int main(int argc, char** argv) {{
                     vec!["-static".to_string()]
                 };
                 (mcc.clone().into_os_string(), Vec::new(), largs)
-            } else if is_cross_target || (target_is_musl && zig_bin.is_some()) {
+            } else if is_cross_target || ((target_is_musl || zig_host_musl) && zig_bin.is_some()) {
+                let zig_triple = if zig_host_musl {
+                    musl_target_triple
+                } else {
+                    eff_target
+                };
                 if let Some(ref zig) = zig_bin
-                    && let Some(zig_target) = rust_triple_to_zig_target(eff_target)
+                    && let Some(zig_target) = rust_triple_to_zig_target(zig_triple)
                 {
                     used_zig = true;
                     let mut largs = Vec::new();
-                    if target_is_musl {
+                    if target_is_musl || zig_host_musl {
                         largs.push("-static".to_string());
                     }
                     (
@@ -1191,12 +1241,13 @@ int main(int argc, char** argv) {{
                 None
             };
             if let Some(su) = sharded_units.or(cached_single_tu) {
-                let mut compile_args: Vec<String> = vec![
-                    "-O3".to_string(),
-                    "-funroll-loops".to_string(),
-                    "-ffunction-sections".to_string(),
-                    "-fdata-sections".to_string(),
-                ];
+                let (opt_flag, unroll) = resolve_c11_opt_flags();
+                let mut compile_args: Vec<String> = vec![opt_flag.to_string()];
+                if unroll {
+                    compile_args.push("-funroll-loops".to_string());
+                }
+                compile_args.push("-ffunction-sections".to_string());
+                compile_args.push("-fdata-sections".to_string());
                 if ipacp_bug {
                     compile_args.push("-fno-ipa-cp".to_string());
                 }
@@ -1608,12 +1659,12 @@ int main(int argc, char** argv) {{
                 if sanitize_spec.is_some() {
                     cmd.args(["-O1", "-ffunction-sections", "-fdata-sections"]);
                 } else {
-                    cmd.args([
-                        "-O3",
-                        "-funroll-loops",
-                        "-ffunction-sections",
-                        "-fdata-sections",
-                    ]);
+                    let (opt_flag, unroll) = resolve_c11_opt_flags();
+                    cmd.arg(opt_flag);
+                    if unroll {
+                        cmd.arg("-funroll-loops");
+                    }
+                    cmd.args(["-ffunction-sections", "-fdata-sections"]);
                 }
                 if ipacp_bug {
                     // Workaround for GCC 15/16 `-fipa-cp` miscompilation where a `PASS THROUGH`
@@ -1895,10 +1946,10 @@ fn find_named_staticlib(
     prefer_release: bool,
     target_triple: Option<&str>,
 ) -> Option<PathBuf> {
-    let profiles: [&str; 3] = if prefer_release {
-        ["release-core", "release", "debug"]
+    let profiles: [&str; 4] = if prefer_release {
+        ["release-core", "dist", "release", "debug"]
     } else {
-        ["debug", "release-core", "release"]
+        ["debug", "release-core", "dist", "release"]
     };
     let mut alt_names = vec![filename.to_string()];
     if (target_triple.is_some_and(|t| t.contains("windows"))
@@ -2704,5 +2755,25 @@ impl ShebangCache {
         std::fs::create_dir_all(&self.cache_dir)?;
         build_executable(mir, &bin_path, false)?;
         Ok((bin_path, false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_c11_opt_level;
+
+    #[test]
+    fn c11_opt_level_resolution() {
+        assert_eq!(parse_c11_opt_level(None, None), ("-O3", true));
+        assert_eq!(parse_c11_opt_level(None, Some("1")), ("-O1", false));
+        assert_eq!(parse_c11_opt_level(None, Some("true")), ("-O1", false));
+        assert_eq!(parse_c11_opt_level(None, Some("0")), ("-O3", true));
+        // Explicit TEKTITE_CC_OPT always overrides TEKTITE_TEST_FAST_CC
+        assert_eq!(parse_c11_opt_level(Some("3"), Some("1")), ("-O3", true));
+        assert_eq!(parse_c11_opt_level(Some("-O2"), Some("1")), ("-O2", false));
+        assert_eq!(parse_c11_opt_level(Some("O1"), None), ("-O1", false));
+        assert_eq!(parse_c11_opt_level(Some("0"), None), ("-O0", false));
+        assert_eq!(parse_c11_opt_level(Some("s"), None), ("-Os", false));
+        assert_eq!(parse_c11_opt_level(Some("-Oz"), None), ("-Oz", false));
     }
 }

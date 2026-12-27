@@ -92,10 +92,11 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
+            ~/.cache/zig
             target
-          key: ${{ runner.os }}-nix-release-verify-${{ hashFiles('default.nix', 'Cargo.lock') }}
+          key: ${{ runner.os }}-nix-cargo-${{ hashFiles('default.nix', 'Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-nix-release-verify-
+            ${{ runner.os }}-nix-cargo-
 
       - name: Format, Clippy, Workspace Tests & TLA+ (Nix default.nix)
         run: |
@@ -105,7 +106,7 @@ jobs:
           cargo clippy -p tektite-runtime-core --features "c_abi,tls" --all-targets --locked -- -D warnings
           cargo build --locked -p tektite-runtime
           cargo build --release --locked --features "c_abi,tls" -p tektite-runtime-core
-          cargo test --workspace --locked
+          cargo nextest run --profile ci --workspace --locked
           npm install --no-save --prefix "${RUNNER_TEMP}/npm-global" everystate@0.4.12
           export PATH="${RUNNER_TEMP}/npm-global/node_modules/.bin:${PATH}"
           ./scripts/verify-tla.sh
@@ -175,22 +176,22 @@ jobs:
           # binaries (especially Windows PE `.exe`s where `lld-link` retains unused exports)
           # stay minimal while keeping the full `libtektite_runtime_core.a` for `tekbox`.
           if [[ "${SLIM}" == "true" ]]; then
-            cargo build --release --locked --no-default-features \
+            cargo build --profile dist --locked --no-default-features \
               --features "c_abi" --target "${TARGET}" -p tektite-runtime-core
-            cp "target/${TARGET}/release/libtektite_runtime_core.a" \
+            cp "target/${TARGET}/dist/libtektite_runtime_core.a" \
                "sysroot/${TARGET}/libtektite_runtime_core_slim.a"
-            cargo build --release --locked --no-default-features \
+            cargo build --profile dist --locked --no-default-features \
               --features "c_abi,web" --target "${TARGET}" -p tektite-runtime-core
-            cp "target/${TARGET}/release/libtektite_runtime_core.a" \
+            cp "target/${TARGET}/dist/libtektite_runtime_core.a" \
                "sysroot/${TARGET}/libtektite_runtime_core_web.a"
-            cargo build --release --locked \
+            cargo build --profile dist --locked \
               --features "${FEATURES}" --target "${TARGET}" -p tektite-runtime-core
-            cp "target/${TARGET}/release/libtektite_runtime_core.a" \
+            cp "target/${TARGET}/dist/libtektite_runtime_core.a" \
                "sysroot/${TARGET}/libtektite_runtime_core.a"
           else
-            cargo build --release --locked \
+            cargo build --profile dist --locked \
               --features "${FEATURES}" --target "${TARGET}" -p tektite-runtime-core
-            cp "target/${TARGET}/release/libtektite_runtime_core.a" \
+            cp "target/${TARGET}/dist/libtektite_runtime_core.a" \
                "sysroot/${TARGET}/libtektite_runtime_core.a"
           fi
           ls -lh "sysroot/${TARGET}/"
@@ -272,14 +273,14 @@ jobs:
             EXTRA_FLAGS="-C target-feature=+crt-static"
           fi
           RUSTFLAGS="${EXTRA_FLAGS}" \
-            cargo build --release --locked --target "${TARGET}" -p tektite-runtime -p tektite-cli
+            cargo build --profile dist --locked --target "${TARGET}" -p tektite-runtime -p tektite-cli
           # Also build host `tektite-runtime-core` with `c_abi` (plus `tls` on Unix)
           CORE_FEATURES="c_abi,tls"
           if [[ "${IS_WINDOWS}" == "true" ]]; then
             CORE_FEATURES="c_abi"
           fi
           RUSTFLAGS="${EXTRA_FLAGS}" \
-            cargo build --release --locked --features "${CORE_FEATURES}" --target "${TARGET}" -p tektite-runtime-core
+            cargo build --profile dist --locked --features "${CORE_FEATURES}" --target "${TARGET}" -p tektite-runtime-core
 
       - name: Verify and package release archive
         shell: bash
@@ -296,9 +297,9 @@ jobs:
           if [[ "${IS_WINDOWS}" == "true" ]]; then
             EXE_EXT=".exe"
           fi
-          BIN="target/${TARGET}/release/tektite${EXE_EXT}"
-          RTLIB="target/${TARGET}/release/libtektite_runtime.a"
-          CORELIB="target/${TARGET}/release/libtektite_runtime_core.a"
+          BIN="target/${TARGET}/dist/tektite${EXE_EXT}"
+          RTLIB="target/${TARGET}/dist/libtektite_runtime.a"
+          CORELIB="target/${TARGET}/dist/libtektite_runtime_core.a"
           ARCHIVE="tektite-${TAG}-${TARGET}"
           STAGE="dist/${ARCHIVE}"
 
@@ -316,13 +317,13 @@ jobs:
           fi
           if [[ -f "${RTLIB}" ]]; then
             cp "${RTLIB}" "${STAGE}/lib/libtektite_runtime.a"
-          elif [[ -f "target/${TARGET}/release/tektite_runtime.lib" ]]; then
-            cp "target/${TARGET}/release/tektite_runtime.lib" "${STAGE}/lib/tektite_runtime.lib"
+          elif [[ -f "target/${TARGET}/dist/tektite_runtime.lib" ]]; then
+            cp "target/${TARGET}/dist/tektite_runtime.lib" "${STAGE}/lib/tektite_runtime.lib"
           fi
           if [[ -f "${CORELIB}" ]]; then
             cp "${CORELIB}" "${STAGE}/lib/libtektite_runtime_core.a"
-          elif [[ -f "target/${TARGET}/release/tektite_runtime_core.lib" ]]; then
-            cp "target/${TARGET}/release/tektite_runtime_core.lib" "${STAGE}/lib/tektite_runtime_core.lib"
+          elif [[ -f "target/${TARGET}/dist/tektite_runtime_core.lib" ]]; then
+            cp "target/${TARGET}/dist/tektite_runtime_core.lib" "${STAGE}/lib/tektite_runtime_core.lib"
           fi
 
           # Copy standard library `.tek` sources into the release stage so `import std::*` works offline.

@@ -27,6 +27,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
+            ~/.cache/zig
             target
           key: ${{ runner.os }}-nix-cargo-${{ hashFiles('default.nix', 'Cargo.lock') }}
           restore-keys: |
@@ -50,8 +51,8 @@ jobs:
           cargo build --locked -p tektite-runtime
           cargo build --release --locked --features "c_abi,tls" -p tektite-runtime-core
 
-          cargo test --workspace --locked
-          cargo test -p tektite-runtime-core --features "c_abi,tls" --lib --locked
+          cargo nextest run --profile ci --workspace --locked
+          cargo nextest run --profile ci -p tektite-runtime-core --features "c_abi,tls" --lib --locked
           EOF
 
   macos:

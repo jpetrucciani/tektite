@@ -24,6 +24,12 @@ fn tektite_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tektite"))
 }
 
+fn tektite_cmd() -> Command {
+    let mut cmd = Command::new(tektite_bin());
+    cmd.env("TEKTITE_TEST_FAST_CC", "1");
+    cmd
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .expect("bind 0")
@@ -33,7 +39,7 @@ fn free_port() -> u16 {
 }
 
 fn build_static(src: &Path, out: &Path) {
-    let b = Command::new(tektite_bin())
+    let b = tektite_cmd()
         .current_dir(repo_root())
         .args([
             "build",
@@ -1058,7 +1064,7 @@ fn teknews_hn_full_webapp_e2e() {
     let app_bin = tmp.join("teknews");
     let src = repo_root().join("examples/43_teknews_hn.tek");
 
-    let build = Command::new(tektite_bin())
+    let build = tektite_cmd()
         .current_dir(repo_root())
         .args([
             "build",
@@ -1304,7 +1310,7 @@ fn teknews_hn_security_and_fuzz_e2e() {
     let app_bin = tmp.join("teknews");
     let src = repo_root().join("examples/43_teknews_hn.tek");
 
-    let build = Command::new(tektite_bin())
+    let build = tektite_cmd()
         .current_dir(repo_root())
         .args([
             "build",
@@ -2140,7 +2146,7 @@ fn cross_compile_linux_macos_windows_executables_e2e() {
     ];
     for (alias, fmt_kind, ext) in all_five {
         let out = tmp.join(format!("pure_{alias}{ext}"));
-        let st = Command::new(tektite_bin())
+        let st = tektite_cmd()
             .args([
                 "build",
                 "--release",
@@ -2182,7 +2188,7 @@ fn cross_compile_linux_macos_windows_executables_e2e() {
         }
         available_web_targets += 1;
         let out = tmp.join(format!("web_{triple}{ext}"));
-        let st = Command::new(tektite_bin())
+        let st = tektite_cmd()
             .args([
                 "build",
                 "--release",
@@ -2338,7 +2344,7 @@ pub fn main() -> i64 needs { Stdout } {
 
     // A. Compile with native C11 release + ASan/UBSan and run!
     let bin_path = tmp.join("conc_closures_asan");
-    let build_out = Command::new(tektite_bin())
+    let build_out = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -2371,7 +2377,7 @@ pub fn main() -> i64 needs { Stdout } {
     );
 
     // B. Run under Cranelift JIT (`tektite run --jit`) and verify exact parity!
-    let jit_out = Command::new(tektite_bin())
+    let jit_out = tektite_cmd()
         .args(["run", "--jit", src_path.to_str().unwrap()])
         .output()
         .expect("tektite run --jit");
@@ -2403,7 +2409,7 @@ pub fn main() -> i64 needs { Stdout } {
         ];
         for (alias, fmt_kind, ext) in all_five {
             let out = tmp.join(format!("conc_{alias}{ext}"));
-            let st = Command::new(tektite_bin())
+            let st = tektite_cmd()
                 .args([
                     "build",
                     "--release",
@@ -2436,7 +2442,7 @@ pub fn main() -> i64 needs { Stdout } {
 fn pure_tek_bubbletea_tui_jit_tests_and_release_binary_e2e() {
     let ex45 = repo_root().join("examples/45_bubbletea_tui.tek");
     // 1. Run headless Elm-architecture & Lipgloss unit tests under Cranelift JIT
-    let test_out = Command::new(tektite_bin())
+    let test_out = tektite_cmd()
         .args(["test", ex45.to_str().unwrap()])
         .output()
         .expect("tektite test 45_bubbletea_tui");
@@ -2453,7 +2459,7 @@ fn pure_tek_bubbletea_tui_jit_tests_and_release_binary_e2e() {
     std::fs::create_dir_all(&tmp).expect("mkdir");
     let bin = tmp.join("tek_dash");
 
-    let build = Command::new(tektite_bin())
+    let build = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -2500,7 +2506,7 @@ fn pq_ssh_kex_unix_socket_and_streaming_mtls_e2e() {
 
     // 1. Verify `examples/48_pq_ssh_kex_and_mtls.tek` in Cranelift JIT (`test` & `run`) and C11 AOT (`build --release`)
     let ex48 = repo_root().join("examples/48_pq_ssh_kex_and_mtls.tek");
-    let t48 = Command::new(tektite_bin())
+    let t48 = tektite_cmd()
         .args(["test", ex48.to_str().unwrap()])
         .output()
         .expect("tektite test 48");
@@ -2512,7 +2518,7 @@ fn pq_ssh_kex_unix_socket_and_streaming_mtls_e2e() {
     );
 
     let pq_bin = tmp.join("pq_ssh_bin");
-    let b48 = Command::new(tektite_bin())
+    let b48 = tektite_cmd()
         .args([
             "build",
             "--release",
@@ -2586,7 +2592,7 @@ pub fn main() -> i64 {{
         )
         .expect("write unix_client.tek");
 
-        let jit_u = Command::new(tektite_bin())
+        let jit_u = tektite_cmd()
             .args(["run", unix_tek.to_str().unwrap()])
             .output()
             .expect("jit unix_client");
@@ -2603,7 +2609,7 @@ pub fn main() -> i64 {{
 
         let unix_bin = tmp.join("unix_client_aot");
         assert!(
-            Command::new(tektite_bin())
+            tektite_cmd()
                 .args([
                     "build",
                     "--release",
@@ -2796,7 +2802,7 @@ pub fn main() -> i64 {{
         .expect("write mtls_client.tek");
 
         // JIT run
-        let jit_m = Command::new(tektite_bin())
+        let jit_m = tektite_cmd()
             .args(["run", mtls_tek.to_str().unwrap()])
             .output()
             .expect("jit mtls_client");
@@ -2813,7 +2819,7 @@ pub fn main() -> i64 {{
 
         // C11 AOT release binary run
         let mtls_bin = tmp.join("mtls_client_aot");
-        let b_m = Command::new(tektite_bin())
+        let b_m = tektite_cmd()
             .args([
                 "build",
                 "--release",
