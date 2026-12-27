@@ -3374,21 +3374,22 @@ fn resolve_local_imports(
                 local_or_ws
             } else if let Some((proj_root, m)) = proj_ref {
                 let dep_name = &imp.path[0];
-                let entry_opt = m
-                    .resolve_dependency_entry(proj_root, dep_opts, dep_name)
+                let dependency = m
+                    .resolve_dependency(proj_root, dep_opts, dep_name)
                     .map_err(|e| e.to_string())?;
-                if let Some(ref dep_entry) = entry_opt {
-                    let dep_manifest = find_ancestor_manifest(dep_entry);
-                    // Match the same normalized dependency name as resolve_dependency_entry.
-                    let grants = m
-                        .dependencies
-                        .iter()
-                        .find(|(name, _)| name.replace('-', "_") == *dep_name)
-                        .map_or(&[][..], |(_, spec)| spec.allow_capabilities());
+                if let Some(dep) = &dependency {
+                    // A manifest-less dependency declares nothing, even inside another package.
+                    let manifest_path = dep.dir.join("tektite.toml");
+                    let dep_manifest = manifest_path
+                        .is_file()
+                        .then(|| Manifest::from_file(&manifest_path))
+                        .transpose()
+                        .map_err(|e| e.to_string())?;
+                    let grants = dep.spec.allow_capabilities();
                     let allowed = |cap: &str, inherited: Option<bool>| {
-                        let declares = dep_manifest.as_ref().is_some_and(|(_, dm)| {
-                            dm.package.capabilities.iter().any(|c| c == cap)
-                        });
+                        let declares = dep_manifest
+                            .as_ref()
+                            .is_some_and(|dm| dm.package.capabilities.iter().any(|c| c == cap));
                         let granted = grants.iter().any(|c| c == cap);
                         if declares && !granted {
                             return Err(format!(
@@ -3401,7 +3402,7 @@ fn resolve_local_imports(
                     child_sys_raw = Some(allowed("sys_raw", inherited_sys_raw)?);
                     child_proc_exec = Some(allowed("proc_exec", inherited_proc_exec)?);
                 }
-                entry_opt
+                dependency.map(|dep| dep.entry)
             } else {
                 None
             }

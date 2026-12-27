@@ -125,3 +125,28 @@ leaf = { path = "leaf", allow_capabilities = ["proc_exec"] }
         "{output:?}"
     );
 }
+
+#[test]
+fn manifestless_dependency_does_not_require_root_capabilities() {
+    let app = project(&["proc_exec", "sys_raw"], &[], &[]);
+    fs::remove_file(app.path().join("dep/tektite.toml")).unwrap();
+    fs::write(
+        app.path().join("dep/src/lib.tek"),
+        "pub fn invoke() -> i64 { return 1 }\n",
+    )
+    .unwrap();
+    let output = run(&app, &["check", "src/main.tek"]);
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn manifestless_dependency_cannot_use_proc_exec_even_with_a_grant() {
+    let app = project(&["proc_exec"], &[], &["proc_exec"]);
+    fs::remove_file(app.path().join("dep/tektite.toml")).unwrap();
+    let output = run(&app, &["check", "src/main.tek"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("E0602"),
+        "{output:?}"
+    );
+}

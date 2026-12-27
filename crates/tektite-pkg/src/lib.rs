@@ -187,6 +187,14 @@ pub struct LockedPackage {
     pub dependencies: Vec<String>,
 }
 
+/// An import entrypoint and the package boundary used to resolve it.
+#[derive(Debug)]
+pub struct ResolvedDependency<'a> {
+    pub dir: PathBuf,
+    pub entry: PathBuf,
+    pub spec: &'a DepSpec,
+}
+
 impl Manifest {
     pub fn from_file(path: &Path) -> Result<Self, PkgError> {
         let s = std::fs::read_to_string(path)?;
@@ -237,6 +245,18 @@ impl Manifest {
         opts: &ResolveOptions,
         mod_name: &str,
     ) -> Result<Option<PathBuf>, PkgError> {
+        Ok(self
+            .resolve_dependency(manifest_dir, opts, mod_name)?
+            .map(|dep| dep.entry))
+    }
+
+    /// Resolve the entrypoint together with its directory and matching dependency spec.
+    pub fn resolve_dependency(
+        &self,
+        manifest_dir: &Path,
+        opts: &ResolveOptions,
+        mod_name: &str,
+    ) -> Result<Option<ResolvedDependency<'_>>, PkgError> {
         let norm_mod = mod_name.replace('-', "_");
         let found = self
             .dependencies
@@ -256,7 +276,14 @@ impl Manifest {
             dep_dir.join(format!("{norm_mod}.tek")),
             dep_dir.join("lib.tek"),
         ];
-        Ok(candidates.into_iter().find(|p| p.is_file()))
+        Ok(candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .map(|entry| ResolvedDependency {
+                dir: dep_dir,
+                entry,
+                spec: dep_spec,
+            }))
     }
 
     /// Resolve a named `[[bin]]` target declared in this manifest.
