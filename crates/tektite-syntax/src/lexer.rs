@@ -207,10 +207,7 @@ impl<'a> Lexer<'a> {
                 b'"' => self.lex_string(start, diags),
                 b'f' if self.peek() == Some(b'"') => {
                     self.pos += 1;
-                    match self.lex_string(start, diags) {
-                        TokenKind::Str(s) => TokenKind::FStr(s),
-                        other => other,
-                    }
+                    self.lex_fstring(start, diags)
                 }
                 b'0'..=b'9' => self.lex_number(start, b, diags),
                 c if is_ident_start(c) => self.lex_ident(start),
@@ -364,6 +361,344 @@ impl<'a> Lexer<'a> {
             self.span(start),
         ));
         TokenKind::Str(out)
+    }
+
+    /// Brace-depth-aware f-string lexer supporting nested `"..."` strings, nested `f"..."`
+    /// strings, and legacy `\"...\"` escaped quotes inside `{ ... }` interpolation expressions.
+    fn lex_fstring(&mut self, start: usize, diags: &mut DiagBag) -> TokenKind {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Frame {
+            Plain,
+            EscapedPlain,
+            NestedFStr(usize),
+            EscapedNestedFStr(usize),
+        }
+
+        let mut out = String::new();
+        let mut brace_depth: usize = 0;
+        let mut stack: Vec<Frame> = Vec::new();
+
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if brace_depth == 0 {
+                match b {
+                    b'"' => {
+                        self.pos += 1;
+                        return TokenKind::FStr(out);
+                    }
+                    b'\\' => {
+                        self.pos += 1;
+                        match self.bump() {
+                            Some(b'n') => out.push('\n'),
+                            Some(b'r') => out.push('\r'),
+                            Some(b't') => out.push('\t'),
+                            Some(b'\\') => out.push('\\'),
+                            Some(b'"') => out.push('"'),
+                            Some(b'0') => out.push('\0'),
+                            Some(b'e') => out.push('\x1b'),
+                            Some(b'x') => {
+                                if let (Some(h1), Some(h2)) = (self.peek(), self.peek_at(1))
+                                    && let (Some(d1), Some(d2)) =
+                                        ((h1 as char).to_digit(16), (h2 as char).to_digit(16))
+                                {
+                                    self.pos += 2;
+                                    out.push(char::from(((d1 << 4) | d2) as u8));
+                                } else {
+                                    out.push_str("\\x");
+                                }
+                            }
+                            Some(other) => {
+                                out.push('\\');
+                                if other >= 0x80 {
+                                    self.pos -= 1;
+                                    let ch =
+                                        self.src[self.pos..].chars().next().unwrap_or('\u{FFFD}');
+                                    out.push(ch);
+                                    self.pos += ch.len_utf8();
+                                } else {
+                                    out.push(other as char);
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    b'{' => {
+                        if self.peek_at(1) == Some(b'{') {
+                            out.push_str("{{");
+                            self.pos += 2;
+                        } else {
+                            brace_depth = 1;
+                            out.push('{');
+                            self.pos += 1;
+                        }
+                    }
+                    b'}' => {
+                        if self.peek_at(1) == Some(b'}') {
+                            out.push_str("}}");
+                            self.pos += 2;
+                        } else {
+                            out.push('}');
+                            self.pos += 1;
+                        }
+                    }
+                    _ => {
+                        if b >= 0x80 {
+                            let ch = self.src[self.pos..].chars().next().unwrap_or('\u{FFFD}');
+                            out.push(ch);
+                            self.pos += ch.len_utf8();
+                        } else {
+                            out.push(b as char);
+                            self.pos += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Inside `{ ... }` expression of the outer f-string.
+            let top = stack.last().copied();
+            match top {
+                Some(Frame::Plain) => match b {
+                    b'\\' => {
+                        out.push('\\');
+                        self.pos += 1;
+                        if let Some(&nb) = self.bytes.get(self.pos) {
+                            if nb >= 0x80 {
+                                let ch = self.src[self.pos..].chars().next().unwrap_or('\u{FFFD}');
+                                out.push(ch);
+                                self.pos += ch.len_utf8();
+                            } else {
+                                out.push(nb as char);
+                                self.pos += 1;
+                            }
+                        }
+                    }
+                    b'"' => {
+                        out.push('"');
+                        self.pos += 1;
+                        stack.pop();
+                    }
+                    _ => {
+                        if b >= 0x80 {
+                            let ch = self.src[self.pos..].chars().next().unwrap_or('\u{FFFD}');
+                            out.push(ch);
+                            self.pos += ch.len_utf8();
+                        } else {
+                            out.push(b as char);
+                            self.pos += 1;
+                        }
+                    }
+                },
+                Some(Frame::EscapedPlain) => match b {
+                    b'\\' => {
+                        self.pos += 1;
+                        match self.peek() {
+                            Some(b'"') => {
+                                out.push('"');
+                                self.pos += 1;
+                                stack.pop();
+                            }
+                            Some(b'\\') => {
+                                out.push('\\');
+                                self.pos += 1;
+                            }
+                            Some(nb) => {
+                                out.push('\\');
+                                if nb >= 0x80 {
+                                    let ch =
+                                        self.src[self.pos..].chars().next().unwrap_or('\u{FFFD}');
+                                    out.push(ch);
+                                    self.pos += ch.len_utf8();
+                                } else {
+                                    out.push(nb as char);
+                                    self.pos += 1;
+                                }
+                            }
+                            None => {
+                                out.push('\\');
+                            }
+                        }
+                    }
+                    b'"' => {
+                        // Unescaped quote terminates outer f-string on malformed input
+                        self.pos += 1;
+                        return TokenKind::FStr(out);
+                    }
+                    _ => {
+                        if b >= 0x80 {
+                            let ch = self.src[self.pos..].chars().next().unwrap_or('\u{FFFD}');
+                            out.push(ch);
+                            self.pos += ch.len_utf8();
+                        } else {
+                            out.push(b as char);
+                            self.pos += 1;
+                        }
+                    }
+                },
+                Some(Frame::NestedFStr(d)) if brace_depth == d => match b {
+                    b'\\' => {
+                        out.push('\\');
+                        self.pos += 1;
+                        if let Some(&nb) = self.bytes.get(self.pos) {
+                            if nb >= 0x80 {
+                                let ch = self.src[self.pos..].chars().next().unwrap_or('\u{FFFD}');
+                                out.push(ch);
+                                self.pos += ch.len_utf8();
+                            } else {
+                                out.push(nb as char);
+                                self.pos += 1;
+                            }
+                        }
+                    }
+                    b'"' => {
+                        out.push('"');
+                        self.pos += 1;
+                        stack.pop();
+                    }
+                    b'{' => {
+                        if self.peek_at(1) == Some(b'{') {
+                            out.push_str("{{");
+                            self.pos += 2;
+                        } else {
+                            brace_depth += 1;
+                            out.push('{');
+                            self.pos += 1;
+                        }
+                    }
+                    b'}' => {
+                        if self.peek_at(1) == Some(b'}') {
+                            out.push_str("}}");
+                            self.pos += 2;
+                        } else {
+                            out.push('}');
+                            self.pos += 1;
+                        }
+                    }
+                    _ => {
+                        if b >= 0x80 {
+                            let ch = self.src[self.pos..].chars().next().unwrap_or('\u{FFFD}');
+                            out.push(ch);
+                            self.pos += ch.len_utf8();
+                        } else {
+                            out.push(b as char);
+                            self.pos += 1;
+                        }
+                    }
+                },
+                Some(Frame::EscapedNestedFStr(d)) if brace_depth == d => match b {
+                    b'\\' => {
+                        self.pos += 1;
+                        match self.peek() {
+                            Some(b'"') => {
+                                out.push('"');
+                                self.pos += 1;
+                                stack.pop();
+                            }
+                            Some(b'\\') => {
+                                out.push('\\');
+                                self.pos += 1;
+                            }
+                            Some(nb) => {
+                                out.push('\\');
+                                if nb >= 0x80 {
+                                    let ch =
+                                        self.src[self.pos..].chars().next().unwrap_or('\u{FFFD}');
+                                    out.push(ch);
+                                    self.pos += ch.len_utf8();
+                                } else {
+                                    out.push(nb as char);
+                                    self.pos += 1;
+                                }
+                            }
+                            None => out.push('\\'),
+                        }
+                    }
+                    b'"' => {
+                        self.pos += 1;
+                        return TokenKind::FStr(out);
+                    }
+                    b'{' => {
+                        if self.peek_at(1) == Some(b'{') {
+                            out.push_str("{{");
+                            self.pos += 2;
+                        } else {
+                            brace_depth += 1;
+                            out.push('{');
+                            self.pos += 1;
+                        }
+                    }
+                    b'}' => {
+                        if self.peek_at(1) == Some(b'}') {
+                            out.push_str("}}");
+                            self.pos += 2;
+                        } else {
+                            out.push('}');
+                            self.pos += 1;
+                        }
+                    }
+                    _ => {
+                        if b >= 0x80 {
+                            let ch = self.src[self.pos..].chars().next().unwrap_or('\u{FFFD}');
+                            out.push(ch);
+                            self.pos += ch.len_utf8();
+                        } else {
+                            out.push(b as char);
+                            self.pos += 1;
+                        }
+                    }
+                },
+                // Expression code inside `{ ... }` (either outer or nested f-string).
+                _ => match b {
+                    b'f' if self.peek_at(1) == Some(b'"') => {
+                        out.push_str("f\"");
+                        self.pos += 2;
+                        stack.push(Frame::NestedFStr(brace_depth));
+                    }
+                    b'f' if self.peek_at(1) == Some(b'\\') && self.peek_at(2) == Some(b'"') => {
+                        out.push_str("f\"");
+                        self.pos += 3;
+                        stack.push(Frame::EscapedNestedFStr(brace_depth));
+                    }
+                    b'"' => {
+                        out.push('"');
+                        self.pos += 1;
+                        stack.push(Frame::Plain);
+                    }
+                    b'\\' if self.peek_at(1) == Some(b'"') => {
+                        out.push('"');
+                        self.pos += 2;
+                        stack.push(Frame::EscapedPlain);
+                    }
+                    b'{' => {
+                        brace_depth += 1;
+                        out.push('{');
+                        self.pos += 1;
+                    }
+                    b'}' => {
+                        brace_depth -= 1;
+                        out.push('}');
+                        self.pos += 1;
+                    }
+                    _ => {
+                        if b >= 0x80 {
+                            let ch = self.src[self.pos..].chars().next().unwrap_or('\u{FFFD}');
+                            out.push(ch);
+                            self.pos += ch.len_utf8();
+                        } else {
+                            out.push(b as char);
+                            self.pos += 1;
+                        }
+                    }
+                },
+            }
+        }
+
+        diags.push(Diagnostic::error(
+            "E0003",
+            Category::Syntax,
+            "unterminated string literal",
+            self.span(start),
+        ));
+        TokenKind::FStr(out)
     }
 
     fn lex_number(&mut self, start: usize, first: u8, diags: &mut DiagBag) -> TokenKind {

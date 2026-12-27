@@ -45,7 +45,15 @@ impl Formatter {
         }
     }
 
+    fn fmt_docs(&mut self, docs: &[String]) {
+        for d in docs {
+            self.pad();
+            let _ = writeln!(self.out, "{d}");
+        }
+    }
+
     fn fmt_item(&mut self, item: &TopLevelItem) {
+        self.fmt_docs(&item.docs);
         for attr in &item.attrs {
             self.pad();
             self.fmt_attr(attr);
@@ -115,6 +123,7 @@ impl Formatter {
                 self.out.push_str(" {\n");
                 self.indent += 1;
                 for v in &e.variants {
+                    self.fmt_docs(&v.docs);
                     self.pad();
                     self.out.push_str(&v.name);
                     match &v.payload {
@@ -150,6 +159,7 @@ impl Formatter {
                 let _ = writeln!(self.out, "effect {} {{", eff.name);
                 self.indent += 1;
                 for m in &eff.methods {
+                    self.fmt_docs(&m.docs);
                     self.pad();
                     self.fmt_fn_sig(m);
                     self.out.push('\n');
@@ -162,6 +172,7 @@ impl Formatter {
                 let _ = writeln!(self.out, "trait {} {{", tr.name);
                 self.indent += 1;
                 for m in &tr.methods {
+                    self.fmt_docs(&m.docs);
                     self.pad();
                     self.fmt_fn_sig(m);
                     self.out.push('\n');
@@ -178,6 +189,7 @@ impl Formatter {
                 }
                 self.indent += 1;
                 for m in &imp.methods {
+                    self.fmt_docs(&m.docs);
                     self.pad();
                     self.fmt_fn_sig(&m.sig);
                     self.out.push(' ');
@@ -290,6 +302,7 @@ impl Formatter {
     }
 
     fn fmt_field(&mut self, field: &FieldDecl) {
+        self.fmt_docs(&field.docs);
         if let Some(ca) = &field.cli_arg {
             let mut parts = Vec::new();
             if let Some(s) = &ca.short {
@@ -723,9 +736,7 @@ impl Formatter {
                             };
                             sub.fmt_expr(e);
                             self.out.push('{');
-                            for ch in sub.out.chars() {
-                                self.push_tek_escaped_char(ch);
-                            }
+                            self.out.push_str(&sub.out);
                             self.out.push('}');
                         }
                         FStrPart::Formatted(e, spec) => {
@@ -735,13 +746,9 @@ impl Formatter {
                             };
                             sub.fmt_expr(e);
                             self.out.push('{');
-                            for ch in sub.out.chars() {
-                                self.push_tek_escaped_char(ch);
-                            }
+                            self.out.push_str(&sub.out);
                             self.out.push(':');
-                            for ch in spec.chars() {
-                                self.push_tek_escaped_char(ch);
-                            }
+                            self.out.push_str(spec);
                             self.out.push('}');
                         }
                     }
@@ -1232,5 +1239,46 @@ mod tests {
         // Must be strictly idempotent on second pass.
         let out2 = fmt_str(&out1);
         assert_eq!(out1, out2, "formatter not idempotent:\n{out1}\n---\n{out2}");
+    }
+
+    #[test]
+    fn preserves_doc_comments_and_nested_fstrings() {
+        let src = r#"//! Module overview doc.
+
+/// Primary record type.
+/// Line two of struct doc.
+pub struct Sample {
+    /// Timestamp in ms.
+    pub ts: i64,
+    /// Host label.
+    pub host: Str,
+}
+
+/// Frame kind enum.
+pub enum FrameKind {
+    /// UTF-8 text frame.
+    Text,
+    /// Binary payload frame.
+    Binary,
+}
+
+/// Format greeting with nested quotes and nested f-string.
+pub fn greet(name: Str, n: i64) -> Str {
+    return f"hi {str_concat("user:", name)} ({f"n={n}"})"
+}
+"#;
+        let out1 = fmt_str(src);
+        assert!(out1.contains("//! Module overview doc."), "{out1}");
+        assert!(out1.contains("/// Primary record type."), "{out1}");
+        assert!(out1.contains("/// Line two of struct doc."), "{out1}");
+        assert!(out1.contains("/// Timestamp in ms."), "{out1}");
+        assert!(out1.contains("/// UTF-8 text frame."), "{out1}");
+        assert!(out1.contains("/// Format greeting with nested quotes"), "{out1}");
+        assert!(
+            out1.contains(r#"f"hi {str_concat("user:", name)} ({f"n={n}"})""#),
+            "nested f-string/quotes did not round-trip:\n{out1}"
+        );
+        let out2 = fmt_str(&out1);
+        assert_eq!(out1, out2, "formatter with docs/nested f-strings not idempotent");
     }
 }

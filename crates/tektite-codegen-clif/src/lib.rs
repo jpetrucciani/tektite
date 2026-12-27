@@ -468,8 +468,68 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_json_get_str as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_json_get_raw",
+            tektite_runtime::stdlib_abi::tk_rt_json_get_raw as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_json_get_i64",
             tektite_runtime::stdlib_abi::tk_rt_json_get_i64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_json_get_i64_or",
+            tektite_runtime::stdlib_abi::tk_rt_json_get_i64_or as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_json_get_f64_bits",
+            tektite_runtime::stdlib_abi::tk_rt_json_get_f64_bits as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_json_has",
+            tektite_runtime::stdlib_abi::tk_rt_json_has as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_parquet_writer_new",
+            tektite_runtime::stdlib_abi::tk_rt_parquet_writer_new as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_parquet_writer_push_i64",
+            tektite_runtime::stdlib_abi::tk_rt_parquet_writer_push_i64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_parquet_writer_push_f64_bits",
+            tektite_runtime::stdlib_abi::tk_rt_parquet_writer_push_f64_bits as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_parquet_writer_push_str",
+            tektite_runtime::stdlib_abi::tk_rt_parquet_writer_push_str as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_parquet_writer_flush",
+            tektite_runtime::stdlib_abi::tk_rt_parquet_writer_flush as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_parquet_writer_close",
+            tektite_runtime::stdlib_abi::tk_rt_parquet_writer_close as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_parquet_read_json",
+            tektite_runtime::stdlib_abi::tk_rt_parquet_read_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_web_ws_send_bin",
+            tektite_runtime::stdlib_abi::tk_rt_web_ws_send_bin as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_web_ws_recv_buf",
+            tektite_runtime::stdlib_abi::tk_rt_web_ws_recv_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_base64_encode_buf",
+            tektite_runtime::stdlib_abi::tk_rt_base64_encode_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_base64_decode_to_buf",
+            tektite_runtime::stdlib_abi::tk_rt_base64_decode_to_buf as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_json_kv_i64",
@@ -2321,6 +2381,14 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_arr_push",
             tektite_runtime::stdlib_abi::tk_rt_arr_push as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_push4",
+            tektite_runtime::stdlib_abi::tk_rt_arr_push4 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_alloc_slice",
+            tektite_runtime::stdlib_abi::tk_rt_arr_alloc_slice as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_arr_resize",
@@ -4352,8 +4420,71 @@ impl ClifJit {
                 &[types::I64, types::I64],
             ),
             (
+                "json_get_raw",
+                "tk_rt_json_get_raw",
+                &[types::I64, types::I64],
+            ),
+            (
                 "json_get_i64",
                 "tk_rt_json_get_i64",
+                &[types::I64, types::I64],
+            ),
+            (
+                "json_get_i64_or",
+                "tk_rt_json_get_i64_or",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "json_get_f64_bits",
+                "tk_rt_json_get_f64_bits",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("json_has", "tk_rt_json_has", &[types::I64, types::I64]),
+            (
+                "parquet_writer_new",
+                "tk_rt_parquet_writer_new",
+                &[types::I64, types::I64],
+            ),
+            (
+                "parquet_writer_push_i64",
+                "tk_rt_parquet_writer_push_i64",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "parquet_writer_push_f64_bits",
+                "tk_rt_parquet_writer_push_f64_bits",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "parquet_writer_push_str",
+                "tk_rt_parquet_writer_push_str",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("parquet_writer_flush", "tk_rt_parquet_writer_flush", &[types::I64]),
+            ("parquet_writer_close", "tk_rt_parquet_writer_close", &[types::I64]),
+            (
+                "parquet_read_json",
+                "tk_rt_parquet_read_json",
+                &[types::I64, types::I64],
+            ),
+            (
+                "web_ws_send_bin",
+                "tk_rt_web_ws_send_bin",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "web_ws_recv_buf",
+                "tk_rt_web_ws_recv_buf",
+                &[types::I64, types::I64],
+            ),
+            (
+                "base64_encode_buf",
+                "tk_rt_base64_encode_buf",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "base64_decode_to_buf",
+                "tk_rt_base64_decode_to_buf",
                 &[types::I64, types::I64],
             ),
             (
@@ -5677,6 +5808,16 @@ impl ClifJit {
                 &[types::I64, types::I64, types::I64],
             ),
             ("arr_push", "tk_rt_arr_push", &[types::I64, types::I64]),
+            (
+                "arr_push4",
+                "tk_rt_arr_push4",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "arr_alloc_slice",
+                "tk_rt_arr_alloc_slice",
+                &[types::I64, types::I64],
+            ),
             ("arr_resize", "tk_rt_arr_resize", &[types::I64, types::I64]),
             ("arr_clear", "tk_rt_arr_clear", &[types::I64]),
             ("arr_sort", "tk_rt_arr_sort", &[types::I64]),

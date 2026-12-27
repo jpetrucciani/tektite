@@ -980,18 +980,35 @@ static TK_NOINLINE int64_t tk_buf_fill(int64_t h, int64_t off, int64_t len, int6
     return n;
 }
 
+static inline void tk_buf_copy_tiny_nooverlap(uint8_t* dst, const uint8_t* src, int64_t n) {
+    if (n >= 8) {
+        memcpy(dst, src, 8);
+        memcpy(dst + n - 8, src + n - 8, 8);
+    } else if (n >= 4) {
+        memcpy(dst, src, 4);
+        memcpy(dst + n - 4, src + n - 4, 4);
+    } else if (n > 0) {
+        dst[0] = src[0];
+        dst[n >> 1] = src[n >> 1];
+        dst[n - 1] = src[n - 1];
+    }
+}
+
 static inline int64_t tk_buf_push_buf(int64_t dst_h, int64_t src_h, int64_t off, int64_t len) {
     TkBuf* dst = tk_buf_lookup(dst_h);
     TkBuf* src = tk_buf_lookup(src_h);
-    if (!dst || !src) return 0;
-    if (off < 0 || len <= 0 || off >= src->len) return dst->len;
+    if (__builtin_expect(!dst || !src, 0)) return 0;
+    if (__builtin_expect(off < 0 || len <= 0 || off >= src->len, 0)) return dst->len;
     int64_t avail = src->len - off;
     int64_t n = len < avail ? len : avail;
     if (__builtin_expect(n > dst->cap - dst->len, 0)) tk_buf_grow(dst, dst->len + n);
-    if (dst != src) {
-        memcpy(dst->ptr + dst->len, src->ptr + off, (size_t)n);
+    /* Even when dst == src, off + n <= src->len == dst->len so [off..off+n) and [dst->len..dst->len+n) are strictly disjoint. */
+    uint8_t* dp = dst->ptr + dst->len;
+    const uint8_t* sp = src->ptr + off;
+    if (__builtin_expect(n <= 16, 1)) {
+        tk_buf_copy_tiny_nooverlap(dp, sp, n);
     } else {
-        memmove(dst->ptr + dst->len, src->ptr + off, (size_t)n);
+        memcpy(dp, sp, (size_t)n);
     }
     dst->len += n;
     return dst->len;
@@ -1000,16 +1017,22 @@ static inline int64_t tk_buf_push_buf(int64_t dst_h, int64_t src_h, int64_t off,
 static inline int64_t tk_buf_copy_range(int64_t dst_h, int64_t dst_off, int64_t src_h, int64_t src_off, int64_t len) {
     TkBuf* dst = tk_buf_lookup(dst_h);
     TkBuf* src = tk_buf_lookup(src_h);
-    if (!dst || !src || dst_off < 0 || src_off < 0 || len <= 0 || src_off >= src->len) return 0;
+    if (__builtin_expect(!dst || !src || dst_off < 0 || src_off < 0 || len <= 0 || src_off >= src->len, 0)) return 0;
     int64_t avail = src->len - src_off;
     int64_t n = len < avail ? len : avail;
-    if (dst_off > dst->len) return 0;
+    if (__builtin_expect(dst_off > dst->len, 0)) return 0;
     int64_t end = dst_off + n;
     if (__builtin_expect(end > dst->cap, 0)) tk_buf_grow(dst, end);
-    if (dst != src) {
-        memcpy(dst->ptr + dst_off, src->ptr + src_off, (size_t)n);
+    uint8_t* dp = dst->ptr + dst_off;
+    const uint8_t* sp = src->ptr + src_off;
+    if (dst != src || dst_off + n <= src_off || src_off + n <= dst_off) {
+        if (__builtin_expect(n <= 16, 1)) {
+            tk_buf_copy_tiny_nooverlap(dp, sp, n);
+        } else {
+            memcpy(dp, sp, (size_t)n);
+        }
     } else {
-        memmove(dst->ptr + dst_off, src->ptr + src_off, (size_t)n);
+        memmove(dp, sp, (size_t)n);
     }
     if (end > dst->len) dst->len = end;
     return n;
@@ -2571,6 +2594,69 @@ TK_HOT_INLINE int64_t tk_arr_push_ptr(TkArr* a, int64_t val) {
 
 TK_INLINE int64_t tk_arr_push(int64_t h, int64_t val) {
     return tk_arr_push_ptr(tk_arr_lookup(h), val);
+}
+
+static TK_COLD int64_t tk_arr_push4_ptr_slow(TkArr* a, int64_t v0, int64_t v1, int64_t v2, int64_t v3) {
+    if (!a) return -1;
+    int64_t base = a->len;
+    tk_arr_grow(a, base + 4);
+    int64_t* p = a->ptr + base;
+    p[0] = v0;
+    p[1] = v1;
+    p[2] = v2;
+    p[3] = v3;
+    a->len = base + 4;
+    return base;
+}
+
+TK_HOT_INLINE int64_t tk_arr_push4_ptr(TkArr* a, int64_t v0, int64_t v1, int64_t v2, int64_t v3) {
+    if (__builtin_expect(a && a->cap - a->len >= 4, 1)) {
+        int64_t base = a->len;
+        int64_t* p = a->ptr + base;
+        p[0] = v0;
+        p[1] = v1;
+        p[2] = v2;
+        p[3] = v3;
+        a->len = base + 4;
+        return base;
+    }
+    return tk_arr_push4_ptr_slow(a, v0, v1, v2, v3);
+}
+
+TK_INLINE int64_t tk_arr_push4(int64_t h, int64_t v0, int64_t v1, int64_t v2, int64_t v3) {
+    return tk_arr_push4_ptr(tk_arr_lookup(h), v0, v1, v2, v3);
+}
+
+static TK_COLD int64_t tk_arr_alloc_slice_ptr_slow(TkArr* a, int64_t n) {
+    if (!a || n < 0) return -1;
+    int64_t base = a->len;
+    if (n > 0) {
+        tk_arr_grow(a, base + n);
+        memset(a->ptr + base, 0, (size_t)n * sizeof(int64_t));
+        a->len = base + n;
+    }
+    return base;
+}
+
+TK_HOT_INLINE int64_t tk_arr_alloc_slice_ptr(TkArr* a, int64_t n) {
+    if (__builtin_expect(a && n >= 0 && n <= a->cap - a->len, 1)) {
+        int64_t base = a->len;
+        if (n > 0) {
+            if (n <= 8) {
+                int64_t* p = a->ptr + base;
+                for (int64_t i = 0; i < n; i++) p[i] = 0;
+            } else {
+                memset(a->ptr + base, 0, (size_t)n * sizeof(int64_t));
+            }
+            a->len = base + n;
+        }
+        return base;
+    }
+    return tk_arr_alloc_slice_ptr_slow(a, n);
+}
+
+TK_INLINE int64_t tk_arr_alloc_slice(int64_t h, int64_t n) {
+    return tk_arr_alloc_slice_ptr(tk_arr_lookup(h), n);
 }
 
 static TK_NOIPA int64_t tk_arr_resize(int64_t h, int64_t new_len) {

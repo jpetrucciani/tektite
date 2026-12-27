@@ -1638,6 +1638,240 @@ fn parse_csv_row(line: &str) -> Vec<String> {
     cols
 }
 
+// ---------- Ergonomic Zero-Dep JSON Object Field Accessors ----------
+
+fn skip_ws_bytes(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn parse_json_string_token(b: &[u8], start: usize) -> Option<(String, usize)> {
+    if start >= b.len() || b[start] != b'"' {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut out = String::new();
+    let mut chunk_start = i;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                out.push_str(std::str::from_utf8(&b[chunk_start..i]).ok()?);
+                return Some((out, i + 1));
+            }
+            b'\\' => {
+                out.push_str(std::str::from_utf8(&b[chunk_start..i]).ok()?);
+                i += 1;
+                if i >= b.len() {
+                    return None;
+                }
+                match b[i] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' if i + 4 < b.len() => {
+                        let hex = std::str::from_utf8(&b[i + 1..i + 5]).ok()?;
+                        if let Ok(cp) = u32::from_str_radix(hex, 16)
+                            && let Some(ch) = char::from_u32(cp)
+                        {
+                            out.push(ch);
+                        }
+                        i += 4;
+                    }
+                    other => out.push(other as char),
+                }
+                i += 1;
+                chunk_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value_token(b: &[u8], start: usize) -> Option<usize> {
+    let i = skip_ws_bytes(b, start);
+    if i >= b.len() {
+        return None;
+    }
+    match b[i] {
+        b'"' => {
+            let mut j = i + 1;
+            while j < b.len() {
+                if b[j] == b'\\' {
+                    j += 2;
+                } else if b[j] == b'"' {
+                    return Some(j + 1);
+                } else {
+                    j += 1;
+                }
+            }
+            None
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut j = i;
+            let mut in_str = false;
+            while j < b.len() {
+                if in_str {
+                    if b[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if b[j] == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b[j] {
+                        b'"' => in_str = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(j + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            None
+        }
+        _ => {
+            let mut j = i;
+            while j < b.len() && !matches!(b[j], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            if j > i { Some(j) } else { None }
+        }
+    }
+}
+
+/// Find a top-level field's raw byte slice in a JSON object.
+fn json_find_top_level_field<'a>(raw_json: &'a str, key: &str) -> Option<&'a str> {
+    let b = raw_json.as_bytes();
+    let mut i = skip_ws_bytes(b, 0);
+    if i >= b.len() || b[i] != b'{' {
+        return None;
+    }
+    i = skip_ws_bytes(b, i + 1);
+    if i < b.len() && b[i] == b'}' {
+        return None;
+    }
+    while i < b.len() {
+        let (k, next) = parse_json_string_token(b, i)?;
+        i = skip_ws_bytes(b, next);
+        if i >= b.len() || b[i] != b':' {
+            return None;
+        }
+        let val_start = skip_ws_bytes(b, i + 1);
+        let val_end = skip_json_value_token(b, val_start)?;
+        if k == key {
+            return std::str::from_utf8(&b[val_start..val_end]).ok();
+        }
+        i = skip_ws_bytes(b, val_end);
+        if i < b.len() && b[i] == b',' {
+            i = skip_ws_bytes(b, i + 1);
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// Returns `1` if top-level `key` exists in JSON object `raw_json`, `0` otherwise.
+#[must_use]
+pub fn json_has_key(raw_json: &str, key: &str) -> i64 {
+    i64::from(json_find_top_level_field(raw_json, key).is_some())
+}
+
+/// Extracts top-level `key` as a string: unquotes JSON strings, formats numbers/booleans as raw text,
+/// returns `""` for `null` or absent keys.
+#[must_use]
+pub fn json_get_raw_value(raw_json: &str, key: &str) -> String {
+    let Some(tok) = json_find_top_level_field(raw_json, key) else {
+        return String::new();
+    };
+    if tok == "null" {
+        return String::new();
+    }
+    if tok.starts_with('"') {
+        return parse_json_string_token(tok.as_bytes(), 0)
+            .map(|(s, _)| s)
+            .unwrap_or_default();
+    }
+    tok.to_string()
+}
+
+/// Extracts top-level `key` as `i64` (coercing booleans `true`/`false` -> `1`/`0`, truncating floats,
+/// or parsing numeric strings), returning `default_val` if absent or unparseable.
+#[must_use]
+pub fn json_get_i64_or(raw_json: &str, key: &str, default_val: i64) -> i64 {
+    let Some(tok) = json_find_top_level_field(raw_json, key) else {
+        return default_val;
+    };
+    if tok == "true" {
+        return 1;
+    }
+    if tok == "false" {
+        return 0;
+    }
+    if tok == "null" {
+        return default_val;
+    }
+    if tok.starts_with('"') {
+        let s = parse_json_string_token(tok.as_bytes(), 0)
+            .map(|(s, _)| s)
+            .unwrap_or_default();
+        return s.trim().parse::<i64>().unwrap_or(default_val);
+    }
+    if let Ok(v) = tok.parse::<i64>() {
+        return v;
+    }
+    if let Ok(f) = tok.parse::<f64>()
+        && f.is_finite()
+    {
+        return f as i64;
+    }
+    default_val
+}
+
+/// Extracts top-level `key` as `f64` IEEE-754 bits (coercing ints/bools/numeric strings),
+/// returning `default_bits` if absent or unparseable.
+#[must_use]
+pub fn json_get_f64_bits(raw_json: &str, key: &str, default_bits: i64) -> i64 {
+    let Some(tok) = json_find_top_level_field(raw_json, key) else {
+        return default_bits;
+    };
+    if tok == "true" {
+        return 1.0f64.to_bits() as i64;
+    }
+    if tok == "false" {
+        return 0.0f64.to_bits() as i64;
+    }
+    if tok == "null" {
+        return default_bits;
+    }
+    if tok.starts_with('"') {
+        let s = parse_json_string_token(tok.as_bytes(), 0)
+            .map(|(s, _)| s)
+            .unwrap_or_default();
+        return s
+            .trim()
+            .parse::<f64>()
+            .map_or(default_bits, |f| f.to_bits() as i64);
+    }
+    tok.parse::<f64>()
+        .map_or(default_bits, |f| f.to_bits() as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

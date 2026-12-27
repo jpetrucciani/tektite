@@ -159,13 +159,6 @@ pub extern "C" fn tk_rt_sys_pty_exec(cmd_id: i64, args_id: i64, rows: i64, cols:
 
 // ---------- Real POSIX Signals (`SIGINT`, `SIGTERM`, `SIGWINCH`), TTY ioctl, & `poll(2)` ----------
 
-static LAST_SIGNAL: AtomicI64 = AtomicI64::new(0);
-
-#[cfg(unix)]
-extern "C" fn tektite_signal_handler(sig: i32) {
-    LAST_SIGNAL.store(i64::from(sig), Ordering::SeqCst);
-}
-
 #[cfg(unix)]
 #[repr(C)]
 struct PollFd {
@@ -185,34 +178,22 @@ struct WinSize {
 
 #[cfg(unix)]
 unsafe extern "C" {
-    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
 
 /// Install atomic POSIX signal handlers for `SIGINT` (2), `SIGTERM` (15), and `SIGWINCH` (28).
+/// Delegates to `tektite_runtime_core::linux_sys::install_signals` so `sys_poll_signal()` and
+/// `sys_shutdown_requested()` always observe the exact same signal state.
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sys_install_signals() -> i64 {
-    #[cfg(unix)]
-    {
-        // SAFETY: `tektite_signal_handler` performs only a single async-signal-safe atomic store.
-        unsafe {
-            signal(2, tektite_signal_handler); // SIGINT
-            signal(15, tektite_signal_handler); // SIGTERM
-            signal(28, tektite_signal_handler); // SIGWINCH (Linux/macOS standard)
-        }
-        1
-    }
-    #[cfg(not(unix))]
-    {
-        0
-    }
+    tektite_runtime_core::linux_sys::install_signals()
 }
 
-/// Atomically read and clear the last received POSIX signal number (`0` if none).
+/// Atomically read and clear the last received POSIX signal number (`0` if none; `SIGINT`/`SIGTERM` stay sticky).
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_sys_poll_signal() -> i64 {
-    LAST_SIGNAL.swap(0, Ordering::SeqCst)
+    tektite_runtime_core::linux_sys::poll_signal()
 }
 
 /// Query real terminal width via `ioctl(STDOUT_FILENO, TIOCGWINSZ)` (defaults to `80` if non-TTY).

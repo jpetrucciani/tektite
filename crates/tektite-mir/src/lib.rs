@@ -147,7 +147,9 @@ fn lower_to_mir_internal(
                     }
                 }
                 let synthetic_fn = FnDecl {
+                    docs: Vec::new(),
                     sig: tektite_syntax::ast::FnSig {
+                        docs: Vec::new(),
                         name: format!("__test_{}", sanitize_ident(&t.name)),
                         generics: Vec::new(),
                         params: Vec::new(),
@@ -181,7 +183,9 @@ fn lower_to_mir_internal(
             HirItemKind::Bench(b) => {
                 benches.push(b.name.clone());
                 let synthetic_fn = FnDecl {
+                    docs: Vec::new(),
                     sig: tektite_syntax::ast::FnSig {
+                        docs: Vec::new(),
                         name: format!("__bench_{}", sanitize_ident(&b.name)),
                         generics: Vec::new(),
                         params: Vec::new(),
@@ -901,6 +905,8 @@ impl<'a> MirBuilder<'a> {
                         "bytes_new"
                         | "bytes_from_str"
                         | "bytes_slice"
+                        | "base64_decode"
+                        | "crypto_sha1_buf"
                         | "l3_build_udp"
                         | "ws_encode_text"
                         | "mux_recv_bytes"
@@ -4027,6 +4033,62 @@ impl<'a> MirBuilder<'a> {
                         let r = self.new_vreg(MirType::F64);
                         self.push_inst(MirInst::I64ToF64Bits(r, av));
                         return (r, MirType::F64);
+                    }
+                    if fname == "str_to_i64" && args.len() == 1 {
+                        let (sv, _) = self.lower_expr(&args[0].value);
+                        let defv = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::ConstInt(defv, 0));
+                        let r = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::Call {
+                            dst: Some(r),
+                            callee: "str_to_i64".to_string(),
+                            args: vec![sv, defv],
+                        });
+                        return (r, MirType::I64);
+                    }
+                    if fname == "json_get_f64" && args.len() == 3 {
+                        let (jv, _) = self.lower_expr(&args[0].value);
+                        let (kv, _) = self.lower_expr(&args[1].value);
+                        let (dv, dty) = self.lower_expr(&args[2].value);
+                        let fv = if dty == MirType::F64 {
+                            dv
+                        } else {
+                            let c = self.new_vreg(MirType::F64);
+                            self.push_inst(MirInst::CastIntToFloat(c, dv));
+                            c
+                        };
+                        let dbits = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::F64ToBits(dbits, fv));
+                        let rbits = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::Call {
+                            dst: Some(rbits),
+                            callee: "json_get_f64_bits".to_string(),
+                            args: vec![jv, kv, dbits],
+                        });
+                        let r = self.new_vreg(MirType::F64);
+                        self.push_inst(MirInst::I64ToF64Bits(r, rbits));
+                        return (r, MirType::F64);
+                    }
+                    if fname == "parquet_writer_push_f64" && args.len() == 3 {
+                        let (wv, _) = self.lower_expr(&args[0].value);
+                        let (cv, _) = self.lower_expr(&args[1].value);
+                        let (vv, vty) = self.lower_expr(&args[2].value);
+                        let fv = if vty == MirType::F64 {
+                            vv
+                        } else {
+                            let c = self.new_vreg(MirType::F64);
+                            self.push_inst(MirInst::CastIntToFloat(c, vv));
+                            c
+                        };
+                        let bits = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::F64ToBits(bits, fv));
+                        let r = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::Call {
+                            dst: Some(r),
+                            callee: "parquet_writer_push_f64_bits".to_string(),
+                            args: vec![wv, cv, bits],
+                        });
+                        return (r, MirType::I64);
                     }
                     if fname == "sqlite_bind_f64" && args.len() == 3 {
                         let (sv, _) = self.lower_expr(&args[0].value);

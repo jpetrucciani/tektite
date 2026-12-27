@@ -13,6 +13,8 @@ pub struct Program {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TopLevelItem {
+    #[serde(default)]
+    pub docs: Vec<String>,
     pub visibility: Visibility,
     pub attrs: Vec<Attr>,
     pub kind: ItemKind,
@@ -149,6 +151,8 @@ pub struct BitStructDecl {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldDecl {
+    #[serde(default)]
+    pub docs: Vec<String>,
     pub visibility: Visibility,
     #[serde(default)]
     pub cli_arg: Option<CliArgAttr>,
@@ -168,6 +172,8 @@ pub struct EnumDecl {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VariantDecl {
+    #[serde(default)]
+    pub docs: Vec<String>,
     pub name: String,
     pub payload: VariantPayload,
     pub span: Span,
@@ -212,6 +218,8 @@ pub struct ExternFnDecl {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FnDecl {
+    #[serde(default)]
+    pub docs: Vec<String>,
     pub sig: FnSig,
     pub body: Block,
     pub span: Span,
@@ -219,6 +227,8 @@ pub struct FnDecl {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FnSig {
+    #[serde(default)]
+    pub docs: Vec<String>,
     pub name: String,
     pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,

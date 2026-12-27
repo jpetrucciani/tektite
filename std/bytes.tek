@@ -31,3 +31,13 @@ pub fn encode_base64(b: Bytes) -> Str {
 pub fn decode_base64(s: Str) -> Bytes {
     return base64_decode(s)
 }
+
+/// Zero-copy RFC 4648 Base64 encode directly from `ByteBuf[off..off+len]` into `Str`.
+pub fn encode_base64_buf(b: ByteBuf, off: i64, len: i64) -> Str {
+    return base64_encode_buf(b, off, len)
+}
+
+/// Zero-copy RFC 4648 Base64 decode directly from `Str` into `out_buf` (returns bytes appended).
+pub fn decode_base64_to_buf(s: Str, out_buf: ByteBuf) -> i64 {
+    return base64_decode_to_buf(s, out_buf)
+}

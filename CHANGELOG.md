@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-26
+
+### Added
+
+- **RFC 6455 Binary WebSockets (`web_ws_send_bin`, `web_ws_recv_buf`, `std::web::{ws_send_bin, ws_recv_buf}`) (`crates/tektite-runtime-core`, `tektite-runtime`, `tektite-codegen-clif`, `std/web.tek`)**:
+  - Added lossless binary WebSocket frame support (opcode `0x82` send via zero-copy `TkBuf` pointer, raw frame receive into caller `ByteBuf` returning frame opcode `1`=text / `2`=binary / `8`=close / `-1`=EOF) plus RFC 6455 fragmented continuation frame reassembly (`opcode == 0`) up to 16 MiB.
+- **Ergonomic JSON Field Accessors (`json_get_raw`, `json_get_f64`, `json_get_i64_or`, `json_has`) (`crates/tektite-runtime-core`, `tektite-runtime`, `tektite-mir`, `tektite-codegen-clif`)**:
+  - Added zero-dependency top-level JSON extractors across all runtime tiers (`CoreSlim`/`CoreWeb`/`Core`/`Full`/JIT): `json_get_raw` returns unquoted strings and stringified numbers/booleans (`"11.25"`, `"true"`), `json_get_f64(json, key, default)` parses floats/ints with clean default fallback, `json_get_i64_or(json, key, default)` avoids `-3` sentinel collisions on missing keys, and `json_has(json, key)` checks key presence. Also exported `json_get_str`/`json_get_i64` in `tektite-runtime-core` so fullstack WASM servers stay in `CoreWeb` without linking `libtektite_runtime.a`.
+- **Generic ZSTD Parquet Writer & JSON Reader (`parquet_writer_*`, `parquet_read_json`, `std::parquet`) (`crates/tektite-runtime/src/{arrow_df.rs,stdlib_abi.rs}`, `std/parquet.tek`)**:
+  - Added handle-based generic schema/row-group Parquet writing (`parquet::writer_new(path, "ts:i64,cpu:f64,host:str")`, `push_i64`, `push_f64`, `push_str`, `flush`, `close`) backed by Arrow + ZSTD, plus `parquet::read_json(path, max_rows)` for inspection and round-trip testing.
+- **Bulk Arena Helpers (`arr_push4`, `arr_alloc_slice`) & Inline `<= 16 B` `buf_push_buf` / `buf_copy_range` Fast-Path (`crates/tektite-codegen-clif/src/{c_release.rs,c_runtime/buf_arr.h,lib.rs}`, `crates/tektite-runtime/src/stdlib_abi.rs`)**:
+  - Added `arr_push4(arr, v0, v1, v2, v3) -> base_idx` (1 lookup / 0 lookups when shadowed, 1 capacity check, 4 raw stores) and `arr_alloc_slice(arr, n) -> base_idx` (1 capacity check + bulk zero-init reserve), wired directly into `TkArr*` local and `obj_field_arr_shadows` lowering.
+  - Added a branchless overlapping-tail inline copy fast-path for `len <= 16` in `tk_buf_push_buf` (including self-appends `dst == src`, which are strictly disjoint) and non-overlapping `tk_buf_copy_range`, eliminating `memmove` calls on short string/token copies.
+- **Zero-Copy `ByteBuf` Base64 Codecs (`base64_encode_buf`, `base64_decode_to_buf`, `std::bytes::{encode_base64_buf, decode_base64_to_buf}`) (`crates/tektite-codegen-clif`, `tektite-runtime`, `std/bytes.tek`)**:
+  - Added inline C11 + JIT RFC 4648 Base64 codecs operating directly on `ByteBuf` across all runtime tiers.
+- **Nested `"..."` and Nested `f"..."` Inside Interpolated Strings (`crates/tektite-syntax/src/{lexer.rs,parser.rs,fmt.rs}`)**:
+  - Added a brace-depth- and string-stack-aware `lex_fstring` + `parse_fstr_parts` + `split_fstr_format_spec` supporting unescaped nested `"..."` and nested `f"..."` inside `{ ... }` (e.g. `f"a={str_concat("hi", "!")} b={f"n={x}"}"`) while preserving full backwards compatibility with legacy `\"...\"` escapes.
+
+### Fixed
+
+- **JIT vs C11 AOT Parity (`base64_encode`/`base64_decode`, `str_to_i64`, & MIR Builtin Return Types) (`crates/tektite-mir/src/{analysis.rs,lib.rs}`, `crates/tektite-runtime-core/src/core_abi.rs`)**:
+  - Audited and synced all `Ty::Str` and `Ty::Struct("Bytes")` builtins in `builtin_return_mir_type` (`base64_encode`, `base64_decode`, `crypto_sha1_buf`, `fd_read`, `fd_read_exact`, `fd_pread`, `str_from_f64`, `fs_statfs_json`, `slice_to_str`, `sys_resolve_beneath_path`) so `f"{base64_encode(b)}"` formats the actual Base64 string instead of its integer handle ID, and added `base64_decode`/`crypto_sha1_buf` to RAII `Bytes` cleanup.
+  - Padded 1-argument `str_to_i64(s)` to `str_to_i64(s, 0)` in MIR lowering so 1-arg and 2-arg calls work identically across JIT and C11 AOT.
+  - Initialized `TK_RT_STR_FAST_OK = 0` in `tektite-runtime-core/src/core_abi.rs` (since `core_abi` uses `TK_RT_CSTR_CHUNKS` rather than `TK_RT_STR_CHUNKS`).
+- **Unified Sticky POSIX Signal State (`crates/tektite-runtime-core/src/linux_sys.rs`, `crates/tektite-runtime/src/sys_raw.rs`)**:
+  - Delegated `tektite-runtime`'s `tk_rt_sys_install_signals` / `tk_rt_sys_poll_signal` to `tektite_runtime_core::linux_sys` and added a dedicated sticky `SHUTDOWN_REQUESTED: AtomicBool` so `sys_shutdown_requested()` is always set by `sys_install_signals()` and cannot be cleared by `SIGWINCH` or `sys_poll_signal()`.
+- **`tektite fmt` Preserving `///` Doc Comments (`crates/tektite-syntax/src/{ast.rs,parser.rs,fmt.rs}`)**:
+  - Attached leading `///` doc comments to top-level items, struct/bitstruct fields, enum variants, `impl` methods, and `trait`/`effect` methods so `tektite fmt` preserves all documentation idempotently alongside `//!` module headers.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added
@@ -335,7 +364,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - 9 TLA+ formal models verified exhaustively with `everystate` and paired with 10 mutation-kill configs (`RforkNursery`, `WalCrashRecovery`, `Back9MuxFlowControl`, `EpollWorkerBalancer`, `RcuCacheCoherence`, `AuthSessionSecurity`, `Http11Parser`, `GenerationalHandleRaii`, `SyncMpmcChannel`), live `qemu-aarch64` differential tests + `everystate conform` trace conformance (`TEKTITE_REQUIRE_DEEP_VERIFY=1`), documented in `docs/VERIFICATION.md`.
   - 49 runnable examples (`examples/01`–`49`), including verified contracts & termination (`49_verified_contracts.tek`), the pure-`.tek` Bubbletea Elm-Architecture TUI (`std/tui.tek`, `examples/45_bubbletea_tui.tek`, cross-platform termios + `SIGWINCH` resize + SGR 1006 mouse + bracketed paste + DEC 2026 synchronized line-diff rendering + Lipgloss layout & Bubbles widgets), multi-package/multi-`[[bin]]` systems workspace (`46_workspace_multibin/`), multi-module pure-`.tek` multi-call static CLI toolkit (`47_static_toolkit_cli/`), post-quantum OpenSSH `mlkem768x25519-sha256` & mTLS showcase (`48_pq_ssh_kex_and_mtls.tek`), `42_htmx_todo_webapp.tek`, `43_teknews_hn.tek`, `44_pure_tek_web_server.tek`, agent coding skill (`skills/tektite/SKILL.md`), and cross-language benchmark suites (`benches/compare/`).
 
-[Unreleased]: https://github.com/jpetrucciani/tektite/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/jpetrucciani/tektite/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/jpetrucciani/tektite/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/jpetrucciani/tektite/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/jpetrucciani/tektite/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/jpetrucciani/tektite/compare/v0.3.0...v0.3.1

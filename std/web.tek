@@ -54,3 +54,14 @@ pub fn send_html(conn: i64, status: i64, html: Str) -> i64 {
 pub fn send_asset(conn: i64, req_headers: Str, asset: i64) -> i64 {
     return web_resp_asset(conn, req_headers, asset)
 }
+
+/// Send a binary RFC 6455 WebSocket frame (opcode 0x82) directly from `buf[off..off+len]`.
+pub fn ws_send_bin(conn: i64, buf: ByteBuf, off: i64, len: i64) -> i64 {
+    return web_ws_send_bin(conn, buf, off, len)
+}
+
+/// Receive a raw RFC 6455 WebSocket frame (text or binary) into `out_buf`.
+/// Returns opcode (`1`=text, `2`=binary, `8`=close, `< 0`=error/EOF).
+pub fn ws_recv_buf(conn: i64, out_buf: ByteBuf) -> i64 {
+    return web_ws_recv_buf(conn, out_buf)
+}

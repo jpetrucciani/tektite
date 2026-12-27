@@ -3769,3 +3769,309 @@ fn main() -> i64 {
         "expected >= 5 flat arrays in #[threaded_dispatch], got {dptr_count}"
     );
 }
+
+#[test]
+fn v041_parity_base64_str_to_i64_json_parquet_ws_bin_and_nested_fstr() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let pq_path = td.path().join("metrics.parquet");
+    let src = td.path().join("v041_e2e.tek");
+    std::fs::write(
+        &src,
+        format!(
+            r#"import std::bytes
+import std::parquet
+import std::web
+
+fn main() -> i64 needs {{ Fs }} {{
+    // 1. 1-arg and 2-arg str_to_i64 parity (JIT + C11 AOT)
+    assert(str_to_i64("42") == 42)
+    assert(str_to_i64("not_int") == 0)
+    assert(str_to_i64("not_int", 99) == 99)
+
+    // 1b. Bulk arr_push4, arr_alloc_slice, and tiny (<=16B) self-append buf_push_buf
+    let arena = arr_new(4)
+    let b0 = arr_push4(arena, 10, 20, 30, 40)
+    let b1 = arr_push4(arena, 50, 60, 70, 80)
+    assert(b0 == 0 && b1 == 4 && arr_len(arena) == 8)
+    assert(arr_get(arena, 0) == 10 && arr_get(arena, 3) == 40 && arr_get(arena, 7) == 80)
+    let s0 = arr_alloc_slice(arena, 6)
+    assert(s0 == 8 && arr_len(arena) == 14)
+    assert(arr_get(arena, 8) == 0 && arr_get(arena, 13) == 0)
+    let sbuf = buf_from_str("AAPL,us-east")
+    let _ = buf_push_buf(sbuf, sbuf, 0, 4)   // 4-byte self-append (tiny <=16B fast path)
+    let _ = buf_push_buf(sbuf, sbuf, 5, 7)   // 7-byte self-append
+    let _ = buf_push_buf(sbuf, sbuf, 0, 12)  // 12-byte self-append
+    assert(str_eq(buf_to_str(sbuf, 0, buf_len(sbuf)), "AAPL,us-eastAAPLus-eastAAPL,us-east") == 1)
+    let _ = buf_free(sbuf)
+    let _ = arr_free(arena)
+
+    // 2. base64_encode/decode Str/Bytes MirType parity + zero-copy ByteBuf Base64
+    let raw = bytes_from_str("hello binary world!")
+    let enc = base64_encode(raw)
+    let enc_fmt = f"{{enc}}"
+    assert(str_eq(enc_fmt, "aGVsbG8gYmluYXJ5IHdvcmxkIQ==") == 1)
+    let dec = base64_decode(enc_fmt)
+    assert(str_eq(bytes_to_str(dec), "hello binary world!") == 1)
+
+    let b = buf_new(16)
+    let _ = buf_push(b, 255)
+    let _ = buf_push(b, 0)
+    let _ = buf_push(b, 222)
+    let _ = buf_push(b, 173)
+    let _ = buf_push(b, 190)
+    let _ = buf_push(b, 239)
+    let b64 = bytes::encode_base64_buf(b, 0, buf_len(b))
+    assert(str_eq(b64, "/wDerb7v") == 1)
+    let b_out = buf_new(16)
+    let dn = bytes::decode_base64_to_buf(b64, b_out)
+    assert(dn == 6)
+    assert(buf_get(b_out, 0) == 255)
+    assert(buf_get(b_out, 1) == 0)
+    assert(buf_get(b_out, 2) == 222)
+    assert(buf_get(b_out, 5) == 239)
+
+    // 3. Ergonomic JSON helpers (numbers, bools, missing keys, json_has)
+    let j = "{{\"host\":\"web-1\",\"mem_used_pct\":11.25,\"ok\":true,\"zero\":0}}"
+    assert(json_has(j, "mem_used_pct") == 1)
+    assert(json_has(j, "absent") == 0)
+    assert(str_eq(json_get_raw(j, "mem_used_pct"), "11.25") == 1)
+    assert(str_eq(json_get_raw(j, "host"), "web-1") == 1)
+    assert(str_eq(json_get_raw(j, "ok"), "true") == 1)
+    assert(str_eq(json_get_raw(j, "absent"), "") == 1)
+    assert(json_get_i64_or(j, "ok", -1) == 1)
+    assert(json_get_i64_or(j, "zero", 7) == 0)
+    assert(json_get_i64_or(j, "absent", 77) == 77)
+    let pct = json_get_f64(j, "mem_used_pct", -1.0)
+    assert(pct > 11.24 && pct < 11.26)
+    let miss_f = json_get_f64(j, "absent", 3.5)
+    assert(miss_f > 3.49 && miss_f < 3.51)
+
+    // 4. Generic Parquet writer + JSON reader round-trip
+    let pqp = "{}"
+    let w = parquet::writer_new(pqp, "ts:i64,cpu:f64,host:str")
+    assert(w > 0)
+    let _ = parquet::push_i64(w, 0, 1001)
+    let _ = parquet::push_f64(w, 1, 11.5)
+    let _ = parquet::push_str(w, 2, "node-a")
+    let _ = parquet::push_i64(w, 0, 1002)
+    let _ = parquet::push_f64(w, 1, 22.25)
+    let _ = parquet::push_str(w, 2, "node-b")
+    let rg1 = parquet::flush(w)
+    assert(rg1 == 2)
+    let _ = parquet::push_i64(w, 0, 1003)
+    let _ = parquet::push_f64(w, 1, 33.0)
+    let _ = parquet::push_str(w, 2, "node-c")
+    let total = parquet::close(w)
+    assert(total == 3)
+    let pq_json = parquet::read_json(pqp, 0)
+    assert(str_contains(pq_json, "node-a") == 1)
+    assert(str_contains(pq_json, "11.5") == 1)
+    assert(str_contains(pq_json, "node-c") == 1)
+
+    // 5. Nested quotes and nested f-strings inside f"..."
+    let nested = f"a={{str_concat("hi", "!")}} b={{f"sum={{10 + 5}}"}}"
+    assert(str_eq(nested, "a=hi! b=sum=15") == 1)
+
+    // 6. Unified signal installation + shutdown flag
+    assert(sys_install_signals() == 1)
+    assert(sys_shutdown_requested() == 0)
+
+    let _ = buf_free(b)
+    let _ = buf_free(b_out)
+    let _ = stdout_write(f"V041_OK:{{nested}}\\n")
+    return 0
+}}
+"#,
+            pq_path.display()
+        ),
+    )
+    .expect("write v041_e2e.tek");
+
+    // Verify in Cranelift JIT
+    let jit = Command::new(tektite_bin())
+        .args(["run", "--no-cache", src.to_str().unwrap()])
+        .output()
+        .expect("run jit v041");
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).contains("V041_OK:a=hi! b=sum=15"),
+        "JIT v041 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // Verify in C11 --release (exact parity!)
+    let bin = td.path().join("v041_bin");
+    let b = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build release v041");
+    assert!(
+        b.status.success(),
+        "release build v041 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&b.stdout),
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let r = Command::new(&bin).output().expect("run release v041");
+    assert!(
+        r.status.success() && String::from_utf8_lossy(&r.stdout) == String::from_utf8_lossy(&jit.stdout),
+        "release v041 failed/mismatch:\njit={}\nrel={}\nstderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&r.stdout),
+        String::from_utf8_lossy(&r.stderr)
+    );
+}
+
+#[test]
+fn v041_binary_websocket_cbor_roundtrip_jit_and_release() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let src = td.path().join("ws_bin.tek");
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = probe.local_addr().expect("local addr").port();
+    drop(probe);
+    // Self-contained loopback server (main thread) + raw masked RFC 6455 binary WebSocket client (worker thread)!
+    std::fs::write(
+        &src,
+        format!(
+            r#"import std::web
+
+fn ws_client(port: i64) -> i64 {{
+    let sock = net_tcp_connect("127.0.0.1", port, 5000)
+    if sock <= 0 {{
+        return -10
+    }}
+    let req = buf_from_str(f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{{port}}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    let _ = net_write_buf(sock, req, 0, buf_len(req))
+    let hs = buf_new(512)
+    let _ = net_read_buf(sock, hs, 512)
+    let hs_s = buf_to_str(hs, 0, buf_len(hs))
+    if str_contains(hs_s, "101 Switching Protocols") != 1 {{
+        let _ = net_close(sock)
+        return -11
+    }}
+
+    // Send masked RFC 6455 binary frame (opcode 0x82, mask=0x11,0x22,0x33,0x44, payload=[0xFF,0x00,0xDE,0xAD,0xBE,0xEF])
+    let frame = buf_new(16)
+    let _ = buf_push(frame, 130) // 0x82 FIN + Binary
+    let _ = buf_push(frame, 134) // 0x80 | 6
+    let _ = buf_push(frame, 17)  // mask[0] = 0x11
+    let _ = buf_push(frame, 34)  // mask[1] = 0x22
+    let _ = buf_push(frame, 51)  // mask[2] = 0x33
+    let _ = buf_push(frame, 68)  // mask[3] = 0x44
+    let _ = buf_push(frame, 255 ^ 17)
+    let _ = buf_push(frame, 0 ^ 34)
+    let _ = buf_push(frame, 222 ^ 51)
+    let _ = buf_push(frame, 173 ^ 68)
+    let _ = buf_push(frame, 190 ^ 17)
+    let _ = buf_push(frame, 239 ^ 34)
+    let _ = net_write_buf(sock, frame, 0, buf_len(frame))
+
+    // Read unmasked server binary response (2B header + 6B payload = 8B)
+    let resp = buf_new(32)
+    while buf_len(resp) < 8 {{
+        let tmp = buf_new(32)
+        let n = net_read_buf(sock, tmp, 32)
+        if n <= 0 {{
+            let _ = buf_free(tmp)
+            break
+        }}
+        let _ = buf_push_buf(resp, tmp, 0, buf_len(tmp))
+        let _ = buf_free(tmp)
+    }}
+    let ok = if buf_len(resp) == 8
+        && buf_get(resp, 0) == 130
+        && buf_get(resp, 1) == 6
+        && buf_get(resp, 2) == 165
+        && buf_get(resp, 3) == 0
+        && buf_get(resp, 4) == 222
+        && buf_get(resp, 5) == 173
+        && buf_get(resp, 6) == 190
+        && buf_get(resp, 7) == 239
+    {{
+        1
+    }} else {{
+        -12
+    }}
+    let _ = net_close(sock)
+    let _ = buf_free(req)
+    let _ = buf_free(hs)
+    let _ = buf_free(frame)
+    let _ = buf_free(resp)
+    return ok
+}}
+
+fn main() -> i64 {{
+    let port = {port}
+    let listener = web_listen(f"127.0.0.1:{{port}}")
+    assert(listener > 0)
+    let th = thread_spawn(|| ws_client(port))
+
+    let conn = web_accept(listener, 5000)
+    assert(conn > 0)
+    let _ = web_req_read(conn)
+    assert(web_ws_accept(conn) == 1)
+    let rx = buf_new(64)
+    let op = web::ws_recv_buf(conn, rx)
+    assert(op == 2)
+    assert(buf_len(rx) == 6)
+    assert(buf_get(rx, 0) == 255)
+    assert(buf_get(rx, 1) == 0)
+    assert(buf_get(rx, 5) == 239)
+    // Mutate byte 0 (0xFF -> 0xA5) and echo back as binary opcode 0x82!
+    let _ = buf_set(rx, 0, 165)
+    assert(web::ws_send_bin(conn, rx, 0, buf_len(rx)) == 1)
+
+    let cli_rc = thread_join(th)
+    assert(cli_rc == 1)
+    let _ = buf_free(rx)
+    let _ = web_conn_close(conn)
+    let _ = web_listener_close(listener)
+    let _ = stdout_write("WS_BIN_OK\n")
+    return 0
+}}
+"#
+        ),
+    )
+    .expect("write ws_bin.tek");
+
+    let jit = Command::new(tektite_bin())
+        .args(["run", "--no-cache", src.to_str().unwrap()])
+        .output()
+        .expect("run jit ws_bin");
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).contains("WS_BIN_OK"),
+        "JIT ws_bin failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    let bin = td.path().join("ws_bin_rel");
+    let b = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build release ws_bin");
+    assert!(
+        b.status.success(),
+        "release build ws_bin failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&b.stdout),
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let r = Command::new(&bin).output().expect("run release ws_bin");
+    assert!(
+        r.status.success() && String::from_utf8_lossy(&r.stdout).contains("WS_BIN_OK"),
+        "release ws_bin failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&r.stdout),
+        String::from_utf8_lossy(&r.stderr)
+    );
+}

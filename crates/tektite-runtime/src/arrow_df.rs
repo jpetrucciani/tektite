@@ -1189,6 +1189,256 @@ impl NumericColumn<f64> {
     }
 }
 
+// ---------- Generic Handle-Based Parquet Writer & JSON Reader ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenericParquetColKind {
+    I64,
+    F64,
+    Str,
+}
+
+enum GenericColBuf {
+    I64(Vec<i64>),
+    F64(Vec<f64>),
+    Str(Vec<String>),
+}
+
+impl GenericColBuf {
+    fn len(&self) -> usize {
+        match self {
+            Self::I64(v) => v.len(),
+            Self::F64(v) => v.len(),
+            Self::Str(v) => v.len(),
+        }
+    }
+    fn clear(&mut self) {
+        match self {
+            Self::I64(v) => v.clear(),
+            Self::F64(v) => v.clear(),
+            Self::Str(v) => v.clear(),
+        }
+    }
+}
+
+pub struct GenericParquetWriter {
+    schema: Arc<Schema>,
+    writer: Option<ArrowWriter<File>>,
+    cols: Vec<GenericColBuf>,
+    total_rows: usize,
+}
+
+impl GenericParquetWriter {
+    /// Create a generic ZSTD-compressed Parquet writer from a comma-separated schema spec
+    /// such as `"ts:i64,cpu:f64,host:str"`.
+    pub fn open(path: &Path, schema_spec: &str) -> Result<Self, DataFrameError> {
+        let mut fields = Vec::new();
+        let mut cols = Vec::new();
+        for part in schema_spec.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (name, ty_str) = trimmed
+                .split_once(':')
+                .ok_or_else(|| DataFrameError::Schema(format!("invalid column spec `{trimmed}`")))?;
+            let cname = name.trim();
+            if cname.is_empty() {
+                return Err(DataFrameError::Schema("empty column name".into()));
+            }
+            match ty_str.trim().to_ascii_lowercase().as_str() {
+                "i64" | "int" | "int64" | "bool" => {
+                    fields.push(Field::new(cname, DataType::Int64, false));
+                    cols.push(GenericColBuf::I64(Vec::new()));
+                }
+                "f64" | "float" | "float64" | "double" => {
+                    fields.push(Field::new(cname, DataType::Float64, false));
+                    cols.push(GenericColBuf::F64(Vec::new()));
+                }
+                "str" | "string" | "utf8" => {
+                    fields.push(Field::new(cname, DataType::Utf8, false));
+                    cols.push(GenericColBuf::Str(Vec::new()));
+                }
+                other => {
+                    return Err(DataFrameError::Schema(format!(
+                        "unsupported Parquet column type `{other}`"
+                    )));
+                }
+            }
+        }
+        if fields.is_empty() {
+            return Err(DataFrameError::Schema("empty Parquet schema".into()));
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let file = File::create(path)?;
+        let props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .build();
+        let writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props))?;
+        Ok(Self {
+            schema,
+            writer: Some(writer),
+            cols,
+            total_rows: 0,
+        })
+    }
+
+    pub fn push_i64(&mut self, col_idx: usize, val: i64) -> Result<(), DataFrameError> {
+        match self.cols.get_mut(col_idx) {
+            Some(GenericColBuf::I64(v)) => {
+                v.push(val);
+                Ok(())
+            }
+            Some(GenericColBuf::F64(v)) => {
+                v.push(val as f64);
+                Ok(())
+            }
+            _ => Err(DataFrameError::Schema(format!(
+                "column {col_idx} is not i64/f64"
+            ))),
+        }
+    }
+
+    pub fn push_f64(&mut self, col_idx: usize, val: f64) -> Result<(), DataFrameError> {
+        match self.cols.get_mut(col_idx) {
+            Some(GenericColBuf::F64(v)) => {
+                v.push(val);
+                Ok(())
+            }
+            Some(GenericColBuf::I64(v)) => {
+                v.push(val as i64);
+                Ok(())
+            }
+            _ => Err(DataFrameError::Schema(format!(
+                "column {col_idx} is not f64/i64"
+            ))),
+        }
+    }
+
+    pub fn push_str(&mut self, col_idx: usize, val: &str) -> Result<(), DataFrameError> {
+        match self.cols.get_mut(col_idx) {
+            Some(GenericColBuf::Str(v)) => {
+                v.push(val.to_string());
+                Ok(())
+            }
+            _ => Err(DataFrameError::Schema(format!(
+                "column {col_idx} is not str"
+            ))),
+        }
+    }
+
+    pub fn flush_row_group(&mut self) -> Result<usize, DataFrameError> {
+        let Some(first) = self.cols.first() else {
+            return Ok(0);
+        };
+        let n = first.len();
+        if n == 0 {
+            return Ok(0);
+        }
+        for (ci, c) in self.cols.iter().enumerate() {
+            if c.len() != n {
+                return Err(DataFrameError::Schema(format!(
+                    "column {ci} has {} rows, expected {n}",
+                    c.len()
+                )));
+            }
+        }
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.cols.len());
+        for c in &self.cols {
+            match c {
+                GenericColBuf::I64(v) => arrays.push(Arc::new(Int64Array::from(v.clone()))),
+                GenericColBuf::F64(v) => arrays.push(Arc::new(Float64Array::from(v.clone()))),
+                GenericColBuf::Str(v) => {
+                    let mut b = StringBuilder::with_capacity(v.len(), v.len() * 16);
+                    for s in v {
+                        b.append_value(s);
+                    }
+                    arrays.push(Arc::new(b.finish()));
+                }
+            }
+        }
+        let batch = RecordBatch::try_new(Arc::clone(&self.schema), arrays)?;
+        let Some(w) = self.writer.as_mut() else {
+            return Err(DataFrameError::Schema("writer already closed".into()));
+        };
+        w.write(&batch)?;
+        for c in &mut self.cols {
+            c.clear();
+        }
+        self.total_rows += n;
+        Ok(n)
+    }
+
+    pub fn close(&mut self) -> Result<usize, DataFrameError> {
+        if self.cols.first().is_some_and(|c| c.len() > 0) {
+            let _ = self.flush_row_group()?;
+        }
+        if let Some(w) = self.writer.take() {
+            let _ = w.close()?;
+        }
+        Ok(self.total_rows)
+    }
+}
+
+/// Read up to `max_rows` (0 = all) rows from any Parquet file as a JSON array of row objects.
+pub fn read_parquet_to_json(path: &Path, max_rows: usize) -> Result<String, DataFrameError> {
+    let file = File::open(path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let reader = builder.build()?;
+    let mut rows_out: Vec<serde_json::Value> = Vec::new();
+    for batch_res in reader {
+        let batch = batch_res?;
+        let schema = batch.schema();
+        for r in 0..batch.num_rows() {
+            if max_rows > 0 && rows_out.len() >= max_rows {
+                return Ok(serde_json::to_string(&rows_out).unwrap_or_else(|_| "[]".into()));
+            }
+            let mut obj = serde_json::Map::with_capacity(batch.num_columns());
+            for (ci, field) in schema.fields().iter().enumerate() {
+                let col = batch.column(ci);
+                let val = if col.is_null(r) {
+                    serde_json::Value::Null
+                } else {
+                    match field.data_type() {
+                        DataType::Int64 => col
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::UInt32 => col
+                            .as_any()
+                            .downcast_ref::<UInt32Array>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::UInt64 => col
+                            .as_any()
+                            .downcast_ref::<UInt64Array>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::Float64 => col
+                            .as_any()
+                            .downcast_ref::<Float64Array>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::Utf8 => col
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::LargeUtf8 => col
+                            .as_any()
+                            .downcast_ref::<LargeStringArray>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::Utf8View => col
+                            .as_any()
+                            .downcast_ref::<StringViewArray>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        _ => serde_json::Value::Null,
+                    }
+                };
+                obj.insert(field.name().clone(), val);
+            }
+            rows_out.push(serde_json::Value::Object(obj));
+        }
+    }
+    Ok(serde_json::to_string(&rows_out).unwrap_or_else(|_| "[]".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

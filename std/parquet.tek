@@ -12,3 +12,33 @@ pub struct ParquetScanStats {
     pub row_groups_total: usize,
     pub row_groups_pruned: usize,
 }
+
+/// Create a ZSTD-compressed Parquet writer from a schema spec like `"ts:i64,cpu:f64,host:str"`.
+pub fn writer_new(path: Str, schema_spec: Str) -> i64 {
+    return parquet_writer_new(path, schema_spec)
+}
+
+pub fn push_i64(writer: i64, col_idx: i64, val: i64) -> i64 {
+    return parquet_writer_push_i64(writer, col_idx, val)
+}
+
+pub fn push_f64(writer: i64, col_idx: i64, val: f64) -> i64 {
+    return parquet_writer_push_f64(writer, col_idx, val)
+}
+
+pub fn push_str(writer: i64, col_idx: i64, val: Str) -> i64 {
+    return parquet_writer_push_str(writer, col_idx, val)
+}
+
+pub fn flush(writer: i64) -> i64 {
+    return parquet_writer_flush(writer)
+}
+
+pub fn close(writer: i64) -> i64 {
+    return parquet_writer_close(writer)
+}
+
+/// Read up to `max_rows` (`0` = all) from a Parquet file as a JSON array of row objects.
+pub fn read_json(path: Str, max_rows: i64) -> Str {
+    return parquet_read_json(path, max_rows)
+}

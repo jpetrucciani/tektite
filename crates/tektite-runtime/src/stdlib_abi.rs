@@ -2197,6 +2197,147 @@ pub extern "C" fn tk_rt_json_get_i64(json_id: i64, key_id: i64) -> i64 {
     tape.get_i64(&k).unwrap_or(-3)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_get_raw(json_id: i64, key_id: i64) -> i64 {
+    let s = with_str2(
+        json_id,
+        key_id,
+        tektite_runtime_core::http_data_core::json_get_raw_value,
+    )
+    .unwrap_or_default();
+    insert_str(s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_get_i64_or(json_id: i64, key_id: i64, def: i64) -> i64 {
+    with_str2(json_id, key_id, |j, k| {
+        tektite_runtime_core::http_data_core::json_get_i64_or(j, k, def)
+    })
+    .unwrap_or(def)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_get_f64_bits(json_id: i64, key_id: i64, def_bits: i64) -> i64 {
+    with_str2(json_id, key_id, |j, k| {
+        tektite_runtime_core::http_data_core::json_get_f64_bits(j, k, def_bits)
+    })
+    .unwrap_or(def_bits)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_has(json_id: i64, key_id: i64) -> i64 {
+    with_str2(
+        json_id,
+        key_id,
+        tektite_runtime_core::http_data_core::json_has_key,
+    )
+    .unwrap_or(0)
+}
+
+// ---------- Generic Handle-Based Parquet Writer & JSON Reader ----------
+
+static PARQUET_WRITERS: OnceLock<Mutex<HashMap<i64, crate::arrow_df::GenericParquetWriter>>> =
+    OnceLock::new();
+static NEXT_PARQUET_WRITER_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
+fn parquet_writers() -> &'static Mutex<HashMap<i64, crate::arrow_df::GenericParquetWriter>> {
+    PARQUET_WRITERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_parquet_writer_new(path_id: i64, schema_id: i64) -> i64 {
+    let Some(path) = get_str_cloned(path_id) else {
+        return -1;
+    };
+    let Some(schema) = get_str_cloned(schema_id) else {
+        return -1;
+    };
+    match crate::arrow_df::GenericParquetWriter::open(std::path::Path::new(&path), &schema) {
+        Ok(w) => {
+            let id = NEXT_PARQUET_WRITER_ID.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut tbl) = parquet_writers().lock() {
+                tbl.insert(id, w);
+                id
+            } else {
+                -2
+            }
+        }
+        Err(_) => -2,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_parquet_writer_push_i64(w_id: i64, col_idx: i64, val: i64) -> i64 {
+    if col_idx < 0 {
+        return -1;
+    }
+    if let Ok(mut tbl) = parquet_writers().lock()
+        && let Some(w) = tbl.get_mut(&w_id)
+    {
+        return i64::from(w.push_i64(col_idx as usize, val).is_ok());
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_parquet_writer_push_f64_bits(w_id: i64, col_idx: i64, bits: i64) -> i64 {
+    if col_idx < 0 {
+        return -1;
+    }
+    let val = f64::from_bits(bits as u64);
+    if let Ok(mut tbl) = parquet_writers().lock()
+        && let Some(w) = tbl.get_mut(&w_id)
+    {
+        return i64::from(w.push_f64(col_idx as usize, val).is_ok());
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_parquet_writer_push_str(w_id: i64, col_idx: i64, val_id: i64) -> i64 {
+    if col_idx < 0 {
+        return -1;
+    }
+    let s = get_str_cloned(val_id).unwrap_or_default();
+    if let Ok(mut tbl) = parquet_writers().lock()
+        && let Some(w) = tbl.get_mut(&w_id)
+    {
+        return i64::from(w.push_str(col_idx as usize, &s).is_ok());
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_parquet_writer_flush(w_id: i64) -> i64 {
+    if let Ok(mut tbl) = parquet_writers().lock()
+        && let Some(w) = tbl.get_mut(&w_id)
+    {
+        return w.flush_row_group().map_or(-1, |n| n as i64);
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_parquet_writer_close(w_id: i64) -> i64 {
+    if let Ok(mut tbl) = parquet_writers().lock()
+        && let Some(mut w) = tbl.remove(&w_id)
+    {
+        return w.close().map_or(-1, |n| n as i64);
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_parquet_read_json(path_id: i64, max_rows: i64) -> i64 {
+    let Some(path) = get_str_cloned(path_id) else {
+        return insert_str("[]".to_string());
+    };
+    let limit = if max_rows > 0 { max_rows as usize } else { 0 };
+    let json = crate::arrow_df::read_parquet_to_json(std::path::Path::new(&path), limit)
+        .unwrap_or_else(|_| "[]".to_string());
+    insert_str(json)
+}
+
 /// Serialize a key-value integer pair into compact JSON `{"<key>":<val>}` (`derive(Json)` helper).
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_json_kv_i64(key_id: i64, val: i64) -> i64 {
@@ -6032,6 +6173,75 @@ pub extern "C" fn tk_rt_web_ws_send(conn: i64, msg: i64) -> i64 {
         &get_str_cloned(msg).unwrap_or_default(),
     )
 }
+/// # Safety
+/// `ptr` must be valid for `len` readable bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_web_ws_send_bin_raw(conn: i64, ptr: *const u8, len: i64) -> i64 {
+    if len < 0 || (len > 0 && ptr.is_null()) {
+        return 0;
+    }
+    let slice = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller verified `ptr` and `len`.
+        unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+    };
+    tektite_runtime_core::app_platform_core::web_ws_send_bin(conn, slice)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_ws_send_bin(conn: i64, buf: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len < 0 {
+        return 0;
+    }
+    let Some(bytes) = buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let b = t.get(&buf)?;
+            let s = off as usize;
+            let e = s.saturating_add(len as usize);
+            if e <= b.len() {
+                Some(b[s..e].to_vec())
+            } else {
+                None
+            }
+        })
+    else {
+        return 0;
+    };
+    tektite_runtime_core::app_platform_core::web_ws_send_bin(conn, &bytes)
+}
+/// # Safety
+/// `out_ptr` and `out_len` must be valid non-null writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_web_ws_recv_raw(
+    conn: i64,
+    out_ptr: *mut *const u8,
+    out_len: *mut i64,
+) -> i64 {
+    let (op, ptr, len) = tektite_runtime_core::app_platform_core::web_ws_recv_raw_tls(conn);
+    if !out_ptr.is_null() {
+        // SAFETY: Caller provided valid output pointer.
+        unsafe { *out_ptr = ptr };
+    }
+    if !out_len.is_null() {
+        // SAFETY: Caller provided valid output pointer.
+        unsafe { *out_len = len as i64 };
+    }
+    op
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_ws_recv_buf(conn: i64, out_buf: i64) -> i64 {
+    let (op, payload) = tektite_runtime_core::app_platform_core::web_ws_recv_frame(conn);
+    if (op == 1 || op == 2)
+        && let Ok(mut t) = buf_table().lock()
+        && let Some(b) = t.get_mut(&out_buf)
+    {
+        b.clear();
+        b.extend_from_slice(&payload);
+    }
+    op
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_web_conn_close(conn: i64) -> i64 {
     tektite_runtime_core::app_platform_core::web_conn_close(conn)
@@ -7879,6 +8089,34 @@ pub extern "C" fn tk_rt_arr_push(h: i64, val: i64) -> i64 {
         return v.len() as i64;
     }
     0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_push4(h: i64, v0: i64, v1: i64, v2: i64, v3: i64) -> i64 {
+    if let Ok(mut t) = arr_table().lock()
+        && let Some(v) = t.get_mut(&h)
+    {
+        let base = v.len() as i64;
+        v.extend_from_slice(&[v0, v1, v2, v3]);
+        return base;
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_alloc_slice(h: i64, n: i64) -> i64 {
+    if n < 0 {
+        return -1;
+    }
+    if let Ok(mut t) = arr_table().lock()
+        && let Some(v) = t.get_mut(&h)
+    {
+        let base = v.len() as i64;
+        let new_len = v.len().saturating_add(n as usize);
+        v.resize(new_len, 0);
+        return base;
+    }
+    -1
 }
 
 #[unsafe(no_mangle)]
@@ -10081,6 +10319,41 @@ pub extern "C" fn tk_rt_base64_encode(b_id: i64) -> i64 {
 pub extern "C" fn tk_rt_base64_decode(s_id: i64) -> i64 {
     let txt = get_str_cloned(s_id).unwrap_or_default();
     crate::composite::insert_bytes(tektite_runtime_core::posix_sys::base64_decode_bytes(&txt))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_base64_encode_buf(buf: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return insert_str(String::new());
+    }
+    let enc = buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            let b = t.get(&buf)?;
+            let s = off as usize;
+            let e = s.saturating_add(len as usize);
+            if e <= b.len() {
+                Some(tektite_runtime_core::posix_sys::base64_encode_str(&b[s..e]))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    insert_str(enc)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_base64_decode_to_buf(s_id: i64, out_buf: i64) -> i64 {
+    let txt = get_str_cloned(s_id).unwrap_or_default();
+    let dec = tektite_runtime_core::posix_sys::base64_decode_bytes(&txt);
+    let n = dec.len() as i64;
+    if let Ok(mut t) = buf_table().lock()
+        && let Some(b) = t.get_mut(&out_buf)
+    {
+        b.extend_from_slice(&dec);
+    }
+    n
 }
 
 #[unsafe(no_mangle)]

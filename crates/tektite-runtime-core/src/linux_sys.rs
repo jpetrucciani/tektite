@@ -16,7 +16,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 /// Resolve `rel` strictly beneath `root`, blocking `..`, absolute paths, and symlink escapes
 /// (including dangling symlinks and intermediate symlink chains).
@@ -78,6 +78,7 @@ pub fn resolve_beneath(root: &Path, rel: &Path) -> io::Result<PathBuf> {
 // ---------- Direct POSIX / Linux Syscall Bindings (Zero External Crates) ----------
 
 static LAST_SIGNAL: AtomicI64 = AtomicI64::new(0);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static PENDING_SIG_MASK: AtomicU64 = AtomicU64::new(0);
 static SIG_CALLBACKS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 static SIG_DISPATCHER: OnceLock<()> = OnceLock::new();
@@ -85,6 +86,9 @@ static SIG_DISPATCHER: OnceLock<()> = OnceLock::new();
 #[cfg(unix)]
 extern "C" fn handle_posix_signal(sig: i32) {
     LAST_SIGNAL.store(i64::from(sig), Ordering::SeqCst);
+    if sig == 2 || sig == 15 {
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    }
     if (1..64).contains(&sig) {
         PENDING_SIG_MASK.fetch_or(1u64 << (sig as u32), Ordering::SeqCst);
     }
@@ -367,10 +371,10 @@ pub fn poll_signal() -> i64 {
     LAST_SIGNAL.swap(0, Ordering::SeqCst)
 }
 
-/// Non-destructive check for whether `SIGINT` (2) or `SIGTERM` (15) has been received.
+/// Non-destructive, sticky check for whether `SIGINT` (2) or `SIGTERM` (15) has been received.
 #[must_use]
 pub fn shutdown_requested() -> bool {
-    matches!(LAST_SIGNAL.load(Ordering::SeqCst), 2 | 15)
+    SHUTDOWN_REQUESTED.load(Ordering::SeqCst) || matches!(LAST_SIGNAL.load(Ordering::SeqCst), 2 | 15)
 }
 
 pub fn tty_cols() -> i64 {

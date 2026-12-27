@@ -6190,67 +6190,72 @@ fn ws_read_exact(c: &mut ActiveConn, mut dst: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub fn web_ws_recv(conn_id: i64) -> String {
-    const MAX_WS_FRAME_BYTES: u64 = 1024 * 1024; // Hard 1 MiB cap per frame (prevents OOM & stream desync)
+/// Receive a single RFC 6455 WebSocket frame (text or binary), returning `(opcode, payload)`.
+/// `opcode` is `1` (text), `2` (binary), `8` (close), or `-1` (error/EOF).
+/// Handles Ping (9) -> Pong (10) automatically and enforces RFC 6455 framing/masking limits.
+pub fn web_ws_recv_frame(conn_id: i64) -> (i64, Vec<u8>) {
+    const MAX_WS_FRAME_BYTES: u64 = 16 * 1024 * 1024; // Hard 16 MiB cap per frame (prevents OOM & stream desync)
     const MAX_WS_CTRL_FRAMES: usize = 32; // Prevent Ping/Pong flood from spinning forever
     TL_WEB.with(|cell| {
         let mut st = cell.borrow_mut();
         let Some(c) = st.get_conn_mut(conn_id) else {
-            return String::new();
+            return (-1, Vec::new());
         };
         let mut ctrl_frames = 0usize;
+        let mut msg_opcode: i64 = -1;
+        let mut msg_buf: Vec<u8> = Vec::new();
         loop {
             let mut hdr = [0u8; 2];
             if ws_read_exact(c, &mut hdr).is_err() {
-                return String::new();
+                return (-1, Vec::new());
             }
             // RFC 6455 §5.2: RSV1/2/3 MUST be 0 when no extension is negotiated
             if (hdr[0] & 0x70) != 0 {
-                return String::new();
+                return (-1, Vec::new());
             }
             let fin = (hdr[0] & 0x80) != 0;
             let opcode = hdr[0] & 0x0f;
             if opcode == 8 {
-                return String::new();
+                return (8, Vec::new());
             }
             let masked = (hdr[1] & 0x80) != 0;
             // RFC 6455 §5.1: client-to-server frames MUST be masked!
             if !masked {
-                return String::new();
+                return (-1, Vec::new());
             }
             let mut len = u64::from(hdr[1] & 0x7f);
             if len == 126 {
                 let mut ext = [0u8; 2];
                 if ws_read_exact(c, &mut ext).is_err() {
-                    return String::new();
+                    return (-1, Vec::new());
                 }
                 len = u64::from(u16::from_be_bytes(ext));
             } else if len == 127 {
                 let mut ext = [0u8; 8];
                 if ws_read_exact(c, &mut ext).is_err() {
-                    return String::new();
+                    return (-1, Vec::new());
                 }
                 len = u64::from_be_bytes(ext);
             }
             // RFC 6455 §5.5: control frames MUST have FIN=1 and payload <= 125 bytes
             if opcode >= 8 && (!fin || len > 125) {
-                return String::new();
+                return (-1, Vec::new());
             }
-            if len > MAX_WS_FRAME_BYTES {
-                return String::new();
+            if len > MAX_WS_FRAME_BYTES || (msg_buf.len() as u64).saturating_add(len) > MAX_WS_FRAME_BYTES {
+                return (-1, Vec::new());
             }
             let mut mask = [0u8; 4];
             if ws_read_exact(c, &mut mask).is_err() {
-                return String::new();
+                return (-1, Vec::new());
             }
-            // Read incrementally in 16 KiB chunks so a slow/fake 1 MiB header doesn't pre-allocate 1 MiB!
+            // Read incrementally in 16 KiB chunks so a slow/fake large header doesn't pre-allocate!
             let total = len as usize;
             let mut payload = Vec::with_capacity(total.min(16 * 1024));
             let mut chunk = [0u8; 16 * 1024];
             while payload.len() < total {
                 let want = (total - payload.len()).min(chunk.len());
                 if ws_read_exact(c, &mut chunk[..want]).is_err() {
-                    return String::new();
+                    return (-1, Vec::new());
                 }
                 payload.extend_from_slice(&chunk[..want]);
             }
@@ -6261,7 +6266,7 @@ pub fn web_ws_recv(conn_id: i64) -> String {
             if opcode == 9 {
                 ctrl_frames += 1;
                 if ctrl_frames > MAX_WS_CTRL_FRAMES {
-                    return String::new();
+                    return (-1, Vec::new());
                 }
                 let mut pong = Vec::with_capacity(payload.len() + 4);
                 pong.push(0x8a);
@@ -6279,36 +6284,86 @@ pub fn web_ws_recv(conn_id: i64) -> String {
             if opcode == 10 {
                 ctrl_frames += 1;
                 if ctrl_frames > MAX_WS_CTRL_FRAMES {
-                    return String::new();
+                    return (-1, Vec::new());
                 }
                 continue;
             }
-            return String::from_utf8_lossy(&payload).into_owned();
+            if opcode == 0 {
+                if msg_opcode < 0 {
+                    return (-1, Vec::new());
+                }
+                msg_buf.extend_from_slice(&payload);
+            } else {
+                if msg_opcode >= 0 {
+                    return (-1, Vec::new());
+                }
+                msg_opcode = i64::from(opcode);
+                msg_buf = payload;
+            }
+            if fin {
+                return (msg_opcode, msg_buf);
+            }
         }
     })
 }
 
-pub fn web_ws_send(conn_id: i64, msg: &str) -> i64 {
-    let data = msg.as_bytes();
-    let mut frame = Vec::with_capacity(data.len() + 10);
-    frame.push(0x81); // FIN + Text frame
-    if data.len() < 126 {
-        frame.push(data.len() as u8);
-    } else if data.len() < 65536 {
-        frame.push(126);
-        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+pub fn web_ws_recv(conn_id: i64) -> String {
+    let (op, payload) = web_ws_recv_frame(conn_id);
+    if op == 1 || op == 2 {
+        String::from_utf8_lossy(&payload).into_owned()
     } else {
-        frame.push(127);
-        frame.extend_from_slice(&(data.len() as u64).to_be_bytes());
+        String::new()
     }
-    frame.extend_from_slice(data);
+}
+
+thread_local! {
+    static TL_WS_LAST_BIN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Receive a raw WebSocket frame into a thread-local buffer and expose `(ptr, len)` to C11 `TkBuf`.
+/// Returns opcode (`1`=text, `2`=binary, `8`=close, `-1`=error/EOF).
+pub fn web_ws_recv_raw_tls(conn_id: i64) -> (i64, *const u8, usize) {
+    let (op, payload) = web_ws_recv_frame(conn_id);
+    TL_WS_LAST_BIN.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        *buf = payload;
+        (op, buf.as_ptr(), buf.len())
+    })
+}
+
+pub fn web_ws_send_frame(conn_id: i64, first_byte: u8, data: &[u8]) -> i64 {
+    let mut hdr = [0u8; 10];
+    hdr[0] = first_byte;
+    let hdr_len = if data.len() < 126 {
+        hdr[1] = data.len() as u8;
+        2
+    } else if data.len() < 65536 {
+        hdr[1] = 126;
+        hdr[2..4].copy_from_slice(&(data.len() as u16).to_be_bytes());
+        4
+    } else {
+        hdr[1] = 127;
+        hdr[2..10].copy_from_slice(&(data.len() as u64).to_be_bytes());
+        10
+    };
     TL_WEB.with(|cell| {
         let mut st = cell.borrow_mut();
         let Some(c) = st.get_conn_mut(conn_id) else {
             return 0;
         };
-        i64::from(c.stream.write_all(&frame).is_ok() && c.stream.flush().is_ok())
+        let ok = c.stream.write_all(&hdr[..hdr_len]).is_ok()
+            && (data.is_empty() || c.stream.write_all(data).is_ok())
+            && c.stream.flush().is_ok();
+        i64::from(ok)
     })
+}
+
+pub fn web_ws_send(conn_id: i64, msg: &str) -> i64 {
+    web_ws_send_frame(conn_id, 0x81, msg.as_bytes())
+}
+
+pub fn web_ws_send_bin(conn_id: i64, data: &[u8]) -> i64 {
+    web_ws_send_frame(conn_id, 0x82, data)
 }
 
 pub fn web_conn_close(conn_id: i64) -> i64 {

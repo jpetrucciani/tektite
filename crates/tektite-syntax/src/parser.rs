@@ -185,8 +185,41 @@ impl<'a> Parser<'a> {
         items
     }
 
+    fn collect_leading_docs(&self, byte_start: u32) -> Vec<String> {
+        let off = (byte_start as usize).min(self.src.len());
+        if !self.src.is_char_boundary(off) {
+            return Vec::new();
+        }
+        let prefix = &self.src[..off];
+        let Some(nl_pos) = prefix.rfind('\n') else {
+            return Vec::new();
+        };
+        // Only attach `///` doc comments when nothing else precedes this item on its own line.
+        if !prefix[nl_pos + 1..].trim().is_empty() {
+            return Vec::new();
+        }
+        let mut rev_docs = Vec::new();
+        let mut cursor = nl_pos;
+        loop {
+            let line_start = prefix[..cursor].rfind('\n').map_or(0, |p| p + 1);
+            let line = prefix[line_start..cursor].trim_end_matches('\r').trim();
+            if line.starts_with("///") {
+                rev_docs.push(line.to_string());
+            } else {
+                break;
+            }
+            if line_start == 0 {
+                break;
+            }
+            cursor = line_start - 1;
+        }
+        rev_docs.reverse();
+        rev_docs
+    }
+
     fn parse_top_level_item(&mut self) -> Option<TopLevelItem> {
         let start = self.peek().span;
+        let docs = self.collect_leading_docs(start.start);
         let mut visibility = Visibility::Private;
         let mut attrs = Vec::new();
 
@@ -251,6 +284,7 @@ impl<'a> Parser<'a> {
         };
 
         Some(TopLevelItem {
+            docs,
             visibility,
             attrs,
             kind,
@@ -672,6 +706,7 @@ impl<'a> Parser<'a> {
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
             let before = self.pos;
             let start = self.peek().span;
+            let docs = self.collect_leading_docs(start.start);
             let cli_arg = self.try_parse_cli_arg_attr();
             let visibility = if self.eat(&TokenKind::Pub) {
                 Visibility::Pub
@@ -691,6 +726,7 @@ impl<'a> Parser<'a> {
             };
             self.eat(&TokenKind::Comma);
             fields.push(FieldDecl {
+                docs,
                 visibility,
                 cli_arg,
                 name,
@@ -770,6 +806,8 @@ impl<'a> Parser<'a> {
         let mut variants = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
             let before = self.pos;
+            let vdoc_start = self.peek().span.start;
+            let vdocs = self.collect_leading_docs(vdoc_start);
             let (vname, vstart) = self.expect_ident("variant name");
             let mut vend = vstart;
             let payload = if self.eat(&TokenKind::LParen) {
@@ -795,6 +833,7 @@ impl<'a> Parser<'a> {
             };
             self.eat(&TokenKind::Comma);
             variants.push(VariantDecl {
+                docs: vdocs,
                 name: vname,
                 payload,
                 span: vstart.merge(vend),
@@ -819,7 +858,10 @@ impl<'a> Parser<'a> {
         let mut methods = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
             let before = self.pos;
-            methods.push(self.parse_fn_sig());
+            let mdocs = self.collect_leading_docs(self.peek().span.start);
+            let mut sig = self.parse_fn_sig();
+            sig.docs = mdocs;
+            methods.push(sig);
             if self.pos == before {
                 self.bump();
             }
@@ -840,8 +882,11 @@ impl<'a> Parser<'a> {
         let mut methods = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
             let before = self.pos;
+            let mdocs = self.collect_leading_docs(self.peek().span.start);
             let _ = self.eat(&TokenKind::Pub);
-            methods.push(self.parse_fn_sig());
+            let mut sig = self.parse_fn_sig();
+            sig.docs = mdocs;
+            methods.push(sig);
             let _ = self.eat(&TokenKind::Semi);
             if self.pos == before {
                 self.bump();
@@ -870,8 +915,11 @@ impl<'a> Parser<'a> {
         let mut methods = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
             let before = self.pos;
+            let mdocs = self.collect_leading_docs(self.peek().span.start);
             let _ = self.eat(&TokenKind::Pub);
-            methods.push(self.parse_fn_decl());
+            let mut decl = self.parse_fn_decl();
+            decl.docs = mdocs;
+            methods.push(decl);
             if self.pos == before {
                 self.bump();
             }
@@ -908,7 +956,12 @@ impl<'a> Parser<'a> {
         let sig = self.parse_fn_sig();
         let body = self.parse_block();
         let span = sig.span.merge(body.span);
-        FnDecl { sig, body, span }
+        FnDecl {
+            docs: Vec::new(),
+            sig,
+            body,
+            span,
+        }
     }
 
     fn parse_fn_sig(&mut self) -> FnSig {
@@ -1019,6 +1072,7 @@ impl<'a> Parser<'a> {
         }
 
         FnSig {
+            docs: Vec::new(),
             name,
             generics,
             params,
@@ -2666,24 +2720,62 @@ impl<'a> Parser<'a> {
                     i += 1;
                     let expr_char_start = i;
                     let mut depth = 1usize;
-                    let mut in_str = false;
+                    // `usize::MAX` = plain nested `"..."`, `d` = nested `f"..."` started at brace depth `d`.
+                    let mut str_stack: Vec<usize> = Vec::new();
                     let mut esc = false;
                     let mut expr_src = String::new();
                     while i < chars.len() && depth > 0 {
                         let ch = chars[i];
-                        if in_str {
+                        let top = str_stack.last().copied();
+                        if top == Some(usize::MAX) {
                             expr_src.push(ch);
                             if esc {
                                 esc = false;
                             } else if ch == '\\' {
                                 esc = true;
                             } else if ch == '"' {
-                                in_str = false;
+                                str_stack.pop();
+                            }
+                        } else if let Some(d) = top
+                            && d == depth
+                        {
+                            if esc {
+                                expr_src.push(ch);
+                                esc = false;
+                            } else if ch == '\\' {
+                                expr_src.push(ch);
+                                esc = true;
+                            } else if ch == '"' {
+                                expr_src.push('"');
+                                str_stack.pop();
+                            } else if ch == '{' {
+                                if i + 1 < chars.len() && chars[i + 1] == '{' {
+                                    expr_src.push_str("{{");
+                                    i += 2;
+                                    continue;
+                                }
+                                depth += 1;
+                                expr_src.push('{');
+                            } else if ch == '}' {
+                                if i + 1 < chars.len() && chars[i + 1] == '}' {
+                                    expr_src.push_str("}}");
+                                    i += 2;
+                                    continue;
+                                }
+                                expr_src.push('}');
+                            } else {
+                                expr_src.push(ch);
                             }
                         } else {
                             match ch {
+                                'f' if i + 1 < chars.len() && chars[i + 1] == '"' => {
+                                    str_stack.push(depth);
+                                    expr_src.push_str("f\"");
+                                    i += 2;
+                                    continue;
+                                }
                                 '"' => {
-                                    in_str = true;
+                                    str_stack.push(usize::MAX);
                                     expr_src.push('"');
                                 }
                                 '{' => {
@@ -2771,24 +2863,52 @@ fn split_fstr_format_spec(raw: &str) -> (&str, Option<&str>) {
     let mut paren = 0usize;
     let mut bracket = 0usize;
     let mut brace = 0usize;
-    let mut in_str = false;
+    let mut str_stack: Vec<usize> = Vec::new();
     let mut esc = false;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if in_str {
+        let top = str_stack.last().copied();
+        if top == Some(usize::MAX) {
             if esc {
                 esc = false;
             } else if b == b'\\' {
                 esc = true;
             } else if b == b'"' {
-                in_str = false;
+                str_stack.pop();
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(d) = top
+            && d == brace
+        {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                str_stack.pop();
+            } else if b == b'{' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    i += 2;
+                    continue;
+                }
+                brace += 1;
+            } else if b == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                i += 2;
+                continue;
             }
             i += 1;
             continue;
         }
         match b {
-            b'"' => in_str = true,
+            b'f' if i + 1 < bytes.len() && bytes[i + 1] == b'"' => {
+                str_stack.push(brace);
+                i += 2;
+                continue;
+            }
+            b'"' => str_stack.push(usize::MAX),
             b'(' => paren += 1,
             b')' => paren = paren.saturating_sub(1),
             b'[' => bracket += 1,

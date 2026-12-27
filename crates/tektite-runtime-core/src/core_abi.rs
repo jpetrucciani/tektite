@@ -73,7 +73,7 @@ pub static TK_RT_STR_CHUNKS: [AtomicPtr<TkRtStrView>; 2048] =
 #[unsafe(no_mangle)]
 pub static TK_RT_STR_LEN: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
-pub static TK_RT_STR_FAST_OK: AtomicU64 = AtomicU64::new(1);
+pub static TK_RT_STR_FAST_OK: AtomicU64 = AtomicU64::new(0);
 #[unsafe(no_mangle)]
 pub static TK_RT_CSTR_CHUNKS: [AtomicPtr<TkRtStrView>; 2048] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; 2048];
@@ -2543,6 +2543,43 @@ pub extern "C" fn tk_rt_json_escape(s: i64) -> i64 {
     })
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_get_str(json_id: i64, key_id: i64) -> i64 {
+    let Some(s) = with_str2(json_id, key_id, crate::http_data_core::json_get_raw_value) else {
+        return -1;
+    };
+    insert_str(s)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_get_raw(json_id: i64, key_id: i64) -> i64 {
+    let s = with_str2(json_id, key_id, crate::http_data_core::json_get_raw_value).unwrap_or_default();
+    insert_str(s)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_get_i64(json_id: i64, key_id: i64) -> i64 {
+    with_str2(json_id, key_id, |j, k| {
+        crate::http_data_core::json_get_i64_or(j, k, -3)
+    })
+    .unwrap_or(-1)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_get_i64_or(json_id: i64, key_id: i64, def: i64) -> i64 {
+    with_str2(json_id, key_id, |j, k| {
+        crate::http_data_core::json_get_i64_or(j, k, def)
+    })
+    .unwrap_or(def)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_get_f64_bits(json_id: i64, key_id: i64, def_bits: i64) -> i64 {
+    with_str2(json_id, key_id, |j, k| {
+        crate::http_data_core::json_get_f64_bits(j, k, def_bits)
+    })
+    .unwrap_or(def_bits)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_has(json_id: i64, key_id: i64) -> i64 {
+    with_str2(json_id, key_id, crate::http_data_core::json_has_key).unwrap_or(0)
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_data_flatten_metrics(fmt: i64, content: i64, sep: i64) -> i64 {
     let f = get_str(fmt).unwrap_or_else(|| "auto".to_string());
     let c = get_str(content).unwrap_or_default();
@@ -3421,6 +3458,40 @@ mod web_platform_abi {
     #[unsafe(no_mangle)]
     pub extern "C" fn tk_rt_web_ws_send(conn: i64, msg: i64) -> i64 {
         with_str(msg, |m| crate::app_platform_core::web_ws_send(conn, m)).unwrap_or(0)
+    }
+    /// # Safety
+    /// `ptr` must be valid for `len` readable bytes when `len > 0`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn tk_rt_web_ws_send_bin_raw(conn: i64, ptr: *const u8, len: i64) -> i64 {
+        if len < 0 || (len > 0 && ptr.is_null()) {
+            return 0;
+        }
+        let slice = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: Caller verified `ptr` and `len`.
+            unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+        };
+        crate::app_platform_core::web_ws_send_bin(conn, slice)
+    }
+    /// # Safety
+    /// `out_ptr` and `out_len` must be valid non-null writable pointers.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn tk_rt_web_ws_recv_raw(
+        conn: i64,
+        out_ptr: *mut *const u8,
+        out_len: *mut i64,
+    ) -> i64 {
+        let (op, ptr, len) = crate::app_platform_core::web_ws_recv_raw_tls(conn);
+        if !out_ptr.is_null() {
+            // SAFETY: Caller provided valid output pointer.
+            unsafe { *out_ptr = ptr };
+        }
+        if !out_len.is_null() {
+            // SAFETY: Caller provided valid output pointer.
+            unsafe { *out_len = len as i64 };
+        }
+        op
     }
     #[unsafe(no_mangle)]
     pub extern "C" fn tk_rt_web_conn_close(conn: i64) -> i64 {
@@ -5074,6 +5145,18 @@ pub extern "C" fn tk_rt_base64_encode(b: i64) -> i64 {
 pub extern "C" fn tk_rt_base64_decode(s: i64) -> i64 {
     let txt = get_str(s).unwrap_or_default();
     insert_bytes(crate::posix_sys::base64_decode_bytes(&txt))
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` readable bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_base64_encode_raw(ptr: *const u8, len: i64) -> i64 {
+    if len <= 0 || ptr.is_null() {
+        return insert_str(String::new());
+    }
+    // SAFETY: Caller verified `ptr` and `len`.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    insert_str(crate::posix_sys::base64_encode_str(slice))
 }
 
 #[unsafe(no_mangle)]

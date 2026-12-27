@@ -259,6 +259,8 @@ fn inline_c_intrinsic_name(name: &str) -> Option<&'static str> {
         "arr_get" => Some("tk_arr_get"),
         "arr_set" => Some("tk_arr_set"),
         "arr_push" => Some("tk_arr_push"),
+        "arr_push4" => Some("tk_arr_push4"),
+        "arr_alloc_slice" => Some("tk_arr_alloc_slice"),
         "arr_resize" => Some("tk_arr_resize"),
         "arr_clear" => Some("tk_arr_clear"),
         "arr_sort" => Some("tk_arr_sort"),
@@ -445,8 +447,19 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "ns_write_str" => Some(("tk_rt_ns_write_str", 3)),
         "ns_read_str" => Some(("tk_rt_ns_read_str", 2)),
         "json_get_str" => Some(("tk_rt_json_get_str", 2)),
+        "json_get_raw" => Some(("tk_rt_json_get_raw", 2)),
         "json_get_i64" => Some(("tk_rt_json_get_i64", 2)),
+        "json_get_i64_or" => Some(("tk_rt_json_get_i64_or", 3)),
+        "json_get_f64_bits" => Some(("tk_rt_json_get_f64_bits", 3)),
+        "json_has" => Some(("tk_rt_json_has", 2)),
         "json_kv_i64" => Some(("tk_rt_json_kv_i64", 2)),
+        "parquet_writer_new" => Some(("tk_rt_parquet_writer_new", 2)),
+        "parquet_writer_push_i64" => Some(("tk_rt_parquet_writer_push_i64", 3)),
+        "parquet_writer_push_f64_bits" => Some(("tk_rt_parquet_writer_push_f64_bits", 3)),
+        "parquet_writer_push_str" => Some(("tk_rt_parquet_writer_push_str", 3)),
+        "parquet_writer_flush" => Some(("tk_rt_parquet_writer_flush", 1)),
+        "parquet_writer_close" => Some(("tk_rt_parquet_writer_close", 1)),
+        "parquet_read_json" => Some(("tk_rt_parquet_read_json", 2)),
         "http_get_status" => Some(("tk_rt_http_get_status", 1)),
         "http_get_body" => Some(("tk_rt_http_get_body", 1)),
         "cli_arg_count" => Some(("tk_rt_cli_arg_count", 0)),
@@ -715,6 +728,8 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "bytes_free" => Some(("tk_rt_bytes_free", 1)),
         "base64_encode" => Some(("tk_rt_base64_encode", 1)),
         "base64_decode" => Some(("tk_rt_base64_decode", 1)),
+        "base64_encode_buf" => Some(("tk_rt_base64_encode_buf", 3)),
+        "base64_decode_to_buf" => Some(("tk_rt_base64_decode_to_buf", 2)),
         "crypto_sha1_buf" => Some(("tk_rt_crypto_sha1_buf", 1)),
         "fd_open" => Some(("tk_rt_fd_open", 3)),
         "fd_read" => Some(("tk_rt_fd_read", 2)),
@@ -1098,7 +1113,9 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "web_hub_bridge_pg" => Some(("tk_rt_web_hub_bridge_pg", 5)),
         "web_ws_accept" => Some(("tk_rt_web_ws_accept", 1)),
         "web_ws_recv" => Some(("tk_rt_web_ws_recv", 1)),
+        "web_ws_recv_buf" => Some(("tk_rt_web_ws_recv_buf", 2)),
         "web_ws_send" => Some(("tk_rt_web_ws_send", 2)),
+        "web_ws_send_bin" => Some(("tk_rt_web_ws_send_bin", 4)),
         "web_conn_close" => Some(("tk_rt_web_conn_close", 1)),
         "web_listener_close" => Some(("tk_rt_web_listener_close", 1)),
         "log_init" => Some(("tk_rt_log_init", 2)),
@@ -1309,14 +1326,13 @@ fn is_heavy_runtime_sym(c_sym: &str) -> bool {
             | "tk_rt_web_router_add_id"
             | "tk_rt_web_router_match_buf"
             | "tk_rt_tektite_build_project"
-            | "tk_rt_json_get_str"
-            | "tk_rt_json_get_i64"
             | "tk_rt_json_kv_i64"
             | "tk_rt_http_get_status"
             | "tk_rt_http_get_body"
     ) || c_sym.starts_with("tk_rt_test_")
         || c_sym.starts_with("tk_rt_assert_")
         || c_sym.starts_with("tk_rt_regex_")
+        || c_sym.starts_with("tk_rt_parquet_")
 }
 
 /// Sharded C11 translation units for parallel multi-core compilation + BLAKE3 `.o` caching.
@@ -2736,6 +2752,160 @@ static inline int64_t tk_c11_web_router_match_buf(int64_t r, int64_t method_id, 
                     out.push_str("#define tk_rt_web_router_add_id tk_c11_web_router_add_id\n");
                 }
             }
+        }
+        if used_intrinsics
+            .iter()
+            .any(|(s, _)| *s == "tk_rt_web_ws_send_bin")
+        {
+            out.push_str(
+                "extern int64_t tk_rt_web_ws_send_bin_raw(int64_t conn, const uint8_t* ptr, int64_t len);\n\
+static inline int64_t tk_c11_web_ws_send_bin(int64_t conn, int64_t buf_h, int64_t off, int64_t len) {\n\
+    if (off < 0 || len < 0) return 0;\n\
+    TkBuf* b = tk_buf_lookup(buf_h);\n\
+    if (!b || off > b->len || len > b->len - off) return 0;\n\
+    return tk_rt_web_ws_send_bin_raw(conn, len > 0 ? (b->ptr + off) : (const uint8_t*)\"\", len);\n\
+}\n\
+#define tk_rt_web_ws_send_bin tk_c11_web_ws_send_bin\n",
+            );
+        }
+        if used_intrinsics
+            .iter()
+            .any(|(s, _)| *s == "tk_rt_web_ws_recv_buf")
+        {
+            out.push_str(
+                "extern int64_t tk_rt_web_ws_recv_raw(int64_t conn, const uint8_t** out_ptr, int64_t* out_len);\n\
+static inline int64_t tk_c11_web_ws_recv_buf(int64_t conn, int64_t out_buf_h) {\n\
+    const uint8_t* ptr = NULL;\n\
+    int64_t n = 0;\n\
+    int64_t op = tk_rt_web_ws_recv_raw(conn, &ptr, &n);\n\
+    if (op == 1 || op == 2) {\n\
+        TkBuf* b = tk_buf_lookup(out_buf_h);\n\
+        if (b) {\n\
+            b->len = 0;\n\
+            if (n > 0 && ptr) {\n\
+                if (n > b->cap) tk_buf_grow(b, n);\n\
+                memcpy(b->ptr, ptr, (size_t)n);\n\
+                b->len = n;\n\
+            }\n\
+            b->alive = 1;\n\
+        }\n\
+    }\n\
+    return op;\n\
+}\n\
+#define tk_rt_web_ws_recv_buf tk_c11_web_ws_recv_buf\n",
+            );
+        }
+        if used_intrinsics
+            .iter()
+            .any(|(s, _)| *s == "tk_rt_base64_encode_buf" || *s == "tk_rt_base64_decode_to_buf")
+        {
+            out.push_str(
+                "static inline int64_t tk_c11_base64_encode_buf(int64_t buf_h, int64_t off, int64_t len) {\n\
+    static const char tbl[65] = \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\";\n\
+    TkBuf* b = tk_buf_lookup(buf_h);\n\
+    if (!b || off < 0 || len <= 0 || off > b->len || len > b->len - off) {\n\
+#if defined(TK_FULL_STR_FAST)\n\
+        return tk_fstr_new_utf8((const uint8_t*)\"\", 0);\n\
+#elif defined(TK_NATIVE_STR)\n\
+        return tk_cstr_new_utf8((const uint8_t*)\"\", 0);\n\
+#else\n\
+        return tk_rt_str_intern((const uint8_t*)\"\", 0);\n\
+#endif\n\
+    }\n\
+    size_t n = (size_t)len;\n\
+    size_t out_n = ((n + 2ULL) / 3ULL) * 4ULL;\n\
+    uint8_t stack_buf[512];\n\
+    uint8_t* dst = out_n <= sizeof(stack_buf) ? stack_buf : (uint8_t*)malloc(out_n);\n\
+    if (!dst) { fprintf(stderr, \"tektite: out of memory\\n\"); exit(1); }\n\
+    const uint8_t* src = b->ptr + off;\n\
+    size_t i = 0, o = 0;\n\
+    while (i + 3ULL <= n) {\n\
+        uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8) | (uint32_t)src[i + 2];\n\
+        dst[o++] = (uint8_t)tbl[(v >> 18) & 63U];\n\
+        dst[o++] = (uint8_t)tbl[(v >> 12) & 63U];\n\
+        dst[o++] = (uint8_t)tbl[(v >> 6) & 63U];\n\
+        dst[o++] = (uint8_t)tbl[v & 63U];\n\
+        i += 3ULL;\n\
+    }\n\
+    if (i < n) {\n\
+        uint32_t v = (uint32_t)src[i] << 16;\n\
+        if (i + 1ULL < n) v |= (uint32_t)src[i + 1] << 8;\n\
+        dst[o++] = (uint8_t)tbl[(v >> 18) & 63U];\n\
+        dst[o++] = (uint8_t)tbl[(v >> 12) & 63U];\n\
+        dst[o++] = (i + 1ULL < n) ? (uint8_t)tbl[(v >> 6) & 63U] : (uint8_t)'=';\n\
+        dst[o++] = (uint8_t)'=';\n\
+    }\n\
+    int64_t sid;\n\
+#if defined(TK_FULL_STR_FAST)\n\
+    sid = tk_fstr_new_utf8(dst, (int64_t)o);\n\
+#elif defined(TK_NATIVE_STR)\n\
+    sid = tk_cstr_new_utf8(dst, (int64_t)o);\n\
+#else\n\
+    sid = tk_rt_str_intern(dst, (int64_t)o);\n\
+#endif\n\
+    if (dst != stack_buf) free(dst);\n\
+    return sid;\n\
+}\n\
+static inline int64_t tk_c11_base64_decode_to_buf(int64_t s_id, int64_t out_buf_h) {\n\
+    TkBuf* out = tk_buf_lookup(out_buf_h);\n\
+    if (!out) return 0;\n\
+    int64_t slen = 0;\n\
+    const uint8_t* sp = NULL;\n\
+    uint8_t* heap_s = NULL;\n\
+#if defined(TK_FULL_STR_FAST)\n\
+    sp = tk_fstr_lookup(s_id, &slen);\n\
+    if (!sp) {\n\
+        slen = tk_rt_str_len(s_id);\n\
+        if (slen > 0) {\n\
+            heap_s = (uint8_t*)malloc((size_t)slen);\n\
+            if (!heap_s) return 0;\n\
+            slen = tk_rt_str_copy_to_buf(s_id, heap_s, slen);\n\
+            sp = heap_s;\n\
+        }\n\
+    }\n\
+#elif defined(TK_NATIVE_STR)\n\
+    sp = tk_cstr_ptr(s_id, &slen);\n\
+#else\n\
+    slen = tk_rt_str_len(s_id);\n\
+    if (slen > 0) {\n\
+        heap_s = (uint8_t*)malloc((size_t)slen);\n\
+        if (!heap_s) return 0;\n\
+        slen = tk_rt_str_copy_to_buf(s_id, heap_s, slen);\n\
+        sp = heap_s;\n\
+    }\n\
+#endif\n\
+    if (!sp || slen <= 0) { if (heap_s) free(heap_s); return 0; }\n\
+    int64_t max_add = ((slen + 3) / 4) * 3;\n\
+    if (out->len + max_add > out->cap) tk_buf_grow(out, out->len + max_add);\n\
+    uint8_t* dst = out->ptr + out->len;\n\
+    int64_t written = 0;\n\
+    uint32_t acc = 0;\n\
+    int bits = 0;\n\
+    for (int64_t i = 0; i < slen; i++) {\n\
+        uint8_t c = sp[i];\n\
+        if (c == (uint8_t)'=') break;\n\
+        int v = -1;\n\
+        if (c >= 'A' && c <= 'Z') v = (int)(c - 'A');\n\
+        else if (c >= 'a' && c <= 'z') v = (int)(c - 'a') + 26;\n\
+        else if (c >= '0' && c <= '9') v = (int)(c - '0') + 52;\n\
+        else if (c == '+' || c == '-') v = 62;\n\
+        else if (c == '/' || c == '_') v = 63;\n\
+        if (v < 0) continue;\n\
+        acc = (acc << 6) | (uint32_t)v;\n\
+        bits += 6;\n\
+        if (bits >= 8) {\n\
+            bits -= 8;\n\
+            dst[written++] = (uint8_t)((acc >> bits) & 0xFFU);\n\
+        }\n\
+    }\n\
+    out->len += written;\n\
+    out->alive = 1;\n\
+    if (heap_s) free(heap_s);\n\
+    return written;\n\
+}\n\
+#define tk_rt_base64_encode_buf tk_c11_base64_encode_buf\n\
+#define tk_rt_base64_decode_to_buf tk_c11_base64_decode_to_buf\n",
+            );
         }
     }
     if uses_assets {
@@ -4224,8 +4394,10 @@ fn emit_fn_impl(
                     {
                         arr_shadows.insert(lid2);
                     }
-                } else if matches!(callee.as_str(), "arr_push" | "vec_push")
-                    && matches!(loc.ty, MirType::IntArr | MirType::Vec | MirType::I64)
+                } else if matches!(
+                    callee.as_str(),
+                    "arr_push" | "arr_push4" | "arr_alloc_slice" | "vec_push"
+                ) && matches!(loc.ty, MirType::IntArr | MirType::Vec | MirType::I64)
                 {
                     arr_ptr_shadows.insert(lid);
                 } else if matches!(callee.as_str(), "map_get" | "map_set" | "map_has")
@@ -4330,6 +4502,8 @@ fn emit_fn_impl(
                             | "arr_get"
                             | "arr_set"
                             | "arr_push"
+                            | "arr_push4"
+                            | "arr_alloc_slice"
                             | "arr_resize"
                             | "arr_clear"
                             | "arr_sort"
@@ -4390,6 +4564,8 @@ fn emit_fn_impl(
                             | "buf_free"
                             | "arr_set"
                             | "arr_push"
+                            | "arr_push4"
+                            | "arr_alloc_slice"
                             | "arr_resize"
                             | "arr_clear"
                             | "arr_sort"
@@ -4570,6 +4746,8 @@ fn emit_fn_impl(
                     || matches!(
                         callee.as_str(),
                         "arr_push"
+                            | "arr_push4"
+                            | "arr_alloc_slice"
                             | "arr_resize"
                             | "arr_clear"
                             | "arr_free"
@@ -5280,6 +5458,8 @@ fn emit_fn_impl(
                         | "arr_set"
                         | "vec_set"
                         | "arr_push"
+                        | "arr_push4"
+                        | "arr_alloc_slice"
                         | "vec_push"
                 ) && let Some(a0) = args.first()
                     && let Some(&lid) = vreg_to_local.get(a0)
@@ -5754,6 +5934,8 @@ fn emit_fn_impl(
                             | "arr_set"
                             | "vec_set"
                             | "arr_push"
+                            | "arr_push4"
+                            | "arr_alloc_slice"
                             | "vec_push"
                     ) && let Some(a0) = args.first()
                         && let Some(&(olid, fidx)) = scan_vreg_obj_field.get(a0)
@@ -5948,6 +6130,8 @@ fn emit_fn_impl(
                     if matches!(
                         callee.as_str(),
                         "arr_push"
+                            | "arr_push4"
+                            | "arr_alloc_slice"
                             | "vec_push"
                             | "arr_resize"
                             | "arr_clear"
@@ -9164,28 +9348,29 @@ fn emit_fn_impl(
                             }
                             continue;
                         }
-                        if matches!(callee.as_str(), "arr_push" | "vec_push")
-                            && args.len() == 2
+                        if matches!(
+                            callee.as_str(),
+                            "arr_push" | "arr_push4" | "arr_alloc_slice" | "vec_push"
+                        ) && ((callee == "arr_push4" && args.len() == 5)
+                            || (callee != "arr_push4" && args.len() == 2))
                             && let Some(lid) = resolve_arr_shadow(args[0])
                             && arr_ptr_shadows.contains(&lid)
                         {
-                            let push_fn = if callee == "vec_push" {
-                                "tk_vec_push_ptr"
-                            } else {
-                                "tk_arr_push_ptr"
+                            let call_expr = match callee.as_str() {
+                                "vec_push" => format!("tk_vec_push_ptr(l_{}_arr, v_{})", lid.0, args[1].0),
+                                "arr_push4" => format!(
+                                    "tk_arr_push4_ptr(l_{}_arr, v_{}, v_{}, v_{}, v_{})",
+                                    lid.0, args[1].0, args[2].0, args[3].0, args[4].0
+                                ),
+                                "arr_alloc_slice" => {
+                                    format!("tk_arr_alloc_slice_ptr(l_{}_arr, v_{})", lid.0, args[1].0)
+                                }
+                                _ => format!("tk_arr_push_ptr(l_{}_arr, v_{})", lid.0, args[1].0),
                             };
                             if let Some(d) = dst {
-                                let _ = writeln!(
-                                    out,
-                                    "    v_{} = {push_fn}(l_{}_arr, v_{});",
-                                    d.0, lid.0, args[1].0
-                                );
+                                let _ = writeln!(out, "    v_{} = {call_expr};", d.0);
                             } else {
-                                let _ = writeln!(
-                                    out,
-                                    "    (void){push_fn}(l_{}_arr, v_{});",
-                                    lid.0, args[1].0
-                                );
+                                let _ = writeln!(out, "    (void){call_expr};");
                             }
                             if is_flat_arr_ptr(lid) {
                                 let _ = writeln!(
@@ -9324,6 +9509,8 @@ fn emit_fn_impl(
                                 | "arr_set"
                                 | "vec_set"
                                 | "arr_push"
+                                | "arr_push4"
+                                | "arr_alloc_slice"
                                 | "vec_push"
                         ) && !args.is_empty()
                         {
@@ -9400,24 +9587,25 @@ fn emit_fn_impl(
                                     }
                                     continue;
                                 }
-                                "arr_push" | "vec_push" if args.len() == 2 => {
-                                    let push_fn = if callee == "vec_push" {
-                                        "tk_vec_push_ptr"
-                                    } else {
-                                        "tk_arr_push_ptr"
+                                "arr_push" | "arr_push4" | "arr_alloc_slice" | "vec_push"
+                                    if (callee == "arr_push4" && args.len() == 5)
+                                        || (callee != "arr_push4" && args.len() == 2) =>
+                                {
+                                    let call_expr = match callee.as_str() {
+                                        "vec_push" => format!("tk_vec_push_ptr({ta_var}, v_{})", args[1].0),
+                                        "arr_push4" => format!(
+                                            "tk_arr_push4_ptr({ta_var}, v_{}, v_{}, v_{}, v_{})",
+                                            args[1].0, args[2].0, args[3].0, args[4].0
+                                        ),
+                                        "arr_alloc_slice" => {
+                                            format!("tk_arr_alloc_slice_ptr({ta_var}, v_{})", args[1].0)
+                                        }
+                                        _ => format!("tk_arr_push_ptr({ta_var}, v_{})", args[1].0),
                                     };
                                     if let Some(d) = dst {
-                                        let _ = writeln!(
-                                            out,
-                                            "    v_{} = {push_fn}({ta_var}, v_{});",
-                                            d.0, args[1].0
-                                        );
+                                        let _ = writeln!(out, "    v_{} = {call_expr};", d.0);
                                     } else {
-                                        let _ = writeln!(
-                                            out,
-                                            "    (void){push_fn}({ta_var}, v_{});",
-                                            args[1].0
-                                        );
+                                        let _ = writeln!(out, "    (void){call_expr};");
                                     }
                                     for &alid in &arr_shadows {
                                         if !fresh_unique_arrs.contains(&alid) {
@@ -9746,6 +9934,8 @@ fn emit_fn_impl(
                                 || matches!(
                                     callee.as_str(),
                                     "arr_push"
+                                        | "arr_push4"
+                                        | "arr_alloc_slice"
                                         | "arr_resize"
                                         | "arr_clear"
                                         | "arr_free"
@@ -9961,6 +10151,8 @@ fn emit_fn_impl(
                                                             | "arr_set"
                                                             | "vec_set"
                                                             | "arr_push"
+                                                            | "arr_push4"
+                                                            | "arr_alloc_slice"
                                                             | "vec_push"
                                                             | "arr_as_slice"
                                                             | "arr_as_mut_slice"
