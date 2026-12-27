@@ -105,7 +105,7 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy -p tektite-runtime-core --features "c_abi,tls" --all-targets --locked -- -D warnings
           cargo build --locked -p tektite-runtime
-          cargo build --release --locked --features "c_abi,tls" -p tektite-runtime-core
+          cargo build --profile release-core --locked --features "c_abi,tls" -p tektite-runtime-core
           cargo nextest run --profile ci --workspace --locked
           npm install --no-save --prefix "${RUNNER_TEMP}/npm-global" everystate@0.4.12
           export PATH="${RUNNER_TEMP}/npm-global/node_modules/.bin:${PATH}"

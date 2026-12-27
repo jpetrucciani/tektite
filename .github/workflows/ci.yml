@@ -49,7 +49,7 @@ jobs:
           export PATH="${RUNNER_TEMP}/npm-global/node_modules/.bin:${PATH}"
 
           cargo build --locked -p tektite-runtime
-          cargo build --release --locked --features "c_abi,tls" -p tektite-runtime-core
+          cargo build --profile release-core --locked --features "c_abi,tls" -p tektite-runtime-core
 
           cargo nextest run --profile ci --workspace --locked
           cargo nextest run --profile ci -p tektite-runtime-core --features "c_abi,tls" --lib --locked
@@ -75,7 +75,7 @@ jobs:
       - name: Build host runtime staticlibs for AOT integration tests
         run: |
           cargo build --locked -p tektite-runtime
-          cargo build --release --locked --features "c_abi,tls" -p tektite-runtime-core
+          cargo build --profile release-core --locked --features "c_abi,tls" -p tektite-runtime-core
 
       - name: Tests
         run: |
@@ -100,7 +100,7 @@ jobs:
       - name: Build CLI & Runtime Staticlibs
         run: |
           cargo build --locked -p tektite-runtime -p tektite-cli
-          cargo build --release --locked --features "c_abi,tls" -p tektite-runtime-core
+          cargo build --profile release-core --locked --features "c_abi,tls" -p tektite-runtime-core
 
       - name: ARM64 Cranelift JIT & Multi-Module Tests
         run: |
