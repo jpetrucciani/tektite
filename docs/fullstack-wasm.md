@@ -202,6 +202,22 @@ This emits `index.html`, `app.wasm`, `boot.js`, `ui.css`, and `favicon.svg` read
 
 ---
 
+## 7b. Passkeys (WebAuthn Level 2/3) — 100% Pure `.tek`
+
+Tektite ships a built-in WebAuthn browser bridge in `boot.js` (`std::dom`) and zero-dependency server-side ES256 (NIST P-256) + EdDSA (Ed25519) verification in `std::auth` / `std::crypto` — no custom JS and no CSP relaxations required:
+
+- **Frontend (`std::dom`):**
+  - `dom::webauthn_supported() -> i64` (`1` when `PublicKeyCredential` + `navigator.credentials` are available)
+  - `dom::webauthn_create(options_json, callback_export) -> i64` (marshals base64url ↔ `Uint8Array` for `challenge`, `user.id`, `excludeCredentials`, calls `navigator.credentials.create`, returns serialized JSON or `{"error":"..."}` to `callback_export`)
+  - `dom::webauthn_get(options_json, callback_export) -> i64` (calls `navigator.credentials.get` and returns base64url `clientDataJSON`, `authenticatorData`, `signature`, `userHandle`)
+- **Backend (`std::auth` & `std::crypto`):**
+  - `auth::webauthn_challenge() -> Str` (32-byte OS CSPRNG base64url challenge)
+  - `auth::webauthn_verify_register(response_json, expected_challenge, expected_origin, expected_rp_id) -> Str` (verifies `webauthn.create` clientData, CBOR `attestationObject`, `rpIdHash`, `UP`/`AT` flags, and ES256/EdDSA COSE public key; returns `{"ok":true,"credential_id":"...","alg":-7,"public_key":"...","sign_count":0,...}` or `""`)
+  - `auth::webauthn_verify_assert(response_json, expected_challenge, expected_origin, expected_rp_id, public_key_b64url, alg, prev_sign_count) -> i64` (verifies `webauthn.get` assertion + monotonic `signCount` clone detection; returns new `sign_count >= 0` or `-1`)
+  - `crypto::p256_verify_buf(pk_buf, msg_buf, sig_buf) -> i64` (low-level NIST P-256 ECDSA-SHA256 verification accepting DER or raw 64B signatures)
+
+---
+
 ## 8. Verification, Performance & Formal Safety
 
 Every full-stack WASM release is gated by three layers of automated checks:

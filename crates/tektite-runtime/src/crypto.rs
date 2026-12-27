@@ -329,4 +329,153 @@ mod tests {
         assert_ne!(r1, r2);
         assert_eq!(hex_decode(&hex_encode(&r1)).expect("hex"), r1);
     }
+
+    #[test]
+    fn p256_and_webauthn_es256_interop_with_ring() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+        use tektite_runtime_core::webauthn_p256::{
+            auth_webauthn_challenge, auth_webauthn_verify_assert, auth_webauthn_verify_register,
+            p256_verify,
+        };
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .expect("generate P-256");
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .expect("parse P-256");
+        let pub_bytes = kp.public_key().as_ref();
+        assert_eq!(pub_bytes.len(), 65);
+        assert_eq!(pub_bytes[0], 0x04);
+
+        // 1. Direct ring-signed ES256 ASN.1 DER verification
+        let msg = b"real passkey challenge payload";
+        let der_sig = kp.sign(&rng, msg).expect("sign");
+        assert!(p256_verify(pub_bytes, msg, der_sig.as_ref()));
+        assert!(!p256_verify(pub_bytes, b"tampered", der_sig.as_ref()));
+
+        // 2. Full WebAuthn Level 2/3 ES256 (COSE alg -7) registration + assertion
+        let b64u = |data: &[u8]| -> String {
+            const A: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            let mut i = 0;
+            while i + 3 <= data.len() {
+                let v =
+                    ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8) | (data[i + 2] as u32);
+                out.push(A[((v >> 18) & 63) as usize] as char);
+                out.push(A[((v >> 12) & 63) as usize] as char);
+                out.push(A[((v >> 6) & 63) as usize] as char);
+                out.push(A[(v & 63) as usize] as char);
+                i += 3;
+            }
+            match data.len() - i {
+                1 => {
+                    let v = (data[i] as u32) << 16;
+                    out.push(A[((v >> 18) & 63) as usize] as char);
+                    out.push(A[((v >> 12) & 63) as usize] as char);
+                }
+                2 => {
+                    let v = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8);
+                    out.push(A[((v >> 18) & 63) as usize] as char);
+                    out.push(A[((v >> 12) & 63) as usize] as char);
+                    out.push(A[((v >> 6) & 63) as usize] as char);
+                }
+                _ => {}
+            }
+            out
+        };
+
+        let rp_id = "passkeys.tektite.dev";
+        let origin = "https://passkeys.tektite.dev";
+        let reg_ch = auth_webauthn_challenge();
+        let cred_id = b"touchid-cred-es256-01";
+
+        // COSE EC2 P-256 map: {1: 2, 3: -7, -1: 1, -2: x[32], -3: y[32]}
+        let mut cose = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 32];
+        cose.extend_from_slice(&pub_bytes[1..33]);
+        cose.extend_from_slice(&[0x22, 0x58, 32]);
+        cose.extend_from_slice(&pub_bytes[33..65]);
+
+        let mut reg_ad = Vec::new();
+        reg_ad.extend_from_slice(&sha256(rp_id.as_bytes()));
+        reg_ad.push(0x5d); // UP | UV | BE | BS | AT
+        reg_ad.extend_from_slice(&0u32.to_be_bytes());
+        reg_ad.extend_from_slice(&[0u8; 16]);
+        reg_ad.extend_from_slice(&(cred_id.len() as u16).to_be_bytes());
+        reg_ad.extend_from_slice(cred_id);
+        reg_ad.extend_from_slice(&cose);
+
+        let mut att = vec![0xa3];
+        att.extend_from_slice(&[0x63, b'f', b'm', b't', 0x64, b'n', b'o', b'n', b'e']);
+        att.extend_from_slice(&[0x67, b'a', b't', b't', b'S', b't', b'm', b't', 0xa0]);
+        att.extend_from_slice(&[0x68, b'a', b'u', b't', b'h', b'D', b'a', b't', b'a']);
+        att.push(0x58);
+        att.push(reg_ad.len() as u8);
+        att.extend_from_slice(&reg_ad);
+
+        let cd_reg = format!(
+            r#"{{"type":"webauthn.create","challenge":"{reg_ch}","origin":"{origin}","crossOrigin":false}}"#
+        );
+        let reg_json = format!(
+            r#"{{"id":"{}","rawId":"{}","type":"public-key","response":{{"clientDataJSON":"{}","attestationObject":"{}"}}}}"#,
+            b64u(cred_id),
+            b64u(cred_id),
+            b64u(cd_reg.as_bytes()),
+            b64u(&att)
+        );
+        let reg_out = auth_webauthn_verify_register(&reg_json, &reg_ch, origin, rp_id);
+        assert!(reg_out.contains(r#""ok":true"#), "reg failed: {reg_out}");
+        assert!(reg_out.contains(r#""alg":-7"#), "expected ES256: {reg_out}");
+        assert!(
+            reg_out.contains(&b64u(pub_bytes)),
+            "missing pubkey: {reg_out}"
+        );
+
+        // Login assertion with sign_count = 7
+        let get_ch = auth_webauthn_challenge();
+        let cd_get = format!(
+            r#"{{"type":"webauthn.get","challenge":"{get_ch}","origin":"{origin}","crossOrigin":false}}"#
+        );
+        let mut get_ad = Vec::new();
+        get_ad.extend_from_slice(&sha256(rp_id.as_bytes()));
+        get_ad.push(0x1d); // UP | UV | BE | BS
+        get_ad.extend_from_slice(&7u32.to_be_bytes());
+
+        let mut signed = get_ad.clone();
+        signed.extend_from_slice(&sha256(cd_get.as_bytes()));
+        let assert_sig = kp.sign(&rng, &signed).expect("sign assertion");
+
+        let get_json = format!(
+            r#"{{"id":"{}","rawId":"{}","type":"public-key","response":{{"clientDataJSON":"{}","authenticatorData":"{}","signature":"{}"}}}}"#,
+            b64u(cred_id),
+            b64u(cred_id),
+            b64u(cd_get.as_bytes()),
+            b64u(&get_ad),
+            b64u(assert_sig.as_ref())
+        );
+        let pk_b64 = b64u(pub_bytes);
+        assert_eq!(
+            auth_webauthn_verify_assert(&get_json, &get_ch, origin, rp_id, &pk_b64, -7, 0),
+            7
+        );
+        // Replaying with prev_sign_count=7 must fail (cloned authenticator detection)
+        assert_eq!(
+            auth_webauthn_verify_assert(&get_json, &get_ch, origin, rp_id, &pk_b64, -7, 7),
+            -1
+        );
+        // Wrong origin must fail
+        assert_eq!(
+            auth_webauthn_verify_assert(
+                &get_json,
+                &get_ch,
+                "https://phishing.evil",
+                rp_id,
+                &pk_b64,
+                -7,
+                0
+            ),
+            -1
+        );
+    }
 }

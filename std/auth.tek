@@ -35,3 +35,42 @@ pub fn csrf_for(session_id: Str, secret: Str) -> Str {
 pub fn csrf_ok(token: Str, session_id: Str, secret: Str) -> i64 {
     return auth_csrf_verify(token, session_id, secret)
 }
+
+// WebAuthn / Passkey helpers (ES256 P-256 `alg = -7` & EdDSA Ed25519 `alg = -8`)
+pub fn webauthn_challenge() -> Str {
+    return auth_webauthn_challenge()
+}
+
+pub fn webauthn_verify_register(
+    response_json: Str,
+    expected_challenge: Str,
+    expected_origin: Str,
+    expected_rp_id: Str,
+) -> Str {
+    return auth_webauthn_verify_register(
+        response_json,
+        expected_challenge,
+        expected_origin,
+        expected_rp_id,
+    )
+}
+
+pub fn webauthn_verify_assert(
+    response_json: Str,
+    expected_challenge: Str,
+    expected_origin: Str,
+    expected_rp_id: Str,
+    public_key_b64url: Str,
+    alg: i64,
+    prev_sign_count: i64,
+) -> i64 {
+    return auth_webauthn_verify_assert(
+        response_json,
+        expected_challenge,
+        expected_origin,
+        expected_rp_id,
+        public_key_b64url,
+        alg,
+        prev_sign_count,
+    )
+}

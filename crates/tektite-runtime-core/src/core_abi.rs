@@ -4102,6 +4102,53 @@ mod web_assets_and_pool_abi {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_auth_webauthn_challenge() -> i64 {
+        insert_str(crate::webauthn_p256::auth_webauthn_challenge())
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_auth_webauthn_verify_register(
+        response_json: i64,
+        expected_challenge: i64,
+        expected_origin: i64,
+        expected_rp_id: i64,
+    ) -> i64 {
+        let r = get_str(response_json).unwrap_or_default();
+        let c = get_str(expected_challenge).unwrap_or_default();
+        let o = get_str(expected_origin).unwrap_or_default();
+        let rp = get_str(expected_rp_id).unwrap_or_default();
+        insert_str(crate::webauthn_p256::auth_webauthn_verify_register(
+            &r, &c, &o, &rp,
+        ))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_auth_webauthn_verify_assert(
+        response_json: i64,
+        expected_challenge: i64,
+        expected_origin: i64,
+        expected_rp_id: i64,
+        public_key_b64url: i64,
+        alg: i64,
+        prev_sign_count: i64,
+    ) -> i64 {
+        let r = get_str(response_json).unwrap_or_default();
+        let c = get_str(expected_challenge).unwrap_or_default();
+        let o = get_str(expected_origin).unwrap_or_default();
+        let rp = get_str(expected_rp_id).unwrap_or_default();
+        let pk = get_str(public_key_b64url).unwrap_or_default();
+        crate::webauthn_p256::auth_webauthn_verify_assert(
+            &r,
+            &c,
+            &o,
+            &rp,
+            &pk,
+            alg,
+            prev_sign_count,
+        )
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn tk_rt_redis_pool_new(addr: i64, max_conns: i64) -> i64 {
         with_str(addr, |a| crate::wire_db_core::redis_pool_new(a, max_conns)).unwrap_or(-1)
     }
@@ -4585,6 +4632,27 @@ pub unsafe extern "C" fn tk_rt_crypto_ed25519_verify_raw(
         return 0;
     };
     i64::from(crate::crypto_kdf_ed25519::ed25519_verify(&pk, m, &sig))
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_p256_verify_raw(
+    pk_ptr: *const u8,
+    pk_len: i64,
+    msg_ptr: *const u8,
+    msg_len: i64,
+    sig_ptr: *const u8,
+    sig_len: i64,
+) -> i64 {
+    let (Some(p), Some(m), Some(sg)) = (
+        unsafe { raw_slice(pk_ptr, pk_len) },
+        unsafe { raw_slice(msg_ptr, msg_len) },
+        unsafe { raw_slice(sig_ptr, sig_len) },
+    ) else {
+        return 0;
+    };
+    i64::from(crate::webauthn_p256::p256_verify(p, m, sg))
 }
 
 /// # Safety
@@ -5864,6 +5932,25 @@ pub extern "C" fn tk_rt_dom_sse_open(url: i64, cb: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_dom_sse_close() -> i64 {
     crate::dom_core::dom_sse_close()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_webauthn_supported() -> i64 {
+    crate::dom_core::dom_webauthn_supported()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_webauthn_create(options_json: i64, cb: i64) -> i64 {
+    let o = get_str(options_json).unwrap_or_default();
+    let c = get_str(cb).unwrap_or_default();
+    crate::dom_core::dom_webauthn_create(&o, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_webauthn_get(options_json: i64, cb: i64) -> i64 {
+    let o = get_str(options_json).unwrap_or_default();
+    let c = get_str(cb).unwrap_or_default();
+    crate::dom_core::dom_webauthn_get(&o, &c)
 }
 
 #[unsafe(no_mangle)]

@@ -107,6 +107,13 @@ pub fn ed25519_verify_buf(pk_buf: i64, msg_buf: i64, sig_buf: i64) -> i64 {
     return crypto_ed25519_verify(pk_buf, msg_buf, sig_buf)
 }
 
+// - NIST P-256 (secp256r1 / ES256 / COSE alg -7) ECDSA-SHA256 verification
+//   Accepts 65B uncompressed (`0x04||X||Y`), 64B raw (`X||Y`), or 33B compressed keys
+//   and either ASN.1 DER (WebAuthn standard) or 64B fixed `r||s` signatures.
+pub fn p256_verify_buf(pk_buf: i64, msg_buf: i64, sig_buf: i64) -> i64 {
+    return crypto_p256_verify(pk_buf, msg_buf, sig_buf)
+}
+
 // - AEAD (0 = ChaCha20-Poly1305 RFC 8439, 1 = AES-256-GCM NIST SP 800-38D) + OpenSSH ChaCha20/Poly1305
 pub fn aead_seal_into(alg: i64, key_buf: i64, nonce_buf: i64, aad_buf: i64, pt_buf: i64, ct_out: i64) -> i64 {
     return crypto_aead_seal(alg, key_buf, nonce_buf, aad_buf, pt_buf, ct_out)

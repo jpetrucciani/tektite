@@ -1448,3 +1448,197 @@ fn wasm_size_perf_bytecode_and_github_pages_drift_guards() {
     let esc = dom_core::dom_escape_html("<img src=x onerror=\"alert('xss')\">");
     assert!(!esc.contains('<') && !esc.contains('"') && esc.contains("&lt;img"));
 }
+
+#[test]
+fn webauthn_passkeys_p256_wasm_jit_and_aot_e2e() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Pure .tek WASM frontend calling dom::webauthn_supported / create / get
+    let fe_src = dir.path().join("passkey_fe.tek");
+    std::fs::write(
+        &fe_src,
+        r##"
+import std::dom
+
+pub fn mount() -> i64 {
+    if dom::webauthn_supported() == 1 {
+        let _ = dom::set_text("#pk-status", "passkeys-ready")
+    }
+    return 0
+}
+
+pub fn start_register() -> i64 {
+    let opts = "{\"challenge\":\"AQIDBA\",\"rp\":{\"id\":\"localhost\",\"name\":\"Tektite\"},\"user\":{\"id\":\"dXNlci0x\",\"name\":\"alice\",\"displayName\":\"Alice\"},\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7}]}"
+    return dom::webauthn_create(opts, "on_registered")
+}
+
+pub fn start_login() -> i64 {
+    let opts = "{\"challenge\":\"AQIDBA\",\"rpId\":\"localhost\",\"userVerification\":\"preferred\"}"
+    return dom::webauthn_get(opts, "on_logged_in")
+}
+
+pub fn on_registered(resp_json: Str) -> i64 {
+    let _ = dom::set_text("#pk-status", resp_json)
+    return 0
+}
+
+pub fn on_logged_in(resp_json: Str) -> i64 {
+    let _ = dom::set_text("#pk-status", resp_json)
+    return 0
+}
+
+test "headless passkey frontend invokes webauthn create and get" {
+    let _ = dom::reset()
+    let _ = mount()
+    assert_str_eq(dom::get_text("#pk-status"), "passkeys-ready")
+    assert_eq(start_register(), 1)
+    assert_eq(start_login(), 1)
+}
+"##,
+    )
+    .expect("write fe");
+
+    let fe_test = tektite_cmd()
+        .args(["test", fe_src.to_str().unwrap()])
+        .current_dir(workspace_root())
+        .output()
+        .expect("tektite test fe");
+    assert!(
+        fe_test.status.success(),
+        "passkey frontend test failed:\n{}\n{}",
+        String::from_utf8_lossy(&fe_test.stdout),
+        String::from_utf8_lossy(&fe_test.stderr)
+    );
+
+    let fe_wasm = dir.path().join("passkey_fe.wasm");
+    let fe_build = tektite_cmd()
+        .args([
+            "build",
+            "--target",
+            "wasm32-wasip2",
+            fe_src.to_str().unwrap(),
+            "-o",
+            fe_wasm.to_str().unwrap(),
+        ])
+        .current_dir(workspace_root())
+        .output()
+        .expect("build wasm");
+    assert!(
+        fe_build.status.success(),
+        "passkey WASM build failed:\n{}\n{}",
+        String::from_utf8_lossy(&fe_build.stdout),
+        String::from_utf8_lossy(&fe_build.stderr)
+    );
+    let wasm_bytes = std::fs::read(&fe_wasm).expect("read wasm");
+    assert_eq!(&wasm_bytes[..4], b"\0asm");
+    let wasm_ascii = String::from_utf8_lossy(&wasm_bytes);
+    assert!(wasm_ascii.contains("dom_webauthn_supported"));
+    assert!(wasm_ascii.contains("dom_webauthn_create"));
+    assert!(wasm_ascii.contains("dom_webauthn_get"));
+
+    // 2. Pure .tek backend verifying P-256 (ES256, RFC 6979 vector) & WebAuthn challenge/assert in JIT + C11 AOT!
+    let srv_src = dir.path().join("passkey_srv.tek");
+    std::fs::write(
+        &srv_src,
+        r#"
+import std::crypto
+import std::auth
+
+fn hex_nibble(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return 0
+}
+
+fn push_hex(b: i64, h: Str) -> i64 {
+    let n = str_len(h)
+    var i: i64 = 0
+    while i + 1 < n {
+        let hi = hex_nibble(str_byte_at(h, i))
+        let lo = hex_nibble(str_byte_at(h, i + 1))
+        let _ = buf_push(b, hi * 16 + lo)
+        i = i + 2
+    }
+    return 0
+}
+
+fn check_p256_rfc6979() -> i64 {
+    let pk = buf_new(65)
+    let _ = push_hex(pk, "0460FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB67903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299")
+    let msg = buf_from_str("sample")
+    let bad_msg = buf_from_str("Sample")
+    let sig = buf_new(80)
+    let _ = push_hex(sig, "3046022100EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716022100F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8")
+    let ok = crypto::p256_verify_buf(pk, msg, sig)
+    let bad = crypto::p256_verify_buf(pk, bad_msg, sig)
+    let _ = buf_free(pk)
+    let _ = buf_free(msg)
+    let _ = buf_free(bad_msg)
+    let _ = buf_free(sig)
+    if ok == 1 && bad == 0 { return 1 }
+    return 0
+}
+
+pub fn main() -> i64 {
+    let ch = auth::webauthn_challenge()
+    let p256_ok = check_p256_rfc6979()
+    let bad_reg = auth::webauthn_verify_register("{}", ch, "https://localhost", "localhost")
+    let bad_assert = auth::webauthn_verify_assert("{}", ch, "https://localhost", "localhost", "AAAA", -7, 0)
+    if str_len(ch) >= 40 && p256_ok == 1 && str_len(bad_reg) == 0 && bad_assert == -1 {
+        let _ = stdout_write("passkey-p256-ok\n")
+        return 0
+    }
+    let _ = stdout_write("passkey-p256-fail\n")
+    return 1
+}
+
+test "p256 and webauthn challenge/reject work in JIT" {
+    assert_eq(check_p256_rfc6979(), 1)
+    let ch = auth::webauthn_challenge()
+    assert_eq(str_len(ch) >= 40, true)
+    assert_eq(auth::webauthn_verify_assert("{}", ch, "https://localhost", "localhost", "AAAA", -7, 0), -1)
+}
+"#,
+    )
+    .expect("write srv");
+
+    let srv_test = tektite_cmd()
+        .args(["test", srv_src.to_str().unwrap()])
+        .current_dir(workspace_root())
+        .output()
+        .expect("tektite test srv");
+    assert!(
+        srv_test.status.success(),
+        "passkey server JIT test failed:\n{}\n{}",
+        String::from_utf8_lossy(&srv_test.stdout),
+        String::from_utf8_lossy(&srv_test.stderr)
+    );
+
+    let srv_bin = dir.path().join("passkey_srv");
+    let srv_build = tektite_cmd()
+        .args([
+            "build",
+            "--release",
+            srv_src.to_str().unwrap(),
+            "-o",
+            srv_bin.to_str().unwrap(),
+        ])
+        .current_dir(workspace_root())
+        .output()
+        .expect("build srv");
+    assert!(
+        srv_build.status.success(),
+        "passkey server C11 AOT build failed:\n{}\n{}",
+        String::from_utf8_lossy(&srv_build.stdout),
+        String::from_utf8_lossy(&srv_build.stderr)
+    );
+    let srv_run = Command::new(&srv_bin).output().expect("run srv");
+    assert!(
+        srv_run.status.success()
+            && String::from_utf8_lossy(&srv_run.stdout).contains("passkey-p256-ok"),
+        "unexpected srv output:\n{}\n{}",
+        String::from_utf8_lossy(&srv_run.stdout),
+        String::from_utf8_lossy(&srv_run.stderr)
+    );
+}

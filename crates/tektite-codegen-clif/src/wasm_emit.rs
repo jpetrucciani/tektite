@@ -41,9 +41,19 @@ const STATIC_DATA_BASE: u32 = PERSIST_STR_BASE + (STATE_STR_SLOTS as u32) * PERS
 /// Host-imported `env.dom_*` signature table (packed `(ptr << 32) | len` `i64` strings).
 fn dom_host_import_arity(name: &str) -> Option<usize> {
     match name {
-        "dom_http_status" | "dom_is_online" | "dom_sync_pending" | "dom_sync_now"
-        | "dom_event_action" | "dom_event_id" | "dom_event_key" | "dom_route"
-        | "dom_html_begin" | "dom_now_us" | "dom_sse_close" | "dom_popover_close" => Some(0),
+        "dom_http_status"
+        | "dom_is_online"
+        | "dom_sync_pending"
+        | "dom_sync_now"
+        | "dom_event_action"
+        | "dom_event_id"
+        | "dom_event_key"
+        | "dom_route"
+        | "dom_html_begin"
+        | "dom_now_us"
+        | "dom_sse_close"
+        | "dom_popover_close"
+        | "dom_webauthn_supported" => Some(0),
         "dom_log" | "dom_value" | "dom_focus" | "dom_storage_get" | "dom_navigate"
         | "dom_store_len" | "dom_store_clear" | "dom_toast_pos" | "dom_html_push"
         | "dom_html_push_esc" | "dom_html_commit" | "dom_copy_text" | "dom_clear_timer"
@@ -56,6 +66,8 @@ fn dom_host_import_arity(name: &str) -> Option<usize> {
         | "dom_set_visible"
         | "dom_fetch"
         | "dom_sse_open"
+        | "dom_webauthn_create"
+        | "dom_webauthn_get"
         | "dom_set_timeout"
         | "dom_set_interval"
         | "dom_set_checked"

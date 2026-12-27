@@ -203,6 +203,8 @@ pub(crate) fn builtin_return_mir_type(fname: &str) -> MirType {
         | "auth_jwt_sign_ed25519"
         | "auth_jwt_verify_ed25519"
         | "auth_csrf_token"
+        | "auth_webauthn_challenge"
+        | "auth_webauthn_verify_register"
         | "redis_pool_cmd"
         | "pg_pool_query"
         | "web_proxy_forward_safe"

@@ -304,6 +304,7 @@ fn inline_c_intrinsic_name(name: &str) -> Option<&'static str> {
         "crypto_ed25519_public" => Some("tk_crypto_ed25519_public"),
         "crypto_ed25519_sign" => Some("tk_crypto_ed25519_sign"),
         "crypto_ed25519_verify" => Some("tk_crypto_ed25519_verify"),
+        "crypto_p256_verify" => Some("tk_crypto_p256_verify"),
         "crypto_aead_seal" => Some("tk_crypto_aead_seal"),
         "crypto_aead_open" => Some("tk_crypto_aead_open"),
         "crypto_chacha20_xor" => Some("tk_crypto_chacha20_xor"),
@@ -603,6 +604,9 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "dom_now_us" => Some(("tk_rt_dom_now_us", 0)),
         "dom_sse_open" => Some(("tk_rt_dom_sse_open", 2)),
         "dom_sse_close" => Some(("tk_rt_dom_sse_close", 0)),
+        "dom_webauthn_supported" => Some(("tk_rt_dom_webauthn_supported", 0)),
+        "dom_webauthn_create" => Some(("tk_rt_dom_webauthn_create", 2)),
+        "dom_webauthn_get" => Some(("tk_rt_dom_webauthn_get", 2)),
         "dom_set_timeout" => Some(("tk_rt_dom_set_timeout", 2)),
         "dom_set_interval" => Some(("tk_rt_dom_set_interval", 2)),
         "dom_clear_timer" => Some(("tk_rt_dom_clear_timer", 1)),
@@ -1199,6 +1203,9 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "auth_jwt_verify_ed25519" => Some(("tk_rt_auth_jwt_verify_ed25519", 2)),
         "auth_csrf_token" => Some(("tk_rt_auth_csrf_token", 2)),
         "auth_csrf_verify" => Some(("tk_rt_auth_csrf_verify", 3)),
+        "auth_webauthn_challenge" => Some(("tk_rt_auth_webauthn_challenge", 0)),
+        "auth_webauthn_verify_register" => Some(("tk_rt_auth_webauthn_verify_register", 4)),
+        "auth_webauthn_verify_assert" => Some(("tk_rt_auth_webauthn_verify_assert", 7)),
         "redis_pool_new" => Some(("tk_rt_redis_pool_new", 2)),
         "redis_pool_cmd" => Some(("tk_rt_redis_pool_cmd", 2)),
         "pg_pool_new" => Some(("tk_rt_pg_pool_new", 5)),
@@ -9943,7 +9950,9 @@ fn emit_fn_impl(
                                 || (callee.starts_with("crypto_")
                                     && !matches!(
                                         callee.as_str(),
-                                        "crypto_ct_eq_buf" | "crypto_ed25519_verify"
+                                        "crypto_ct_eq_buf"
+                                            | "crypto_ed25519_verify"
+                                            | "crypto_p256_verify"
                                     ));
                             let may_touch_arr = is_user_fn
                                 || matches!(

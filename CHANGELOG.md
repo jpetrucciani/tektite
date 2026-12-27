@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-27
+
+### Added
+
+- **Native Full-Stack WASM Passkeys (WebAuthn Level 2/3) & Zero-Dependency NIST P-256 (ES256) Verification (`crates/tektite-runtime-core/src/{webauthn_p256.rs,dom_core.rs,core_abi.rs}`, `crates/tektite-runtime`, `crates/tektite-codegen-clif`, `std/{dom,auth,crypto}.tek`)**:
+  - **Browser WebAuthn Bridge (`std::dom` + strict-CSP `boot.js`)**: Added `dom::webauthn_supported()`, `dom::webauthn_create(options_json, cb)`, and `dom::webauthn_get(options_json, cb)` with base64url ↔ `Uint8Array` marshalling for `challenge`, `user.id`, `excludeCredentials`, `allowCredentials`, `clientDataJSON`, `attestationObject`, `authenticatorData`, `signature`, `userHandle`, and `getTransports()`, keeping passkeys 100% pure `.tek` under `script-src 'self' 'wasm-unsafe-eval'` with zero custom JS. Includes headless test mocks for `tektite test` and synced `docs/public/studio/boot.js`.
+  - **Pure-Rust NIST P-256 (`secp256r1` / ES256 / COSE `alg = -7`) Verification (`std::crypto::p256_verify_buf`, `crypto_p256_verify`)**: Implemented `#![forbid(unsafe_code)]`, zero-dependency Montgomery-arithmetic P-256 ECDSA-SHA256 verification supporting 65B uncompressed (`0x04||X||Y`), 64B raw (`X||Y`), and 33B compressed (`0x02/0x03||X`) public keys with on-curve validation and strict ASN.1 DER or 64B fixed `r||s` signatures across all runtime tiers (`CoreSlim`/`CoreWeb`/`Core`/`Full`/JIT), cross-verified against RFC 6979 vectors and live `ring::signature::EcdsaKeyPair` ES256 signatures.
+  - **Server-Side WebAuthn Registration & Assertion Verification (`std::auth::{webauthn_challenge, webauthn_verify_register, webauthn_verify_assert}`)**: Added CSPRNG base64url challenge generation, strict CBOR `attestationObject` + COSE public-key parsing (supporting both ES256 `alg = -7` and EdDSA `alg = -8`), constant-time challenge and `rpIdHash` verification, origin/`crossOrigin` checks, `UP`/`AT` flag checks, and monotonic `signCount` clone detection (permitting `0 -> 0` for synced passkeys such as iCloud Keychain and 1Password).
+- **Build, Check & CI Speed Infrastructure (`Cargo.toml`, `default.nix`, `.config/nextest.toml`, `.github/workflows/{ci,release}.yml`, `crates/tektite-codegen-clif/src/linker.rs`)**:
+  - Split `[profile.release]` (`lto = "thin"`, `codegen-units = 16`, **13.6×** faster incremental local release builds: `3m27s -> 15.2s`) from `[profile.dist]` (`lto = "fat"`, `codegen-units = 1`, used for final GitHub Release artifacts) and switched CI runtime-core staticlib builds to `--profile release-core`.
+  - Added `mold` (Linux GNU targets only) and `cargo-nextest` to `default.nix` + CI (`5.4×` faster local workspace test runs: `52.5s -> 9.6s`), cached `~/.cache/zig`, unified CI/Release Nix caches, and added `TEKTITE_CC_OPT=0|1|2|3|s|z` + `TEKTITE_TEST_FAST_CC=1` C11 opt-level overrides.
+
+### Fixed
+
+- **Embedded `std::auth` Module in Standalone CLI (`crates/tektite-cli/src/main.rs`)**:
+  - Added `"auth"` (`std/auth.tek`) to `embedded_std_module` so relocated standalone `tektite` binaries resolve `import std::auth` cleanly offline.
+- **TLS Server Runtime Tier Classification (`crates/tektite-codegen-clif/src/c_release.rs`)**:
+  - Classified `tk_rt_web_listen_tls` as `RuntimeTier::Core` so TLS servers always link `libtektite_runtime_core.a` (with `tls`) rather than a TLS-less `libtektite_runtime_core_web.a` when both archives exist.
+- **Host `--static` Musl Linking via `zig cc` (`crates/tektite-codegen-clif/src/linker.rs`)**:
+  - Enabled `tektite build --release --static` on Linux to use `zig cc -target <arch>-linux-musl -static` when `musl-gcc` is absent (such as inside `nix-shell default.nix`) and a musl runtime staticlib is available.
+
 ## [0.4.1] - 2026-12-26
 
 ### Added

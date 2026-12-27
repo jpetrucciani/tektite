@@ -47,6 +47,7 @@ pub mod tui_core;
 pub mod ui_core;
 #[cfg(feature = "web")]
 pub mod web_auth_core;
+pub mod webauthn_p256;
 #[cfg(feature = "web")]
 pub mod wire_db_core;
 

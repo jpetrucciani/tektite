@@ -15,10 +15,15 @@ const wasmBytes = fs.readFileSync(path.join(studioDir, 'app.wasm'));
 const bootJs = fs.readFileSync(path.join(studioDir, 'boot.js'), 'utf8');
 const seed1k = fs.readFileSync(path.join(studioDir, 'seed1k.json'), 'utf8');
 
-// 1. Static boot.js CSP & sanitizer checks
+// 1. Static boot.js CSP, sanitizer & WebAuthn bridge checks
 assert.ok(bootJs.includes("localStorage.getItem('tk:'"), 'boot.js missing tk: localStorage prefix');
 assert.ok(bootJs.includes('t.charCodeAt(0)===95'), 'boot.js missing _-prefixed ephemeral guard');
 assert.ok(!bootJs.includes('eval('), 'boot.js must never call eval()');
+assert.ok(bootJs.includes('dom_webauthn_supported'), 'boot.js missing dom_webauthn_supported');
+assert.ok(bootJs.includes('dom_webauthn_create'), 'boot.js missing dom_webauthn_create');
+assert.ok(bootJs.includes('dom_webauthn_get'), 'boot.js missing dom_webauthn_get');
+assert.ok(bootJs.includes('navigator.credentials.create'), 'boot.js missing navigator.credentials.create');
+assert.ok(bootJs.includes('navigator.credentials.get'), 'boot.js missing navigator.credentials.get');
 
 // 2. Real V8 WebAssembly instantiation + minimal DOM/localStorage host
 function createMockEnv(wasmBuf, initialStorage = {}) {
@@ -361,6 +366,6 @@ reloaded.run('mount');
 assert.equal(reloaded.domAttrs.get('html::data-theme'), app.ls.get('tk:studio_theme'), 'reloaded theme mismatch');
 assert.equal(reloaded.stores['_sel'] ? reloaded.stores['_sel'].size : 0, 0, 'ephemeral _sel must be empty after reload');
 
-console.log(
-  `V8 WASM runtime gate OK: 1000-row bench=${benchMs.toFixed(2)}ms, 500 events arena delta=0 B, ephemeral/persistent localStorage verified`
-);
+  console.log(
+    `V8 WASM runtime gate OK: 1000-row bench=${benchMs.toFixed(2)}ms, 500 events arena delta=0 B, ephemeral/persistent localStorage & WebAuthn bridge verified`
+  );

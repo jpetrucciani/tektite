@@ -6914,6 +6914,49 @@ pub extern "C" fn tk_rt_auth_csrf_verify(token: i64, session_id: i64, secret: i6
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_webauthn_challenge() -> i64 {
+    insert_str(tektite_runtime_core::webauthn_p256::auth_webauthn_challenge())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_webauthn_verify_register(
+    response_json: i64,
+    expected_challenge: i64,
+    expected_origin: i64,
+    expected_rp_id: i64,
+) -> i64 {
+    insert_str(
+        tektite_runtime_core::webauthn_p256::auth_webauthn_verify_register(
+            &get_str_cloned(response_json).unwrap_or_default(),
+            &get_str_cloned(expected_challenge).unwrap_or_default(),
+            &get_str_cloned(expected_origin).unwrap_or_default(),
+            &get_str_cloned(expected_rp_id).unwrap_or_default(),
+        ),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_webauthn_verify_assert(
+    response_json: i64,
+    expected_challenge: i64,
+    expected_origin: i64,
+    expected_rp_id: i64,
+    public_key_b64url: i64,
+    alg: i64,
+    prev_sign_count: i64,
+) -> i64 {
+    tektite_runtime_core::webauthn_p256::auth_webauthn_verify_assert(
+        &get_str_cloned(response_json).unwrap_or_default(),
+        &get_str_cloned(expected_challenge).unwrap_or_default(),
+        &get_str_cloned(expected_origin).unwrap_or_default(),
+        &get_str_cloned(expected_rp_id).unwrap_or_default(),
+        &get_str_cloned(public_key_b64url).unwrap_or_default(),
+        alg,
+        prev_sign_count,
+    )
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_redis_pool_new(addr: i64, max_conns: i64) -> i64 {
     tektite_runtime_core::wire_db_core::redis_pool_new(
         &get_str_cloned(addr).unwrap_or_default(),
@@ -9203,6 +9246,27 @@ pub unsafe extern "C" fn tk_rt_crypto_ed25519_verify_raw(
 /// # Safety
 /// Caller must pass valid non-overlapping pointers for the declared byte lengths.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_crypto_p256_verify_raw(
+    pk_ptr: *const u8,
+    pk_len: i64,
+    msg_ptr: *const u8,
+    msg_len: i64,
+    sig_ptr: *const u8,
+    sig_len: i64,
+) -> i64 {
+    let (Some(p), Some(m), Some(sg)) = (
+        unsafe { full_raw_slice(pk_ptr, pk_len) },
+        unsafe { full_raw_slice(msg_ptr, msg_len) },
+        unsafe { full_raw_slice(sig_ptr, sig_len) },
+    ) else {
+        return 0;
+    };
+    i64::from(tektite_runtime_core::webauthn_p256::p256_verify(p, m, sg))
+}
+
+/// # Safety
+/// Caller must pass valid non-overlapping pointers for the declared byte lengths.
+#[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn tk_rt_crypto_aead_seal_raw(
     alg: i64,
@@ -9682,6 +9746,20 @@ pub extern "C" fn tk_rt_crypto_ed25519_verify(pk_h: i64, msg_h: i64, sig_h: i64)
     };
     i64::from(tektite_runtime_core::crypto_kdf_ed25519::ed25519_verify(
         &pk, &m, &sig,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_crypto_p256_verify(pk_h: i64, msg_h: i64, sig_h: i64) -> i64 {
+    let (Some(pv), Some(m), Some(sgv)) = (
+        jit_buf_clone(pk_h),
+        jit_buf_clone(msg_h),
+        jit_buf_clone(sig_h),
+    ) else {
+        return 0;
+    };
+    i64::from(tektite_runtime_core::webauthn_p256::p256_verify(
+        &pv, &m, &sgv,
     ))
 }
 
@@ -11079,6 +11157,25 @@ pub extern "C" fn tk_rt_dom_sse_open(url: i64, cb: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_dom_sse_close() -> i64 {
     tektite_runtime_core::dom_core::dom_sse_close()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_webauthn_supported() -> i64 {
+    tektite_runtime_core::dom_core::dom_webauthn_supported()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_webauthn_create(options_json: i64, cb: i64) -> i64 {
+    let o = get_str_cloned(options_json).unwrap_or_default();
+    let c = get_str_cloned(cb).unwrap_or_default();
+    tektite_runtime_core::dom_core::dom_webauthn_create(&o, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_webauthn_get(options_json: i64, cb: i64) -> i64 {
+    let o = get_str_cloned(options_json).unwrap_or_default();
+    let c = get_str_cloned(cb).unwrap_or_default();
+    tektite_runtime_core::dom_core::dom_webauthn_get(&o, &c)
 }
 
 #[unsafe(no_mangle)]

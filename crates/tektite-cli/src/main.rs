@@ -3139,6 +3139,7 @@ fn embedded_std_module(sub_path: &str) -> Option<&'static str> {
     match sub_path {
         "arena" => Some(include_str!("../../../std/arena.tek")),
         "audio" => Some(include_str!("../../../std/audio.tek")),
+        "auth" => Some(include_str!("../../../std/auth.tek")),
         "bytes" => Some(include_str!("../../../std/bytes.tek")),
         "cbor" => Some(include_str!("../../../std/cbor.tek")),
         "crypto" => Some(include_str!("../../../std/crypto.tek")),

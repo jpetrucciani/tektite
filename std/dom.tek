@@ -136,6 +136,18 @@ pub fn sse_close() -> i64 {
     return dom_sse_close()
 }
 
+pub fn webauthn_supported() -> i64 {
+    return dom_webauthn_supported()
+}
+
+pub fn webauthn_create(options_json: Str, callback_export: Str) -> i64 {
+    return dom_webauthn_create(options_json, callback_export)
+}
+
+pub fn webauthn_get(options_json: Str, callback_export: Str) -> i64 {
+    return dom_webauthn_get(options_json, callback_export)
+}
+
 pub fn set_timeout(ms: i64, callback_export: Str) -> i64 {
     return dom_set_timeout(ms, callback_export)
 }

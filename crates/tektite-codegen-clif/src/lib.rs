@@ -2551,6 +2551,10 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_crypto_ed25519_verify as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_crypto_p256_verify",
+            tektite_runtime::stdlib_abi::tk_rt_crypto_p256_verify as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_crypto_aead_seal",
             tektite_runtime::stdlib_abi::tk_rt_crypto_aead_seal as *const u8,
         );
@@ -3025,6 +3029,18 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_auth_csrf_verify",
             tektite_runtime::stdlib_abi::tk_rt_auth_csrf_verify as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_auth_webauthn_challenge",
+            tektite_runtime::stdlib_abi::tk_rt_auth_webauthn_challenge as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_auth_webauthn_verify_register",
+            tektite_runtime::stdlib_abi::tk_rt_auth_webauthn_verify_register as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_auth_webauthn_verify_assert",
+            tektite_runtime::stdlib_abi::tk_rt_auth_webauthn_verify_assert as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_redis_pool_new",
@@ -3550,6 +3566,18 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_dom_sse_close",
             tektite_runtime::stdlib_abi::tk_rt_dom_sse_close as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_webauthn_supported",
+            tektite_runtime::stdlib_abi::tk_rt_dom_webauthn_supported as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_webauthn_create",
+            tektite_runtime::stdlib_abi::tk_rt_dom_webauthn_create as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_webauthn_get",
+            tektite_runtime::stdlib_abi::tk_rt_dom_webauthn_get as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_dom_set_timeout",
@@ -6010,6 +6038,11 @@ impl ClifJit {
                 &[types::I64, types::I64, types::I64],
             ),
             (
+                "crypto_p256_verify",
+                "tk_rt_crypto_p256_verify",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
                 "crypto_aead_seal",
                 "tk_rt_crypto_aead_seal",
                 &[
@@ -6534,6 +6567,29 @@ impl ClifJit {
                 &[types::I64, types::I64, types::I64],
             ),
             (
+                "auth_webauthn_challenge",
+                "tk_rt_auth_webauthn_challenge",
+                &[],
+            ),
+            (
+                "auth_webauthn_verify_register",
+                "tk_rt_auth_webauthn_verify_register",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "auth_webauthn_verify_assert",
+                "tk_rt_auth_webauthn_verify_assert",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
                 "redis_pool_new",
                 "tk_rt_redis_pool_new",
                 &[types::I64, types::I64],
@@ -6953,6 +7009,21 @@ impl ClifJit {
                 &[types::I64, types::I64],
             ),
             ("dom_sse_close", "tk_rt_dom_sse_close", &[]),
+            (
+                "dom_webauthn_supported",
+                "tk_rt_dom_webauthn_supported",
+                &[],
+            ),
+            (
+                "dom_webauthn_create",
+                "tk_rt_dom_webauthn_create",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_webauthn_get",
+                "tk_rt_dom_webauthn_get",
+                &[types::I64, types::I64],
+            ),
             (
                 "dom_set_timeout",
                 "tk_rt_dom_set_timeout",

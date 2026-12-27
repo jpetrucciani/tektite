@@ -18,6 +18,7 @@ extern int64_t tk_rt_crypto_ed25519_keygen_raw(uint8_t* seed_dst, uint8_t* pk_ds
 extern int64_t tk_rt_crypto_ed25519_public_raw(const uint8_t* seed, int64_t seed_len, uint8_t* pk_dst);
 extern int64_t tk_rt_crypto_ed25519_sign_raw(const uint8_t* seed, int64_t seed_len, const uint8_t* msg, int64_t msg_len, uint8_t* sig_dst);
 extern int64_t tk_rt_crypto_ed25519_verify_raw(const uint8_t* pk, int64_t pk_len, const uint8_t* msg, int64_t msg_len, const uint8_t* sig, int64_t sig_len);
+extern int64_t tk_rt_crypto_p256_verify_raw(const uint8_t* pk, int64_t pk_len, const uint8_t* msg, int64_t msg_len, const uint8_t* sig, int64_t sig_len);
 extern int64_t tk_rt_crypto_aead_seal_raw(int64_t alg, const uint8_t* key, int64_t key_len, const uint8_t* nonce, int64_t nonce_len, const uint8_t* aad, int64_t aad_len, const uint8_t* pt, int64_t pt_len, uint8_t* ct_dst);
 extern int64_t tk_rt_crypto_aead_open_raw(int64_t alg, const uint8_t* key, int64_t key_len, const uint8_t* nonce, int64_t nonce_len, const uint8_t* aad, int64_t aad_len, const uint8_t* ct, int64_t ct_len, uint8_t* pt_dst);
 extern int64_t tk_rt_crypto_chacha20_xor_raw(const uint8_t* key, int64_t key_len, const uint8_t* nonce, int64_t nonce_len, int64_t counter, const uint8_t* inp, int64_t in_len, uint8_t* out_dst);
@@ -670,6 +671,14 @@ static TK_NOINLINE int64_t tk_crypto_ed25519_verify(int64_t pk_h, int64_t msg_h,
     TkBuf* sg = tk_buf_lookup(sig_h);
     if (!pb || !mb || !sg) return 0;
     return tk_rt_crypto_ed25519_verify_raw(pb->ptr, pb->len, mb->ptr, mb->len, sg->ptr, sg->len);
+}
+
+static TK_NOINLINE int64_t tk_crypto_p256_verify(int64_t pk_h, int64_t msg_h, int64_t sig_h) {
+    TkBuf* pb = tk_buf_lookup(pk_h);
+    TkBuf* mb = tk_buf_lookup(msg_h);
+    TkBuf* sg = tk_buf_lookup(sig_h);
+    if (!pb || !mb || !sg) return 0;
+    return tk_rt_crypto_p256_verify_raw(pb->ptr, pb->len, mb->ptr, mb->len, sg->ptr, sg->len);
 }
 
 static TK_NOINLINE int64_t tk_crypto_aead_seal(int64_t alg, int64_t key_h, int64_t nonce_h, int64_t aad_h, int64_t pt_h, int64_t ct_h) {
