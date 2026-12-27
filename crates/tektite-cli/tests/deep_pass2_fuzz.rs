@@ -8,6 +8,9 @@
 //! 5. 8-thread native C11 MPMC `sync_chan` + `mutex` + `atomic` + closure concurrency stress
 //!    under `--release --sanitize=address,undefined`.
 
+#[path = "support/tsan.rs"]
+mod tsan;
+
 use rayon::prelude::*;
 use std::path::PathBuf;
 use std::process::Command;
@@ -587,7 +590,7 @@ pub fn main() -> i64 needs { Stdout } {
         .output()
         .expect("build mpmc tsan");
     if tsan_build.status.success() {
-        let tsan_run = Command::new(&tsan_bin).output().expect("run mpmc tsan");
+        let tsan_run = tsan::run(&tsan_bin);
         assert!(
             tsan_run.status.success() && tsan_run.stderr.is_empty(),
             "MPMC 8-thread ThreadSanitizer FAILED:\nstatus={:?}\nstderr:\n{}",

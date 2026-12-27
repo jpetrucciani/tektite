@@ -5491,7 +5491,11 @@ fn emit_fn_impl(
         // Keep the top hottest loop arrays (`code`, `regs`, `cf_frames`, `h_kinds`, `h_a`/fields)
         // as flat `(dptr, dlen)` pairs; threaded dispatch functions get 5 slots (x86-64/aarch64
         // register budget), general dense switches get 4.
-        let flat_cap = if f.codegen_hints.threaded_dispatch { 5 } else { 4 };
+        let flat_cap = if f.codegen_hints.threaded_dispatch {
+            5
+        } else {
+            4
+        };
         for (_, lid) in ranked_flat.into_iter().take(flat_cap) {
             flat_arr_ptr_set.insert(lid);
         }
