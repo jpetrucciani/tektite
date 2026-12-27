@@ -241,12 +241,11 @@ fn flagship_job_queue_embed_sse_ws_and_reverse_proxy_static_e2e() {
             frame.push(b ^ mask[i % 4]);
         }
         ws.write_all(&frame).unwrap();
-        let mut rbuf = [0u8; 64];
-        let rn = ws.read(&mut rbuf).unwrap();
+        let mut rbuf = [0u8; 10];
+        ws.read_exact(&mut rbuf).unwrap();
         assert!(
-            rn >= 10 && &rbuf[2..rn] == b"ack:ping",
-            "ws echo: {:?}",
-            &rbuf[..rn]
+            rbuf[0] == 0x81 && rbuf[1] == 8 && &rbuf[2..10] == b"ack:ping",
+            "ws echo: {rbuf:?}"
         );
     }
     let jq_out = jq_child.wait_with_output().unwrap();

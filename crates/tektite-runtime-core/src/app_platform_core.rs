@@ -6348,15 +6348,24 @@ pub fn web_ws_send_frame(conn_id: i64, first_byte: u8, data: &[u8]) -> i64 {
         hdr[2..10].copy_from_slice(&(data.len() as u64).to_be_bytes());
         10
     };
+    let total = hdr_len + data.len();
     TL_WEB.with(|cell| {
         let mut st = cell.borrow_mut();
         let Some(c) = st.get_conn_mut(conn_id) else {
             return 0;
         };
-        let ok = c.stream.write_all(&hdr[..hdr_len]).is_ok()
-            && (data.is_empty() || c.stream.write_all(data).is_ok())
-            && c.stream.flush().is_ok();
-        i64::from(ok)
+        let wrote = if total <= 4096 {
+            let mut stack_frame = [0u8; 4096];
+            stack_frame[..hdr_len].copy_from_slice(&hdr[..hdr_len]);
+            stack_frame[hdr_len..total].copy_from_slice(data);
+            c.stream.write_all(&stack_frame[..total]).is_ok()
+        } else {
+            let mut frame = Vec::with_capacity(total);
+            frame.extend_from_slice(&hdr[..hdr_len]);
+            frame.extend_from_slice(data);
+            c.stream.write_all(&frame).is_ok()
+        };
+        i64::from(wrote && c.stream.flush().is_ok())
     })
 }
 
