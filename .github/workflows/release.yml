@@ -168,7 +168,7 @@ jobs:
           SLIM: ${{ matrix.slim }}
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
-          MACOSX_DEPLOYMENT_TARGET: "14.0"
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
         run: |
           set -euo pipefail
           mkdir -p "sysroot/${TARGET}"
@@ -265,7 +265,7 @@ jobs:
           IS_WINDOWS: ${{ matrix.is_windows }}
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
-          MACOSX_DEPLOYMENT_TARGET: "14.0"
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
         run: |
           set -euo pipefail
           EXTRA_FLAGS=""

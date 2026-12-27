@@ -5,15 +5,15 @@
   "keywords": [
     "incremental",
     "parsing",
-    "tree-sitter",
-    "tektite"
+    "tektite",
+    "tree-sitter"
   ],
   "homepage": "https://tektite.gemologic.dev",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/jpetrucciani/tree-sitter-tektite.git"
   },
-  "license": "MIT",
   "files": [
     "grammar.js",
     "src/*",

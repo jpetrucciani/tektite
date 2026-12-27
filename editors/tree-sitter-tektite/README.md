@@ -3,6 +3,7 @@
 [Tree-sitter](https://tree-sitter.github.io/) grammar and queries for the [Tektite](https://tektite.gemologic.dev) programming language (`.tek`).
 
 Used by:
+
 - **Zed** (`editors/zed`)
 - **Neovim** (`nvim-treesitter`)
 - **Helix** (`languages.toml`)

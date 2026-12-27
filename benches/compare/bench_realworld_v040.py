@@ -25,7 +25,7 @@ GO_SRC = ROOT / "benches" / "compare" / "go" / "go_realworld_v040.go"
 PY_SRC = ROOT / "benches" / "compare" / "python" / "py_realworld_v040.py"
 
 TEK_SOURCES = {
-    "tail_latency_tcp": r'''
+    "tail_latency_tcp": r"""
 fn read_exact(fd: i64, buf: ByteBuf, need: i64) -> i64 {
     while buf_len(buf) < need {
         let r = net_read_buf(fd, buf, need - buf_len(buf))
@@ -309,8 +309,8 @@ fn main() -> i64 {
     let _ = stdout_write(f"BENCH tail_latency_tcp ms={ms} p50_us={p50} p99_us={p99} p999_us={p999} check={total_sum}\n")
     return 0
 }
-''',
-    "ripgrep_merkle_mt": r'''
+""",
+    "ripgrep_merkle_mt": r"""
 import std::regex
 
 fn rg_worker(wid: i64, start: i64, end: i64, dir: Str, re: i64, hits_arr: IntArr, dig_out: ByteBuf) -> i64 {
@@ -380,8 +380,8 @@ fn main() -> i64 {
     let _ = regex.free(re)
     return 0
 }
-''',
-    "orderbook_l3_500k": r'''
+""",
+    "orderbook_l3_500k": r"""
 fn match_engine(
     wire: ByteBuf,
     n_msgs: i64,
@@ -553,8 +553,8 @@ fn main() -> i64 {
     )
     return 0
 }
-''',
-    "vector_search_100k": r'''
+""",
+    "vector_search_100k": r"""
 fn scan_chunk(
     wid: i64,
     start: i64,
@@ -692,8 +692,8 @@ fn main() -> i64 {
     let _ = stdout_write(f"BENCH vector_search_100k ms={ms} top0={top0} sc={sc0_i} check={id_sum}\n")
     return 0
 }
-''',
-    "log_compact_250k": r'''
+""",
+    "log_compact_250k": r"""
 import std::regex
 
 fn main() -> i64 {
@@ -743,8 +743,8 @@ fn main() -> i64 {
     let _ = buf_free(out)
     return 0
 }
-''',
-    "api_gateway_200k": r'''
+""",
+    "api_gateway_200k": r"""
 fn gw_worker(
     tid: i64,
     per: i64,
@@ -865,7 +865,7 @@ fn main() -> i64 {
     let _ = stdout_write(f"BENCH api_gateway_200k ms={ms} check={total_bytes}\n")
     return 0
 }
-''',
+""",
 }
 
 
@@ -889,13 +889,22 @@ def gen_shared_data(data_dir: Path):
 
     log_file = data_dir / "logs_250k.csv"
     if not log_file.exists():
-        svcs = ["api-gateway", "auth-svc", "billing", "edge-proxy", "search-idx", "storage-s3"]
+        svcs = [
+            "api-gateway",
+            "auth-svc",
+            "billing",
+            "edge-proxy",
+            "search-idx",
+            "storage-s3",
+        ]
         lines = []
         for i in range(250000):
             svc = svcs[i % len(svcs)]
             st = 502 if (i % 17 == 0) else (200 if (i % 5 != 0) else 201)
             lat = 72.5 + (i % 40) * 0.25 if (i % 13 == 0) else 1.5 + (i % 35) * 0.5
-            lines.append(f"{svc},{st},{lat:.2f},ok req={(i * 2654435761) & 0xFFFFFFFF:08x} node=n{i & 7}\n")
+            lines.append(
+                f"{svc},{st},{lat:.2f},ok req={(i * 2654435761) & 0xFFFFFFFF:08x} node=n{i & 7}\n"
+            )
         log_file.write_text("".join(lines))
 
 
@@ -951,7 +960,9 @@ def main():
         sp = tmp / f"{name}.tek"
         bp = tmp / f"tek_{name}"
         sp.write_text(src)
-        subprocess.run([str(TEKTITE), "build", "--release", str(sp), "-o", str(bp)], check=True)
+        subprocess.run(
+            [str(TEKTITE), "build", "--release", str(sp), "-o", str(bp)], check=True
+        )
         tek_bins[name] = bp
 
     workloads = [
@@ -964,25 +975,38 @@ def main():
     ]
 
     print()
-    print(f"{'Workload':<20} | {'Tek ms':>8} | {'Rust ms':>8} | {'Go ms':>8} | {'Py ms':>9} | {'vs Rust':>7} | {'vs Go':>7} | {'vs Py':>8} | Parity")
+    print(
+        f"{'Workload':<20} | {'Tek ms':>8} | {'Rust ms':>8} | {'Go ms':>8} | {'Py ms':>9} | {'vs Rust':>7} | {'vs Go':>7} | {'vs Py':>8} | Parity"
+    )
     print("-" * 108)
 
     tail_details = {}
     for name, tek_args, parity_keys in workloads:
         tek_ms, tek_kv = run_timed([str(tek_bins[name])] + tek_args, warmup=1, runs=3)
-        rust_ms, rust_kv = run_timed([str(rust_bin), name, str(data_dir)], warmup=1, runs=3)
+        rust_ms, rust_kv = run_timed(
+            [str(rust_bin), name, str(data_dir)], warmup=1, runs=3
+        )
         go_ms, go_kv = run_timed([str(go_bin), name, str(data_dir)], warmup=1, runs=3)
-        py_ms, py_kv = run_timed([sys.executable, str(PY_SRC), name, str(data_dir)], warmup=0, runs=1)
+        py_ms, py_kv = run_timed(
+            [sys.executable, str(PY_SRC), name, str(data_dir)], warmup=0, runs=1
+        )
 
         parity_ok = True
         for k in parity_keys:
             vals = {tek_kv.get(k), rust_kv.get(k), go_kv.get(k), py_kv.get(k)}
             if len(vals) != 1:
                 parity_ok = False
-                print(f"  [PARITY DIFF] {name}.{k}: tek={tek_kv.get(k)} rust={rust_kv.get(k)} go={go_kv.get(k)} py={py_kv.get(k)}")
+                print(
+                    f"  [PARITY DIFF] {name}.{k}: tek={tek_kv.get(k)} rust={rust_kv.get(k)} go={go_kv.get(k)} py={py_kv.get(k)}"
+                )
 
         if name == "tail_latency_tcp":
-            tail_details = {"Tektite": tek_kv, "Rust": rust_kv, "Go": go_kv, "Python": py_kv}
+            tail_details = {
+                "Tektite": tek_kv,
+                "Rust": rust_kv,
+                "Go": go_kv,
+                "Python": py_kv,
+            }
 
         print(
             f"{name:<20} | {tek_ms:8.2f} | {rust_ms:8.2f} | {go_ms:8.2f} | {py_ms:9.2f} | "
@@ -990,11 +1014,17 @@ def main():
         )
 
     if tail_details:
-        print("\nTail-Latency Breakdown (tail_latency_tcp: 8 concurrent TCP clients x 4,000 HMAC-SHA256 KV reqs):")
-        print(f"{'Language':<10} | {'p50 (us)':>10} | {'p99 (us)':>10} | {'p99.9 (us)':>10}")
+        print(
+            "\nTail-Latency Breakdown (tail_latency_tcp: 8 concurrent TCP clients x 4,000 HMAC-SHA256 KV reqs):"
+        )
+        print(
+            f"{'Language':<10} | {'p50 (us)':>10} | {'p99 (us)':>10} | {'p99.9 (us)':>10}"
+        )
         print("-" * 48)
         for lang, kv in tail_details.items():
-            print(f"{lang:<10} | {float(kv['p50_us']):10.2f} | {float(kv['p99_us']):10.2f} | {float(kv['p999_us']):10.2f}")
+            print(
+                f"{lang:<10} | {float(kv['p50_us']):10.2f} | {float(kv['p99_us']):10.2f} | {float(kv['p999_us']):10.2f}"
+            )
 
     shutil.rmtree(tmp, ignore_errors=True)
 

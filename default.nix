@@ -46,7 +46,12 @@ let
   } // uvEnv.uvEnvVars;
   tools = with pkgs; {
     cli = [
-      jfmt
+      (jfmt {
+        extraGlobalExcludes = [
+          "docs/public/studio/*"
+          "docs/public/studio/**"
+        ];
+      })
       nixup
     ];
     go = [

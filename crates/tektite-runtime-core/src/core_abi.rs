@@ -75,6 +75,8 @@ pub static TK_RT_STR_LEN: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 pub static TK_RT_STR_FAST_OK: AtomicU64 = AtomicU64::new(0);
 #[unsafe(no_mangle)]
+pub static TK_RT_CSTR_FAST_OK: AtomicU64 = AtomicU64::new(1);
+#[unsafe(no_mangle)]
 pub static TK_RT_CSTR_CHUNKS: [AtomicPtr<TkRtStrView>; 2048] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; 2048];
 #[unsafe(no_mangle)]

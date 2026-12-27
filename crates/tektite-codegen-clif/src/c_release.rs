@@ -239,6 +239,7 @@ fn inline_c_intrinsic_name(name: &str) -> Option<&'static str> {
         "buf_write_u64_le" => Some("tk_buf_write_u64_le"),
         "buf_find_byte" => Some("tk_buf_find_byte"),
         "buf_find_byte_range" => Some("tk_buf_find_byte_range"),
+        "buf_find_bytes_range" => Some("tk_buf_find_bytes_range"),
         "buf_find_any3" => Some("tk_buf_find_any3"),
         "buf_rfind_byte" => Some("tk_buf_rfind_byte"),
         "buf_count_byte" => Some("tk_buf_count_byte"),
@@ -260,6 +261,7 @@ fn inline_c_intrinsic_name(name: &str) -> Option<&'static str> {
         "arr_set" => Some("tk_arr_set"),
         "arr_push" => Some("tk_arr_push"),
         "arr_push4" => Some("tk_arr_push4"),
+        "arr_push5" => Some("tk_arr_push5"),
         "arr_alloc_slice" => Some("tk_arr_alloc_slice"),
         "arr_resize" => Some("tk_arr_resize"),
         "arr_clear" => Some("tk_arr_clear"),
@@ -1891,20 +1893,21 @@ static inline __attribute__((always_inline)) int64_t tk_load_u32_unaligned(const
     return (int64_t)v;
 }
 
+static inline __attribute__((always_inline)) uint64_t tk_buf_lim(int64_t len, int64_t width) {
+    return len >= width ? (uint64_t)(len - width + 1) : 0ULL;
+}
+
 static inline __attribute__((always_inline)) int64_t tk_load_i64_unaligned(const uint8_t* p, int64_t idx) {
-    if (__builtin_expect(!p, 0)) return 0;
     int64_t v;
     memcpy(&v, p + (size_t)idx * sizeof(int64_t), sizeof(int64_t));
     return v;
 }
 
 static inline __attribute__((always_inline)) void tk_store_i64_unaligned(uint8_t* p, int64_t idx, int64_t v) {
-    if (__builtin_expect(!p, 0)) return;
     memcpy(p + (size_t)idx * sizeof(int64_t), &v, sizeof(int64_t));
 }
 
 static inline __attribute__((always_inline)) void tk_store_f64_unaligned(uint8_t* p, int64_t idx, double v) {
-    if (__builtin_expect(!p, 0)) return;
     memcpy(p + (size_t)idx * sizeof(double), &v, sizeof(double));
 }
 
@@ -1970,15 +1973,17 @@ static inline int64_t tk_runtime_bound(int64_t x) {
 #define TK_ALWAYS_INLINE __attribute__((always_inline))
 #if defined(__GNUC__) && !defined(__clang__)
 #define TK_NOIPA __attribute__((noipa))
+#define TK_COLD_NOIPA __attribute__((cold, noinline, noipa))
 #if !defined(__STRICT_ANSI__)
 #define TK_THREADED_FN __attribute__((optimize("no-crossjumping")))
-#define TK_THREADED_DISPATCH_FN __attribute__((optimize("no-crossjumping")))
+#define TK_THREADED_DISPATCH_FN __attribute__((optimize("no-crossjumping", "no-tree-vectorize")))
 #else
 #define TK_THREADED_FN
 #define TK_THREADED_DISPATCH_FN
 #endif
 #else
 #define TK_NOIPA TK_NOINLINE
+#define TK_COLD_NOIPA TK_COLD
 #define TK_THREADED_FN
 #define TK_THREADED_DISPATCH_FN
 #endif
@@ -2159,8 +2164,7 @@ static TK_NOINLINE uint64_t tk_c11_rand_u64(void) {
             .iter()
             .all(|&(sym, _)| is_native_c11_str_sym(sym));
 
-    let is_multithreaded = library_mode
-        || uses_native_sync
+    let uses_rt_threads = library_mode
         || used_intrinsics.iter().any(|&(sym, _)| {
             matches!(
                 sym,
@@ -2172,8 +2176,13 @@ static TK_NOINLINE uint64_t tk_c11_rand_u64(void) {
                     | "tk_rt_task_race2"
             )
         });
+    let is_multithreaded = uses_rt_threads || uses_native_sync;
     if is_multithreaded {
-        out.push_str("#ifndef TK_MT\n#define TK_MT 1\n#endif\n#include <stdatomic.h>\n#ifndef TK_TLS\n#define TK_TLS _Thread_local\n#endif\nTK_GLOBAL(_Atomic uint32_t tk_mt_spawned, 0U);\n");
+        let init_spawned = if uses_rt_threads { "1U" } else { "0U" };
+        let _ = writeln!(
+            out,
+            "#ifndef TK_MT\n#define TK_MT 1\n#endif\n#include <stdatomic.h>\n#ifndef TK_TLS\n#define TK_TLS _Thread_local\n#endif\nTK_GLOBAL(_Atomic uint32_t tk_mt_spawned, {init_spawned});"
+        );
     } else {
         out.push_str("#ifndef TK_TLS\n#define TK_TLS\n#endif\n");
     }
@@ -3335,6 +3344,8 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                 | "buf_read_u32_be"
                 | "buf_read_u64_le"
                 | "buf_find_byte"
+                | "buf_find_byte_range"
+                | "buf_find_bytes_range"
                 | "buf_find_any3"
                 | "buf_rfind_byte"
                 | "buf_count_byte"
@@ -3342,16 +3353,20 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                 | "buf_hash_wyhash"
                 | "buf_cmp"
                 | "buf_find_sub"
+                | "buf_parse_i64_range"
+                | "buf_parse_f64_range_bits"
                 | "buf_crc32"
                 | "buf_crc32_range"
                 | "arr_get"
                 | "arr_set"
                 | "arr_len"
                 | "arr_as_slice"
+                | "arr_dot_f64_range_bits"
                 | "vec_get"
                 | "vec_set"
                 | "vec_len"
                 | "vec_sum"
+                | "vec_sum_f64_bits"
                 | "map_get"
                 | "map_has"
                 | "map_len"
@@ -3369,6 +3384,17 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                 | "str_len"
                 | "str_byte_at"
                 | "str_eq"
+                | "str_hash_i64"
+                | "str_index_of"
+                | "str_contains"
+                | "str_starts_with"
+                | "str_ends_with"
+                | "str_to_i64"
+                | "f64_to_bits"
+                | "f64_from_bits"
+                | "crypto_ct_eq_buf"
+                | "crypto_ed25519_verify"
+                | "crypto_p256_verify"
         )
     };
     loop {
@@ -3391,6 +3417,118 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
             });
             if pure {
                 container_pure_fns.insert(f.name.as_str());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Interprocedural fixed-point: user functions that transitively NEVER mutate any `TkArr`/`Vec`
+    // backing pointer or length (`arr_push*`/`arr_resize`/`arr_clear`/`arr_free`/`vec_push`/`vec_pop`),
+    // so callers' flat `(dptr, dlen)` and `(ptr, len)` array shadows remain valid even if the callee
+    // allocates strings, mutates maps/buffers, or calls non-array runtime helpers!
+    let mut arr_data_stable_fns: BTreeSet<&str> = BTreeSet::new();
+    let is_arr_data_mutating_intrinsic = |name: &str| {
+        matches!(
+            name,
+            "arr_push"
+                | "arr_push4"
+                | "arr_push5"
+                | "arr_alloc_slice"
+                | "arr_resize"
+                | "arr_clear"
+                | "arr_free"
+                | "vec_push"
+                | "vec_pop"
+                | "vec_free"
+                | "web_router_match_buf"
+                | "regex_find_all_bounds_buf"
+                | "__drop_handle"
+        ) || name.starts_with("closure_call")
+    };
+    loop {
+        let mut changed = false;
+        for f in &reachable {
+            if arr_data_stable_fns.contains(f.name.as_str()) {
+                continue;
+            }
+            let stable = f.blocks.iter().all(|bb| {
+                bb.insts.iter().all(|inst| match inst {
+                    MirInst::Call { callee, .. } => {
+                        if fn_map.contains_key(callee.as_str()) {
+                            arr_data_stable_fns.contains(callee.as_str())
+                        } else {
+                            !is_arr_data_mutating_intrinsic(callee.as_str())
+                        }
+                    }
+                    _ => true,
+                })
+            });
+            if stable {
+                arr_data_stable_fns.insert(f.name.as_str());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Interprocedural fixed-point: user functions that transitively NEVER mutate any `ByteBuf`
+    // backing pointer or length, so callers' `TkBuf` `(ptr, len)` shadows remain valid across them.
+    let mut buf_data_stable_fns: BTreeSet<&str> = BTreeSet::new();
+    let is_buf_data_mutating_intrinsic = |name: &str| {
+        matches!(
+            name,
+            "buf_push"
+                | "buf_resize"
+                | "buf_clear"
+                | "buf_free"
+                | "buf_fill"
+                | "buf_push_buf"
+                | "buf_push_str"
+                | "buf_push_i64"
+                | "buf_push_f64_bits"
+                | "buf_push_hex_u8"
+                | "buf_sha256_hex_range"
+                | "regex_replace_all_buf"
+                | "buf_read_file"
+                | "buf_read_stdin"
+                | "buf_readdir"
+                | "buf_readdir_typed"
+                | "net_read_buf"
+                | "net_udp_recv"
+                | "net_udp_recv_from"
+                | "tls_read_buf"
+                | "sqlite_col_to_buf"
+                | "__drop_handle"
+        ) || name.starts_with("closure_call")
+            || (name.starts_with("crypto_")
+                && !matches!(
+                    name,
+                    "crypto_ct_eq_buf" | "crypto_ed25519_verify" | "crypto_p256_verify"
+                ))
+    };
+    loop {
+        let mut changed = false;
+        for f in &reachable {
+            if buf_data_stable_fns.contains(f.name.as_str()) {
+                continue;
+            }
+            let stable = f.blocks.iter().all(|bb| {
+                bb.insts.iter().all(|inst| match inst {
+                    MirInst::Call { callee, .. } => {
+                        if fn_map.contains_key(callee.as_str()) {
+                            buf_data_stable_fns.contains(callee.as_str())
+                        } else {
+                            !is_buf_data_mutating_intrinsic(callee.as_str())
+                        }
+                    }
+                    _ => true,
+                })
+            });
+            if stable {
+                buf_data_stable_fns.insert(f.name.as_str());
                 changed = true;
             }
         }
@@ -3535,6 +3673,8 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                     f,
                     &fn_map,
                     &container_pure_fns,
+                    &arr_data_stable_fns,
+                    &buf_data_stable_fns,
                     &arr_slot_stable_fns,
                     &obj_slot_stable_fns,
                     &obj_field_arr_stable_fns,
@@ -3596,6 +3736,8 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                     reachable[fi],
                     &fn_map,
                     &container_pure_fns,
+                    &arr_data_stable_fns,
+                    &buf_data_stable_fns,
                     &arr_slot_stable_fns,
                     &obj_slot_stable_fns,
                     &obj_field_arr_stable_fns,
@@ -3617,6 +3759,8 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                 f,
                 &fn_map,
                 &container_pure_fns,
+                &arr_data_stable_fns,
+                &buf_data_stable_fns,
                 &arr_slot_stable_fns,
                 &obj_slot_stable_fns,
                 &obj_field_arr_stable_fns,
@@ -3973,6 +4117,8 @@ fn emit_fn(
     f: &MirFunction,
     fn_map: &BTreeMap<&str, &MirFunction>,
     container_pure_fns: &BTreeSet<&str>,
+    arr_data_stable_fns: &BTreeSet<&str>,
+    buf_data_stable_fns: &BTreeSet<&str>,
     arr_slot_stable_fns: &BTreeSet<&str>,
     obj_slot_stable_fns: &BTreeSet<&str>,
     obj_field_arr_stable_fns: &BTreeSet<&str>,
@@ -3990,6 +4136,8 @@ fn emit_fn(
         f,
         fn_map,
         container_pure_fns,
+        arr_data_stable_fns,
+        buf_data_stable_fns,
         arr_slot_stable_fns,
         obj_slot_stable_fns,
         obj_field_arr_stable_fns,
@@ -4011,6 +4159,8 @@ fn emit_fn_impl(
     f: &MirFunction,
     fn_map: &BTreeMap<&str, &MirFunction>,
     container_pure_fns: &BTreeSet<&str>,
+    arr_data_stable_fns: &BTreeSet<&str>,
+    buf_data_stable_fns: &BTreeSet<&str>,
     arr_slot_stable_fns: &BTreeSet<&str>,
     obj_slot_stable_fns: &BTreeSet<&str>,
     obj_field_arr_stable_fns: &BTreeSet<&str>,
@@ -4066,10 +4216,33 @@ fn emit_fn_impl(
     } else {
         "static"
     };
+    let mut seen_bbs: BTreeSet<tektite_mir::BlockId> = BTreeSet::new();
+    let has_loop = f.blocks.iter().any(|bb| {
+        seen_bbs.insert(bb.id);
+        match &bb.term {
+            Terminator::Jump(t) => seen_bbs.contains(t),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => seen_bbs.contains(then_bb) || seen_bbs.contains(else_bb),
+            Terminator::SwitchInt {
+                targets, otherwise, ..
+            } => {
+                targets.iter().any(|&(_, t)| seen_bbs.contains(&t)) || seen_bbs.contains(otherwise)
+            }
+            Terminator::Return(_) => false,
+        }
+    });
     let mut fn_attrs = String::new();
     if f.codegen_hints.cold {
         fn_attrs.push_str("TK_COLD ");
-    } else if f.codegen_hints.inline == tektite_mir::InlineHint::Never {
+    } else if f.codegen_hints.inline == tektite_mir::InlineHint::Never
+        || (!is_main
+            && fn_qual_override.is_none()
+            && ib_fast_proof.is_none()
+            && f.codegen_hints.inline == tektite_mir::InlineHint::None
+            && has_loop
+            && f.blocks.len() >= 32)
+    {
         fn_attrs.push_str("TK_NOINLINE ");
     }
     if f.codegen_hints.hot {
@@ -4357,6 +4530,7 @@ fn emit_fn_impl(
                         | "buf_write_u64_le"
                         | "buf_find_byte"
                         | "buf_find_byte_range"
+                        | "buf_find_bytes_range"
                         | "buf_parse_i64_range"
                         | "buf_parse_f64_range_bits"
                         | "buf_cmp"
@@ -4366,6 +4540,7 @@ fn emit_fn_impl(
                     buf_shadows.insert(lid);
                     let extra_buf_idx = match callee.as_str() {
                         "buf_cmp" => Some(2usize),
+                        "buf_find_bytes_range" => Some(3usize),
                         "crypto_hmac_sha256_range" => Some(3usize),
                         _ => None,
                     };
@@ -4403,7 +4578,7 @@ fn emit_fn_impl(
                     }
                 } else if matches!(
                     callee.as_str(),
-                    "arr_push" | "arr_push4" | "arr_alloc_slice" | "vec_push"
+                    "arr_push" | "arr_push4" | "arr_push5" | "arr_alloc_slice" | "vec_push"
                 ) && matches!(loc.ty, MirType::IntArr | MirType::Vec | MirType::I64)
                 {
                     arr_ptr_shadows.insert(lid);
@@ -4494,6 +4669,7 @@ fn emit_fn_impl(
                             | "buf_hash_wyhash"
                             | "buf_find_byte"
                             | "buf_find_byte_range"
+                            | "buf_find_bytes_range"
                             | "buf_parse_i64_range"
                             | "buf_parse_f64_range_bits"
                             | "buf_rfind_byte"
@@ -4510,6 +4686,7 @@ fn emit_fn_impl(
                             | "arr_set"
                             | "arr_push"
                             | "arr_push4"
+                            | "arr_push5"
                             | "arr_alloc_slice"
                             | "arr_resize"
                             | "arr_clear"
@@ -4541,6 +4718,7 @@ fn emit_fn_impl(
                         let non_escaping_arg = (is_container_op && ai == 0)
                             || (callee == "__drop_handle" && ai == 1)
                             || (callee == "buf_cmp" && ai == 2)
+                            || (callee == "buf_find_bytes_range" && ai == 3)
                             || (callee == "buf_push_buf" && ai == 1)
                             || (callee == "arr_dot_f64_range_bits" && ai == 2)
                             || (callee == "crypto_hmac_sha256_range" && matches!(ai, 0 | 3 | 6))
@@ -4572,6 +4750,7 @@ fn emit_fn_impl(
                             | "arr_set"
                             | "arr_push"
                             | "arr_push4"
+                            | "arr_push5"
                             | "arr_alloc_slice"
                             | "arr_resize"
                             | "arr_clear"
@@ -4596,6 +4775,7 @@ fn emit_fn_impl(
                         let non_escaping_arg = (is_container_op && ai == 0)
                             || (callee == "__drop_handle" && ai == 1)
                             || (callee == "buf_cmp" && ai == 2)
+                            || (callee == "buf_find_bytes_range" && ai == 3)
                             || (callee == "buf_push_buf" && ai == 1)
                             || (callee == "arr_dot_f64_range_bits" && ai == 2)
                             || (callee == "crypto_hmac_sha256_range" && matches!(ai, 0 | 3 | 6))
@@ -4718,9 +4898,11 @@ fn emit_fn_impl(
     for bb in &f.blocks {
         for inst in &bb.insts {
             if let MirInst::Call { callee, .. } = inst {
-                let is_impure_user = fn_map.contains_key(callee.as_str())
-                    && !container_pure_fns.contains(callee.as_str());
-                if is_impure_user
+                let is_buf_mut_user = fn_map.contains_key(callee.as_str())
+                    && !buf_data_stable_fns.contains(callee.as_str());
+                let is_arr_mut_user = fn_map.contains_key(callee.as_str())
+                    && !arr_data_stable_fns.contains(callee.as_str());
+                if is_buf_mut_user
                     || matches!(
                         callee.as_str(),
                         "buf_push"
@@ -4749,11 +4931,12 @@ fn emit_fn_impl(
                 {
                     buf_touch_calls += 1;
                 }
-                if is_impure_user
+                if is_arr_mut_user
                     || matches!(
                         callee.as_str(),
                         "arr_push"
                             | "arr_push4"
+                            | "arr_push5"
                             | "arr_alloc_slice"
                             | "arr_resize"
                             | "arr_clear"
@@ -5466,6 +5649,7 @@ fn emit_fn_impl(
                         | "vec_set"
                         | "arr_push"
                         | "arr_push4"
+                        | "arr_push5"
                         | "arr_alloc_slice"
                         | "vec_push"
                 ) && let Some(a0) = args.first()
@@ -5504,8 +5688,7 @@ fn emit_fn_impl(
                     continue;
                 }
                 let is_user_fn = fn_map.contains_key(callee.as_str());
-                let is_pure_user_fn = is_user_fn && container_pure_fns.contains(callee.as_str());
-                let m_buf = (is_user_fn && !is_pure_user_fn)
+                let m_buf = (is_user_fn && !buf_data_stable_fns.contains(callee.as_str()))
                     || matches!(
                         callee.as_str(),
                         "buf_push"
@@ -5675,11 +5858,11 @@ fn emit_fn_impl(
             })
             .collect();
         ranked_flat.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
-        // Keep the top hottest loop arrays (`code`, `regs`, `cf_frames`, `h_kinds`, `h_a`/fields)
-        // as flat `(dptr, dlen)` pairs; threaded dispatch functions get 5 slots (x86-64/aarch64
-        // register budget), general dense switches get 4.
+        // Keep the top hottest loop arrays (`code`, `regs`, `cf_frames`, `h_objs`, `h_ifields`,
+        // `h_consts`) as flat `(dptr, dlen)` pairs; threaded dispatch functions get 6 slots,
+        // general dense switches get 4.
         let flat_cap = if f.codegen_hints.threaded_dispatch {
-            5
+            6
         } else {
             4
         };
@@ -5942,6 +6125,7 @@ fn emit_fn_impl(
                             | "vec_set"
                             | "arr_push"
                             | "arr_push4"
+                            | "arr_push5"
                             | "arr_alloc_slice"
                             | "vec_push"
                     ) && let Some(a0) = args.first()
@@ -6138,6 +6322,7 @@ fn emit_fn_impl(
                         callee.as_str(),
                         "arr_push"
                             | "arr_push4"
+                            | "arr_push5"
                             | "arr_alloc_slice"
                             | "vec_push"
                             | "arr_resize"
@@ -6275,6 +6460,8 @@ fn emit_fn_impl(
                 f,
                 fn_map,
                 container_pure_fns,
+                arr_data_stable_fns,
+                buf_data_stable_fns,
                 arr_slot_stable_fns,
                 obj_slot_stable_fns,
                 obj_field_arr_stable_fns,
@@ -8650,21 +8837,21 @@ fn emit_fn_impl(
                                     "buf_read_u32_le" => {
                                         let _ = writeln!(
                                             out,
-                                            "    if (__builtin_expect(l_{1}_len >= 4 && (uint64_t)v_{0} <= (uint64_t)(l_{1}_len - 4), 1)) {{ uint32_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 4); v_{2} = (int64_t)(uint64_t)_u; }} else {{ v_{2} = 0LL; }}",
+                                            "    if (__builtin_expect((uint64_t)v_{0} < tk_buf_lim(l_{1}_len, 4), 1)) {{ uint32_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 4); v_{2} = (int64_t)(uint64_t)_u; }} else {{ v_{2} = 0LL; }}",
                                             args[1].0, lid.0, d.0
                                         );
                                     }
                                     "buf_read_u32_be" => {
                                         let _ = writeln!(
                                             out,
-                                            "    if (__builtin_expect(l_{1}_len >= 4 && (uint64_t)v_{0} <= (uint64_t)(l_{1}_len - 4), 1)) {{ uint32_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 4); v_{2} = (int64_t)(uint64_t)__builtin_bswap32(_u); }} else {{ v_{2} = 0LL; }}",
+                                            "    if (__builtin_expect((uint64_t)v_{0} < tk_buf_lim(l_{1}_len, 4), 1)) {{ uint32_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 4); v_{2} = (int64_t)(uint64_t)__builtin_bswap32(_u); }} else {{ v_{2} = 0LL; }}",
                                             args[1].0, lid.0, d.0
                                         );
                                     }
                                     _ => {
                                         let _ = writeln!(
                                             out,
-                                            "    if (__builtin_expect(l_{1}_len >= 8 && (uint64_t)v_{0} <= (uint64_t)(l_{1}_len - 8), 1)) {{ uint64_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 8); v_{2} = (int64_t)_u; }} else {{ v_{2} = 0LL; }}",
+                                            "    if (__builtin_expect((uint64_t)v_{0} < tk_buf_lim(l_{1}_len, 8), 1)) {{ uint64_t _u; memcpy(&_u, l_{1}_ptr + v_{0}, 8); v_{2} = (int64_t)_u; }} else {{ v_{2} = 0LL; }}",
                                             args[1].0, lid.0, d.0
                                         );
                                     }
@@ -8797,6 +8984,28 @@ fn emit_fn_impl(
                             }
                             continue;
                         }
+                        if callee == "buf_find_bytes_range"
+                            && args.len() == 6
+                            && let Some(&lid_h) = vreg_to_local.get(&args[0])
+                            && let Some(&lid_n) = vreg_to_local.get(&args[3])
+                            && buf_shadows.contains(&lid_h)
+                            && buf_shadows.contains(&lid_n)
+                        {
+                            if let Some(d) = dst {
+                                let _ = writeln!(
+                                    out,
+                                    "    {{ int64_t _ho = v_{1}, _hl = v_{2}, _no = v_{4}, _nl = v_{5}; if (__builtin_expect(!l_{0}_ptr || !l_{3}_ptr || _ho < 0 || _hl < 0 || _no < 0 || _nl < 0 || _ho > l_{0}_len || _hl > l_{0}_len - _ho || _no > l_{3}_len || _nl > l_{3}_len - _no, 0)) {{ v_{6} = -1LL; }} else if (_nl == 0) {{ v_{6} = _ho; }} else if (_nl > _hl) {{ v_{6} = -1LL; }} else {{ v_{6} = tk_buf_find_sub_raw(l_{0}_ptr, _ho, _ho + _hl, l_{3}_ptr + _no, _nl); }} }}",
+                                    lid_h.0,
+                                    args[1].0,
+                                    args[2].0,
+                                    lid_n.0,
+                                    args[4].0,
+                                    args[5].0,
+                                    d.0
+                                );
+                            }
+                            continue;
+                        }
                         if callee == "buf_find_byte_range"
                             && args.len() == 4
                             && let Some(&lid) = vreg_to_local.get(&args[0])
@@ -8859,21 +9068,21 @@ fn emit_fn_impl(
                                 "buf_write_u32_le" => {
                                     let _ = writeln!(
                                         out,
-                                        "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 4 && v_{0} <= l_{1}_len - 4, 1)) {{ uint32_t _u = (uint32_t)v_{2}; memcpy(l_{1}_ptr + v_{0}, &_u, 4); }}",
+                                        "    if (__builtin_expect((uint64_t)v_{0} < tk_buf_lim(l_{1}_len, 4), 1)) {{ uint32_t _u = (uint32_t)v_{2}; memcpy(l_{1}_ptr + v_{0}, &_u, 4); }}",
                                         args[1].0, lid.0, args[2].0
                                     );
                                 }
                                 "buf_write_u32_be" => {
                                     let _ = writeln!(
                                         out,
-                                        "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 4 && v_{0} <= l_{1}_len - 4, 1)) {{ uint32_t _u = __builtin_bswap32((uint32_t)v_{2}); memcpy(l_{1}_ptr + v_{0}, &_u, 4); }}",
+                                        "    if (__builtin_expect((uint64_t)v_{0} < tk_buf_lim(l_{1}_len, 4), 1)) {{ uint32_t _u = __builtin_bswap32((uint32_t)v_{2}); memcpy(l_{1}_ptr + v_{0}, &_u, 4); }}",
                                         args[1].0, lid.0, args[2].0
                                     );
                                 }
                                 _ => {
                                     let _ = writeln!(
                                         out,
-                                        "    if (__builtin_expect(v_{0} >= 0 && l_{1}_len >= 8 && v_{0} <= l_{1}_len - 8, 1)) {{ uint64_t _u = (uint64_t)v_{2}; memcpy(l_{1}_ptr + v_{0}, &_u, 8); }}",
+                                        "    if (__builtin_expect((uint64_t)v_{0} < tk_buf_lim(l_{1}_len, 8), 1)) {{ uint64_t _u = (uint64_t)v_{2}; memcpy(l_{1}_ptr + v_{0}, &_u, 8); }}",
                                         args[1].0, lid.0, args[2].0
                                     );
                                 }
@@ -9362,9 +9571,11 @@ fn emit_fn_impl(
                         }
                         if matches!(
                             callee.as_str(),
-                            "arr_push" | "arr_push4" | "arr_alloc_slice" | "vec_push"
-                        ) && ((callee == "arr_push4" && args.len() == 5)
-                            || (callee != "arr_push4" && args.len() == 2))
+                            "arr_push" | "arr_push4" | "arr_push5" | "arr_alloc_slice" | "vec_push"
+                        ) && ((callee == "arr_push5" && args.len() == 6)
+                            || (callee == "arr_push4" && args.len() == 5)
+                            || (!matches!(callee.as_str(), "arr_push4" | "arr_push5")
+                                && args.len() == 2))
                             && let Some(lid) = resolve_arr_shadow(args[0])
                             && arr_ptr_shadows.contains(&lid)
                         {
@@ -9375,6 +9586,10 @@ fn emit_fn_impl(
                                 "arr_push4" => format!(
                                     "tk_arr_push4_ptr(l_{}_arr, v_{}, v_{}, v_{}, v_{})",
                                     lid.0, args[1].0, args[2].0, args[3].0, args[4].0
+                                ),
+                                "arr_push5" => format!(
+                                    "tk_arr_push5_ptr(l_{}_arr, v_{}, v_{}, v_{}, v_{}, v_{})",
+                                    lid.0, args[1].0, args[2].0, args[3].0, args[4].0, args[5].0
                                 ),
                                 "arr_alloc_slice" => {
                                     format!(
@@ -9527,6 +9742,7 @@ fn emit_fn_impl(
                                 | "vec_set"
                                 | "arr_push"
                                 | "arr_push4"
+                                | "arr_push5"
                                 | "arr_alloc_slice"
                                 | "vec_push"
                         ) && !args.is_empty()
@@ -9604,9 +9820,14 @@ fn emit_fn_impl(
                                     }
                                     continue;
                                 }
-                                "arr_push" | "arr_push4" | "arr_alloc_slice" | "vec_push"
-                                    if (callee == "arr_push4" && args.len() == 5)
-                                        || (callee != "arr_push4" && args.len() == 2) =>
+                                "arr_push" | "arr_push4" | "arr_push5" | "arr_alloc_slice"
+                                | "vec_push"
+                                    if (callee == "arr_push5" && args.len() == 6)
+                                        || (callee == "arr_push4" && args.len() == 5)
+                                        || (!matches!(
+                                            callee.as_str(),
+                                            "arr_push4" | "arr_push5"
+                                        ) && args.len() == 2) =>
                                 {
                                     let call_expr = match callee.as_str() {
                                         "vec_push" => {
@@ -9615,6 +9836,10 @@ fn emit_fn_impl(
                                         "arr_push4" => format!(
                                             "tk_arr_push4_ptr({ta_var}, v_{}, v_{}, v_{}, v_{})",
                                             args[1].0, args[2].0, args[3].0, args[4].0
+                                        ),
+                                        "arr_push5" => format!(
+                                            "tk_arr_push5_ptr({ta_var}, v_{}, v_{}, v_{}, v_{}, v_{})",
+                                            args[1].0, args[2].0, args[3].0, args[4].0, args[5].0
                                         ),
                                         "arr_alloc_slice" => {
                                             format!(
@@ -9872,6 +10097,7 @@ fn emit_fn_impl(
                                         | "buf_write_u64_le"
                                         | "buf_find_byte"
                                         | "buf_find_byte_range"
+                                        | "buf_find_bytes_range"
                                         | "buf_parse_i64_range"
                                         | "buf_parse_f64_range_bits"
                                         | "arr_dot_f64_range_bits"
@@ -9922,7 +10148,8 @@ fn emit_fn_impl(
                             } else {
                                 None
                             };
-                            let may_touch_buf = is_user_fn
+                            let may_touch_buf = (is_user_fn
+                                && !buf_data_stable_fns.contains(callee.as_str()))
                                 || matches!(
                                     callee.as_str(),
                                     "buf_push"
@@ -9954,11 +10181,13 @@ fn emit_fn_impl(
                                             | "crypto_ed25519_verify"
                                             | "crypto_p256_verify"
                                     ));
-                            let may_touch_arr = is_user_fn
+                            let may_touch_arr = (is_user_fn
+                                && !arr_data_stable_fns.contains(callee.as_str()))
                                 || matches!(
                                     callee.as_str(),
                                     "arr_push"
                                         | "arr_push4"
+                                        | "arr_push5"
                                         | "arr_alloc_slice"
                                         | "arr_resize"
                                         | "arr_clear"
@@ -10176,6 +10405,7 @@ fn emit_fn_impl(
                                                             | "vec_set"
                                                             | "arr_push"
                                                             | "arr_push4"
+                                                            | "arr_push5"
                                                             | "arr_alloc_slice"
                                                             | "vec_push"
                                                             | "arr_as_slice"

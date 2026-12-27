@@ -33,7 +33,9 @@ RUST_REF_DIR = ROOT / "benches/compare/rust"
 def run_checked(cmd: list[str], cwd: pathlib.Path | None = None) -> str:
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
     if r.returncode != 0:
-        raise RuntimeError(f"cmd failed ({r.returncode}): {cmd}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}")
+        raise RuntimeError(
+            f"cmd failed ({r.returncode}): {cmd}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        )
     return r.stdout.strip()
 
 
@@ -755,6 +757,7 @@ func main() {
 
 # ---------------- Python benchmark helpers ----------------
 
+
 def py_bench_vm() -> float:
     kinds = [i * 3 + 1 for i in range(256)]
     a = [i * 5 + 2 for i in range(256)]
@@ -839,6 +842,7 @@ def py_bench_vm() -> float:
 
 def py_bench_str_regex() -> float:
     import re
+
     pat = re.compile(r"svc=([a-z]+)\s+lat=([0-9]+)\s+code=([0-9]+)")
     lines = [
         "  2026-12-24 INFO svc=api lat=142 code=200 msg=ok-ok-ok  ",
@@ -864,6 +868,7 @@ def py_bench_str_regex() -> float:
 
 def py_bench_sqlite_wal() -> float:
     import sqlite3
+
     conn = sqlite3.connect(":memory:")
     conn.executescript(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
@@ -892,7 +897,17 @@ def py_bench_sqlite_wal() -> float:
             (svcs[qi & 7], "ERROR", 50),
         )
         js = json.dumps(
-            [{"id": r[0], "ts": r[1], "level": r[2], "service": r[3], "latency": r[4], "msg": r[5]} for r in cur]
+            [
+                {
+                    "id": r[0],
+                    "ts": r[1],
+                    "level": r[2],
+                    "service": r[3],
+                    "latency": r[4],
+                    "msg": r[5],
+                }
+                for r in cur
+            ]
         )
         json_bytes += len(js)
     conn.close()
@@ -906,23 +921,35 @@ def py_bench_polars_1m() -> tuple[float | None, float | None]:
     except ImportError:
         return None, None
     n = 1_000_000
-    df = pl.DataFrame({"i": pl.int_range(0, n, eager=True)}).select([
-        ((pl.col("i") * 7 + 3) % 8).alias("svc"),
-        (500 + ((pl.col("i") * 1103515245 + 12345).abs() % 25000)).alias("price"),
-        (1 + (pl.col("i") * 13) % 50).alias("qty"),
-        (250 + ((pl.col("i") * 1664525 + 1013904223).abs() % 12000)).alias("latency"),
-        pl.when((pl.col("i") % 128) == 0).then(503).otherwise(200).alias("status"),
-    ])
+    df = pl.DataFrame({"i": pl.int_range(0, n, eager=True)}).select(
+        [
+            ((pl.col("i") * 7 + 3) % 8).alias("svc"),
+            (500 + ((pl.col("i") * 1103515245 + 12345).abs() % 25000)).alias("price"),
+            (1 + (pl.col("i") * 13) % 50).alias("qty"),
+            (250 + ((pl.col("i") * 1664525 + 1013904223).abs() % 12000)).alias(
+                "latency"
+            ),
+            pl.when((pl.col("i") % 128) == 0).then(503).otherwise(200).alias("status"),
+        ]
+    )
 
     def run_agg() -> float:
         t0 = time.perf_counter()
-        _ = df.with_columns((pl.col("price") * pl.col("qty")).alias("notional")).group_by("svc").agg([
-            pl.len(),
-            pl.col("notional").sum().alias("notl_sum"),
-            pl.col("latency").sum().alias("lat_sum"),
-            pl.col("latency").max().alias("lat_max"),
-            ((pl.col("status") >= 500) | (pl.col("latency") > 15000)).sum().alias("breaches"),
-        ])
+        _ = (
+            df.with_columns((pl.col("price") * pl.col("qty")).alias("notional"))
+            .group_by("svc")
+            .agg(
+                [
+                    pl.len(),
+                    pl.col("notional").sum().alias("notl_sum"),
+                    pl.col("latency").sum().alias("lat_sum"),
+                    pl.col("latency").max().alias("lat_max"),
+                    ((pl.col("status") >= 500) | (pl.col("latency") > 15000))
+                    .sum()
+                    .alias("breaches"),
+                ]
+            )
+        )
         return (time.perf_counter() - t0) * 1000.0
 
     def run_sort() -> float:
@@ -936,11 +963,17 @@ def py_bench_polars_1m() -> tuple[float | None, float | None]:
 
 def main() -> int:
     if not TEKTITE_BIN.exists():
-        print(f"error: {TEKTITE_BIN} not found; run `cargo build --release -p tektite-cli` first", file=sys.stderr)
+        print(
+            f"error: {TEKTITE_BIN} not found; run `cargo build --release -p tektite-cli` first",
+            file=sys.stderr,
+        )
         return 1
 
     print(f"Building reference binaries (Tektite={TEKTITE_BIN})...")
-    run_checked(["cargo", "build", "--release", "--bin", "rust_realworld_full"], cwd=RUST_REF_DIR)
+    run_checked(
+        ["cargo", "build", "--release", "--bin", "rust_realworld_full"],
+        cwd=RUST_REF_DIR,
+    )
     rust_bin = RUST_REF_DIR / "target/release/rust_realworld_full"
 
     has_go = shutil.which("go") is not None
@@ -961,17 +994,35 @@ def main() -> int:
         tek_redis = td / "tek_redis"
         tek_par = td / "tek_par_1m"
 
-        run_checked([str(TEKTITE_BIN), "build", "--release", str(tek_vm_src), "-o", str(tek_vm)])
-        run_checked([str(TEKTITE_BIN), "build", "--release", str(tek_sr_src), "-o", str(tek_sr)])
-        run_checked([str(TEKTITE_BIN), "build", "--release", str(tek_sq_src), "-o", str(tek_sq)])
-        run_checked([
-            str(TEKTITE_BIN), "build", "--release",
-            str(ROOT / "examples/64_mini_redis_resp_server.tek"), "-o", str(tek_redis),
-        ])
-        run_checked([
-            str(TEKTITE_BIN), "build", "--release",
-            str(ROOT / "examples/65_parallel_analytics_1m.tek"), "-o", str(tek_par),
-        ])
+        run_checked(
+            [str(TEKTITE_BIN), "build", "--release", str(tek_vm_src), "-o", str(tek_vm)]
+        )
+        run_checked(
+            [str(TEKTITE_BIN), "build", "--release", str(tek_sr_src), "-o", str(tek_sr)]
+        )
+        run_checked(
+            [str(TEKTITE_BIN), "build", "--release", str(tek_sq_src), "-o", str(tek_sq)]
+        )
+        run_checked(
+            [
+                str(TEKTITE_BIN),
+                "build",
+                "--release",
+                str(ROOT / "examples/64_mini_redis_resp_server.tek"),
+                "-o",
+                str(tek_redis),
+            ]
+        )
+        run_checked(
+            [
+                str(TEKTITE_BIN),
+                "build",
+                "--release",
+                str(ROOT / "examples/65_parallel_analytics_1m.tek"),
+                "-o",
+                str(tek_par),
+            ]
+        )
 
         go_bin = None
         if has_go:
@@ -995,14 +1046,16 @@ def main() -> int:
             d = json.loads(run_checked([str(go_bin), "vm"]))
             return d["us"] / 1000.0
 
-        results.append({
-            "name": "Bytecode VM 5M (Full RT)",
-            "tek_ms": median_ms(tek_vm_run),
-            "rust_ms": median_ms(rs_vm_run),
-            "go_ms": median_ms(go_vm_run) if go_bin else None,
-            "py_ms": median_ms(py_bench_vm, runs=3),
-            "py_label": "Python 3.14",
-        })
+        results.append(
+            {
+                "name": "Bytecode VM 5M (Full RT)",
+                "tek_ms": median_ms(tek_vm_run),
+                "rust_ms": median_ms(rs_vm_run),
+                "go_ms": median_ms(go_vm_run) if go_bin else None,
+                "py_ms": median_ms(py_bench_vm, runs=3),
+                "py_label": "Python 3.14",
+            }
+        )
 
         # 2. Full-Runtime String + Regex Pipeline (50k lines)
         def tek_sr_run():
@@ -1017,14 +1070,16 @@ def main() -> int:
             d = json.loads(run_checked([str(go_bin), "str_regex"]))
             return d["us"] / 1000.0
 
-        results.append({
-            "name": "Str + Regex Pipeline (50k)",
-            "tek_ms": median_ms(tek_sr_run),
-            "rust_ms": median_ms(rs_sr_run),
-            "go_ms": median_ms(go_sr_run) if go_bin else None,
-            "py_ms": median_ms(py_bench_str_regex, runs=3),
-            "py_label": "Python re",
-        })
+        results.append(
+            {
+                "name": "Str + Regex Pipeline (50k)",
+                "tek_ms": median_ms(tek_sr_run),
+                "rust_ms": median_ms(rs_sr_run),
+                "go_ms": median_ms(go_sr_run) if go_bin else None,
+                "py_ms": median_ms(py_bench_str_regex, runs=3),
+                "py_label": "Python re",
+            }
+        )
 
         # 3. SQLite WAL 10k Prepared Ingest + 100 JSON Queries
         sq_ref_bytes = [0]
@@ -1038,23 +1093,25 @@ def main() -> int:
         def tek_sq_run():
             d = json.loads(run_checked([str(tek_sq)]))
             if sq_ref_bytes[0]:
-                assert d["json_bytes"] == sq_ref_bytes[0], (
-                    f"sqlite parity mismatch: tek={d['json_bytes']} vs rust={sq_ref_bytes[0]}"
-                )
+                assert (
+                    d["json_bytes"] == sq_ref_bytes[0]
+                ), f"sqlite parity mismatch: tek={d['json_bytes']} vs rust={sq_ref_bytes[0]}"
             else:
                 assert d["json_bytes"] > 10000, f"unexpected tek sqlite json_bytes: {d}"
             return d["us"] / 1000.0
 
         rs_sq_ms = median_ms(rs_sq_run)
         tek_sq_ms = median_ms(tek_sq_run)
-        results.append({
-            "name": "SQLite WAL 10k + 100 JSON",
-            "tek_ms": tek_sq_ms,
-            "rust_ms": rs_sq_ms,
-            "go_ms": None,
-            "py_ms": median_ms(py_bench_sqlite_wal, runs=5),
-            "py_label": "Py sqlite3",
-        })
+        results.append(
+            {
+                "name": "SQLite WAL 10k + 100 JSON",
+                "tek_ms": tek_sq_ms,
+                "rust_ms": rs_sq_ms,
+                "go_ms": None,
+                "py_ms": median_ms(py_bench_sqlite_wal, runs=5),
+                "py_label": "Py sqlite3",
+            }
+        )
 
         # 4. Loopback Pipelined TCP RESP2 Server (64,000 cmds, pipe=64)
         def tek_resp_run():
@@ -1076,37 +1133,70 @@ def main() -> int:
             assert d["srv_cmds"] == 64000
             return d["us"] / 1000.0
 
-        results.append({
-            "name": "Mini-Redis TCP (64k pipe)",
-            "tek_ms": median_ms(tek_resp_run, runs=3),
-            "rust_ms": median_ms(rs_resp_run, runs=3),
-            "go_ms": median_ms(go_resp_run, runs=3) if go_bin else None,
-            "py_ms": None,
-            "py_label": "-",
-        })
+        results.append(
+            {
+                "name": "Mini-Redis TCP (64k pipe)",
+                "tek_ms": median_ms(tek_resp_run, runs=3),
+                "rust_ms": median_ms(rs_resp_run, runs=3),
+                "go_ms": median_ms(go_resp_run, runs=3) if go_bin else None,
+                "py_ms": None,
+                "py_label": "-",
+            }
+        )
 
         # 5. Multi-Threaded 1M-Row Parallel Columnar Analytics (Transform+GroupBy AND Exact Sort)
-        tek_par_runs = [json.loads(run_checked([str(tek_par), "--rows", "1000000", "--json"])) for _ in range(5)]
-        rs_par_runs = [json.loads(run_checked([str(rust_bin), "par_analytics_1m"])) for _ in range(5)]
-        go_par_runs = [json.loads(run_checked([str(go_bin), "par_analytics_1m"])) for _ in range(5)] if go_bin else None
+        tek_par_runs = [
+            json.loads(run_checked([str(tek_par), "--rows", "1000000", "--json"]))
+            for _ in range(5)
+        ]
+        rs_par_runs = [
+            json.loads(run_checked([str(rust_bin), "par_analytics_1m"]))
+            for _ in range(5)
+        ]
+        go_par_runs = (
+            [
+                json.loads(run_checked([str(go_bin), "par_analytics_1m"]))
+                for _ in range(5)
+            ]
+            if go_bin
+            else None
+        )
         pl_agg_ms, pl_sort_ms = py_bench_polars_1m()
 
-        results.append({
-            "name": "1M Par4 Transform+GroupBy",
-            "tek_ms": statistics.median(d["agg_4t_us"] / 1000.0 for d in tek_par_runs),
-            "rust_ms": statistics.median(d["agg_us"] / 1000.0 for d in rs_par_runs),
-            "go_ms": statistics.median(d["agg_us"] / 1000.0 for d in go_par_runs) if go_par_runs else None,
-            "py_ms": pl_agg_ms,
-            "py_label": "Polars",
-        })
-        results.append({
-            "name": "1M Exact Sort+Percentiles",
-            "tek_ms": statistics.median(d["radix_sort_us"] / 1000.0 for d in tek_par_runs),
-            "rust_ms": statistics.median(d["sort_us"] / 1000.0 for d in rs_par_runs),
-            "go_ms": statistics.median(d["sort_us"] / 1000.0 for d in go_par_runs) if go_par_runs else None,
-            "py_ms": pl_sort_ms,
-            "py_label": "Polars",
-        })
+        results.append(
+            {
+                "name": "1M Par4 Transform+GroupBy",
+                "tek_ms": statistics.median(
+                    d["agg_4t_us"] / 1000.0 for d in tek_par_runs
+                ),
+                "rust_ms": statistics.median(d["agg_us"] / 1000.0 for d in rs_par_runs),
+                "go_ms": (
+                    statistics.median(d["agg_us"] / 1000.0 for d in go_par_runs)
+                    if go_par_runs
+                    else None
+                ),
+                "py_ms": pl_agg_ms,
+                "py_label": "Polars",
+            }
+        )
+        results.append(
+            {
+                "name": "1M Exact Sort+Percentiles",
+                "tek_ms": statistics.median(
+                    d["radix_sort_us"] / 1000.0 for d in tek_par_runs
+                ),
+                "rust_ms": statistics.median(
+                    d["sort_us"] / 1000.0 for d in rs_par_runs
+                ),
+                "go_ms": (
+                    statistics.median(d["sort_us"] / 1000.0 for d in go_par_runs)
+                    if go_par_runs
+                    else None
+                ),
+                "py_ms": pl_sort_ms,
+                "py_label": "Polars",
+            }
+        )
 
         print()
         hdr = f"{'Workload':<27} | {'Tek ms':>8} | {'Rust ms':>8} | {'Go ms':>8} | {'Py/Pl ms':>9} | {'vs Rust':>8} | {'vs Go':>8} | {'vs Py/Pl':>9}"
@@ -1123,7 +1213,9 @@ def main() -> int:
             vr = f"{rs / tk:7.2f}x" if rs is not None else f"{'-':>8}"
             vg = f"{go / tk:7.2f}x" if go is not None else f"{'-':>8}"
             vp = f"{py / tk:8.2f}x" if py is not None else f"{'-':>9}"
-            print(f"{r['name']:<27} | {tk:8.2f} | {rs_s} | {go_s} | {py_s} | {vr} | {vg} | {vp}")
+            print(
+                f"{r['name']:<27} | {tk:8.2f} | {rs_s} | {go_s} | {py_s} | {vr} | {vg} | {vp}"
+            )
         print()
         print(json.dumps(results, indent=2))
     return 0

@@ -18,7 +18,16 @@ const N = Number(process.argv[4] || 10000);
 const wasmBytes = fs.readFileSync(wasmPath);
 const bootJs = fs.readFileSync(bootJsPath, 'utf8');
 
-const services = ['edge-gw', 'auth-api', 'billing-svc', 'ingest-pipe', 'ml-infer', 'search-idx', 'storage-node', 'api-core'];
+const services = [
+  'edge-gw',
+  'auth-api',
+  'billing-svc',
+  'ingest-pipe',
+  'ml-infer',
+  'search-idx',
+  'storage-node',
+  'api-core',
+];
 const regions = ['us-east', 'us-west', 'eu-west', 'ap-tokyo'];
 const statuses = ['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'degraded', 'down'];
 const rows = [];
@@ -39,17 +48,52 @@ function makeEl(sel) {
   let e = els.get(sel);
   if (!e) {
     e = {
-      sel, textContent: '', innerHTML: '', value: '', checked: false,
-      attrs: new Map(), style: {}, listeners: new Map(),
-      classList: { s: new Set(), add(c) { this.s.add(c); }, remove(c) { this.s.delete(c); }, toggle(c, on) { if (on) this.s.add(c); else this.s.delete(c); }, contains(c) { return this.s.has(c); } },
-      setAttribute(k, v) { this.attrs.set(k, String(v)); },
-      getAttribute(k) { return this.attrs.get(k) ?? null; },
-      addEventListener(ev, fn) { this.listeners.set(ev, fn); },
-      querySelectorAll() { return []; },
-      closest() { return null; },
-      contains() { return true; },
+      sel,
+      textContent: '',
+      innerHTML: '',
+      value: '',
+      checked: false,
+      attrs: new Map(),
+      style: {},
+      listeners: new Map(),
+      classList: {
+        s: new Set(),
+        add(c) {
+          this.s.add(c);
+        },
+        remove(c) {
+          this.s.delete(c);
+        },
+        toggle(c, on) {
+          if (on) this.s.add(c);
+          else this.s.delete(c);
+        },
+        contains(c) {
+          return this.s.has(c);
+        },
+      },
+      setAttribute(k, v) {
+        this.attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return this.attrs.get(k) ?? null;
+      },
+      addEventListener(ev, fn) {
+        this.listeners.set(ev, fn);
+      },
+      querySelectorAll() {
+        return [];
+      },
+      closest() {
+        return null;
+      },
+      contains() {
+        return true;
+      },
       focus() {},
-      getBoundingClientRect() { return { left: 0, top: 0, right: 100, bottom: 30, width: 100, height: 30 }; },
+      getBoundingClientRect() {
+        return { left: 0, top: 0, right: 100, bottom: 30, width: 100, height: 30 };
+      },
     };
     els.set(sel, e);
   }
@@ -60,8 +104,32 @@ const ls = new Map();
 let capturedExports = null;
 
 const sandbox = {
-  console, performance, TextDecoder, TextEncoder, Intl, URL, BigInt, Uint8Array, Int32Array, ArrayBuffer, Map, Set, RegExp, JSON, Math, Number, String, Array, Object, Error, Promise, Date,
-  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  console,
+  performance,
+  TextDecoder,
+  TextEncoder,
+  Intl,
+  URL,
+  BigInt,
+  Uint8Array,
+  Int32Array,
+  ArrayBuffer,
+  Map,
+  Set,
+  RegExp,
+  JSON,
+  Math,
+  Number,
+  String,
+  Array,
+  Object,
+  Error,
+  Promise,
+  Date,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
   navigator: { onLine: true, clipboard: { writeText: () => {} } },
   location: { hash: '#/' },
   localStorage: {
@@ -110,11 +178,28 @@ const ws = (s) => {
   new Uint8Array(mem.buffer, p, b.length).set(b);
   return (BigInt(p) << 32n) | BigInt(b.length);
 };
-const run = (fn) => { const m = mark(); try { return ex[fn](); } finally { reset(m); } };
-const runStr = (fn, s) => { const m = mark(); try { return ex[fn](ws(s)); } finally { reset(m); } };
+const run = (fn) => {
+  const m = mark();
+  try {
+    return ex[fn]();
+  } finally {
+    reset(m);
+  }
+};
+const runStr = (fn, s) => {
+  const m = mark();
+  try {
+    return ex[fn](ws(s));
+  } finally {
+    reset(m);
+  }
+};
 const clickSort = (field) => {
   const fn = makeEl('#grid-head').listeners.get('click');
-  const btn = { dataset: { action: 'sort', id: field }, getAttribute: (k) => (k === 'data-id' ? field : (k === 'data-action' ? 'sort' : null)) };
+  const btn = {
+    dataset: { action: 'sort', id: field },
+    getAttribute: (k) => (k === 'data-id' ? field : k === 'data-action' ? 'sort' : null),
+  };
   fn({ target: { closest: () => btn }, preventDefault() {} });
 };
 
@@ -157,17 +242,23 @@ const scrollFrameMs = (performance.now() - t5) / 100;
 const afterMark = mark();
 assert.equal(afterMark, baselineMark, `WASM arena leaked ${afterMark - baselineMark} bytes!`);
 
-console.log(JSON.stringify({
-  rows: loaded,
-  wasm_bytes: wasmBytes.length,
-  payload_kb: Math.round(payload.length / 1024),
-  load_10k_ms: +loadMs.toFixed(2),
-  filter_dsl_ms: +filterDslMs.toFixed(2),
-  filter_dsl_matched: matchedDsl,
-  filter_text_ms: +filterTextMs.toFixed(2),
-  filter_text_matched: matchedText,
-  sort_num_10k_ms: +sortNumMs.toFixed(2),
-  sort_str_10k_ms: +sortStrMs.toFixed(2),
-  scroll_frame_40rows_ms: +scrollFrameMs.toFixed(3),
-  arena_leak_bytes: afterMark - baselineMark,
-}, null, 2));
+console.log(
+  JSON.stringify(
+    {
+      rows: loaded,
+      wasm_bytes: wasmBytes.length,
+      payload_kb: Math.round(payload.length / 1024),
+      load_10k_ms: +loadMs.toFixed(2),
+      filter_dsl_ms: +filterDslMs.toFixed(2),
+      filter_dsl_matched: matchedDsl,
+      filter_text_ms: +filterTextMs.toFixed(2),
+      filter_text_matched: matchedText,
+      sort_num_10k_ms: +sortNumMs.toFixed(2),
+      sort_str_10k_ms: +sortStrMs.toFixed(2),
+      scroll_frame_40rows_ms: +scrollFrameMs.toFixed(3),
+      arena_leak_bytes: afterMark - baselineMark,
+    },
+    null,
+    2,
+  ),
+);

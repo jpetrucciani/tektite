@@ -326,6 +326,8 @@ pub static TK_RT_STR_CHUNKS: [std::sync::atomic::AtomicPtr<TkRtStrView>; TK_RT_S
 pub static TK_RT_STR_LEN: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 pub static TK_RT_STR_FAST_OK: AtomicU64 = AtomicU64::new(1);
+#[unsafe(no_mangle)]
+pub static TK_RT_CSTR_FAST_OK: AtomicU64 = AtomicU64::new(1);
 
 /// C11-allocated lock-free string chunks (`0x7E` single-thread / pre-spawn + `0x7D` per-thread MT),
 /// readable directly from Rust `with_str` / `with_str2` / `with_str3` with zero FFI / RwLock!
@@ -7425,6 +7427,56 @@ pub extern "C" fn tk_rt_buf_find_byte_range(h: i64, needle: i64, start: i64, end
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_find_bytes_range(
+    hh: i64,
+    hoff: i64,
+    hlen: i64,
+    nh: i64,
+    noff: i64,
+    nlen: i64,
+) -> i64 {
+    if hoff < 0 || hlen < 0 || noff < 0 || nlen < 0 {
+        return -1;
+    }
+    let Ok(t) = buf_table().lock() else {
+        return -1;
+    };
+    let (Some(hv), Some(nv)) = (t.get(&hh), t.get(&nh)) else {
+        return -1;
+    };
+    let (hs, hl, ns, nl) = (hoff as usize, hlen as usize, noff as usize, nlen as usize);
+    if hs > hv.len() || hl > hv.len() - hs || ns > nv.len() || nl > nv.len() - ns {
+        return -1;
+    }
+    if nl == 0 {
+        return hoff;
+    }
+    if nl > hl {
+        return -1;
+    }
+    let hay = &hv[hs..hs + hl];
+    let ndl = &nv[ns..ns + nl];
+    if nl == 1 {
+        return memchr::memchr(ndl[0], hay).map_or(-1, |p| (hs + p) as i64);
+    }
+    let first = ndl[0];
+    let last = ndl[nl - 1];
+    let limit = hl - nl;
+    let mut pos = 0usize;
+    while pos <= limit {
+        let Some(rel) = memchr::memchr(first, &hay[pos..=limit]) else {
+            return -1;
+        };
+        let idx = pos + rel;
+        if hay[idx + nl - 1] == last && (nl == 2 || hay[idx + 1..idx + nl - 1] == ndl[1..nl - 1]) {
+            return (hs + idx) as i64;
+        }
+        pos = idx + 1;
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_buf_parse_i64_range(h: i64, off: i64, len: i64, defv: i64) -> i64 {
     if off < 0 || len <= 0 {
         return defv;
@@ -8137,6 +8189,18 @@ pub extern "C" fn tk_rt_arr_push4(h: i64, v0: i64, v1: i64, v2: i64, v3: i64) ->
     {
         let base = v.len() as i64;
         v.extend_from_slice(&[v0, v1, v2, v3]);
+        return base;
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_push5(h: i64, v0: i64, v1: i64, v2: i64, v3: i64, v4: i64) -> i64 {
+    if let Ok(mut t) = arr_table().lock()
+        && let Some(v) = t.get_mut(&h)
+    {
+        let base = v.len() as i64;
+        v.extend_from_slice(&[v0, v1, v2, v3, v4]);
         return base;
     }
     -1

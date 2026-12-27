@@ -984,6 +984,39 @@ impl<'a> MirBuilder<'a> {
         }
     }
 
+    fn expr_is_pure_scalar(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Null => true,
+            ExprKind::Ident(name) => {
+                if let Some(&lid) = self.name_to_local.get(name) {
+                    matches!(
+                        self.locals[lid.0 as usize].ty,
+                        MirType::I64
+                            | MirType::U64
+                            | MirType::F64
+                            | MirType::F32
+                            | MirType::Bool
+                            | MirType::I32
+                            | MirType::U32
+                            | MirType::U16
+                            | MirType::U8
+                    )
+                } else {
+                    self.env.const_scalars.contains_key(name)
+                }
+            }
+            ExprKind::Unary { op, expr } => {
+                matches!(op, UnaryOp::Not | UnaryOp::Neg) && self.expr_is_pure_scalar(expr)
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                !matches!(op, BinaryOp::Div | BinaryOp::Rem | BinaryOp::Coalesce)
+                    && self.expr_is_pure_scalar(lhs)
+                    && self.expr_is_pure_scalar(rhs)
+            }
+            _ => false,
+        }
+    }
+
     fn bitcast_to_i64_slot(&mut self, v: VReg, ty: &MirType) -> VReg {
         if *ty == MirType::F64 {
             let bits = self.new_vreg(MirType::I64);
@@ -3583,6 +3616,52 @@ impl<'a> MirBuilder<'a> {
                 }
             },
             ExprKind::Binary { op, lhs, rhs } => {
+                // Short-circuit `&&` / `||` whenever `rhs` is not a pure scalar expression
+                // (e.g. contains memory loads, slice indexing, calls, division, or control flow).
+                // This preserves standard short-circuit semantics AND lets C11/LLVM eliminate
+                // bounds checks when the LHS is a bounds guard (`best_ask < 256 && ask_qty[best_ask] == 0`),
+                // while keeping pure scalar comparisons (`x >= 0 && x < n`) branchless.
+                if matches!(op, BinaryOp::And | BinaryOp::Or) && !self.expr_is_pure_scalar(rhs) {
+                    let is_and = *op == BinaryOp::And;
+                    let res_lid = self.alloc_local(
+                        if is_and { "__sc_and" } else { "__sc_or" },
+                        MirType::Bool,
+                        true,
+                        false,
+                    );
+                    let init_v = self.new_vreg(MirType::Bool);
+                    self.push_inst(MirInst::ConstBool(init_v, !is_and));
+                    self.push_inst(MirInst::StoreLocal(res_lid, init_v));
+                    let (lv, _) = self.lower_expr(lhs);
+                    let rhs_bb = self.new_block();
+                    let merge_bb = self.new_block();
+                    if is_and {
+                        self.set_term(Terminator::Branch {
+                            cond: lv,
+                            then_bb: rhs_bb,
+                            else_bb: merge_bb,
+                        });
+                    } else {
+                        self.set_term(Terminator::Branch {
+                            cond: lv,
+                            then_bb: merge_bb,
+                            else_bb: rhs_bb,
+                        });
+                    }
+                    self.cur_bb = rhs_bb;
+                    let (rv, _) = self.lower_expr(rhs);
+                    self.push_inst(MirInst::StoreLocal(res_lid, rv));
+                    if matches!(
+                        self.blocks[self.cur_bb.0 as usize].term,
+                        Terminator::Return(None)
+                    ) {
+                        self.set_term(Terminator::Jump(merge_bb));
+                    }
+                    self.cur_bb = merge_bb;
+                    let out = self.new_vreg(MirType::Bool);
+                    self.push_inst(MirInst::LoadLocal(out, res_lid));
+                    return (out, MirType::Bool);
+                }
                 // Short-circuiting null / Option / Result coalescing `lhs ?? rhs`
                 if *op == BinaryOp::Coalesce {
                     let (lv, lty) = self.lower_expr(lhs);

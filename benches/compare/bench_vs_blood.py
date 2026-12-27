@@ -39,12 +39,16 @@ def find_clang() -> str:
 BLOOD_ENV = {**os.environ, "BLOOD_CC": find_clang()}
 
 
-def timed(cmd: list[str], cwd: pathlib.Path | None = None, env: dict | None = None) -> tuple[float, str]:
+def timed(
+    cmd: list[str], cwd: pathlib.Path | None = None, env: dict | None = None
+) -> tuple[float, str]:
     t0 = time.perf_counter()
     r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
     dt = (time.perf_counter() - t0) * 1000.0
     if r.returncode != 0:
-        raise RuntimeError(f"Failed ({r.returncode}): {' '.join(cmd)}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}")
+        raise RuntimeError(
+            f"Failed ({r.returncode}): {' '.join(cmd)}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        )
     return dt, r.stdout.strip()
 
 
@@ -549,20 +553,41 @@ def main() -> None:
             tek_bin = tmp / f"{slug}_tek"
             tek_src.write_text(w["tek"])
             timed([str(TEK), "check", str(tek_src)])
-            tek_check_ms = round(statistics.median([timed([str(TEK), "check", str(tek_src)])[0] for _ in range(3)]), 2)
-            tek_build_ms, _ = timed([str(TEK), "build", "--release", str(tek_src), "-o", str(tek_bin)])
+            tek_check_ms = round(
+                statistics.median(
+                    [timed([str(TEK), "check", str(tek_src)])[0] for _ in range(3)]
+                ),
+                2,
+            )
+            tek_build_ms, _ = timed(
+                [str(TEK), "build", "--release", str(tek_src), "-o", str(tek_bin)]
+            )
             tek_ms, tek_out = bench_bin([str(tek_bin)])
             tek_kb = round(tek_bin.stat().st_size / 1024.0, 1)
 
             # 2. Blood 0.0.19
             bdir = tmp / f"{slug}_blood_pkg"
             bdir.mkdir()
-            (bdir / "package.blood").write_text('Package {\n    name: "bench"\n    version: "0.1.0"\n    entry: "bench.main"\n}\n')
+            (bdir / "package.blood").write_text(
+                'Package {\n    name: "bench"\n    version: "0.1.0"\n    entry: "bench.main"\n}\n'
+            )
             (bdir / "main.blood").write_text(w["blood"])
             blood_bin = tmp / f"{slug}_blood"
             timed([str(BLOOD), "check"], cwd=bdir, env=BLOOD_ENV)
-            blood_check_ms = round(statistics.median([timed([str(BLOOD), "check"], cwd=bdir, env=BLOOD_ENV)[0] for _ in range(3)]), 2)
-            blood_build_ms, _ = timed([str(BLOOD), "build", "--release", "-o", str(blood_bin)], cwd=bdir, env=BLOOD_ENV)
+            blood_check_ms = round(
+                statistics.median(
+                    [
+                        timed([str(BLOOD), "check"], cwd=bdir, env=BLOOD_ENV)[0]
+                        for _ in range(3)
+                    ]
+                ),
+                2,
+            )
+            blood_build_ms, _ = timed(
+                [str(BLOOD), "build", "--release", "-o", str(blood_bin)],
+                cwd=bdir,
+                env=BLOOD_ENV,
+            )
             blood_ms, blood_out = bench_bin([str(blood_bin)])
             blood_kb = round(blood_bin.stat().st_size / 1024.0, 1)
 
@@ -588,11 +613,19 @@ def main() -> None:
                 py_src = tmp / f"{slug}.py"
                 py_src.write_text(w["py"])
                 py_ms, py_out = bench_bin(["python3", str(py_src)], runs=3)
-                assert py_out == tek_out, f"py mismatch on {w['name']}: {py_out!r} vs {tek_out!r}"
+                assert (
+                    py_out == tek_out
+                ), f"py mismatch on {w['name']}: {py_out!r} vs {tek_out!r}"
 
-            assert blood_out == tek_out, f"blood mismatch on {w['name']}: {blood_out!r} vs {tek_out!r}"
-            assert rs_out == tek_out, f"rust mismatch on {w['name']}: {rs_out!r} vs {tek_out!r}"
-            assert go_out == tek_out, f"go mismatch on {w['name']}: {go_out!r} vs {tek_out!r}"
+            assert (
+                blood_out == tek_out
+            ), f"blood mismatch on {w['name']}: {blood_out!r} vs {tek_out!r}"
+            assert (
+                rs_out == tek_out
+            ), f"rust mismatch on {w['name']}: {rs_out!r} vs {tek_out!r}"
+            assert (
+                go_out == tek_out
+            ), f"go mismatch on {w['name']}: {go_out!r} vs {tek_out!r}"
 
             rows.append(
                 {

@@ -4083,3 +4083,323 @@ fn main() -> i64 {{
         String::from_utf8_lossy(&r.stderr)
     );
 }
+
+#[test]
+fn snek_wave6_core_cstr_fast_threaded_vec_pure_reload_arr_push5_and_find_bytes() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let src = td.path().join("wave6.tek");
+    std::fs::write(
+        &src,
+        r#"
+fn pure_helper(a: i64, b: i64) -> i64 {
+    return (a * 31 + b) ^ 17
+}
+
+#[threaded_dispatch]
+fn run_vm(code: i64, regs: i64, objs: i64, frames: i64, extra1: i64, extra2: i64) -> i64 {
+    var pc: i64 = 0
+    var acc: i64 = 0
+    while pc < arr_len(code) {
+        let op = arr_get(code, pc)
+        match op {
+            0 => {
+                acc = acc + pure_helper(arr_get(regs, 0), arr_get(extra1, 0))
+                pc = pc + 1
+            }
+            1 => {
+                let _ = arr_set(regs, 1, acc + arr_get(frames, 0) + arr_get(extra2, 0))
+                pc = pc + 1
+            }
+            2 => {
+                let base = arr_push5(objs, 10, 20, 30, 40, acc)
+                acc = acc + base + arr_get(objs, base + 4)
+                pc = pc + 1
+            }
+            3 => { pc = pc + 1 }
+            4 => { pc = pc + 1 }
+            5 => { pc = pc + 1 }
+            6 => { pc = pc + 1 }
+            7 => { pc = pc + 1 }
+            _ => { break }
+        }
+    }
+    return acc + arr_get(regs, 1)
+}
+
+fn check_find_bytes() -> i64 {
+    let hay = buf_from_str("GET /api/v1?a=1 HTTP/1.1\r\nHost: localhost\r\nX-Foo: bar\r\n\r\nBODY_END")
+    let crlf = buf_from_str("\r\n")
+    let crlf2 = buf_from_str("\r\n\r\n")
+    let slash = buf_from_str("/")
+    let host = buf_from_str("Host: ")
+    let missing = buf_from_str("NOTHERE")
+
+    let p_slash = buf_find_bytes_range(hay, 0, buf_len(hay), slash, 0, 1)
+    let p_crlf = buf_find_bytes_range(hay, 0, buf_len(hay), crlf, 0, 2)
+    let p_crlf2 = buf_find_bytes_range(hay, 0, buf_len(hay), crlf2, 0, 4)
+    let p_host = buf_find_bytes_range(hay, p_crlf + 2, 20, host, 0, 6)
+    let p_miss = buf_find_bytes_range(hay, 0, buf_len(hay), missing, 0, 7)
+    let p_same = buf_find_bytes_range(hay, 10, 50, hay, 24, 2) // "\r\n" from same buffer
+    let p_empty = buf_find_bytes_range(hay, 5, 10, crlf, 0, 0)
+    let p_oob = buf_find_bytes_range(hay, 0, 9999, crlf, 0, 2)
+
+    let _ = buf_free(hay)
+    let _ = buf_free(crlf)
+    let _ = buf_free(crlf2)
+    let _ = buf_free(slash)
+    let _ = buf_free(host)
+    let _ = buf_free(missing)
+
+    if p_slash == 4 && p_crlf == 24 && p_crlf2 == 53 && p_host == 26 && p_miss == -1 && p_same == 24 && p_empty == 5 && p_oob == -1 {
+        return 1
+    }
+    return 0
+}
+
+fn check_core_fast_strings() -> i64 {
+    // Uses CoreSlim tier (`base64_encode_buf` / `str_to_lower` / `buf_to_str`) so `core_abi.rs`
+    // is linked and `TK_RT_CSTR_FAST_OK` drives 0x7E fast-string allocations.
+    let m = str_arena_mark()
+    let b = buf_from_str("Hello, World! Tektite Fast Strings")
+    var ok_sum: i64 = 0
+    var i: i64 = 0
+    while i < 64 {
+        let s = buf_to_str(b, 0, buf_len(b))
+        let lo = str_to_lower(s)
+        ok_sum = ok_sum + str_len(lo)
+        i = i + 1
+    }
+    let _ = buf_free(b)
+    let _ = str_arena_reset(m)
+    // Verify CoreSlim linking by using a lightweight runtime-core intrinsic
+    let h = env_get("TK_NONEXISTENT_WAVE6_VAR")
+    return ok_sum + str_len(h)
+}
+
+pub fn main() -> i64 {
+    let code = arr_new(8)
+    let _ = arr_push(code, 0)
+    let _ = arr_push(code, 1)
+    let _ = arr_push(code, 2)
+    let _ = arr_push(code, 9)
+    let regs = arr_new(4)
+    let _ = arr_push(regs, 5)
+    let _ = arr_push(regs, 0)
+    let objs = arr_new(16)
+    let frames = arr_new(4)
+    let _ = arr_push(frames, 11)
+    let extra1 = arr_new(4)
+    let _ = arr_push(extra1, 3)
+    let extra2 = arr_new(4)
+    let _ = arr_push(extra2, 7)
+
+    let vm_res = run_vm(code, regs, objs, frames, extra1, extra2)
+    let fb_ok = check_find_bytes()
+    let str_sum = check_core_fast_strings()
+    let obj_ok = arr_len(objs) == 5 && arr_get(objs, 0) == 10 && arr_get(objs, 3) == 40
+    let _ = stdout_write(f"WAVE6 vm={vm_res} fb={fb_ok} str={str_sum} obj={obj_ok}\n")
+    return 0
+}
+"#,
+    )
+    .expect("write wave6");
+
+    // 1. JIT run
+    let jit = tektite_cmd()
+        .args(["run", "--no-cache", src.to_str().unwrap()])
+        .output()
+        .expect("run jit wave6");
+    let jit_out = String::from_utf8_lossy(&jit.stdout).to_string();
+    assert!(
+        jit.status.success() && jit_out.contains("fb=1 str=2176 obj=true"),
+        "JIT wave6 failed:\nstdout={jit_out}\nstderr={}",
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 2. Release C11 AOT build (with TEKTITE_KEEP_C=1 to inspect generated C11 invariants!)
+    let bin = td.path().join("wave6_rel");
+    let b = tektite_cmd()
+        .env("TEKTITE_KEEP_C", "1")
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build release wave6");
+    assert!(
+        b.status.success(),
+        "release build wave6 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&b.stdout),
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let c_src = std::fs::read_to_string(bin.with_extension("rel.c")).expect("read wave6.rel.c");
+    assert!(
+        c_src.contains("optimize(\"no-crossjumping\", \"no-tree-vectorize\")"),
+        "expected no-tree-vectorize on TK_THREADED_DISPATCH_FN"
+    );
+    assert!(
+        c_src.contains("TK_RT_CSTR_FAST_OK"),
+        "expected TK_RT_CSTR_FAST_OK in CoreSlim C11 output"
+    );
+    assert!(
+        c_src.contains("tk_arr_push5_ptr("),
+        "expected shadowed tk_arr_push5_ptr in run_vm"
+    );
+    assert!(
+        c_src.contains("tk_buf_find_sub_raw("),
+        "expected shadowed tk_buf_find_sub_raw for buf_find_bytes_range"
+    );
+    // Verify pure_helper call inside run_vm does NOT emit an arr table-gen reload
+    // (function prologue initializes `_tk_arr_gen = tk_arr_table_gen_load()` once,
+    // and zero call sites should emit `_tk_ag != _tk_arr_gen` reloads).
+    let vm_fn_start = c_src.rfind("tk_fn_run_vm(").expect("tk_fn_run_vm def");
+    let vm_fn_body = &c_src[vm_fn_start..];
+    let vm_fn_end = vm_fn_body.find("\n}\n").unwrap_or(vm_fn_body.len());
+    let vm_fn_slice = &vm_fn_body[..vm_fn_end];
+    assert!(
+        !vm_fn_slice.contains("_tk_ag != _tk_arr_gen"),
+        "pure_helper inside run_vm should not trigger post-call arr reload:\n{vm_fn_slice}"
+    );
+
+    let r = Command::new(&bin).output().expect("run release wave6");
+    let rel_out = String::from_utf8_lossy(&r.stdout).to_string();
+    assert!(
+        r.status.success() && rel_out == jit_out,
+        "release wave6 mismatch:\nJIT={jit_out}\nREL={rel_out}\nstderr={}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+}
+
+#[test]
+fn short_circuit_and_or_slice_unaligned_and_buf_lim_bounds_parity() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let src = td.path().join("sc_and_buf_lim.tek");
+    std::fs::write(
+        &src,
+        r#"
+fn bump(counter: SliceMut<i64>, ret: bool) -> bool {
+    counter[0] = counter[0] + 1
+    return ret
+}
+
+fn scan_nonzero(xs: Slice<i64>, start: i64) -> i64 {
+    var i = start
+    while i < xs.len() && xs[i] == 0 {
+        i = i + 1
+    }
+    return i
+}
+
+fn check_buf_edges() -> i64 {
+    // Tiny buffers (< 4 bytes and < 8 bytes) must safely ignore writes and return 0 on reads.
+    let b3 = bytebuf_new(3)
+    let _ = buf_resize(b3, 3)
+    let _ = buf_write_u32_le(b3, 0, 12345)
+    let _ = buf_write_u64_le(b3, 0, 99999)
+    let r3a = buf_read_u32_le(b3, 0)
+    let r3b = buf_read_u64_le(b3, 0)
+    let _ = buf_free(b3)
+
+    let b8 = bytebuf_new(8)
+    let _ = buf_resize(b8, 8)
+    // Out-of-bounds negative & past-end writes must be no-ops.
+    let _ = buf_write_u32_le(b8, -1, 777)
+    let _ = buf_write_u32_le(b8, 5, 888)
+    let _ = buf_write_u64_le(b8, 1, 999)
+    // Exact-boundary in-bounds writes & reads must round-trip cleanly.
+    let _ = buf_write_u32_le(b8, 0, 111)
+    let _ = buf_write_u32_le(b8, 4, 222)
+    let w0 = buf_read_u32_le(b8, 0)
+    let w4 = buf_read_u32_le(b8, 4)
+    let w5 = buf_read_u32_le(b8, 5)
+    let wneg = buf_read_u32_le(b8, -4)
+    let _ = buf_write_u64_le(b8, 0, 1234567890123)
+    let q0 = buf_read_u64_le(b8, 0)
+    let q1 = buf_read_u64_le(b8, 1)
+    let _ = buf_free(b8)
+
+    if r3a != 0 || r3b != 0 || w0 != 111 || w4 != 222 || w5 != 0 || wneg != 0 || q0 != 1234567890123 || q1 != 0 {
+        return -1
+    }
+    return 1
+}
+
+fn main() -> i64 {
+    let ctr = intarr_new(1)
+    let _ = arr_resize(ctr, 1)
+    let cs = ctr.as_mut_slice()
+
+    // Short-circuit &&: false && bump(...) must NOT call bump
+    let a = (1 == 2) && bump(cs, true)
+    // Short-circuit ||: true || bump(...) must NOT call bump
+    let b = (1 == 1) || bump(cs, false)
+    // Non-short-circuited cases MUST call bump once each
+    let c = (1 == 1) && bump(cs, true)
+    let d = (1 == 2) || bump(cs, true)
+
+    let xs = intarr_new(8)
+    let _ = arr_resize(xs, 8)
+    let _ = arr_set(xs, 5, 42)
+    let idx1 = scan_nonzero(xs.as_slice(), 0)
+    let idx2 = scan_nonzero(xs.as_slice(), 6)
+
+    // Empty slice safety (NULL/0-len backing)
+    let empty = intarr_new(0)
+    let es = empty.as_slice()
+    let eidx = scan_nonzero(es, 0)
+    let ev = es[0]
+
+    let ok_buf = check_buf_edges()
+    let _ = stdout_write(f"a={if a { 1 } else { 0 }} b={if b { 1 } else { 0 }} c={if c { 1 } else { 0 }} d={if d { 1 } else { 0 }} ctr={cs[0]} idx1={idx1} idx2={idx2} eidx={eidx} ev={ev} buf={ok_buf}\n")
+    return 0
+}
+"#,
+    )
+    .expect("write sc_and_buf_lim.tek");
+
+    let jit = tektite_cmd()
+        .args(["run", src.to_str().unwrap()])
+        .output()
+        .expect("run jit");
+    let jit_out = String::from_utf8_lossy(&jit.stdout).to_string();
+    assert!(
+        jit.status.success()
+            && jit_out.trim() == "a=0 b=1 c=1 d=1 ctr=2 idx1=5 idx2=8 eidx=0 ev=0 buf=1",
+        "JIT mismatch:\nstdout={jit_out}\nstderr={}",
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    let bin = td.path().join("sc_and_buf_lim_rel");
+    let b = tektite_cmd()
+        .env("TEKTITE_KEEP_C", "1")
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build release");
+    assert!(
+        b.status.success(),
+        "release build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&b.stdout),
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let c_src = std::fs::read_to_string(bin.with_extension("rel.c")).expect("read rel.c");
+    assert!(
+        c_src.contains("tk_buf_lim("),
+        "expected single-compare tk_buf_lim helper in generated C11"
+    );
+    let r = Command::new(&bin).output().expect("run release");
+    let rel_out = String::from_utf8_lossy(&r.stdout).to_string();
+    assert!(
+        r.status.success() && rel_out == jit_out,
+        "release mismatch:\nJIT={jit_out}\nREL={rel_out}\nstderr={}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+}

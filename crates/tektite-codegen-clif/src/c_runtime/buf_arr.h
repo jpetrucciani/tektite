@@ -134,7 +134,7 @@ TK_GLOBAL(TK_TLS uint32_t tk_tls_slab_len, 0U);
 TK_GLOBAL(TK_TLS uint32_t tk_tls_slab_cap, 0U);
 TK_GLOBAL(TK_TLS uint8_t* tk_tls_slab_cur, NULL);
 TK_GLOBAL(TK_TLS size_t tk_tls_slab_rem, 0ULL);
-TK_GLOBAL_NOINIT(TK_TLS int64_t* tk_tls_arr16_fl[256]);
+TK_GLOBAL_NOINIT(TK_TLS int64_t* tk_tls_arr16_fl[1024]);
 TK_GLOBAL(TK_TLS uint32_t tk_tls_arr16_fl_len, 0U);
 TK_GLOBAL_NOINIT(TK_TLS uint8_t* tk_tls_buf64_fl[256]);
 TK_GLOBAL(TK_TLS uint32_t tk_tls_buf64_fl_len, 0U);
@@ -921,7 +921,7 @@ TK_HOT_INLINE int64_t tk_buf_len(int64_t h) {
 
 static inline TkSlice tk_buf_as_slice(int64_t h) {
     TkBuf* b = tk_buf_lookup(h);
-    return b ? (TkSlice){ b->ptr, b->len } : (TkSlice){ NULL, 0 };
+    return (b && b->ptr) ? (TkSlice){ b->ptr, b->len } : (TkSlice){ NULL, 0 };
 }
 
 TK_HOT_INLINE int64_t tk_buf_get(int64_t h, int64_t idx) {
@@ -2029,6 +2029,82 @@ static inline int64_t tk_buf_cmp(int64_t ah, int64_t aoff, int64_t bh, int64_t b
     return tk_buf_cmp_raw(a->ptr, a->len, aoff, b->ptr, b->len, boff, len);
 }
 
+static inline int64_t tk_buf_find_sub_raw(
+    const uint8_t* hp, int64_t hstart, int64_t hend,
+    const uint8_t* np, int64_t nlen
+) {
+    uint8_t first = np[0];
+    if (nlen == 1) {
+        const uint8_t* hit = (const uint8_t*)memchr(hp + hstart, (int)first, (size_t)(hend - hstart));
+        return hit ? (int64_t)(hit - hp) : -1;
+    }
+    int64_t pos = hstart;
+    int64_t limit = hend - nlen;
+    uint8_t last = np[nlen - 1];
+#if defined(TK_VEC_AVX512)
+    if (limit - pos >= 63) {
+        tk_v64i8 vf = tk_v64_splat(first);
+        tk_v64i8 vl = tk_v64_splat(last);
+        while (pos + 63 <= limit) {
+            uint64_t m = tk_v64_cmpeq(hp + pos, vf)
+                       & tk_v64_cmpeq(hp + pos + nlen - 1, vl);
+            while (m) {
+                int bit = __builtin_ctzll(m);
+                if (nlen == 2 || memcmp(hp + pos + bit + 1, np + 1, (size_t)(nlen - 2)) == 0) {
+                    return pos + bit;
+                }
+                m &= m - 1;
+            }
+            pos += 64;
+        }
+    }
+#elif defined(TK_VEC_AVX2)
+    if (limit - pos >= 31) {
+        tk_v32i8 vf = tk_v32_splat(first);
+        tk_v32i8 vl = tk_v32_splat(last);
+        while (pos + 31 <= limit) {
+            uint32_t m = tk_v32_cmpeq(hp + pos, vf)
+                       & tk_v32_cmpeq(hp + pos + nlen - 1, vl);
+            while (m) {
+                int bit = __builtin_ctz(m);
+                if (nlen == 2 || memcmp(hp + pos + bit + 1, np + 1, (size_t)(nlen - 2)) == 0) {
+                    return pos + bit;
+                }
+                m &= m - 1;
+            }
+            pos += 32;
+        }
+    }
+#endif
+    if (nlen == 2) {
+        while (pos <= limit) {
+            const uint8_t* hit = (const uint8_t*)memchr(hp + pos, (int)first, (size_t)(limit - pos + 1));
+            if (!hit) return -1;
+            if (hit[1] == last) return (int64_t)(hit - hp);
+            pos = (int64_t)(hit - hp) + 1;
+        }
+        return -1;
+    }
+    if (nlen == 4) {
+        uint8_t n1 = np[1], n2 = np[2];
+        while (pos <= limit) {
+            const uint8_t* hit = (const uint8_t*)memchr(hp + pos, (int)first, (size_t)(limit - pos + 1));
+            if (!hit) return -1;
+            if (hit[3] == last && hit[1] == n1 && hit[2] == n2) return (int64_t)(hit - hp);
+            pos = (int64_t)(hit - hp) + 1;
+        }
+        return -1;
+    }
+    while (pos <= limit) {
+        const uint8_t* hit = (const uint8_t*)memchr(hp + pos, (int)first, (size_t)(limit - pos + 1));
+        if (!hit) return -1;
+        int64_t idx = (int64_t)(hit - hp);
+        if (hit[nlen - 1] == last && memcmp(hit + 1, np + 1, (size_t)(nlen - 2)) == 0) return idx;
+        pos = idx + 1;
+    }
+    return -1;
+}
+
 static TK_NOINLINE int64_t tk_buf_find_sub(int64_t hh, int64_t hstart, int64_t hend, int64_t nh, int64_t nstart, int64_t nlen) {
     TkBuf* h = tk_buf_lookup(hh);
     TkBuf* nd = tk_buf_lookup(nh);
@@ -2038,54 +2114,20 @@ static TK_NOINLINE int64_t tk_buf_find_sub(int64_t hh, int64_t hstart, int64_t h
     if (hstart > hend) return -1;
     if (nlen <= 0) return hstart;
     if (nstart < 0 || nstart > nd->len || nlen > nd->len - nstart || nlen > hend - hstart) return -1;
-    const uint8_t* hp = h->ptr;
-    const uint8_t* np = nd->ptr + nstart;
-    uint8_t first = np[0];
-    int64_t pos = hstart;
-    int64_t limit = hend - nlen;
-#if defined(TK_VEC_AVX512)
-    if (nlen >= 2) {
-        tk_v64i8 vf = tk_v64_splat(first);
-        tk_v64i8 vl = tk_v64_splat(np[nlen - 1]);
-        while (pos + 63 <= limit) {
-            uint64_t m = tk_v64_cmpeq(hp + pos, vf)
-                       & tk_v64_cmpeq(hp + pos + nlen - 1, vl);
-            while (m) {
-                int bit = __builtin_ctzll(m);
-                if (nlen <= 2 || memcmp(hp + pos + bit + 1, np + 1, (size_t)(nlen - 2)) == 0) {
-                    return pos + bit;
-                }
-                m &= m - 1;
-            }
-            pos += 64;
-        }
-    }
-#elif defined(TK_VEC_AVX2)
-    if (nlen >= 2) {
-        tk_v32i8 vf = tk_v32_splat(first);
-        tk_v32i8 vl = tk_v32_splat(np[nlen - 1]);
-        while (pos + 31 <= limit) {
-            uint32_t m = tk_v32_cmpeq(hp + pos, vf)
-                       & tk_v32_cmpeq(hp + pos + nlen - 1, vl);
-            while (m) {
-                int bit = __builtin_ctz(m);
-                if (nlen <= 2 || memcmp(hp + pos + bit + 1, np + 1, (size_t)(nlen - 2)) == 0) {
-                    return pos + bit;
-                }
-                m &= m - 1;
-            }
-            pos += 32;
-        }
-    }
-#endif
-    while (pos <= limit) {
-        const uint8_t* hit = (const uint8_t*)memchr(hp + pos, (int)first, (size_t)(limit - pos + 1));
-        if (!hit) return -1;
-        int64_t idx = (int64_t)(hit - hp);
-        if (nlen == 1 || memcmp(hit + 1, np + 1, (size_t)(nlen - 1)) == 0) return idx;
-        pos = idx + 1;
-    }
-    return -1;
+    return tk_buf_find_sub_raw(h->ptr, hstart, hend, nd->ptr + nstart, nlen);
+}
+
+static inline int64_t tk_buf_find_bytes_range(
+    int64_t hh, int64_t hoff, int64_t hlen,
+    int64_t nh, int64_t noff, int64_t nlen
+) {
+    TkBuf* h = tk_buf_lookup(hh);
+    TkBuf* nd = (nh == hh) ? h : tk_buf_lookup(nh);
+    if (__builtin_expect(!h || !nd || hoff < 0 || hlen < 0 || noff < 0 || nlen < 0, 0)) return -1;
+    if (__builtin_expect(hoff > h->len || hlen > h->len - hoff || noff > nd->len || nlen > nd->len - noff, 0)) return -1;
+    if (nlen == 0) return hoff;
+    if (nlen > hlen) return -1;
+    return tk_buf_find_sub_raw(h->ptr, hoff, hoff + hlen, nd->ptr + noff, nlen);
 }
 
 #ifdef TK_NATIVE_STR
@@ -2436,7 +2478,7 @@ static TK_NOIPA void tk_arr_grow(TkArr* a, int64_t need) {
         if (np) {
             if (a->len > 0) memcpy(np, a->ptr, (size_t)a->len * sizeof(int64_t));
             if (old_mlen == TK_SLAB_BACKED) {
-                if (a->cap == 16 && a->ptr && tk_tls_arr16_fl_len < 256U) {
+                if (a->cap == 16 && a->ptr && tk_tls_arr16_fl_len < 1024U) {
                     tk_tls_arr16_fl[tk_tls_arr16_fl_len++] = a->ptr;
                 }
             } else {
@@ -2455,7 +2497,7 @@ static TK_NOIPA void tk_arr_grow(TkArr* a, int64_t need) {
         if (!np) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
         if (a->len > 0) memcpy(np, a->ptr, (size_t)a->len * sizeof(int64_t));
         if (old_mlen == TK_SLAB_BACKED) {
-            if (same_owner && a->cap == 16 && a->ptr && tk_tls_arr16_fl_len < 256U) {
+            if (same_owner && a->cap == 16 && a->ptr && tk_tls_arr16_fl_len < 1024U) {
                 tk_tls_arr16_fl[tk_tls_arr16_fl_len++] = a->ptr;
             }
         } else {
@@ -2511,7 +2553,7 @@ static TK_NOINLINE int64_t tk_arr_free(int64_t h) {
         int same_owner = 1;
 #endif
         if (a->mmap_len == TK_SLAB_BACKED) {
-            if (same_owner && a->cap == 16 && a->ptr && tk_tls_arr16_fl_len < 256U) {
+            if (same_owner && a->cap == 16 && a->ptr && tk_tls_arr16_fl_len < 1024U) {
                 tk_tls_arr16_fl[tk_tls_arr16_fl_len++] = a->ptr;
             }
         } else {
@@ -2562,7 +2604,7 @@ TK_HOT_INLINE int64_t tk_arr_len(int64_t h) {
 
 static inline TkSlice tk_arr_as_slice(int64_t h) {
     TkArr* a = tk_arr_lookup(h);
-    return a ? (TkSlice){ (const uint8_t*)a->ptr, a->len } : (TkSlice){ NULL, 0 };
+    return (a && a->ptr) ? (TkSlice){ (const uint8_t*)a->ptr, a->len } : (TkSlice){ NULL, 0 };
 }
 
 TK_HOT_INLINE int64_t tk_arr_get(int64_t h, int64_t idx) {
@@ -2627,6 +2669,39 @@ TK_INLINE int64_t tk_arr_push4(int64_t h, int64_t v0, int64_t v1, int64_t v2, in
     return tk_arr_push4_ptr(tk_arr_lookup(h), v0, v1, v2, v3);
 }
 
+static TK_COLD int64_t tk_arr_push5_ptr_slow(TkArr* a, int64_t v0, int64_t v1, int64_t v2, int64_t v3, int64_t v4) {
+    if (!a) return -1;
+    int64_t base = a->len;
+    tk_arr_grow(a, base + 5);
+    int64_t* p = a->ptr + base;
+    p[0] = v0;
+    p[1] = v1;
+    p[2] = v2;
+    p[3] = v3;
+    p[4] = v4;
+    a->len = base + 5;
+    return base;
+}
+
+TK_HOT_INLINE int64_t tk_arr_push5_ptr(TkArr* a, int64_t v0, int64_t v1, int64_t v2, int64_t v3, int64_t v4) {
+    if (__builtin_expect(a && a->cap - a->len >= 5, 1)) {
+        int64_t base = a->len;
+        int64_t* p = a->ptr + base;
+        p[0] = v0;
+        p[1] = v1;
+        p[2] = v2;
+        p[3] = v3;
+        p[4] = v4;
+        a->len = base + 5;
+        return base;
+    }
+    return tk_arr_push5_ptr_slow(a, v0, v1, v2, v3, v4);
+}
+
+TK_INLINE int64_t tk_arr_push5(int64_t h, int64_t v0, int64_t v1, int64_t v2, int64_t v3, int64_t v4) {
+    return tk_arr_push5_ptr(tk_arr_lookup(h), v0, v1, v2, v3, v4);
+}
+
 static TK_COLD int64_t tk_arr_alloc_slice_ptr_slow(TkArr* a, int64_t n) {
     if (!a || n < 0) return -1;
     int64_t base = a->len;
@@ -2659,7 +2734,7 @@ TK_INLINE int64_t tk_arr_alloc_slice(int64_t h, int64_t n) {
     return tk_arr_alloc_slice_ptr(tk_arr_lookup(h), n);
 }
 
-static TK_NOIPA int64_t tk_arr_resize(int64_t h, int64_t new_len) {
+static TK_COLD_NOIPA int64_t tk_arr_resize(int64_t h, int64_t new_len) {
     TkArr* a = tk_arr_lookup(h);
     if (!a) return 0;
     if (new_len < 0) new_len = 0;

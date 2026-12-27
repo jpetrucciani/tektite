@@ -43,9 +43,7 @@
           "name": "comment.block.tektite",
           "begin": "/\\*",
           "end": "\\*/",
-          "patterns": [
-            { "include": "#comments" }
-          ]
+          "patterns": [{ "include": "#comments" }]
         }
       ]
     },
@@ -76,9 +74,7 @@
               "endCaptures": {
                 "0": { "name": "punctuation.section.interpolation.end.tektite" }
               },
-              "patterns": [
-                { "include": "$self" }
-              ]
+              "patterns": [{ "include": "$self" }]
             }
           ]
         }

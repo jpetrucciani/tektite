@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-27
+
+### Added
+
+- **Bulk Stride-5 Array Push (`arr_push5`) & Multi-Byte Buffer Substring Search (`buf_find_bytes_range`) (`crates/tektite-codegen-clif/src/{c_release.rs,c_runtime/buf_arr.h,lib.rs}`, `crates/tektite-runtime/src/stdlib_abi.rs`, `crates/tektite-types/src/checker.rs`)**:
+  - Added `arr_push5(arr, v0, v1, v2, v3, v4) -> base_idx` across Cranelift JIT and C11 `--release` with shadowed `tk_arr_push5_ptr` fast lowering (1 capacity check + 5 raw stores + `TK_COLD` slow growth path) for stride-5 object tables, and expanded the lock-free TLS `tk_tls_arr16_fl` freelist cap from `256` to `1024`.
+  - Added `buf_find_bytes_range(hay_buf, hay_off, hay_len, ndl_buf, ndl_off, ndl_len) -> i64` across JIT and C11 `--release` with shadowed `tk_buf_find_sub_raw` lowering and specialized 1-byte (`memchr`), 2-byte (`\r\n`), 4-byte (`\r\n\r\n`), and AVX-512/AVX2 first+last-byte SIMD scan paths.
+
+### Changed
+
+- **Interpreter & Threaded-Dispatch Codegen Hardening (`crates/tektite-codegen-clif/src/{c_release.rs,c_runtime/buf_arr.h}`)**:
+  - Added `"no-tree-vectorize"` alongside `"no-crossjumping"` on `TK_THREADED_DISPATCH_FN` (`#[threaded_dispatch]`) so GCC never hoists AVX-512 vector broadcast constants from inner loops onto opcode dispatch spines or collapses computed-goto tails.
+  - Added interprocedural fixed-point `arr_data_stable_fns` and `buf_data_stable_fns` analyses and expanded `is_container_pure_intrinsic` so calling non-array-mutating helpers inside hot dispatch loops emits zero `dptr`/`dlen` shadow reloads.
+  - Marked `tk_arr_resize` with `TK_COLD_NOIPA` so GCC moves cold resize branches out of `.text.hot` into `.text.unlikely`, and raised the `#[threaded_dispatch]` flat `(dptr, dlen)` array shadow cap from `5` to `6`.
+- **Slice, Buffer & Short-Circuit Codegen Optimizations (`crates/tektite-mir/src/lib.rs`, `crates/tektite-codegen-clif/src/{c_release.rs,c_runtime/buf_arr.h}`)**:
+  - Lowered `&&` and `||` with true short-circuit control flow whenever the RHS is not a pure scalar expression (e.g. slice indexing, calls, division/rem, or string equality), preserving standard short-circuit semantics and enabling GCC/LLVM to eliminate bounds checks inside guarded loops (`while best_ask < 256 && ask_qty[best_ask] == 0`) while keeping pure scalar comparisons branchless.
+  - Removed redundant `!p` null-checks from `tk_load_i64_unaligned`, `tk_store_i64_unaligned`, and `tk_store_f64_unaligned` (hardening `tk_arr_as_slice` / `tk_buf_as_slice` so `len > 0` always implies `ptr != NULL`), collapsed shadowed `buf_read_u32/u64` and `buf_write_u32/u64` bounds checks into a single unsigned comparison via `tk_buf_lim`, and added auto-`TK_NOINLINE` for large loop kernels (`>= 32` blocks) so single-caller inlining into `main` does not spill hot loop registers — flipping `orderbook_l3_500k` from `8.14ms` (`0.87×` vs Rust) to `6.93ms` (`1.05×` vs Rust, **12/12 sweep** across both real-world suites).
+
+### Fixed
+
+- **CoreSlim/CoreWeb/Core Lock-Free `0x7E`/`0x7D` Fast-String Allocation (`crates/tektite-runtime-core/src/core_abi.rs`, `crates/tektite-runtime/src/stdlib_abi.rs`, `crates/tektite-codegen-clif/src/c_runtime/full_str_fast.h`)**:
+  - Split `TK_RT_CSTR_FAST_OK = 1` (gating C11 `0x7E`/`0x7D` bump-arena string allocation) from `TK_RT_STR_FAST_OK` (gating Rust `TK_RT_STR_CHUNKS` lock-free reads), recovering `1.6×–1.9×` AOT speed on string-heavy `RuntimeTier::{CoreSlim,CoreWeb,Core}` binaries.
+- **Multithreaded Fast-String Isolation for Rust-Side Worker Thread Spawners (`crates/tektite-codegen-clif/src/c_release.rs`)**:
+  - Initialized `tk_mt_spawned = 1U` whenever `web_spawn_workers`, `http_serve_fn`, `bg_interval_start`, `task_spawn`, `task_race2`, `sys_on_signal`, or `library_mode` are present, ensuring multi-worker web servers immediately use per-thread lock-free `0x7D` TLS string arenas instead of racing on the single-threaded `0x7E` arena.
+
 ## [0.4.2] - 2026-12-27
 
 ### Added

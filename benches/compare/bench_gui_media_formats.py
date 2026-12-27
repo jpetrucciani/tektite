@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Head-to-head benchmark suite for Tektite native GUI (`std::ui`), media (`std::image`, `std::audio`, `std::svg`),
 data/archive formats (`std::yaml`, `std::cbor`, `std::msgpack`, `std::lz4`, `std::zip`, `std::md`),
-ergonomics (`examples/54`), and compact `wasm32-wasip2` emit (`examples/55`) vs Rust, Go, and Python."""
+ergonomics (`examples/54`), and compact `wasm32-wasip2` emit (`examples/55`) vs Rust, Go, and Python.
+"""
 
 import gzip
 import json
@@ -34,17 +35,30 @@ def median_ms(fn, runs: int = 5) -> float:
 def bench_examples_51_to_55(tmp: Path) -> list[dict]:
     examples = [
         ("51_native_gui_checklist.tek", "Native GUI Checklist (`std::ui`)"),
-        ("52_media_image_audio_svg.tek", "Media PNG + WAV + SVG (`std::image/audio/svg`)"),
-        ("53_formats_yaml_cbor_msgpack_zip_lz4_md.tek", "YAML/CBOR/MsgPack/LZ4/ZIP/MD/Git"),
-        ("54_ergonomics_effects_race_budgets.tek", "Ergonomics + Effects + Race + Budgets"),
+        (
+            "52_media_image_audio_svg.tek",
+            "Media PNG + WAV + SVG (`std::image/audio/svg`)",
+        ),
+        (
+            "53_formats_yaml_cbor_msgpack_zip_lz4_md.tek",
+            "YAML/CBOR/MsgPack/LZ4/ZIP/MD/Git",
+        ),
+        (
+            "54_ergonomics_effects_race_budgets.tek",
+            "Ergonomics + Effects + Race + Budgets",
+        ),
         ("55_wasm_compute_module.tek", "Pure-Compute WASM Module"),
     ]
     rows = []
     for fname, label in examples:
         src = ROOT / "examples" / fname
-        subprocess.run([str(TEKTITE), "check", str(src)], check=True, capture_output=True)
+        subprocess.run(
+            [str(TEKTITE), "check", str(src)], check=True, capture_output=True
+        )
         check_ms = median_ms(
-            lambda s=src: subprocess.run([str(TEKTITE), "check", str(s)], check=True, capture_output=True),
+            lambda s=src: subprocess.run(
+                [str(TEKTITE), "check", str(s)], check=True, capture_output=True
+            ),
             runs=5,
         )
         out_bin = tmp / fname.replace(".tek", "")
@@ -79,8 +93,7 @@ def bench_head_to_head(tmp: Path) -> dict:
 
     # 1. Native GUI 640x440 100-frame software render (Tektite std::ui)
     gui_tek = tmp / "bench_gui_100.tek"
-    gui_tek.write_text(
-        """import std::ui
+    gui_tek.write_text("""import std::ui
 fn main() -> i64 {
     let app = ui_app_new("Bench", 640, 440)
     var i = 0
@@ -99,11 +112,16 @@ fn main() -> i64 {
     let _ = ui_app_free(app)
     return 0
 }
-"""
-    )
+""")
     gui_bin = tmp / "bench_gui_100"
-    subprocess.run([str(TEKTITE), "build", str(gui_tek), "--release", "-o", str(gui_bin)], check=True, capture_output=True)
-    gui_100_ms = median_ms(lambda: subprocess.run([str(gui_bin)], check=True, capture_output=True), runs=5)
+    subprocess.run(
+        [str(TEKTITE), "build", str(gui_tek), "--release", "-o", str(gui_bin)],
+        check=True,
+        capture_output=True,
+    )
+    gui_100_ms = median_ms(
+        lambda: subprocess.run([str(gui_bin)], check=True, capture_output=True), runs=5
+    )
     results["gui_640x440_100_frames"] = {
         "tektite_ms": gui_100_ms,
         "ms_per_frame": round(gui_100_ms / 100.0, 3),
@@ -112,8 +130,7 @@ fn main() -> i64 {
 
     # 2. PNG 256x256 RGBA Encode + Decode (10 roundtrips): Tektite vs Go (image/png) vs Python (zlib PNG)
     png_tek = tmp / "bench_png.tek"
-    png_tek.write_text(
-        """import std::image
+    png_tek.write_text("""import std::image
 fn main() -> i64 {
     let im = img_new(256, 256)
     let _ = img_fill(im, rgba(15, 23, 42, 255))
@@ -131,11 +148,9 @@ fn main() -> i64 {
     let _ = img_free(im)
     return if acc == 5120 { 0 } else { 1 }
 }
-"""
-    )
+""")
     png_go = tmp / "bench_png.go"
-    png_go.write_text(
-        """package main
+    png_go.write_text("""package main
 import (
     "bytes"
     "image"
@@ -169,12 +184,19 @@ func main() {
     }
     if acc != 5120 { os.Exit(1) }
 }
-"""
-    )
+""")
     png_tek_bin = tmp / "bench_png_tek"
     png_go_bin = tmp / "bench_png_go"
-    subprocess.run([str(TEKTITE), "build", str(png_tek), "--release", "-o", str(png_tek_bin)], check=True, capture_output=True)
-    subprocess.run(["go", "build", "-o", str(png_go_bin), str(png_go)], check=True, capture_output=True)
+    subprocess.run(
+        [str(TEKTITE), "build", str(png_tek), "--release", "-o", str(png_tek_bin)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["go", "build", "-o", str(png_go_bin), str(png_go)],
+        check=True,
+        capture_output=True,
+    )
 
     def py_png_bench():
         raw = bytearray()
@@ -197,15 +219,18 @@ func main() {
         assert acc == 5120
 
     results["png_256x256_10x_roundtrip"] = {
-        "tektite_ms": median_ms(lambda: subprocess.run([str(png_tek_bin)], check=True, capture_output=True)),
-        "go_ms": median_ms(lambda: subprocess.run([str(png_go_bin)], check=True, capture_output=True)),
+        "tektite_ms": median_ms(
+            lambda: subprocess.run([str(png_tek_bin)], check=True, capture_output=True)
+        ),
+        "go_ms": median_ms(
+            lambda: subprocess.run([str(png_go_bin)], check=True, capture_output=True)
+        ),
         "python_ms": median_ms(py_png_bench),
     }
 
     # 3. Audio 44.1kHz 1s Sine + ADSR + 16-bit WAV Encode/Decode: Tektite vs Rust vs Go vs Python
     wav_tek = tmp / "bench_wav.tek"
-    wav_tek.write_text(
-        """import std::audio
+    wav_tek.write_text("""import std::audio
 fn main() -> i64 {
     var i = 0
     var acc = 0
@@ -222,11 +247,9 @@ fn main() -> i64 {
     }
     return if acc == 220500 { 0 } else { 1 }
 }
-"""
-    )
+""")
     wav_rs = tmp / "bench_wav.rs"
-    wav_rs.write_text(
-        """fn main() {
+    wav_rs.write_text("""fn main() {
     let mut acc = 0usize;
     for _ in 0..5 {
         let sr = 44100usize;
@@ -255,11 +278,9 @@ fn main() -> i64 {
     }
     assert_eq!(acc, 220500);
 }
-"""
-    )
+""")
     wav_go = tmp / "bench_wav.go"
-    wav_go.write_text(
-        """package main
+    wav_go.write_text("""package main
 import (
     "encoding/binary"
     "math"
@@ -290,18 +311,36 @@ func main() {
     }
     if acc != 220500 { os.Exit(1) }
 }
-"""
+""")
+    wav_tek_bin, wav_rs_bin, wav_go_bin = (
+        tmp / "wav_tek",
+        tmp / "wav_rs",
+        tmp / "wav_go",
     )
-    wav_tek_bin, wav_rs_bin, wav_go_bin = tmp / "wav_tek", tmp / "wav_rs", tmp / "wav_go"
-    subprocess.run([str(TEKTITE), "build", str(wav_tek), "--release", "-o", str(wav_tek_bin)], check=True, capture_output=True)
-    subprocess.run(["rustc", "-O", str(wav_rs), "-o", str(wav_rs_bin)], check=True, capture_output=True)
-    subprocess.run(["go", "build", "-o", str(wav_go_bin), str(wav_go)], check=True, capture_output=True)
+    subprocess.run(
+        [str(TEKTITE), "build", str(wav_tek), "--release", "-o", str(wav_tek_bin)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["rustc", "-O", str(wav_rs), "-o", str(wav_rs_bin)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["go", "build", "-o", str(wav_go_bin), str(wav_go)],
+        check=True,
+        capture_output=True,
+    )
 
     def py_wav_bench():
         acc = 0
         for _ in range(5):
             sr = 44100
-            samples = [int(round(math.sin(2.0 * math.pi * 440.0 * i / sr) * 0.8 * 32767)) for i in range(sr)]
+            samples = [
+                int(round(math.sin(2.0 * math.pi * 440.0 * i / sr) * 0.8 * 32767))
+                for i in range(sr)
+            ]
             buf = BytesIO()
             with wave.open(buf, "wb") as wf:
                 wf.setnchannels(1)
@@ -314,16 +353,21 @@ func main() {
         assert acc == 220500
 
     results["audio_wav_5s_synth_roundtrip"] = {
-        "tektite_ms": median_ms(lambda: subprocess.run([str(wav_tek_bin)], check=True, capture_output=True)),
-        "rust_ms": median_ms(lambda: subprocess.run([str(wav_rs_bin)], check=True, capture_output=True)),
-        "go_ms": median_ms(lambda: subprocess.run([str(wav_go_bin)], check=True, capture_output=True)),
+        "tektite_ms": median_ms(
+            lambda: subprocess.run([str(wav_tek_bin)], check=True, capture_output=True)
+        ),
+        "rust_ms": median_ms(
+            lambda: subprocess.run([str(wav_rs_bin)], check=True, capture_output=True)
+        ),
+        "go_ms": median_ms(
+            lambda: subprocess.run([str(wav_go_bin)], check=True, capture_output=True)
+        ),
         "python_ms": median_ms(py_wav_bench),
     }
 
     # 4. PKZIP 200 x 4-file DEFLATE + Extract: Tektite vs Go (archive/zip) vs Python (zipfile)
     zip_tek = tmp / "bench_zip.tek"
-    zip_tek.write_text(
-        """import std::zip
+    zip_tek.write_text("""import std::zip
 fn main() -> i64 {
     let body = "tektite-zip-payload-line-0123456789-abcdefghijklmnopqrstuvwxyz-repeat-repeat-repeat-repeat-repeat\\n"
     var i = 0
@@ -341,11 +385,9 @@ fn main() -> i64 {
     }
     return if acc == str_len(body) * 200 { 0 } else { 1 }
 }
-"""
-    )
+""")
     zip_go = tmp / "bench_zip.go"
-    zip_go.write_text(
-        """package main
+    zip_go.write_text("""package main
 import (
     "archive/zip"
     "bytes"
@@ -375,11 +417,18 @@ func main() {
     }
     if acc != len(body)*200 { os.Exit(1) }
 }
-"""
-    )
+""")
     zip_tek_bin, zip_go_bin = tmp / "zip_tek", tmp / "zip_go"
-    subprocess.run([str(TEKTITE), "build", str(zip_tek), "--release", "-o", str(zip_tek_bin)], check=True, capture_output=True)
-    subprocess.run(["go", "build", "-o", str(zip_go_bin), str(zip_go)], check=True, capture_output=True)
+    subprocess.run(
+        [str(TEKTITE), "build", str(zip_tek), "--release", "-o", str(zip_tek_bin)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["go", "build", "-o", str(zip_go_bin), str(zip_go)],
+        check=True,
+        capture_output=True,
+    )
 
     body_py = "tektite-zip-payload-line-0123456789-abcdefghijklmnopqrstuvwxyz-repeat-repeat-repeat-repeat-repeat\n"
 
@@ -398,15 +447,18 @@ func main() {
         assert acc == len(body_py) * 200
 
     results["zip_200_archives_deflate_extract"] = {
-        "tektite_ms": median_ms(lambda: subprocess.run([str(zip_tek_bin)], check=True, capture_output=True)),
-        "go_ms": median_ms(lambda: subprocess.run([str(zip_go_bin)], check=True, capture_output=True)),
+        "tektite_ms": median_ms(
+            lambda: subprocess.run([str(zip_tek_bin)], check=True, capture_output=True)
+        ),
+        "go_ms": median_ms(
+            lambda: subprocess.run([str(zip_go_bin)], check=True, capture_output=True)
+        ),
         "python_ms": median_ms(py_zip_bench),
     }
 
     # 5. LZ4 4 MB roundtrip (Tektite std::lz4 vs Go compress/flate vs Python zlib)
     lz4_tek = tmp / "bench_lz4.tek"
-    lz4_tek.write_text(
-        """import std::lz4
+    lz4_tek.write_text("""import std::lz4
 fn main() -> i64 {
     let base = bytes_from_str("tektite-telemetry-event-service=api-gateway,region=us-east-1,status=200,latency_us=142,trace=0192837465;")
     let payload = bytes_new()
@@ -425,11 +477,17 @@ fn main() -> i64 {
     }
     return if total == bytes_len(payload) * 1000 { 0 } else { 1 }
 }
-"""
-    )
+""")
     lz4_bin = tmp / "bench_lz4"
-    subprocess.run([str(TEKTITE), "build", str(lz4_tek), "--release", "-o", str(lz4_bin)], check=True, capture_output=True)
-    py_payload = b"tektite-telemetry-event-service=api-gateway,region=us-east-1,status=200,latency_us=142,trace=0192837465;" * 40
+    subprocess.run(
+        [str(TEKTITE), "build", str(lz4_tek), "--release", "-o", str(lz4_bin)],
+        check=True,
+        capture_output=True,
+    )
+    py_payload = (
+        b"tektite-telemetry-event-service=api-gateway,region=us-east-1,status=200,latency_us=142,trace=0192837465;"
+        * 40
+    )
 
     def py_zlib_bench():
         total = 0
@@ -440,14 +498,15 @@ fn main() -> i64 {
         assert total == len(py_payload) * 1000
 
     results["lz4_4mb_block_roundtrip"] = {
-        "tektite_lz4_ms": median_ms(lambda: subprocess.run([str(lz4_bin)], check=True, capture_output=True)),
+        "tektite_lz4_ms": median_ms(
+            lambda: subprocess.run([str(lz4_bin)], check=True, capture_output=True)
+        ),
         "python_zlib1_ms": median_ms(py_zlib_bench),
     }
 
     # 6. CBOR + MessagePack 5,000 JSON object roundtrips (Tektite vs Go encoding/json vs Python json)
     binfmt_tek = tmp / "bench_cbor_mp.tek"
-    binfmt_tek.write_text(
-        """import std::cbor
+    binfmt_tek.write_text("""import std::cbor
 import std::msgpack
 fn main() -> i64 {
     let j = "{\\"service\\":\\"tektite\\",\\"port\\":8443,\\"ok\\":true,\\"tags\\":[\\"fast\\",\\"safe\\",\\"zero-gc\\"],\\"metrics\\":{\\"p50\\":12,\\"p99\\":48}}"
@@ -463,11 +522,9 @@ fn main() -> i64 {
     }
     return if acc > 0 { 0 } else { 1 }
 }
-"""
-    )
+""")
     json_go = tmp / "bench_json.go"
-    json_go.write_text(
-        """package main
+    json_go.write_text("""package main
 import (
     "encoding/json"
     "os"
@@ -483,11 +540,18 @@ func main() {
     }
     if acc == 0 { os.Exit(1) }
 }
-"""
-    )
+""")
     binfmt_bin, json_go_bin = tmp / "bench_cbor_mp", tmp / "bench_json_go"
-    subprocess.run([str(TEKTITE), "build", str(binfmt_tek), "--release", "-o", str(binfmt_bin)], check=True, capture_output=True)
-    subprocess.run(["go", "build", "-o", str(json_go_bin), str(json_go)], check=True, capture_output=True)
+    subprocess.run(
+        [str(TEKTITE), "build", str(binfmt_tek), "--release", "-o", str(binfmt_bin)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["go", "build", "-o", str(json_go_bin), str(json_go)],
+        check=True,
+        capture_output=True,
+    )
     raw_j = '{"service":"tektite","port":8443,"ok":true,"tags":["fast","safe","zero-gc"],"metrics":{"p50":12,"p99":48}}'
 
     def py_json_bench():
@@ -497,8 +561,12 @@ func main() {
         assert acc > 0
 
     results["cbor_msgpack_10k_roundtrips"] = {
-        "tektite_cbor_mp_ms": median_ms(lambda: subprocess.run([str(binfmt_bin)], check=True, capture_output=True)),
-        "go_json_10k_ms": median_ms(lambda: subprocess.run([str(json_go_bin)], check=True, capture_output=True)),
+        "tektite_cbor_mp_ms": median_ms(
+            lambda: subprocess.run([str(binfmt_bin)], check=True, capture_output=True)
+        ),
+        "go_json_10k_ms": median_ms(
+            lambda: subprocess.run([str(json_go_bin)], check=True, capture_output=True)
+        ),
         "python_json_10k_ms": median_ms(py_json_bench),
     }
 
@@ -507,7 +575,15 @@ func main() {
     wasm_src = ROOT / "examples" / "55_wasm_compute_module.tek"
     wasm_ms = median_ms(
         lambda: subprocess.run(
-            [str(TEKTITE), "build", str(wasm_src), "--target", "wasm32-wasip2", "-o", str(wasm_out)],
+            [
+                str(TEKTITE),
+                "build",
+                str(wasm_src),
+                "--target",
+                "wasm32-wasip2",
+                "-o",
+                str(wasm_out),
+            ],
             check=True,
             capture_output=True,
         ),

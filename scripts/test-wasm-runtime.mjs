@@ -74,7 +74,11 @@ function createMockEnv(wasmBuf, initialStorage = {}) {
         if (raw) {
           for (const [k, v] of JSON.parse(raw)) {
             m.set(String(k), String(v));
-            try { om.set(String(k), JSON.parse(String(v))); } catch { om.set(String(k), null); }
+            try {
+              om.set(String(k), JSON.parse(String(v)));
+            } catch {
+              om.set(String(k), null);
+            }
           }
         }
       }
@@ -97,7 +101,7 @@ function createMockEnv(wasmBuf, initialStorage = {}) {
     return sKeys[t];
   };
   const escH = (s) =>
-    String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
   const matchQuery = (obj, raw, q) => {
     const qNorm = q.replace(/\s*(~=|=~|!~|==|!=|>=|<=|>|<)\s*/g, '$1');
@@ -113,13 +117,18 @@ function createMockEnv(wasmBuf, initialStorage = {}) {
         const fvs = fv === undefined || fv === null ? '' : String(fv);
         if (op === '~=' || op === '=~' || op === '!~') {
           let ok = false;
-          try { ok = new RegExp(val, 'i').test(fvs); } catch { ok = fvs.toLowerCase().includes(val.toLowerCase()); }
+          try {
+            ok = new RegExp(val, 'i').test(fvs);
+          } catch {
+            ok = fvs.toLowerCase().includes(val.toLowerCase());
+          }
           if (op === '!~' ? ok : !ok) return false;
         } else if (op === '==' || op === '!=') {
           const eq = fvs.toLowerCase() === val.toLowerCase();
           if (op === '!=' ? eq : !eq) return false;
         } else {
-          const a = Number(fv), b = Number(val);
+          const a = Number(fv),
+            b = Number(val);
           if (Number.isNaN(a) || Number.isNaN(b)) return false;
           if (op === '>' && !(a > b)) return false;
           if (op === '>=' && !(a >= b)) return false;
@@ -134,40 +143,86 @@ function createMockEnv(wasmBuf, initialStorage = {}) {
   };
 
   const env = {
-    dom_set_text: (s, t) => { domText.set(rs(s), rs(t)); return 0n; },
+    dom_set_text: (s, t) => {
+      domText.set(rs(s), rs(t));
+      return 0n;
+    },
     dom_get_text: (s) => ws(domText.get(rs(s)) || ''),
-    dom_set_html: (s, h) => { domHtml.set(rs(s), rs(h)); return 0n; },
+    dom_set_html: (s, h) => {
+      domHtml.set(rs(s), rs(h));
+      return 0n;
+    },
     dom_get_html: (s) => ws(domHtml.get(rs(s)) || ''),
     dom_set_attr: (s, k, v) => {
       const kn = rs(k).trim().toLowerCase();
       const vv = rs(v);
       if (kn.startsWith('on')) return 0n;
-      if ((kn === 'href' || kn === 'src' || kn === 'action') && /^\s*(javascript|vbscript|data:text\/html)/i.test(vv)) return 0n;
+      if ((kn === 'href' || kn === 'src' || kn === 'action') && /^\s*(javascript|vbscript|data:text\/html)/i.test(vv))
+        return 0n;
       domAttrs.set(`${rs(s)}::${kn}`, vv);
       return 0n;
     },
-    dom_set_value: (s, v) => { domVal.set(rs(s), rs(v)); return 0n; },
+    dom_set_value: (s, v) => {
+      domVal.set(rs(s), rs(v));
+      return 0n;
+    },
     dom_value: (s) => ws(domVal.get(rs(s)) || ''),
-    dom_add_class: (s, c) => { const k = rs(s); const set = domClasses.get(k) || new Set(); set.add(rs(c)); domClasses.set(k, set); return 0n; },
-    dom_remove_class: (s, c) => { const set = domClasses.get(rs(s)); if (set) set.delete(rs(c)); return 0n; },
-    dom_set_class: (s, c, on) => { const k = rs(s); const set = domClasses.get(k) || new Set(); if (on !== 0n) set.add(rs(c)); else set.delete(rs(c)); domClasses.set(k, set); return 0n; },
-    dom_set_visible: (s, on) => { domVisible.set(rs(s), on !== 0n); return 0n; },
+    dom_add_class: (s, c) => {
+      const k = rs(s);
+      const set = domClasses.get(k) || new Set();
+      set.add(rs(c));
+      domClasses.set(k, set);
+      return 0n;
+    },
+    dom_remove_class: (s, c) => {
+      const set = domClasses.get(rs(s));
+      if (set) set.delete(rs(c));
+      return 0n;
+    },
+    dom_set_class: (s, c, on) => {
+      const k = rs(s);
+      const set = domClasses.get(k) || new Set();
+      if (on !== 0n) set.add(rs(c));
+      else set.delete(rs(c));
+      domClasses.set(k, set);
+      return 0n;
+    },
+    dom_set_visible: (s, on) => {
+      domVisible.set(rs(s), on !== 0n);
+      return 0n;
+    },
     dom_on: () => 0n,
     dom_on_delegate: () => 0n,
     dom_event_action: () => ws(evAct),
     dom_event_id: () => ws(evId),
     dom_event_key: () => ws(evKey),
-    dom_set_event: (a, i) => { evAct = rs(a); evId = rs(i); return 0n; },
+    dom_set_event: (a, i) => {
+      evAct = rs(a);
+      evId = rs(i);
+      return 0n;
+    },
     dom_route: () => ws(hashRoute),
-    dom_navigate: (r) => { hashRoute = rs(r); return 0n; },
+    dom_navigate: (r) => {
+      hashRoute = rs(r);
+      return 0n;
+    },
     dom_focus: () => 0n,
     dom_log: () => 0n,
     dom_state_get: (k) => state.get(Number(k)) || 0n,
-    dom_state_set: (k, v) => { state.set(Number(k), v); return 0n; },
+    dom_state_set: (k, v) => {
+      state.set(Number(k), v);
+      return 0n;
+    },
     dom_str_get: (k) => ws(strState.get(Number(k)) || ''),
-    dom_str_set: (k, v) => { strState.set(Number(k), rs(v)); return 0n; },
+    dom_str_set: (k, v) => {
+      strState.set(Number(k), rs(v));
+      return 0n;
+    },
     dom_storage_get: (k) => ws(ls.get('tk:' + rs(k)) || ''),
-    dom_storage_set: (k, v) => { ls.set('tk:' + rs(k), rs(v)); return 0n; },
+    dom_storage_set: (k, v) => {
+      ls.set('tk:' + rs(k), rs(v));
+      return 0n;
+    },
     dom_http_status: () => 200n,
     dom_is_online: () => 1n,
     dom_queue_sync: () => 0n,
@@ -190,38 +245,70 @@ function createMockEnv(wasmBuf, initialStorage = {}) {
     dom_download_text: () => 1n,
     dom_copy_text: () => 1n,
     dom_now_us: () => BigInt(Math.round(performance.now() * 1000)),
-    dom_toast: (k, m) => { toasts.push({ kind: rs(k), msg: rs(m) }); return 0n; },
+    dom_toast: (k, m) => {
+      toasts.push({ kind: rs(k), msg: rs(m) });
+      return 0n;
+    },
     dom_toast_pos: () => 0n,
     dom_confirm: () => 0n,
     dom_url_encode: (s) => ws(encodeURIComponent(rs(s))),
     dom_escape_html: (s) => ws(escH(rs(s))),
-    dom_html_begin: () => { hbuf.length = 0; return 0n; },
-    dom_html_push: (s) => { hbuf.push(rs(s)); return 0n; },
-    dom_html_push_esc: (s) => { hbuf.push(escH(rs(s))); return 0n; },
-    dom_html_commit: (s) => { domHtml.set(rs(s), hbuf.join('')); hbuf.length = 0; return 0n; },
+    dom_html_begin: () => {
+      hbuf.length = 0;
+      return 0n;
+    },
+    dom_html_push: (s) => {
+      hbuf.push(rs(s));
+      return 0n;
+    },
+    dom_html_push_esc: (s) => {
+      hbuf.push(escH(rs(s)));
+      return 0n;
+    },
+    dom_html_commit: (s) => {
+      domHtml.set(rs(s), hbuf.join(''));
+      hbuf.length = 0;
+      return 0n;
+    },
     dom_json_get: (j, k) => {
       const js = rs(j);
-      if (js !== lastJ) { lastJ = js; try { lastO = JSON.parse(js); } catch { lastO = null; } }
+      if (js !== lastJ) {
+        lastJ = js;
+        try {
+          lastO = JSON.parse(js);
+        } catch {
+          lastO = null;
+        }
+      }
       const v = lastO && typeof lastO === 'object' ? lastO[rs(k)] : undefined;
       return ws(v === undefined || v === null ? '' : String(v));
     },
     dom_store_put: (t, id, j) => {
-      const tn = rs(t), ik = rs(id), jv = rs(j);
+      const tn = rs(t),
+        ik = rs(id),
+        jv = rs(j);
       getTbl(tn).set(ik, jv);
-      try { sObjs[tn].set(ik, JSON.parse(jv)); } catch { sObjs[tn].set(ik, null); }
+      try {
+        sObjs[tn].set(ik, JSON.parse(jv));
+      } catch {
+        sObjs[tn].set(ik, null);
+      }
       saveTbl(tn);
       return BigInt(getTbl(tn).size);
     },
     dom_store_get: (t, id) => ws(getTbl(rs(t)).get(rs(id)) || ''),
     dom_store_field: (t, id, f) => {
-      const tn = rs(t), ik = rs(id), fk = rs(f);
+      const tn = rs(t),
+        ik = rs(id),
+        fk = rs(f);
       getTbl(tn);
       const o = sObjs[tn] && sObjs[tn].get(ik);
       const v = o && typeof o === 'object' ? o[fk] : undefined;
       return ws(v === undefined || v === null ? '' : String(v));
     },
     dom_store_del: (t, id) => {
-      const tn = rs(t), ik = rs(id);
+      const tn = rs(t),
+        ik = rs(id);
       const ok = getTbl(tn).delete(ik);
       if (sObjs[tn]) sObjs[tn].delete(ik);
       saveTbl(tn);
@@ -240,9 +327,12 @@ function createMockEnv(wasmBuf, initialStorage = {}) {
       const tn = rs(t);
       const tbl = getTbl(tn);
       const om = sObjs[tn];
-      tbl.clear(); om.clear();
+      tbl.clear();
+      om.clear();
       let arr = [];
-      try { arr = JSON.parse(rs(arrStr)); } catch {}
+      try {
+        arr = JSON.parse(rs(arrStr));
+      } catch {}
       if (Array.isArray(arr)) {
         for (let i = 0; i < arr.length; i++) {
           const o = arr[i];
@@ -255,14 +345,18 @@ function createMockEnv(wasmBuf, initialStorage = {}) {
       return BigInt(tbl.size);
     },
     dom_store_sort: (t, field, asc) => {
-      const tn = rs(t), fk = rs(field), dir = asc !== 0n ? 1 : -1;
+      const tn = rs(t),
+        fk = rs(field),
+        dir = asc !== 0n ? 1 : -1;
       const om = sObjs[tn] || new Map();
       const keys = [...getTbl(tn).keys()];
       keys.sort((a, b) => {
-        const oa = om.get(a), ob = om.get(b);
+        const oa = om.get(a),
+          ob = om.get(b);
         const va = oa && oa[fk] !== undefined ? oa[fk] : '';
         const vb = ob && ob[fk] !== undefined ? ob[fk] : '';
-        const na = Number(va), nb = Number(vb);
+        const na = Number(va),
+          nb = Number(vb);
         if (va !== '' && vb !== '' && !Number.isNaN(na) && !Number.isNaN(nb)) {
           return (na - nb) * dir;
         }
@@ -272,8 +366,11 @@ function createMockEnv(wasmBuf, initialStorage = {}) {
       return BigInt(keys.length);
     },
     dom_store_filter: (t, q, fixed) => {
-      const tn = rs(t), qs = rs(q).trim(), fs_ = rs(fixed).trim().toLowerCase();
-      const tbl = getTbl(tn), om = sObjs[tn] || new Map();
+      const tn = rs(t),
+        qs = rs(q).trim(),
+        fs_ = rs(fixed).trim().toLowerCase();
+      const tbl = getTbl(tn),
+        om = sObjs[tn] || new Map();
       const out = [];
       for (const k of getKeys(tn)) {
         const raw = tbl.get(k) || '';
@@ -302,16 +399,35 @@ function createMockEnv(wasmBuf, initialStorage = {}) {
     },
     run(fn) {
       const m = mark();
-      try { return ex[fn](); } finally { reset(m); }
+      try {
+        return ex[fn]();
+      } finally {
+        reset(m);
+      }
     },
     runStr(fn, s) {
       const m = mark();
-      try { return ex[fn](ws(s)); } finally { reset(m); }
+      try {
+        return ex[fn](ws(s));
+      } finally {
+        reset(m);
+      }
     },
     mark: () => mark(),
-    ls, domText, domHtml, domVal, domAttrs, toasts, stores, sViews,
+    ls,
+    domText,
+    domHtml,
+    domVal,
+    domAttrs,
+    toasts,
+    stores,
+    sViews,
     setVal: (s, v) => domVal.set(s, v),
-    setEvent: (a, i, k = '') => { evAct = a; evId = i; evKey = k; },
+    setEvent: (a, i, k = '') => {
+      evAct = a;
+      evId = i;
+      evKey = k;
+    },
   };
 }
 
@@ -364,8 +480,12 @@ const reloaded = createMockEnv(wasmBytes, Object.fromEntries(app.ls.entries()));
 await reloaded.start();
 reloaded.run('mount');
 assert.equal(reloaded.domAttrs.get('html::data-theme'), app.ls.get('tk:studio_theme'), 'reloaded theme mismatch');
-assert.equal(reloaded.stores['_sel'] ? reloaded.stores['_sel'].size : 0, 0, 'ephemeral _sel must be empty after reload');
+assert.equal(
+  reloaded.stores['_sel'] ? reloaded.stores['_sel'].size : 0,
+  0,
+  'ephemeral _sel must be empty after reload',
+);
 
-  console.log(
-    `V8 WASM runtime gate OK: 1000-row bench=${benchMs.toFixed(2)}ms, 500 events arena delta=0 B, ephemeral/persistent localStorage & WebAuthn bridge verified`
-  );
+console.log(
+  `V8 WASM runtime gate OK: 1000-row bench=${benchMs.toFixed(2)}ms, 500 events arena delta=0 B, ephemeral/persistent localStorage & WebAuthn bridge verified`,
+);

@@ -256,7 +256,9 @@ def bench_orderbook_l3():
                             while best_ask < 256 and ask_qty[best_ask] == 0:
                                 best_ask += 1
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    print(f"BENCH orderbook_l3_500k ms={elapsed_ms:.3f} trades={trades} vol={volume} check={checksum}")
+    print(
+        f"BENCH orderbook_l3_500k ms={elapsed_ms:.3f} trades={trades} vol={volume} check={checksum}"
+    )
 
 
 def bench_vector_search_100k():
@@ -270,7 +272,9 @@ def bench_vector_search_100k():
         cats = (idx & 7).astype(np.int64)
         s = ((idx * np.uint64(2654435761)) >> np.uint64(16)).astype(np.int64)
         d_arr = np.arange(dim, dtype=np.int64) * 13
-        vecs = (((s[:, None] + d_arr[None, :]) & 255) - 128).astype(np.float64) * 0.0078125
+        vecs = (((s[:, None] + d_arr[None, :]) & 255) - 128).astype(
+            np.float64
+        ) * 0.0078125
 
         t0 = time.perf_counter()
         mask = cats == 3
@@ -332,7 +336,9 @@ def bench_log_compact_250k(path):
                 kept += 1
                 lat_sum += lat
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    print(f"BENCH log_compact_250k ms={elapsed_ms:.3f} kept={kept} out_bytes={len(out)} lat_sum={round(lat_sum)}")
+    print(
+        f"BENCH log_compact_250k ms={elapsed_ms:.3f} kept={kept} out_bytes={len(out)} lat_sum={round(lat_sum)}"
+    )
 
 
 def bench_api_gateway_200k():

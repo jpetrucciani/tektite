@@ -2,6 +2,7 @@
 """Head-to-head benchmark: Pure-.tek Local S3 Service + Keep-Alive Client (Example 66)
 vs Go net/http Local S3 Service + Keep-Alive Client, plus curl interoperability test.
 """
+
 import os
 import re
 import subprocess
@@ -12,7 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 TEKTITE = os.path.join(ROOT, "target", "release", "tektite")
 EX66 = os.path.join(ROOT, "examples", "66_local_s3_service.tek")
 
-GO_S3_SRC = r'''package main
+GO_S3_SRC = r"""package main
 
 import (
 	"bytes"
@@ -283,15 +284,24 @@ func main() {
 	fmt.Printf("s3_get_1mb_x64: %d us\n", t7.Sub(t6).Microseconds())
 	_ = gotBytes
 }
-'''
+"""
+
 
 def parse_metrics(out: str) -> dict:
     res = {}
-    for key in ["s3_put_256b", "s3_get_256b", "s3_range_206", "s3_list_v2_xml", "s3_put_1mb_x64", "s3_get_1mb_x64"]:
+    for key in [
+        "s3_put_256b",
+        "s3_get_256b",
+        "s3_range_206",
+        "s3_list_v2_xml",
+        "s3_put_1mb_x64",
+        "s3_get_1mb_x64",
+    ]:
         m = re.search(rf"{key}:.*?(\d+)\s+us", out)
         if m:
             res[key] = int(m.group(1))
     return res
+
 
 def median_run(cmd, runs=3):
     samples = []
@@ -303,6 +313,7 @@ def median_run(cmd, runs=3):
         vals = sorted(s[k] for s in samples)
         med[k] = vals[len(vals) // 2]
     return med
+
 
 def main():
     with tempfile.TemporaryDirectory() as td:
@@ -323,8 +334,12 @@ def main():
         tek = median_run([tek_bin, "--benchmark"], runs=3)
         go = median_run([go_bin], runs=3)
 
-        print(f"Binary size: Tektite={tek_sz/1024:.0f} KB | Go={go_sz/1024:.0f} KB ({go_sz/tek_sz:.1f}x smaller)\n")
-        print(f"{'Operation':<20} | {'Tek ms':>9} | {'Go ms':>9} | {'Tek rate':>14} | {'Speedup vs Go':>13}")
+        print(
+            f"Binary size: Tektite={tek_sz/1024:.0f} KB | Go={go_sz/1024:.0f} KB ({go_sz/tek_sz:.1f}x smaller)\n"
+        )
+        print(
+            f"{'Operation':<20} | {'Tek ms':>9} | {'Go ms':>9} | {'Tek rate':>14} | {'Speedup vs Go':>13}"
+        )
         print("-" * 76)
         ops_info = [
             ("s3_put_256b", 5000, "ops/s"),
@@ -338,7 +353,10 @@ def main():
             tu, gu = tek[k], go[k]
             rate = n * 1e6 / max(tu, 1)
             rate_str = f"{rate:,.0f} {unit}"
-            print(f"{k:<20} | {tu/1000:>9.2f} | {gu/1000:>9.2f} | {rate_str:>14} | {gu/max(tu,1):>12.2f}x")
+            print(
+                f"{k:<20} | {tu/1000:>9.2f} | {gu/1000:>9.2f} | {rate_str:>14} | {gu/max(tu,1):>12.2f}x"
+            )
+
 
 if __name__ == "__main__":
     main()

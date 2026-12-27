@@ -4,15 +4,15 @@ This directory contains ready-to-publish editor extensions, grammars, and forge 
 
 ## Layout
 
-| Directory | Target | Engine |
-| --- | --- | --- |
-| `editors/vscode/` | **VS Code** & **Cursor** (plus VSCodium / Windsurf) | TextMate (`tektite.tmLanguage.json`) + `vscode-languageclient` (`tektite lsp`) |
-| `editors/tree-sitter-tektite/` | **Tree-sitter** grammar (feeds Zed, Neovim, Helix) | Tree-sitter `grammar.js` + `queries/*.scm` + Rust/Node bindings |
-| `editors/zed/` | **Zed** extension | Tree-sitter + Rust WASM (`zed_extension_api`) auto-launching / auto-downloading `tektite lsp` |
-| `editors/forges/chroma/` | **Forgejo / Gitea / Codeberg / Hugo** | Chroma XML lexer (`tektite.xml`) |
-| `editors/forges/rouge/` | **GitLab** | Rouge Ruby lexer (`tektite.rb` + spec + visual sample) |
-| `editors/forges/linguist/` | **GitHub** | Linguist YAML snippets (reusing `editors/vscode/syntaxes/tektite.tmLanguage.json`) + `.gitattributes` stopgap |
-| `editors/helix/`, `editors/neovim/`, `editors/vim/` | **Helix / Neovim / Vim** | Editor configs & Vim syntax |
+| Directory                                           | Target                                              | Engine                                                                                                        |
+| --------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `editors/vscode/`                                   | **VS Code** & **Cursor** (plus VSCodium / Windsurf) | TextMate (`tektite.tmLanguage.json`) + `vscode-languageclient` (`tektite lsp`)                                |
+| `editors/tree-sitter-tektite/`                      | **Tree-sitter** grammar (feeds Zed, Neovim, Helix)  | Tree-sitter `grammar.js` + `queries/*.scm` + Rust/Node bindings                                               |
+| `editors/zed/`                                      | **Zed** extension                                   | Tree-sitter + Rust WASM (`zed_extension_api`) auto-launching / auto-downloading `tektite lsp`                 |
+| `editors/forges/chroma/`                            | **Forgejo / Gitea / Codeberg / Hugo**               | Chroma XML lexer (`tektite.xml`)                                                                              |
+| `editors/forges/rouge/`                             | **GitLab**                                          | Rouge Ruby lexer (`tektite.rb` + spec + visual sample)                                                        |
+| `editors/forges/linguist/`                          | **GitHub**                                          | Linguist YAML snippets (reusing `editors/vscode/syntaxes/tektite.tmLanguage.json`) + `.gitattributes` stopgap |
+| `editors/helix/`, `editors/neovim/`, `editors/vim/` | **Helix / Neovim / Vim**                            | Editor configs & Vim syntax                                                                                   |
 
 ---
 

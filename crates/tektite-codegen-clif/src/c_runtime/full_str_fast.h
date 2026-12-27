@@ -20,6 +20,7 @@ typedef struct {
 extern const TkRtStrView* _Atomic TK_RT_STR_CHUNKS[2048];
 extern _Atomic size_t TK_RT_STR_LEN;
 extern _Atomic uint64_t TK_RT_STR_FAST_OK;
+extern _Atomic uint64_t TK_RT_CSTR_FAST_OK;
 
 typedef struct {
     TkRtStrView* _Atomic chunks[512];
@@ -305,7 +306,7 @@ TK_TINY_INLINE int tk_fcstr_can_alloc(void) { return 1; }
 static inline int64_t tk_fstr_new_view(const uint8_t* ptr, int64_t len) {
     if (__builtin_expect(
             tk_fcstr_can_alloc() && len >= 0 && tk_fcstr_len < (2048ULL * 4096ULL - 4) &&
-                atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0,
+                atomic_load_explicit(&TK_RT_CSTR_FAST_OK, memory_order_relaxed) != 0,
             1)) {
         if (len == 0 && tk_fcstr_empty_id != 0) return tk_fcstr_empty_id;
         size_t idx = tk_fcstr_len;
@@ -324,7 +325,7 @@ static inline int64_t tk_fstr_new_view(const uint8_t* ptr, int64_t len) {
         return id;
     }
 #ifdef TK_MT
-    if (atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0) {
+    if (atomic_load_explicit(&TK_RT_CSTR_FAST_OK, memory_order_relaxed) != 0) {
         return tk_mtcstr_new_view(ptr, len);
     }
 #endif
@@ -371,7 +372,7 @@ static inline int64_t tk_fstr_new_utf8(const uint8_t* ptr, int64_t len) {
     if (__builtin_expect(
             tk_fcstr_can_alloc() && len >= 0 && len <= (16LL << 20) && (len == 0 || ptr != NULL) &&
                 tk_fcstr_len < (2048ULL * 4096ULL - 4) &&
-                atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0,
+                atomic_load_explicit(&TK_RT_CSTR_FAST_OK, memory_order_relaxed) != 0,
             1)) {
         if (len == 0) return tk_fstr_new_view((const uint8_t*)"", 0);
         if (__builtin_expect(len > 4096, 0)) {
@@ -399,7 +400,7 @@ static inline int64_t tk_fstr_new_utf8(const uint8_t* ptr, int64_t len) {
         return (int64_t)(TK_FCSTR_TAG_MASK | (uint64_t)(idx + 1));
     }
 #ifdef TK_MT
-    if (atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0) {
+    if (atomic_load_explicit(&TK_RT_CSTR_FAST_OK, memory_order_relaxed) != 0) {
         return tk_mtcstr_new_utf8(ptr, len);
     }
 #endif
@@ -797,7 +798,7 @@ static inline int64_t tk_fstr_replace(int64_t id, int64_t from, int64_t to) {
         // Zero-copy direct-to-arena fast path when output cannot exceed `sl` bytes (`tl <= fl`).
         if (__builtin_expect(
                 tl <= fl && sl <= 4096 && tk_fcstr_len < (2048ULL * 4096ULL - 4) &&
-                    atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0,
+                    atomic_load_explicit(&TK_RT_CSTR_FAST_OK, memory_order_relaxed) != 0,
                 1)) {
             size_t max_n = (size_t)sl;
             if (__builtin_expect(!tk_fcstr_cur_block || tk_fcstr_cur_used + max_n > TK_FCSTR_BLOCK_SIZE, 0)) {
@@ -1124,7 +1125,7 @@ static inline int64_t tk_fstr_to_lower(int64_t id) {
         // Zero-copy direct-to-arena ASCII lowercase with 16-byte SIMD vector path!
         if (__builtin_expect(
                 len <= 4096 && tk_fcstr_len < (2048ULL * 4096ULL - 4) &&
-                    atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0,
+                    atomic_load_explicit(&TK_RT_CSTR_FAST_OK, memory_order_relaxed) != 0,
                 1)) {
             size_t n = (size_t)len;
             if (__builtin_expect(!tk_fcstr_cur_block || tk_fcstr_cur_used + n > TK_FCSTR_BLOCK_SIZE, 0)) {
@@ -1209,7 +1210,7 @@ static inline int64_t tk_fstr_to_upper(int64_t id) {
 #ifndef TK_MT
         if (__builtin_expect(
                 len <= 4096 && tk_fcstr_len < (2048ULL * 4096ULL - 4) &&
-                    atomic_load_explicit(&TK_RT_STR_FAST_OK, memory_order_relaxed) != 0,
+                    atomic_load_explicit(&TK_RT_CSTR_FAST_OK, memory_order_relaxed) != 0,
                 1)) {
             size_t n = (size_t)len;
             if (__builtin_expect(!tk_fcstr_cur_block || tk_fcstr_cur_used + n > TK_FCSTR_BLOCK_SIZE, 0)) {

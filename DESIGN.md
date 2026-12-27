@@ -18,42 +18,42 @@ Tektite's default UI system—shared across **Web/WASM (`std::dom`, `dom::ui_css
 
 ### Dark Theme — Satin Obsidian (`[data-theme="dark"]`, default)
 
-| Token | Hex | Role |
-| :--- | :--- | :--- |
-| `--tk-bg` | `#0b0b0e` | Obsidian Void — page/window canvas |
-| `--tk-shell` | `#111217` | Polished Basalt — topbar & sidebar shell |
-| `--tk-surface` | `#16181f` | Satin Obsidian — panels, cards, modals |
-| `--tk-surface-2` | `#1e2029` | Beveled Slate — table headers, secondary controls, hover states |
-| `--tk-surface-3` | `#262934` | Elevated Hover — active secondary controls |
-| `--tk-border` | `#272a35` | Hairline structural border |
-| `--tk-border-hi` | `#3a3e4d` | Interactive control border / hover outline |
-| `--tk-fg` | `#f3f4f6` | Primary foreground (`15.6:1` on surface) |
-| `--tk-muted` | `#9ca3b4` | Secondary text & labels (`6.4:1` on surface) |
-| `--tk-subtle` | `#838a9c` | Placeholders & captions (`4.9:1` on `#0b0b0e`) |
-| `--tk-accent` | `#c82328` | Crimson Lacquer — primary CTA fill (`5.4:1` with `#ffffff`) |
-| `--tk-accent-hi` | `#b01c21` | Hover primary CTA (`6.6:1` with `#ffffff`) |
-| `--tk-accent-lo` | `#941519` | Pressed primary CTA (`7.8:1` with `#ffffff`) |
-| `--tk-accent-soft` | `rgba(220, 54, 57, 0.14)` | Active nav / selected filter chip tint |
-| `--tk-accent-fg` | `#ffb4b6` | Active nav / chip foreground on tinted dark surface |
+| Token              | Hex                       | Role                                                            |
+| :----------------- | :------------------------ | :-------------------------------------------------------------- |
+| `--tk-bg`          | `#0b0b0e`                 | Obsidian Void — page/window canvas                              |
+| `--tk-shell`       | `#111217`                 | Polished Basalt — topbar & sidebar shell                        |
+| `--tk-surface`     | `#16181f`                 | Satin Obsidian — panels, cards, modals                          |
+| `--tk-surface-2`   | `#1e2029`                 | Beveled Slate — table headers, secondary controls, hover states |
+| `--tk-surface-3`   | `#262934`                 | Elevated Hover — active secondary controls                      |
+| `--tk-border`      | `#272a35`                 | Hairline structural border                                      |
+| `--tk-border-hi`   | `#3a3e4d`                 | Interactive control border / hover outline                      |
+| `--tk-fg`          | `#f3f4f6`                 | Primary foreground (`15.6:1` on surface)                        |
+| `--tk-muted`       | `#9ca3b4`                 | Secondary text & labels (`6.4:1` on surface)                    |
+| `--tk-subtle`      | `#838a9c`                 | Placeholders & captions (`4.9:1` on `#0b0b0e`)                  |
+| `--tk-accent`      | `#c82328`                 | Crimson Lacquer — primary CTA fill (`5.4:1` with `#ffffff`)     |
+| `--tk-accent-hi`   | `#b01c21`                 | Hover primary CTA (`6.6:1` with `#ffffff`)                      |
+| `--tk-accent-lo`   | `#941519`                 | Pressed primary CTA (`7.8:1` with `#ffffff`)                    |
+| `--tk-accent-soft` | `rgba(220, 54, 57, 0.14)` | Active nav / selected filter chip tint                          |
+| `--tk-accent-fg`   | `#ffb4b6`                 | Active nav / chip foreground on tinted dark surface             |
 
 ### Light Theme — Warm Pumice & Porcelain (`[data-theme="light"]` / `prefers-color-scheme: light`)
 
-| Token | Hex | Role |
-| :--- | :--- | :--- |
-| `--tk-bg` | `#f4f3ef` | Warm Pumice — page/window canvas |
-| `--tk-shell` | `#faf9f6` | Alabaster — topbar & sidebar shell |
-| `--tk-surface` | `#ffffff` | Porcelain — cards, panels, modals |
-| `--tk-surface-2` | `#eeece6` | Chalk — table headers, secondary controls |
-| `--tk-surface-3` | `#e4e1d9` | Hover secondary controls |
-| `--tk-border` | `#ddd9cf` | Hairline structural border |
-| `--tk-border-hi` | `#c5c0b4` | Interactive control border |
-| `--tk-fg` | `#14151a` | Obsidian Ink (`17.2:1` on white) |
-| `--tk-muted` | `#555966` | Secondary text (`6.8:1` on white) |
-| `--tk-subtle` | `#666a78` | Placeholders & captions (`5.1:1` on white) |
-| `--tk-accent` | `#c42327` | Crimson Lacquer (`5.5:1` with `#ffffff`) |
-| `--tk-accent-hi` | `#a61b1f` | Hover primary CTA (`7.0:1` with `#ffffff`) |
-| `--tk-accent-soft` | `rgba(196, 35, 39, 0.10)` | Active nav / filter chip tint |
-| `--tk-accent-fg` | `#9f191c` | Active nav / chip foreground on light tint |
+| Token              | Hex                       | Role                                       |
+| :----------------- | :------------------------ | :----------------------------------------- |
+| `--tk-bg`          | `#f4f3ef`                 | Warm Pumice — page/window canvas           |
+| `--tk-shell`       | `#faf9f6`                 | Alabaster — topbar & sidebar shell         |
+| `--tk-surface`     | `#ffffff`                 | Porcelain — cards, panels, modals          |
+| `--tk-surface-2`   | `#eeece6`                 | Chalk — table headers, secondary controls  |
+| `--tk-surface-3`   | `#e4e1d9`                 | Hover secondary controls                   |
+| `--tk-border`      | `#ddd9cf`                 | Hairline structural border                 |
+| `--tk-border-hi`   | `#c5c0b4`                 | Interactive control border                 |
+| `--tk-fg`          | `#14151a`                 | Obsidian Ink (`17.2:1` on white)           |
+| `--tk-muted`       | `#555966`                 | Secondary text (`6.8:1` on white)          |
+| `--tk-subtle`      | `#666a78`                 | Placeholders & captions (`5.1:1` on white) |
+| `--tk-accent`      | `#c42327`                 | Crimson Lacquer (`5.5:1` with `#ffffff`)   |
+| `--tk-accent-hi`   | `#a61b1f`                 | Hover primary CTA (`7.0:1` with `#ffffff`) |
+| `--tk-accent-soft` | `rgba(196, 35, 39, 0.10)` | Active nav / filter chip tint              |
+| `--tk-accent-fg`   | `#9f191c`                 | Active nav / chip foreground on light tint |
 
 ### Semantic State Tokens (Reserved Strictly for State & Role Series)
 
@@ -86,12 +86,16 @@ Tektite's default UI system—shared across **Web/WASM (`std::dom`, `dom::ui_css
 ## 4. Shared Component Catalog
 
 ### Web/WASM (`std::dom`)
+
 Serve once with strict CSP (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'`):
+
 ```tek
 let _ = web_route_static(router, "GET", "/ui.css", 200, "text/css; charset=utf-8", css_hdrs, dom::ui_css())
 let _ = web_route_static(router, "GET", "/favicon.svg", 200, "image/svg+xml", css_hdrs, dom::brand_svg())
 ```
+
 Key classes: `.tk-topbar`, `.tk-layout`, `.tk-sidebar`, `.tk-main`, `.tk-panel`, `.tk-btn` (`-primary`, `-secondary`, `-danger`, `-ghost`, `-sm`, `-icon`), `.tk-input`, `.tk-toolbar`, `.tk-chip`, `.tk-dt-wrap`, `table.tk-dt`, `.tk-pill`, `.tk-tag`, `.tk-kv-list`, `.tk-toast`, `.tk-dropdown`, `.tk-modal-wrap`, `.tk-empty`.
 
 ### Native Desktop GUI (`std::ui`)
+
 Uses the exact same Satin Obsidian (`ui_set_theme(app, 1)`) and Warm Pumice Light (`ui_set_theme(app, 0)`) palettes in `crates/tektite-runtime-core/src/ui_core.rs`, including beveled card surfaces, specular top-edge accent lines, Crimson focus rings and carets, and WCAG-checked badge/button contrast in both RGBA rasterization and vector SVG export.

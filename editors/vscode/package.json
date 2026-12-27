@@ -1,39 +1,52 @@
 {
   "name": "tektite-lang",
   "displayName": "Tektite",
-  "description": "Syntax highlighting, diagnostics, formatting, inlay hints, and LSP support for Tektite (.tek)",
   "version": "0.2.0",
-  "publisher": "jpetrucciani",
-  "license": "MIT",
+  "description": "Syntax highlighting, diagnostics, formatting, inlay hints, and LSP support for Tektite (.tek)",
+  "categories": [
+    "Formatters",
+    "Linters",
+    "Programming Languages"
+  ],
+  "keywords": [
+    "language",
+    "lsp",
+    "systems",
+    "tek",
+    "tektite"
+  ],
   "homepage": "https://tektite.gemologic.dev",
+  "bugs": {
+    "url": "https://github.com/jpetrucciani/tektite/issues"
+  },
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/jpetrucciani/tektite.git",
     "directory": "editors/vscode"
   },
-  "bugs": {
-    "url": "https://github.com/jpetrucciani/tektite/issues"
-  },
-  "keywords": [
-    "tektite",
-    "tek",
-    "systems",
-    "lsp",
-    "language"
-  ],
-  "categories": [
-    "Programming Languages",
-    "Linters",
-    "Formatters"
-  ],
-  "engines": {
-    "vscode": "^1.85.0"
-  },
-  "activationEvents": [
-    "onLanguage:tektite",
-    "workspaceContains:**/tektite.toml"
-  ],
+  "publisher": "jpetrucciani",
   "main": "./dist/extension.js",
+  "scripts": {
+    "build": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
+    "watch": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap --watch",
+    "typecheck": "tsc --noEmit",
+    "vscode:prepublish": "npm run typecheck && npm run build",
+    "package": "vsce package",
+    "publish:vscode": "vsce publish",
+    "publish:openvsx": "ovsx publish"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.3.2",
+    "esbuild": "^0.25.0",
+    "ovsx": "^0.10.2",
+    "typescript": "^5.8.0"
+  },
   "contributes": {
     "languages": [
       {
@@ -97,24 +110,11 @@
       }
     }
   },
-  "scripts": {
-    "build": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
-    "watch": "esbuild src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap --watch",
-    "typecheck": "tsc --noEmit",
-    "vscode:prepublish": "npm run typecheck && npm run build",
-    "package": "vsce package",
-    "publish:vscode": "vsce publish",
-    "publish:openvsx": "ovsx publish"
-  },
-  "dependencies": {
-    "vscode-languageclient": "^9.0.1"
-  },
-  "devDependencies": {
-    "@types/node": "^22.0.0",
-    "@types/vscode": "^1.85.0",
-    "@vscode/vsce": "^3.3.2",
-    "esbuild": "^0.25.0",
-    "ovsx": "^0.10.2",
-    "typescript": "^5.8.0"
+  "activationEvents": [
+    "onLanguage:tektite",
+    "workspaceContains:**/tektite.toml"
+  ],
+  "engines": {
+    "vscode": "^1.85.0"
   }
 }

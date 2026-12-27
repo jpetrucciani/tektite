@@ -2239,6 +2239,10 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_buf_find_byte_range as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_buf_find_bytes_range",
+            tektite_runtime::stdlib_abi::tk_rt_buf_find_bytes_range as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_buf_push_f64_bits",
             tektite_runtime::stdlib_abi::tk_rt_buf_push_f64_bits as *const u8,
         );
@@ -2385,6 +2389,10 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_arr_push4",
             tektite_runtime::stdlib_abi::tk_rt_arr_push4 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_push5",
+            tektite_runtime::stdlib_abi::tk_rt_arr_push5 as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_arr_alloc_slice",
@@ -5694,6 +5702,18 @@ impl ClifJit {
                 &[types::I64, types::I64, types::I64, types::I64],
             ),
             (
+                "buf_find_bytes_range",
+                "tk_rt_buf_find_bytes_range",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
                 "buf_push_f64_bits",
                 "tk_rt_buf_push_f64_bits",
                 &[types::I64, types::I64],
@@ -5848,6 +5868,18 @@ impl ClifJit {
                 "arr_push4",
                 "tk_rt_arr_push4",
                 &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "arr_push5",
+                "tk_rt_arr_push5",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
             ),
             (
                 "arr_alloc_slice",

@@ -101,13 +101,13 @@ pub fn main() -> i64 needs { Net, Stdout } {
 
 Tektite's WebAssembly runtime has **no garbage collector**. Instead, linear memory is partitioned into three clean regions verified by [`tla/WasmArenaSafety.tla`](../tla/WasmArenaSafety.tla) and our V8 test harness (`scripts/test-wasm-runtime.mjs`):
 
-| Region | Purpose | Lifetime |
-| :--- | :--- | :--- |
-| **Event Arena** (`__tk_arena_mark` / `__tk_arena_reset`) | Temporary strings, `f"..."` buffers, HTML renders during an event callback | Automatically reclaimed to the exact mark when every callback returns (**0 B net leak** across 1,000+ events in V8) |
-| **Persistent Scalar Slots** (`dom::state_get(slot)` / `dom::state_set(slot, val)`) | Integer UI state (active tab, counters, flags, sort direction) | Survives arena resets for the entire page session |
-| **Persistent String Slots** (`dom::str_get(slot)` / `dom::str_set(slot, s)`) | Disjoint `PERSIST_STR_BASE` region (`32 × 2 KiB` slots) for session strings (user, CSRF token, active filter) | Immune to arena resets |
+| Region                                                                             | Purpose                                                                                                       | Lifetime                                                                                                            |
+| :--------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------ |
+| **Event Arena** (`__tk_arena_mark` / `__tk_arena_reset`)                           | Temporary strings, `f"..."` buffers, HTML renders during an event callback                                    | Automatically reclaimed to the exact mark when every callback returns (**0 B net leak** across 1,000+ events in V8) |
+| **Persistent Scalar Slots** (`dom::state_get(slot)` / `dom::state_set(slot, val)`) | Integer UI state (active tab, counters, flags, sort direction)                                                | Survives arena resets for the entire page session                                                                   |
+| **Persistent String Slots** (`dom::str_get(slot)` / `dom::str_set(slot, s)`)       | Disjoint `PERSIST_STR_BASE` region (`32 × 2 KiB` slots) for session strings (user, CSRF token, active filter) | Immune to arena resets                                                                                              |
 
-> **Important WASM `sbuf` / `f"..."` Rule:** Inside WASM, `f"..."` and `sbuf_begin()` share a single linear-memory string builder. Always hoist helper calls that build strings *before* interpolating them into an outer `f"..."`:
+> **Important WASM `sbuf` / `f"..."` Rule:** Inside WASM, `f"..."` and `sbuf_begin()` share a single linear-memory string builder. Always hoist helper calls that build strings _before_ interpolating them into an outer `f"..."`:
 >
 > ```tek
 > // Good — hoist inner helpers first
@@ -230,10 +230,10 @@ Every full-stack WASM release is gated by three layers of automated checks:
 
 ## 9. Reference Examples
 
-| Example | What It Demonstrates | Footprint / Measured Perf |
-| :--- | :--- | :--- |
-| [`56_fullstack_wasm_webapp/`](../examples/56_fullstack_wasm_webapp/server.tek) | Minimal pure-`.tek` full-stack WASM app (`embed_wasm`, strict CSP, `derive(Cli)`, headless tests) | `1,711 B` br `.wasm` · `1.03 MB` single binary |
-| [`57_fullstack_auth_offline_wasm/`](../examples/57_fullstack_auth_offline_wasm/server.tek) | AuthN/AuthZ (Argon2id + JWT + CSRF + RBAC) + offline-first outbox sync + live `epoll` SSE + `--redis-addr` / `--pg-addr` bridges | `1.55 ms p50` SSE @ 500 subs · `0.77 KB/sub` |
-| [`58_wasm_component_kitchen_sink/`](../examples/58_wasm_component_kitchen_sink/server.tek) | **Tektite WASM Component Studio** (55+ Obsidian components, Query DSL DataGrid, 50k VirtualScroller, SVG Charts v2, Kanban, Terminal, `--export-static`) | `1.5 MB` single binary · `0.50 ms` 1k-row render |
-| [`61_wasm_datagrid_10k/`](../examples/61_wasm_datagrid_10k/server.tek) | 10,000-row virtual DataGrid + Query DSL + multi-column sort + sparklines + V8 perf harness | `31.4 KB` `.wasm` · `0 B` arena leak · `0.84 ms` scroll |
-| [`62_miniloki_log_explorer/`](../examples/62_miniloki_log_explorer/server.tek) | Single-binary **MiniLoki Log Explorer** (WASM UI + SQLite WAL prepared ingest + LZ4 archives + live SSE tail) | `10.9 KB` br `.wasm` · `10.5 ms` 10k ingest · `7.2 µs/q` |
+| Example                                                                                    | What It Demonstrates                                                                                                                                     | Footprint / Measured Perf                                |
+| :----------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------- |
+| [`56_fullstack_wasm_webapp/`](../examples/56_fullstack_wasm_webapp/server.tek)             | Minimal pure-`.tek` full-stack WASM app (`embed_wasm`, strict CSP, `derive(Cli)`, headless tests)                                                        | `1,711 B` br `.wasm` · `1.03 MB` single binary           |
+| [`57_fullstack_auth_offline_wasm/`](../examples/57_fullstack_auth_offline_wasm/server.tek) | AuthN/AuthZ (Argon2id + JWT + CSRF + RBAC) + offline-first outbox sync + live `epoll` SSE + `--redis-addr` / `--pg-addr` bridges                         | `1.55 ms p50` SSE @ 500 subs · `0.77 KB/sub`             |
+| [`58_wasm_component_kitchen_sink/`](../examples/58_wasm_component_kitchen_sink/server.tek) | **Tektite WASM Component Studio** (55+ Obsidian components, Query DSL DataGrid, 50k VirtualScroller, SVG Charts v2, Kanban, Terminal, `--export-static`) | `1.5 MB` single binary · `0.50 ms` 1k-row render         |
+| [`61_wasm_datagrid_10k/`](../examples/61_wasm_datagrid_10k/server.tek)                     | 10,000-row virtual DataGrid + Query DSL + multi-column sort + sparklines + V8 perf harness                                                               | `31.4 KB` `.wasm` · `0 B` arena leak · `0.84 ms` scroll  |
+| [`62_miniloki_log_explorer/`](../examples/62_miniloki_log_explorer/server.tek)             | Single-binary **MiniLoki Log Explorer** (WASM UI + SQLite WAL prepared ingest + LZ4 archives + live SSE tail)                                            | `10.9 KB` br `.wasm` · `10.5 ms` 10k ingest · `7.2 µs/q` |
