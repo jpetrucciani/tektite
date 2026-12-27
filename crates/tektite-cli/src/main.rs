@@ -750,7 +750,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                     let dep_path = resolve_opts
                         .resolve_dep_path(dep_name, dep_spec)
                         .map_err(|e| e.to_string())?;
-                    // Enforce `sys_raw` capability ceiling on resolved dependency manifests
+                    // Enforce capability ceilings on resolved dependency manifests
                     // even when `tektite.lock` is absent.
                     let dep_manifest_path = if dep_path.is_absolute() {
                         dep_path.join("tektite.toml")
@@ -760,13 +760,15 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                     if dep_manifest_path.is_file() {
                         let dep_m =
                             Manifest::from_file(&dep_manifest_path).map_err(|e| e.to_string())?;
-                        if dep_m.package.capabilities.iter().any(|c| c == "sys_raw")
-                            && !dep_spec.allow_capabilities().iter().any(|c| c == "sys_raw")
-                        {
-                            return Err(format!(
-                                "dependency `{dep_name}` requires `sys_raw`, but root package `{}` does not set `allow_capabilities = [\"sys_raw\"]` for it",
-                                manifest.package.name
-                            ));
+                        for cap in ["sys_raw", "proc_exec"] {
+                            if dep_m.package.capabilities.iter().any(|c| c == cap)
+                                && !dep_spec.allow_capabilities().iter().any(|c| c == cap)
+                            {
+                                return Err(format!(
+                                    "dependency `{dep_name}` requires `{cap}`, but root package `{}` does not set `allow_capabilities = [\"{cap}\"]` for it",
+                                    manifest.package.name
+                                ));
+                            }
                         }
                     }
                 }
@@ -2908,6 +2910,7 @@ fn inject_transparent_schemas(
         base_dir,
         dep_opts,
         None,
+        None,
         policy,
         &program.items,
         &mut visited,
@@ -3218,6 +3221,7 @@ fn resolve_local_imports(
     base_dir: &Path,
     dep_opts: &ResolveOptions,
     inherited_sys_raw: Option<bool>,
+    inherited_proc_exec: Option<bool>,
     policy: &mut CapabilityPolicy,
     items: &[tektite_syntax::ast::TopLevelItem],
     visited: &mut std::collections::BTreeSet<PathBuf>,
@@ -3249,6 +3253,7 @@ fn resolve_local_imports(
             }
         }
         let mut child_sys_raw = inherited_sys_raw;
+        let mut child_proc_exec = inherited_proc_exec;
         let mut embedded_src: Option<(&'static str, String)> = None;
         let mut is_builtin_std = false;
         let found = if imp.path.first().map(String::as_str) == Some("std") {
@@ -3373,22 +3378,28 @@ fn resolve_local_imports(
                     .resolve_dependency_entry(proj_root, dep_opts, dep_name)
                     .map_err(|e| e.to_string())?;
                 if let Some(ref dep_entry) = entry_opt {
-                    let dep_declares = find_ancestor_manifest(dep_entry).is_some_and(|(_, dm)| {
-                        dm.package.capabilities.iter().any(|c| c == "sys_raw")
-                    });
-                    let root_grants = m
+                    let dep_manifest = find_ancestor_manifest(dep_entry);
+                    // Match the same normalized dependency name as resolve_dependency_entry.
+                    let grants = m
                         .dependencies
-                        .get(dep_name)
-                        .is_some_and(|ds| ds.allow_capabilities().iter().any(|c| c == "sys_raw"));
-                    if dep_declares && !root_grants {
-                        return Err(format!(
-                            "dependency `{dep_name}` requires `sys_raw`, but package `{}` does not set `allow_capabilities = [\"sys_raw\"]` for it",
-                            m.package.name
-                        ));
-                    }
-                    let dep_allowed =
-                        dep_declares && root_grants && inherited_sys_raw.unwrap_or(true);
-                    child_sys_raw = Some(dep_allowed);
+                        .iter()
+                        .find(|(name, _)| name.replace('-', "_") == *dep_name)
+                        .map_or(&[][..], |(_, spec)| spec.allow_capabilities());
+                    let allowed = |cap: &str, inherited: Option<bool>| {
+                        let declares = dep_manifest.as_ref().is_some_and(|(_, dm)| {
+                            dm.package.capabilities.iter().any(|c| c == cap)
+                        });
+                        let granted = grants.iter().any(|c| c == cap);
+                        if declares && !granted {
+                            return Err(format!(
+                                "dependency `{dep_name}` requires `{cap}`, but package `{}` does not set `allow_capabilities = [\"{cap}\"]` for it",
+                                m.package.name
+                            ));
+                        }
+                        Ok(declares && granted && inherited.unwrap_or(true))
+                    };
+                    child_sys_raw = Some(allowed("sys_raw", inherited_sys_raw)?);
+                    child_proc_exec = Some(allowed("proc_exec", inherited_proc_exec)?);
                 }
                 entry_opt
             } else {
@@ -3431,9 +3442,9 @@ fn resolve_local_imports(
         let fid = sources.add_path(&found, mod_src.clone());
         if let Some(allowed) = child_sys_raw {
             policy.per_file_sys_raw.insert(fid.0, allowed);
-            if !allowed {
-                policy.per_file_proc_exec.insert(fid.0, false);
-            }
+        }
+        if let Some(allowed) = child_proc_exec {
+            policy.per_file_proc_exec.insert(fid.0, allowed);
         }
         let parsed = parse(fid, &mod_src, diags);
         let child_dir = found.parent().unwrap_or(base_dir);
@@ -3443,6 +3454,7 @@ fn resolve_local_imports(
             child_dir,
             dep_opts,
             child_sys_raw,
+            child_proc_exec,
             policy,
             &parsed.items,
             visited,
