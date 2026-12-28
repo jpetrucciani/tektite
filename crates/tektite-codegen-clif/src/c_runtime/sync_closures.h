@@ -869,6 +869,9 @@ static void* tk_pool_worker_loop(void* p) {
         pthread_mutex_unlock(&w->mu);
         if (t) {
             tk_run_thread_job(t);
+#ifdef TK_HAS_BUF_ARR
+            tk_buf_arr_job_cleanup(t->result);
+#endif
             // Clear `busy` BEFORE signaling `t->done` so any thread returning from
             // `tk_thread_join` strictly happens-after `w->busy == 0`!
             pthread_mutex_lock(&w->mu);

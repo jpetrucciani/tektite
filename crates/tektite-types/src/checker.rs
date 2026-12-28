@@ -3166,6 +3166,7 @@ impl<'a> FnChecker<'a> {
                         | "web_asset_size"
                         | "str_arena_mark"
                         | "str_arena_reset"
+                        | "str_persist"
                         | "log_init_color"
                         | "web_budget_init"
                         | "web_budget_take"

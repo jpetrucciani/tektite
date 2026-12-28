@@ -1887,6 +1887,7 @@ fn insert_str_static_arc(arc: Arc<str>) -> i64 {
         if let Some(idx) = t.free_list.pop() {
             let epoch = t.slots[idx].epoch;
             t.slots[idx].val = Some(arc);
+            publish_str_view(idx, ptr, slen);
             return encode_str_handle(idx, epoch);
         }
         let idx = t.slots.len();
@@ -2537,7 +2538,14 @@ pub extern "C" fn tk_rt_str_to_f64_bits(id: i64, default_bits: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_str_replace(id: i64, from_id: i64, to_id: i64) -> i64 {
-    let out = with_str3(id, from_id, to_id, |s, from, to| s.replace(from, to)).unwrap_or_default();
+    let out = with_str3(id, from_id, to_id, |s, from, to| {
+        if from.is_empty() {
+            s.to_string()
+        } else {
+            s.replace(from, to)
+        }
+    })
+    .unwrap_or_default();
     insert_str(out)
 }
 
@@ -4155,19 +4163,79 @@ pub extern "C" fn tk_rt_svec_new() -> i64 {
     }
     0
 }
+fn persist_svec_str(val: i64) -> i64 {
+    let u = val as u64;
+    let is_c11_arena = (u >> 56) == 0x7E || (u >> 56) == 0x7D;
+    let in_rt_arena = TL_STR_ARENA.with(|cell| cell.borrow().0);
+    if !is_c11_arena && !in_rt_arena {
+        return val;
+    }
+    let s = get_str_cloned(val).unwrap_or_default();
+    insert_str_static(s)
+}
+
+fn clone_owned_svec_str(val: i64) -> i64 {
+    if let Some((idx, epoch)) = decode_str_handle(val)
+        && let Ok(t) = str_slab().read()
+        && let Some(slot) = t.slots.get(idx)
+        && slot.epoch == epoch
+        && let Some(arc) = &slot.val
+    {
+        let cloned = Arc::clone(arc);
+        drop(t);
+        return insert_str_static_arc(cloned);
+    }
+    let s = get_str_cloned(val).unwrap_or_default();
+    insert_str_static(s)
+}
+
+fn free_str_handles_batch(handles: &[i64]) {
+    if handles.is_empty() {
+        return;
+    }
+    if let Ok(mut t) = str_slab().write() {
+        let mut removed = 0usize;
+        for &id in handles {
+            if let Some((idx, epoch)) = decode_str_handle(id)
+                && let Some(slot) = t.slots.get_mut(idx)
+                && slot.epoch == epoch
+                && slot.val.take().is_some()
+            {
+                slot.epoch = (slot.epoch.wrapping_add(1)) & 0x00FF_FFFF;
+                if slot.epoch == 0 {
+                    slot.epoch = 1;
+                }
+                clear_str_view(idx);
+                t.free_list.push(idx);
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            STR_SLAB_FREE_GEN.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_persist(val: i64) -> i64 {
+    persist_svec_str(val)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_svec_push(id: i64, val: i64) -> i64 {
     if is_handle_svec(id) {
+        let owned = clone_owned_svec_str(val);
         if let Ok(mut t) = svec_handle_table().lock()
             && let Some((idx, epoch)) = t.decode(id)
             && let Some(v) = t.get_mut(&id)
         {
-            v.push(val);
+            v.push(owned);
             let ptr = v.as_ptr();
             let len = v.len();
             publish_svec_view(idx, ptr, len, epoch, 1);
             return len as i64;
         }
+        free_str_handles_batch(&[owned]);
         return -1;
     }
     tektite_runtime_core::coreutils_core::svec_push(id, get_str_cloned(val).unwrap_or_default())
@@ -4178,11 +4246,25 @@ pub extern "C" fn tk_rt_svec_get(id: i64, idx: i64) -> i64 {
         if idx < 0 {
             return empty_str_handle();
         }
-        if let Ok(t) = svec_handle_table().lock()
+        let h_opt = if let Ok(t) = svec_handle_table().lock()
             && let Some(v) = t.get(&id)
-            && let Some(&h) = v.get(idx as usize)
         {
-            return h;
+            v.get(idx as usize).copied()
+        } else {
+            None
+        };
+        if let Some(h) = h_opt {
+            if let Some((sidx, epoch)) = decode_str_handle(h)
+                && let Ok(t) = str_slab().read()
+                && let Some(slot) = t.slots.get(sidx)
+                && slot.epoch == epoch
+                && let Some(arc) = &slot.val
+            {
+                let cloned = Arc::clone(arc);
+                drop(t);
+                return insert_str_arc(cloned);
+            }
+            return insert_str(get_str_cloned(h).unwrap_or_default());
         }
         return empty_str_handle();
     }
@@ -4194,13 +4276,25 @@ pub extern "C" fn tk_rt_svec_set(id: i64, idx: i64, val: i64) -> i64 {
         if idx < 0 {
             return 0;
         }
-        if let Ok(mut t) = svec_handle_table().lock()
+        let owned = clone_owned_svec_str(val);
+        let mut old_h: Option<i64> = None;
+        let updated = if let Ok(mut t) = svec_handle_table().lock()
             && let Some(v) = t.get_mut(&id)
             && let Some(slot) = v.get_mut(idx as usize)
         {
-            *slot = val;
+            old_h = Some(*slot);
+            *slot = owned;
+            true
+        } else {
+            false
+        };
+        if updated {
+            if let Some(old) = old_h {
+                free_str_handles_batch(&[old]);
+            }
             return 1;
         }
+        free_str_handles_batch(&[owned]);
         return 0;
     }
     tektite_runtime_core::coreutils_core::svec_set(id, idx, get_str_cloned(val).unwrap_or_default())
@@ -4290,12 +4384,17 @@ pub extern "C" fn tk_rt_svec_dedup(id: i64) -> i64 {
             .ok()
             .and_then(|t| t.get(&id).cloned())
             .unwrap_or_default();
+        let mut dropped: Vec<i64> = Vec::new();
         handles.dedup_by(|a, b| {
-            if *a == *b {
+            let eq = if *a == *b {
                 true
             } else {
                 with_str2(*a, *b, |sa, sb| sa == sb).unwrap_or(false)
+            };
+            if eq && *a != *b {
+                dropped.push(*a);
             }
+            eq
         });
         let n = handles.len() as i64;
         if let Ok(mut t) = svec_handle_table().lock()
@@ -4305,6 +4404,7 @@ pub extern "C" fn tk_rt_svec_dedup(id: i64) -> i64 {
             *v = handles;
             publish_svec_view(sidx, v.as_ptr(), v.len(), epoch, 1);
         }
+        free_str_handles_batch(&dropped);
         return n;
     }
     tektite_runtime_core::coreutils_core::svec_dedup(id)
@@ -4357,14 +4457,21 @@ pub extern "C" fn tk_rt_svec_write_stdout(id: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_svec_free(id: i64) -> i64 {
     if is_handle_svec(id) {
-        if let Ok(mut t) = svec_handle_table().lock() {
+        let removed_handles = if let Ok(mut t) = svec_handle_table().lock() {
             let decoded = t.decode(id);
-            if t.remove(&id).is_some() {
-                if let Some((idx, _)) = decoded {
-                    publish_svec_view(idx, std::ptr::null(), 0, 0, 0);
-                }
-                return 1;
+            let old = t.remove(&id);
+            if old.is_some()
+                && let Some((idx, _)) = decoded
+            {
+                publish_svec_view(idx, std::ptr::null(), 0, 0, 0);
             }
+            old
+        } else {
+            None
+        };
+        if let Some(handles) = removed_handles {
+            free_str_handles_batch(&handles);
+            return 1;
         }
         return 0;
     }
@@ -6560,6 +6667,9 @@ pub extern "C" fn tk_rt_str_arena_reset(mark: i64) -> i64 {
     let idx = (mark - 1) as usize;
     let to_remove: Vec<i64> = TL_STR_ARENA.with(|cell| {
         let mut st = cell.borrow_mut();
+        if idx == 0 {
+            st.0 = false;
+        }
         if idx >= st.1.len() {
             return Vec::new();
         }

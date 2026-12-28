@@ -4403,3 +4403,232 @@ fn main() -> i64 {
         String::from_utf8_lossy(&r.stderr)
     );
 }
+
+#[test]
+fn downstream_jade_leak_flush_split_svec_and_norelax_regressions() {
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1. str_split_get partial-separator-at-end bug (str_hang.tek) + svec_push surviving str_arena_reset (svec_hang.tek)
+    let split_svec_src = td.path().join("split_and_svec.tek");
+    std::fs::write(
+        &split_svec_src,
+        r#"
+fn main() -> i64 {
+    let _ = blake3_i64(1)
+    // Partial multi-byte separator near end of string must NOT infinite-loop
+    let t1 = f"a,{1 + 1}"
+    let p0 = str_split_get(t1, ", ", 0)
+    let p1 = str_split_get(t1, ", ", 1)
+    let t2 = f"x,y, z,{3}"
+    let q0 = str_split_get(t2, ", ", 0)
+    let q1 = str_split_get(t2, ", ", 1)
+
+    // svec_push must persist string bytes across str_arena_reset
+    let names = svec_new()
+    for i in 0..3 {
+        let m = str_arena_mark()
+        let _ = svec_push(names, f"name {i}")
+        let _ = str_arena_reset(m)
+    }
+    let later = str_to_upper("something else")
+    let a = svec_get(names, 0)
+    let b = svec_get(names, 1)
+    let c = svec_get(names, 2)
+    let _ = stdout_write(f"[{p0}] [{p1}] [{q0}] [{q1}] | [{a}] [{b}] [{c}] len={str_len(later)}\n")
+    let _ = svec_free(names)
+    return 0
+}
+"#,
+    )
+    .expect("write split_and_svec.tek");
+
+    let expected = "[a,2] [] [x,y] [z,3] | [name 0] [name 1] [name 2] len=14";
+    let jit = tektite_cmd()
+        .args(["run", "--jit", split_svec_src.to_str().unwrap()])
+        .output()
+        .expect("run jit split_and_svec");
+    let jit_out = String::from_utf8_lossy(&jit.stdout).to_string();
+    assert!(
+        jit.status.success() && jit_out.trim() == expected,
+        "JIT split_and_svec failed:\nstdout={jit_out}\nstderr={}",
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    let split_svec_bin = td.path().join("split_and_svec_rel");
+    let b = tektite_cmd()
+        .args([
+            "build",
+            "--release",
+            split_svec_src.to_str().unwrap(),
+            "-o",
+            split_svec_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build release split_and_svec");
+    assert!(
+        b.status.success(),
+        "build split_and_svec failed:\nstderr={}",
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let rel = Command::new(&split_svec_bin)
+        .output()
+        .expect("run release split_and_svec");
+    let rel_out = String::from_utf8_lossy(&rel.stdout).to_string();
+    assert!(
+        rel.status.success() && rel_out.trim() == expected,
+        "REL split_and_svec failed:\nstdout={rel_out}\nstderr={}",
+        String::from_utf8_lossy(&rel.stderr)
+    );
+
+    // 2. stdout_write(f"...") followed by stdout_flush() must flush immediately to a pipe
+    //    before a subsequent sleep (flush.tek).
+    let flush_src = td.path().join("flush_repro.tek");
+    std::fs::write(
+        &flush_src,
+        r#"
+fn main() -> i64 {
+    let n = 1
+    let _ = stdout_write(f"ready {n}\n")
+    let _ = stdout_flush()
+    let _ = time_sleep_ms(1500)
+    return 0
+}
+"#,
+    )
+    .expect("write flush_repro.tek");
+    let flush_bin = td.path().join("flush_repro_rel");
+    let fb = tektite_cmd()
+        .args([
+            "build",
+            "--release",
+            flush_src.to_str().unwrap(),
+            "-o",
+            flush_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build flush_repro");
+    assert!(
+        fb.status.success(),
+        "build flush_repro failed:\nstderr={}",
+        String::from_utf8_lossy(&fb.stderr)
+    );
+    let t0 = std::time::Instant::now();
+    let mut child = Command::new(&flush_bin)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn flush_repro");
+    let mut reader = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut line).expect("read flushed line");
+    let elapsed = t0.elapsed();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(line, "ready 1\n", "unexpected flushed line");
+    assert!(
+        elapsed < std::time::Duration::from_millis(800),
+        "stdout_flush() failed to flush f-string write before sleep: took {elapsed:?}"
+    );
+
+    // 3. jade_leak Cases 1, 2, 3 (thread-pool job buf cleanup, MT >4KB str_arena_reset,
+    //    and >64 nested inner marks inside an outer str_arena_mark in both ST and MT).
+    let leak_src = td.path().join("jade_leak_repro.tek");
+    std::fs::write(
+        &leak_src,
+        r#"
+fn leave_a_buf() -> i64 {
+    let b = buf_new(60000)
+    for i in 0..60000 { let _ = buf_push(b, 65) }
+    return buf_len(b)
+}
+
+fn big_text(text: Str) -> i64 {
+    let m = str_arena_mark()
+    let copy = f"{text}!"
+    let n = str_len(copy)
+    let _ = str_arena_reset(m)
+    return n
+}
+
+fn many_marks(text: Str) -> i64 {
+    let outer = str_arena_mark()
+    var n = 0
+    for i in 0..100 {
+        let inner = str_arena_mark()
+        let _ = str_arena_reset(inner)
+        let copy = str_to_upper(text)
+        n = n + str_len(copy)
+    }
+    let _ = str_arena_reset(outer)
+    return n
+}
+
+fn letters(size: i64) -> Str {
+    let b = buf_new(size)
+    for i in 0..size { let _ = buf_push(b, 97) }
+    let s = buf_to_str(b, 0, size)
+    let _ = buf_free(b)
+    return s
+}
+
+fn work_mt(kind: i64, rounds: i64) -> i64 {
+    let text = letters(if kind == 2 { 50000 } else { 5000 })
+    var sum = 0
+    for i in 0..rounds {
+        if kind == 2 { sum = sum + big_text(text) } else { sum = sum + many_marks(text) }
+    }
+    return sum
+}
+
+fn main() -> i64 {
+    // Also exercise ST >64 nested marks before spawning any thread
+    let st_txt = letters(5000)
+    let st_res = many_marks(st_txt)
+    assert_eq(st_res, 500000)
+
+    // Case 1: 400 rounds of spawned threads leaving 60KB buf behind (~24MB if leaked)
+    var c1 = 0
+    for i in 0..400 {
+        let t = thread_spawn(|| leave_a_buf())
+        c1 = c1 + thread_join(t)
+    }
+    assert_eq(c1, 24000000)
+
+    // Case 2: 400 rounds of MT 50KB strings + mark/reset (~20MB if leaked)
+    let t2 = thread_spawn(|| work_mt(2, 400))
+    assert_eq(thread_join(t2), 400 * 50001)
+
+    // Case 3: 200 rounds of MT 100 nested marks + 100 x 5KB strings (~100MB if leaked)
+    let t3 = thread_spawn(|| work_mt(3, 200))
+    assert_eq(thread_join(t3), 200 * 500000)
+    let _ = stdout_write("JADE_LEAK_OK\n")
+    return 0
+}
+"#,
+    )
+    .expect("write jade_leak_repro.tek");
+    let leak_bin = td.path().join("jade_leak_repro_rel");
+    let lb = tektite_cmd()
+        .args([
+            "build",
+            "--release",
+            leak_src.to_str().unwrap(),
+            "-o",
+            leak_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build jade_leak_repro");
+    assert!(
+        lb.status.success(),
+        "build jade_leak_repro failed:\nstderr={}",
+        String::from_utf8_lossy(&lb.stderr)
+    );
+    let lr = Command::new(&leak_bin)
+        .output()
+        .expect("run jade_leak_repro");
+    assert!(
+        lr.status.success() && String::from_utf8_lossy(&lr.stdout).trim() == "JADE_LEAK_OK",
+        "jade_leak_repro failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lr.stdout),
+        String::from_utf8_lossy(&lr.stderr)
+    );
+}

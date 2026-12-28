@@ -2919,6 +2919,10 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_str_arena_reset as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_str_persist",
+            tektite_runtime::stdlib_abi::tk_rt_str_persist as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_web_resp_asset",
             tektite_runtime::stdlib_abi::tk_rt_web_resp_asset as *const u8,
         );
@@ -6461,6 +6465,7 @@ impl ClifJit {
             ),
             ("str_arena_mark", "tk_rt_str_arena_mark", &[]),
             ("str_arena_reset", "tk_rt_str_arena_reset", &[types::I64]),
+            ("str_persist", "tk_rt_str_persist", &[types::I64]),
             (
                 "web_resp_asset",
                 "tk_rt_web_resp_asset",

@@ -3553,6 +3553,55 @@ static inline void tk_buf_arr_cleanup_backing(void* ptr, size_t mlen) {
 #endif
 }
 
+static TK_NOINLINE void tk_buf_arr_job_cleanup(int64_t keep_handle) {
+#ifdef TK_MT
+    if (tk_tls_buf_tbl && tk_tls_buf_tbl->owner_used > 1U) {
+        TkMtBufTable* tbl = tk_tls_buf_tbl;
+        uint32_t used = tbl->owner_used;
+        uint32_t nchunks = (used + 1023U) >> 10;
+        if (nchunks > 1024U) nchunks = 1024U;
+        for (uint32_t c = 0; c < nchunks; c++) {
+            TkBuf* chunk = tbl->owner_chunks[c];
+            if (!chunk) continue;
+            uint32_t start = (c == 0U) ? 1U : 0U;
+            uint32_t end = ((c + 1U) << 10) <= used ? 1024U : (used & 1023U);
+            for (uint32_t j = start; j < end; j++) {
+                if (chunk[j].alive) {
+                    uint32_t idx = (c << 10) | j;
+                    int64_t h = (int64_t)((((uint64_t)chunk[j].gen) << 32) | (uint64_t)idx);
+                    if (h != keep_handle) {
+                        tk_buf_free(h);
+                    }
+                }
+            }
+        }
+    }
+    if (tk_tls_arr_tbl && tk_tls_arr_tbl->owner_used > 1U) {
+        TkMtArrTable* tbl = tk_tls_arr_tbl;
+        uint32_t used = tbl->owner_used;
+        uint32_t nchunks = (used + 1023U) >> 10;
+        if (nchunks > 1024U) nchunks = 1024U;
+        for (uint32_t c = 0; c < nchunks; c++) {
+            TkArr* chunk = tbl->owner_chunks[c];
+            if (!chunk) continue;
+            uint32_t start = (c == 0U) ? 1U : 0U;
+            uint32_t end = ((c + 1U) << 10) <= used ? 1024U : (used & 1023U);
+            for (uint32_t j = start; j < end; j++) {
+                if (chunk[j].alive) {
+                    uint32_t idx = (c << 10) | j;
+                    int64_t h = (int64_t)((((uint64_t)chunk[j].gen) << 32) | (uint64_t)idx);
+                    if (h != keep_handle) {
+                        tk_arr_free(h);
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)keep_handle;
+#endif
+}
+
 static TK_NOINLINE void tk_buf_arr_tls_cleanup(void) {
 #ifdef TK_MT
     if (tk_tls_buf_tbl) {

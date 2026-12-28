@@ -939,6 +939,9 @@ int main(int argc, char** argv) {{
                     cmd.arg("-Wl,-dead_strip");
                 } else {
                     cmd.arg("-Wl,--gc-sections");
+                    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                        cmd.arg("-Wl,--no-relax");
+                    }
                 }
                 cmd.args([
                     "-o",
@@ -1036,6 +1039,7 @@ int main(int argc, char** argv) {{
         let target_is_windows = eff_target.contains("windows");
         let target_is_musl = eff_target.contains("musl");
         let target_is_linux = eff_target.contains("linux");
+        let target_is_x86_64 = eff_target.contains("x86_64");
 
         let sanitize_spec = link_opts
             .sanitize
@@ -1546,6 +1550,9 @@ int main(int argc, char** argv) {{
                     lcmd.arg("-Wl,-dead_strip");
                 } else if target_is_linux {
                     lcmd.arg("-Wl,--as-needed");
+                    if target_is_x86_64 && !used_zig {
+                        lcmd.arg("-Wl,--no-relax");
+                    }
                 }
                 lcmd.arg("-o");
                 lcmd.arg(out_path);
@@ -1736,6 +1743,9 @@ int main(int argc, char** argv) {{
                 cmd.arg("-Wl,-dead_strip");
             } else if target_is_linux {
                 cmd.arg("-Wl,--as-needed");
+                if target_is_x86_64 && !used_zig {
+                    cmd.arg("-Wl,--no-relax");
+                }
             }
 
             cmd.args([

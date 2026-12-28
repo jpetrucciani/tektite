@@ -113,6 +113,7 @@ const WASM_BUILTIN_HELPERS: &[&str] = &[
     "dom_url_encode",
     "str_arena_mark",
     "str_arena_reset",
+    "str_persist",
     "dom_state_get",
     "dom_state_set",
     "dom_str_get",
@@ -394,7 +395,7 @@ pub fn emit_wasm_module(mir: &MirModule) -> Result<Vec<u8>, String> {
                 "sbuf_begin" | "sbuf_finish" | "str_arena_mark" => (vec![], vec![WASM_I64]),
                 "sbuf_push_str" | "sbuf_push_i64" | "sbuf_push_bool" | "str_from_i64"
                 | "str_from_bool" | "str_len" | "dom_escape_html" | "dom_url_encode"
-                | "str_arena_reset" | "dom_state_get" | "dom_str_get" => {
+                | "str_arena_reset" | "str_persist" | "dom_state_get" | "dom_str_get" => {
                     (vec![WASM_I64], vec![WASM_I64])
                 }
                 "str_concat" | "str_byte_at" | "str_eq" | "str_contains" | "dom_state_set"
@@ -1031,6 +1032,11 @@ fn emit_helper_body(
             b.extend_from_slice(&[0x20, 0x00, 0xA7, 0x10]);
             push_uleb(&mut b, fn_index["__tk_arena_reset"] as u64);
             b.extend_from_slice(&[0x42, 0x00, 0x0B]);
+        }
+        "str_persist" => {
+            // (param $h i64) -> i64: identity in WASM linear arena
+            push_uleb(&mut b, 0);
+            b.extend_from_slice(&[0x20, 0x00, 0x0B]);
         }
         "dom_state_get" => {
             // (param $slot i64) -> i64: if ($slot <_u 64) i64.load(16 + $slot*8) else 0

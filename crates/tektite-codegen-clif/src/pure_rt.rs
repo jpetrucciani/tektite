@@ -70,6 +70,12 @@ pub(crate) const STANDALONE_INTRINSICS: &[(&str, &str, &[types::Type], &[types::
         &[types::I64],
     ),
     ("str_len", "tk_rt_str_len", &[types::I64], &[types::I64]),
+    (
+        "str_persist",
+        "tk_rt_str_persist",
+        &[types::I64],
+        &[types::I64],
+    ),
     ("str_ptr", "tk_rt_buf_ptr", &[types::I64], &[types::I64]),
     (
         "str_eq",
@@ -627,6 +633,26 @@ pub(crate) fn build_standalone_heap_helpers(
         fb.seal_all_blocks();
         fb.finalize();
         out.push(compile_clif_helper(isa, "tk_rt_str_len", &mut ctx, &[])?);
+    }
+
+    // tk_rt_str_persist(h) -> h (identity in standalone arena)
+    {
+        let mut ctx = new_ctx(cc, &[types::I64], &[types::I64]);
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let entry = fb.create_block();
+        fb.append_block_params_for_function_params(entry);
+        fb.switch_to_block(entry);
+        let h = fb.block_params(entry)[0];
+        fb.ins().return_(&[h]);
+        fb.seal_all_blocks();
+        fb.finalize();
+        out.push(compile_clif_helper(
+            isa,
+            "tk_rt_str_persist",
+            &mut ctx,
+            &[],
+        )?);
     }
 
     // tk_rt_str_print(h) -> 0  and  tk_rt_eprint_str(h) -> 0

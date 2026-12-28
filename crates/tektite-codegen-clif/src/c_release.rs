@@ -1175,6 +1175,7 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "web_json_get" => Some(("tk_rt_web_json_get", 2)),
         "str_arena_mark" => Some(("tk_rt_str_arena_mark", 0)),
         "str_arena_reset" => Some(("tk_rt_str_arena_reset", 1)),
+        "str_persist" => Some(("tk_rt_str_persist", 1)),
         "web_resp_asset" => Some(("tk_rt_web_resp_asset", 3)),
         "web_resp_asset_extra" => Some(("tk_rt_web_resp_asset_extra", 4)),
         "web_asset_etag" => Some(("tk_rt_web_asset_etag", 1)),
@@ -1281,6 +1282,7 @@ fn is_native_c11_str_sym(c_sym: &str) -> bool {
             | "tk_rt_stdout_flush"
             | "tk_rt_str_arena_mark"
             | "tk_rt_str_arena_reset"
+            | "tk_rt_str_persist"
             | "tk_rt_sbuf_begin"
             | "tk_rt_sbuf_push_str"
             | "tk_rt_sbuf_push_i64"
@@ -2940,6 +2942,7 @@ static inline int64_t tk_c11_base64_decode_to_buf(int64_t s_id, int64_t out_buf_
 #define tk_rt_str_free tk_fstr_free\n\
 #define tk_rt_str_arena_mark tk_fstr_user_arena_mark\n\
 #define tk_rt_str_arena_reset tk_fstr_user_arena_reset\n\
+#define tk_rt_str_persist tk_fstr_persist\n\
 #ifdef TK_HAS_FULL_RUNTIME\n\
 #define tk_rt_regex_find_bounds tk_fstr_regex_find_bounds\n\
 #define tk_rt_regex_is_match tk_fstr_regex_is_match\n\
@@ -2976,7 +2979,8 @@ static inline int64_t tk_c11_base64_decode_to_buf(int64_t s_id, int64_t out_buf_
 #define tk_rt_sbuf_push_svec tk_fsbuf_push_svec\n\
 #define tk_rt_sbuf_push_svec_html tk_fsbuf_push_svec_html\n\
 #define tk_rt_sbuf_finish tk_fsbuf_finish\n\
-#define tk_rt_sbuf_write_stdout tk_fsbuf_write_stdout\n\n",
+#define tk_rt_sbuf_write_stdout tk_fsbuf_write_stdout\n\
+#define tk_rt_stdout_flush tk_fstr_stdout_flush\n\n",
         );
         if used_intrinsics
             .iter()
@@ -3889,7 +3893,9 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
             .iter()
             .any(|&(s, _)| s == "tk_rt_stdout_flush")
         {
-            main_dst.push_str("extern int64_t tk_rt_stdout_flush(void);\n");
+            main_dst.push_str(
+                "#ifndef tk_rt_stdout_flush\nextern int64_t tk_rt_stdout_flush(void);\n#endif\n",
+            );
         }
         let init_st_call = if proven_single_threaded {
             "    tk_rt_set_single_threaded(1LL);\n"

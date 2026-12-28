@@ -1027,6 +1027,20 @@ impl<'a> MirBuilder<'a> {
         }
     }
 
+    fn persist_for_container_slot(&mut self, v: VReg, ty: &MirType) -> VReg {
+        if *ty == MirType::Str {
+            let dst = self.new_vreg(MirType::Str);
+            self.push_inst(MirInst::Call {
+                dst: Some(dst),
+                callee: "str_persist".to_string(),
+                args: vec![v],
+            });
+            dst
+        } else {
+            self.bitcast_to_i64_slot(v, ty)
+        }
+    }
+
     fn bitcast_from_i64_slot(&mut self, raw: VReg, ty: &MirType) -> VReg {
         if *ty == MirType::F64 {
             let f = self.new_vreg(MirType::F64);
@@ -2170,7 +2184,9 @@ impl<'a> MirBuilder<'a> {
                         let (setter, slot_v) = match bty {
                             MirType::ByteBuf => (Some("buf_set"), v),
                             MirType::IntArr => (Some("arr_set"), v),
-                            MirType::Vec => (Some("vec_set"), self.bitcast_to_i64_slot(v, &vty)),
+                            MirType::Vec => {
+                                (Some("vec_set"), self.persist_for_container_slot(v, &vty))
+                            }
                             MirType::Map => {
                                 let (kty, _) = self.receiver_map_kv_tys(base);
                                 let callee = if kty == MirType::Str {
@@ -2178,7 +2194,7 @@ impl<'a> MirBuilder<'a> {
                                 } else {
                                     "map_set"
                                 };
-                                (Some(callee), self.bitcast_to_i64_slot(v, &vty))
+                                (Some(callee), self.persist_for_container_slot(v, &vty))
                             }
                             _ => (None, v),
                         };
@@ -5166,7 +5182,7 @@ impl<'a> MirBuilder<'a> {
                 for elem in elems {
                     self.mark_escaped_expr(elem);
                     let (ev, ety) = self.lower_expr(elem);
-                    let slot_v = self.bitcast_to_i64_slot(ev, &ety);
+                    let slot_v = self.persist_for_container_slot(ev, &ety);
                     self.push_inst(MirInst::Call {
                         dst: None,
                         callee: "vec_push".to_string(),
@@ -5963,7 +5979,7 @@ impl<'a> MirBuilder<'a> {
                     if let Some(a0) = args.first() {
                         self.mark_escaped_expr(&a0.value);
                         let (av, aty) = self.lower_expr(&a0.value);
-                        call_args.push(self.bitcast_to_i64_slot(av, &aty));
+                        call_args.push(self.persist_for_container_slot(av, &aty));
                     }
                     let dst = self.new_vreg(MirType::I64);
                     self.push_inst(MirInst::Call {
@@ -5981,7 +5997,7 @@ impl<'a> MirBuilder<'a> {
                     if let Some(a1) = args.get(1) {
                         self.mark_escaped_expr(&a1.value);
                         let (av, aty) = self.lower_expr(&a1.value);
-                        call_args.push(self.bitcast_to_i64_slot(av, &aty));
+                        call_args.push(self.persist_for_container_slot(av, &aty));
                     }
                     let dst = self.new_vreg(MirType::I64);
                     self.push_inst(MirInst::Call {
@@ -6049,7 +6065,7 @@ impl<'a> MirBuilder<'a> {
                     if let Some(a1) = args.get(1) {
                         self.mark_escaped_expr(&a1.value);
                         let (av, aty) = self.lower_expr(&a1.value);
-                        call_args.push(self.bitcast_to_i64_slot(av, &aty));
+                        call_args.push(self.persist_for_container_slot(av, &aty));
                     }
                     let dst = self.new_vreg(MirType::I64);
                     self.push_inst(MirInst::Call {

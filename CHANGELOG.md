@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-28
+
+### Added
+
+- **Adversarial Runtime Stress, Differential Fuzzing & RSS Retention Test Harness (`crates/tektite-cli/tests/runtime_stress_fuzz.rs`)**:
+  - **Suite 1 (5-Way Tier + ST/MT Differential String/Buffer Fuzzer)**: Runs deterministic seeded random programs exercising `str_split_get`, `str_split`, `str_replace`, `str_slice`, `str_index_of`, `str_trim`, `str_to_lower`/`upper`, `sbuf_push_html_escape`, `f"..."`, and `buf_find_bytes_range` across `JIT`, `Core ST`, `Core MT`, `Full ST`, and `Full MT` — failing on any single-byte output divergence.
+  - **Suite 2 (Cross-Lifetime Container Arena Poisoning Matrix)**: Stores small, `f"..."`, and `> 4 KB` strings into `svec`, `smap`, `Vec<Str>`, `Map<Str, Str>`, and `Map<i64, Str>` (including `Vec.set` and `svec_set`), resets `str_arena_reset`, overwrites reclaimed arena memory with poison strings, and verifies exact content/length survival plus post-`svec_free`/`smap_free` handle safety across `Core`/`Full` and `ST`/`MT`.
+  - **Suite 3 (Steady-State 4× RSS Retention Soak)**: Measures exact peak RSS via `wait4` (`ru_maxrss`) comparing `N` vs `4N` rounds across 8 long-running server scenarios (`thread_spawn` unfreed `TkBuf`/`TkArr`/`Vec`/`Map`, MT `50 KB` string arenas, ST & MT `120` nested marks, `5 KB` `svec`/`smap` create/free churn, and SQLite/regex churn) — verifying `0 KB` steady-state RSS growth.
+  - **Suite 4 (Live-Pipe Interactive `stdout_flush()` Matrix)**: Spawns compiled binaries across `None`, `Core`, and `Full` tiers over real OS pipes and asserts `< 500 ms` arrival latency for `stdout_write(f"...")`, `stdout_write(var)`, `str_print`, and `sbuf_write_stdout` before a 2 s sleep.
+
+### Fixed
+
+- **Memory Leaks, `str_split_get` Infinite Loop, `svec_push` Arena Persistence, `stdout_flush()`, and Linux x86_64 GNU `ld` 2.42 Crash (`crates/tektite-codegen-clif/src/{c_release.rs,linker.rs,c_runtime/{buf_arr.h,sync_closures.h,full_str_fast.h}}`, `crates/tektite-runtime/src/stdlib_abi.rs`)**:
+  - Added per-job `tk_buf_arr_job_cleanup(t->result)` in `tk_pool_worker_loop` so `thread_spawn` worker-pool jobs reclaim unfreed `TkBuf`/`TkArr` handles on job completion (matching `0.2.0` per-thread cleanup while preserving thread-pool reuse; flat RSS from 1,000 → 4,000 rounds).
+  - Replaced `full_str_fast.h`'s process-lifetime MT `0x7D` block/large-string tracking and 64-slot user-mark ring buffers with per-thread rewindable `TkMtCstrArena` block/large-node lists and growable LIFO user-mark stacks (plus resetting `TL_STR_ARENA` tracking on outermost reset in `stdlib_abi.rs`), eliminating leaks on `> 4 KB` MT strings and `> 64` nested inner marks inside an outer `str_arena_mark`/`str_arena_reset` (1.97 GB → 13.5 MB flat RSS).
+  - Fixed `tk_fstr_split_get` infinite loop when the haystack ends with a partial multi-byte separator match followed by trailing bytes (e.g. `str_split_get("a,2", ", ", 0)`).
+  - Fixed `tk_rt_svec_push`/`tk_rt_svec_set`/`tk_rt_svec_free` in `stdlib_abi.rs` and `tk_fstr_svec_get` in `full_str_fast.h` so `StrVec` owns dedicated persistent `STR_SLAB` handles (reclaimed cleanly on `svec_set`/`svec_dedup`/`svec_free` with `publish_str_view` on free-list reuse) while `svec_get` returns an independent arena-tracked handle — giving both zero-leak `svec` churn and post-`svec_free` handle safety.
+  - Wired `tk_rt_stdout_flush` to `tk_fstr_stdout_flush` (`fflush(stdout)` + `tk_rt_stdout_flush()`) so `stdout_write(f"...")` followed by `stdout_flush()` flushes immediately to pipes.
+  - Passed `-Wl,--no-relax` on Linux x86_64 native GNU `ld` links (never `zig cc`) to prevent GNU `ld` 2.42 GOTPCRELX relaxation crashes when linking static SQLite/runtime archives.
+- **Additional Bugs Caught & Fixed by Adversarial Stress/Fuzz Suites (`crates/tektite-mir/src/lib.rs`, `crates/tektite-types/src/checker.rs`, `crates/tektite-runtime/src/stdlib_abi.rs`, `crates/tektite-runtime-core/src/{core_abi.rs,coreutils_core.rs,web_auth_core.rs}`, `crates/tektite-codegen-clif/src/{c_release.rs,lib.rs,wasm_emit.rs,pure_rt.rs,c_runtime/{full_str_fast.h,str_intern.h}}`)**:
+  - **Container `Str` Arena Persistence (`str_persist`)**: Lowered `Vec<Str>.push`/`set` and `Map<K, Str>.insert` (including string keys) through a `str_persist` boundary across MIR, C11, Cranelift JIT, and WASM so `0x7E`/`0x7D`/arena-marked strings (including `> 4 KB` strings) stored in `Vec`/`Map` never dangle after `str_arena_reset`.
+  - **Empty-Needle `str_replace` Tier Parity**: Aligned `stdlib_abi::tk_rt_str_replace` with `core_abi` and `full_str_fast.h` to return the original string unchanged when `from` is empty (`""`) instead of inserting `to` between every character.
+  - **`sbuf_push_html_escape` Single-Quote Parity**: Unified `coreutils_core` and `web_auth_core` single-quote HTML escaping on `&#39;` to match `full_str_fast.h`, `dom_core`, `boot.js`, and `wasm_emit`.
+
 ## [0.4.3] - 2026-12-27
 
 ### Added

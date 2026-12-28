@@ -124,6 +124,10 @@ TK_INLINE int64_t tk_cstr_arena_reset(int64_t mark) {
     return 0;
 }
 
+TK_INLINE int64_t tk_cstr_persist(int64_t id) {
+    return id;
+}
+
 TK_INLINE int64_t tk_cstr_eq(int64_t a, int64_t b) {
     if (a == b && a > 0) return 1;
     int64_t la, lb;
@@ -508,6 +512,7 @@ static inline int64_t tk_csbuf_write_stdout(void) {
 #define tk_rt_stdout_flush tk_cstr_stdout_flush
 #define tk_rt_str_arena_mark tk_cstr_arena_mark
 #define tk_rt_str_arena_reset tk_cstr_arena_reset
+#define tk_rt_str_persist tk_cstr_persist
 #define tk_rt_sbuf_begin tk_csbuf_begin
 #define tk_rt_sbuf_push_str tk_csbuf_push_str
 #define tk_rt_sbuf_push_i64 tk_csbuf_push_i64

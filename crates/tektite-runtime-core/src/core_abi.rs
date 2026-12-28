@@ -3782,6 +3782,17 @@ mod web_auth_abi {
 // ============================================================================
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_str_persist(val: i64) -> i64 {
+    let u = val as u64;
+    let is_c11_arena = (u >> 56) == 0x7E || (u >> 56) == 0x7D;
+    if val >= 0 && !is_c11_arena {
+        return val;
+    }
+    let s = get_str(val).unwrap_or_default();
+    insert_str_global(s)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_str_arena_mark() -> i64 {
     TL_STR_ACTIVE.with(|c| c.set(true));
     TL_STRS.with(|cell| -(cell.borrow().len as i64) - 1)

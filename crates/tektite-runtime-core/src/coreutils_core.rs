@@ -450,7 +450,7 @@ pub fn sbuf_push_html_escape_slice(s: &str) -> i64 {
                         '<' => top.push_str("&lt;"),
                         '>' => top.push_str("&gt;"),
                         '"' => top.push_str("&quot;"),
-                        '\'' => top.push_str("&#x27;"),
+                        '\'' => top.push_str("&#39;"),
                         c => top.push(c),
                     }
                 }
