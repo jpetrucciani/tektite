@@ -186,14 +186,14 @@ mod http_web_impl {
             ChunkDecode, HttpBodyMode, decode_chunked_body, validate_http_head_mode,
         };
         const MAX_HDR: usize = 64 * 1024;
-        const MAX_BODY: usize = 4 * 1024 * 1024;
+        const MAX_BODY: usize = 24 * 1024 * 1024;
 
         let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
         let mut raw = Vec::with_capacity(2048);
-        let mut tmp = [0u8; 4096];
+        let mut tmp = [0u8; 16384];
         let mut hdr_end: Option<usize> = None;
         while hdr_end.is_none() {
             let n = stream.read(&mut tmp)?;
@@ -978,8 +978,8 @@ pub fn http_request_detailed(
         "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: tektite-http/0.1\r\nAccept: */*\r\n{cl_hdr}{hdr_block}Connection: close\r\n\r\n{body}"
     );
     let mut stream = TcpStream::connect(&addr)?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
     const MAX_RESP_BYTES: u64 = 16 * 1024 * 1024;
     let mut raw = Vec::new();
@@ -1166,6 +1166,411 @@ pub fn http_resp_body(id: i64) -> String {
 pub fn http_resp_free(id: i64) -> i64 {
     i64::from(
         http_client_resps()
+            .lock()
+            .ok()
+            .is_some_and(|mut t| t.remove(&id).is_some()),
+    )
+}
+
+#[cfg(feature = "web")]
+enum HttpStreamTransport {
+    Plain(std::io::BufReader<TcpStream>),
+    #[cfg(feature = "tls")]
+    Tls(Box<std::io::BufReader<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>>),
+}
+
+#[cfg(feature = "web")]
+impl HttpStreamTransport {
+    fn read_line_bytes(&mut self, out: &mut Vec<u8>) -> io::Result<usize> {
+        use std::io::BufRead as _;
+        out.clear();
+        match self {
+            Self::Plain(r) => r.read_until(b'\n', out),
+            #[cfg(feature = "tls")]
+            Self::Tls(r) => r.read_until(b'\n', out),
+        }
+    }
+
+    fn read_exact_bytes(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        match self {
+            Self::Plain(r) => r.read_exact(buf),
+            #[cfg(feature = "tls")]
+            Self::Tls(r) => r.read_exact(buf),
+        }
+    }
+}
+
+#[cfg(feature = "web")]
+struct HttpStreamConn {
+    status: i64,
+    chunked: bool,
+    eof: bool,
+    chunk_buf: Vec<u8>,
+    chunk_pos: usize,
+    transport: HttpStreamTransport,
+}
+
+#[cfg(feature = "web")]
+impl HttpStreamConn {
+    /// Read next `\n`-terminated decoded body line (stripping trailing `\r\n`), returning `None` on EOF.
+    fn next_body_line(&mut self) -> Option<String> {
+        if self.eof {
+            return None;
+        }
+        if !self.chunked {
+            let mut raw = Vec::new();
+            match self.transport.read_line_bytes(&mut raw) {
+                Ok(0) | Err(_) => {
+                    self.eof = true;
+                    return None;
+                }
+                Ok(_) => {
+                    while matches!(raw.last(), Some(b'\n' | b'\r')) {
+                        raw.pop();
+                    }
+                    return Some(String::from_utf8_lossy(&raw).into_owned());
+                }
+            }
+        }
+        // Chunked transfer-encoding streaming line decoder
+        loop {
+            if let Some(nl_rel) = self.chunk_buf[self.chunk_pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+            {
+                let start = self.chunk_pos;
+                let end = start + nl_rel;
+                self.chunk_pos = end + 1;
+                let mut slice = &self.chunk_buf[start..end];
+                if slice.ends_with(b"\r") {
+                    slice = &slice[..slice.len() - 1];
+                }
+                let line = String::from_utf8_lossy(slice).into_owned();
+                if self.chunk_pos >= self.chunk_buf.len() {
+                    self.chunk_buf.clear();
+                    self.chunk_pos = 0;
+                } else if self.chunk_pos > 4096 {
+                    self.chunk_buf.drain(..self.chunk_pos);
+                    self.chunk_pos = 0;
+                }
+                return Some(line);
+            }
+            // Need another HTTP chunk
+            let mut size_line = Vec::new();
+            match self.transport.read_line_bytes(&mut size_line) {
+                Ok(0) | Err(_) => {
+                    self.eof = true;
+                    if self.chunk_pos < self.chunk_buf.len() {
+                        let rem = String::from_utf8_lossy(&self.chunk_buf[self.chunk_pos..])
+                            .trim_end_matches(['\r', '\n'])
+                            .to_string();
+                        self.chunk_buf.clear();
+                        self.chunk_pos = 0;
+                        return Some(rem);
+                    }
+                    return None;
+                }
+                Ok(_) => {
+                    let s = String::from_utf8_lossy(&size_line);
+                    let hex = s.trim().split(';').next().unwrap_or("").trim();
+                    if hex.is_empty() {
+                        continue;
+                    }
+                    let Ok(sz) = usize::from_str_radix(hex, 16) else {
+                        self.eof = true;
+                        return None;
+                    };
+                    if sz == 0 {
+                        self.eof = true;
+                        if self.chunk_pos < self.chunk_buf.len() {
+                            let rem = String::from_utf8_lossy(&self.chunk_buf[self.chunk_pos..])
+                                .trim_end_matches(['\r', '\n'])
+                                .to_string();
+                            self.chunk_buf.clear();
+                            self.chunk_pos = 0;
+                            return Some(rem);
+                        }
+                        return None;
+                    }
+                    if sz > 16 * 1024 * 1024 {
+                        self.eof = true;
+                        return None;
+                    }
+                    let old_len = self.chunk_buf.len();
+                    self.chunk_buf.resize(old_len + sz, 0);
+                    if self
+                        .transport
+                        .read_exact_bytes(&mut self.chunk_buf[old_len..])
+                        .is_err()
+                    {
+                        self.eof = true;
+                        return None;
+                    }
+                    // Consume trailing CRLF after chunk payload
+                    let mut crlf = [0u8; 2];
+                    let _ = self.transport.read_exact_bytes(&mut crlf);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "web")]
+fn http_stream_table() -> &'static Mutex<HashMap<i64, HttpStreamConn>> {
+    static TBL: OnceLock<Mutex<HashMap<i64, HttpStreamConn>>> = OnceLock::new();
+    TBL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Open a streaming HTTP/1.1 or HTTPS request (for SSE LLM token streams like OpenAI/LiteLLM/llama-server).
+/// Returns handle `> 0` on success (inspect `http_stream_status(h)`), or `-1` on transport/URL error.
+#[cfg(feature = "web")]
+#[must_use]
+pub fn http_stream_open(
+    method: &str,
+    url: &str,
+    extra_headers: &str,
+    body: &str,
+    timeout_ms: i64,
+) -> i64 {
+    let has_ctrl = |s: &str| s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0));
+    if method.is_empty()
+        || method.len() > 16
+        || !method
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || has_ctrl(url)
+    {
+        return -1;
+    }
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return -1;
+    };
+    let (host_port, path) = match rest.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}")),
+        None => (rest, "/".to_string()),
+    };
+    if host_port.is_empty() {
+        return -1;
+    }
+    let host_only = host_port.split(':').next().unwrap_or(host_port);
+    let default_port = if is_https { 443 } else { 80 };
+    let addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:{default_port}")
+    };
+
+    let mut hdr_block = String::new();
+    for raw_line in extra_headers.split('\n') {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+            return -1;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return -1;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        if k.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return -1;
+        }
+        if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        hdr_block.push_str(k);
+        hdr_block.push_str(": ");
+        hdr_block.push_str(v);
+        hdr_block.push_str("\r\n");
+    }
+    let cl_hdr = if !body.is_empty()
+        || matches!(
+            method.to_ascii_uppercase().as_str(),
+            "POST" | "PUT" | "PATCH"
+        ) {
+        format!("Content-Length: {}\r\n", body.len())
+    } else {
+        String::new()
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: tektite-http/0.1\r\nAccept: text/event-stream, application/json, */*\r\n{cl_hdr}{hdr_block}Connection: close\r\n\r\n{body}"
+    );
+    let Ok(mut stream) = TcpStream::connect(&addr) else {
+        return -1;
+    };
+    let t_ms = if timeout_ms <= 0 {
+        60_000u64
+    } else {
+        (timeout_ms as u64).min(600_000)
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(t_ms)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(t_ms.min(30_000))));
+    let _ = stream.set_nodelay(true);
+
+    let mut transport = if is_https {
+        #[cfg(feature = "tls")]
+        {
+            let mut roots = rustls::RootCertStore::empty();
+            let _ = roots.add_parsable_certificates(
+                webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),
+            );
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            let Ok(cfg_b) = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+            else {
+                return -1;
+            };
+            let cfg = cfg_b.with_root_certificates(roots).with_no_client_auth();
+            let Ok(server_name) = rustls_pki_types::ServerName::try_from(host_only.to_string())
+            else {
+                return -1;
+            };
+            let Ok(conn) = rustls::ClientConnection::new(Arc::new(cfg), server_name) else {
+                return -1;
+            };
+            let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+            if tls_stream.write_all(req.as_bytes()).is_err() || tls_stream.flush().is_err() {
+                return -1;
+            }
+            HttpStreamTransport::Tls(Box::new(std::io::BufReader::new(tls_stream)))
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            let _ = (host_only, req);
+            return -1;
+        }
+    } else {
+        if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+            return -1;
+        }
+        HttpStreamTransport::Plain(std::io::BufReader::new(stream))
+    };
+
+    // Parse HTTP/1.1 status line and headers
+    let mut line_buf = Vec::new();
+    if transport.read_line_bytes(&mut line_buf).unwrap_or(0) == 0 {
+        return -1;
+    }
+    let status_line = String::from_utf8_lossy(&line_buf);
+    let status: i64 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let mut chunked = false;
+    loop {
+        match transport.read_line_bytes(&mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let s = String::from_utf8_lossy(&line_buf);
+                let trimmed = s.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                let low = trimmed.to_ascii_lowercase();
+                if low.starts_with("transfer-encoding:") && low.contains("chunked") {
+                    chunked = true;
+                }
+            }
+        }
+    }
+    let id = next_http_id();
+    if let Ok(mut tbl) = http_stream_table().lock() {
+        tbl.insert(
+            id,
+            HttpStreamConn {
+                status,
+                chunked,
+                eof: false,
+                chunk_buf: Vec::new(),
+                chunk_pos: 0,
+                transport,
+            },
+        );
+    }
+    id
+}
+
+#[cfg(feature = "web")]
+#[must_use]
+pub fn http_stream_status(id: i64) -> i64 {
+    http_stream_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&id).map(|c| c.status))
+        .unwrap_or(0)
+}
+
+#[cfg(feature = "web")]
+#[must_use]
+pub fn http_stream_eof(id: i64) -> i64 {
+    http_stream_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&id).map(|c| i64::from(c.eof)))
+        .unwrap_or(1)
+}
+
+/// Read the next SSE `data:` payload (joining multi-line `data:` blocks until the blank-line
+/// event separator). Returns `"[DONE]"` or `""` when EOF is reached (`http_stream_eof(id) == 1`).
+#[cfg(feature = "web")]
+#[must_use]
+pub fn http_stream_read_sse(id: i64) -> String {
+    let Ok(mut tbl) = http_stream_table().lock() else {
+        return String::new();
+    };
+    let Some(conn) = tbl.get_mut(&id) else {
+        return String::new();
+    };
+    let mut data_lines: Vec<String> = Vec::new();
+    loop {
+        match conn.next_body_line() {
+            None => {
+                return data_lines.join("\n");
+            }
+            Some(line) => {
+                if line.is_empty() {
+                    if !data_lines.is_empty() {
+                        let payload = data_lines.join("\n");
+                        if payload.trim() == "[DONE]" {
+                            conn.eof = true;
+                        }
+                        return payload;
+                    }
+                    continue;
+                }
+                if line.starts_with(':') {
+                    continue; // SSE comment / keep-alive ping
+                }
+                if let Some(rest) = line.strip_prefix("data:") {
+                    let payload = rest.strip_prefix(' ').unwrap_or(rest);
+                    data_lines.push(payload.to_string());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "web")]
+#[must_use]
+pub fn http_stream_close(id: i64) -> i64 {
+    i64::from(
+        http_stream_table()
             .lock()
             .ok()
             .is_some_and(|mut t| t.remove(&id).is_some()),
@@ -1809,6 +2214,78 @@ pub fn json_get_raw_value(raw_json: &str, key: &str) -> String {
             .unwrap_or_default();
     }
     tok.to_string()
+}
+
+/// Returns the number of elements in a top-level JSON array, or `0` if not a valid array.
+#[must_use]
+pub fn json_arr_len(raw_json: &str) -> i64 {
+    let b = raw_json.as_bytes();
+    let mut i = skip_ws_bytes(b, 0);
+    if i >= b.len() || b[i] != b'[' {
+        return 0;
+    }
+    i = skip_ws_bytes(b, i + 1);
+    if i < b.len() && b[i] == b']' {
+        return 0;
+    }
+    let mut count = 0i64;
+    while i < b.len() {
+        let Some(end) = skip_json_value_token(b, i) else {
+            return count;
+        };
+        count += 1;
+        i = skip_ws_bytes(b, end);
+        if i < b.len() && b[i] == b',' {
+            i = skip_ws_bytes(b, i + 1);
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+/// Returns element `idx` of a top-level JSON array (unquoting JSON strings, raw JSON for
+/// objects/arrays/numbers/booleans, `""` for `null` or out-of-bounds).
+#[must_use]
+pub fn json_arr_get(raw_json: &str, idx: i64) -> String {
+    if idx < 0 {
+        return String::new();
+    }
+    let b = raw_json.as_bytes();
+    let mut i = skip_ws_bytes(b, 0);
+    if i >= b.len() || b[i] != b'[' {
+        return String::new();
+    }
+    i = skip_ws_bytes(b, i + 1);
+    if i < b.len() && b[i] == b']' {
+        return String::new();
+    }
+    let mut cur = 0i64;
+    while i < b.len() {
+        let Some(end) = skip_json_value_token(b, i) else {
+            return String::new();
+        };
+        if cur == idx {
+            let tok = std::str::from_utf8(&b[i..end]).unwrap_or("");
+            if tok == "null" {
+                return String::new();
+            }
+            if tok.starts_with('"') {
+                return parse_json_string_token(tok.as_bytes(), 0)
+                    .map(|(s, _)| s)
+                    .unwrap_or_default();
+            }
+            return tok.to_string();
+        }
+        cur += 1;
+        i = skip_ws_bytes(b, end);
+        if i < b.len() && b[i] == b',' {
+            i = skip_ws_bytes(b, i + 1);
+        } else {
+            break;
+        }
+    }
+    String::new()
 }
 
 /// Extracts top-level `key` as `i64` (coercing booleans `true`/`false` -> `1`/`0`, truncating floats,

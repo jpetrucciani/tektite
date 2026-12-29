@@ -23,8 +23,34 @@ pub fn find_bounds_buf(re: i64, buf: ByteBuf, off: i64, len: i64, start: i64) ->
     return regex_find_bounds_buf(re, buf, off, len, start)
 }
 
+pub fn find_bounds_anchored_buf(re: i64, buf: ByteBuf, off: i64, len: i64, start: i64) -> i64 {
+    return regex_find_bounds_anchored_buf(re, buf, off, len, start)
+}
+
 pub fn find_all_bounds_buf(re: i64, buf: ByteBuf, off: i64, len: i64, out_arr: IntArr) -> i64 {
     return regex_find_all_bounds_buf(re, buf, off, len, out_arr)
+}
+
+pub fn captures_bounds_buf(
+    re: i64,
+    buf: ByteBuf,
+    off: i64,
+    len: i64,
+    start: i64,
+    out_arr: IntArr,
+) -> i64 {
+    return regex_captures_bounds_buf(re, buf, off, len, start, out_arr)
+}
+
+pub fn captures_bounds_anchored_buf(
+    re: i64,
+    buf: ByteBuf,
+    off: i64,
+    len: i64,
+    start: i64,
+    out_arr: IntArr,
+) -> i64 {
+    return regex_captures_bounds_anchored_buf(re, buf, off, len, start, out_arr)
 }
 
 pub fn captures_json(re: i64, text: Str) -> Str {

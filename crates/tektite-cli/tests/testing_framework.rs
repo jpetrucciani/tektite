@@ -4632,3 +4632,441 @@ fn main() -> i64 {
         String::from_utf8_lossy(&lr.stderr)
     );
 }
+
+#[test]
+fn v046_regex_captures_and_anchored_bounds_jit_and_release() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let src = td.path().join("regex_bounds_v046.tek");
+    std::fs::write(
+        &src,
+        r#"import std::regex
+
+fn main() -> i64 {
+    let b = buf_new(128)
+    let _ = buf_push_str(b, "123{{ foo }} {{bar}}")
+    let n = buf_len(b)
+
+    let re = regex::compile("(\\{\\{)|(\\}\\})|([a-z]+)")
+    let out = arr_new(16)
+
+    // Unanchored captures starting at 0 skips "123" and finds "{{" at [3, 5)
+    // with group 1=[3,5), group 2=[-1,-1), group 3=[-1,-1)
+    let ng = regex::captures_bounds_buf(re, b, 0, n, 0, out)
+    if ng != 4 || arr_len(out) != 8 { return 10 }
+    assert_eq(ng, 4)
+    assert_eq(arr_len(out), 8)
+    assert_eq(arr_get(out, 0), 3)
+    assert_eq(arr_get(out, 1), 5)
+    assert_eq(arr_get(out, 2), 3)
+    assert_eq(arr_get(out, 3), 5)
+    assert_eq(arr_get(out, 4), -1)
+    assert_eq(arr_get(out, 5), -1)
+    assert_eq(arr_get(out, 6), -1)
+    assert_eq(arr_get(out, 7), -1)
+
+    // Anchored at 0 ("123") must fail and clear out to len 0
+    let ng0 = regex::captures_bounds_anchored_buf(re, b, 0, n, 0, out)
+    if ng0 != 0 || arr_len(out) != 0 { return 11 }
+    assert_eq(ng0, 0)
+    assert_eq(arr_len(out), 0)
+    assert_eq(regex::find_bounds_anchored_buf(re, b, 0, n, 0), -1)
+
+    // Anchored at 6 ("foo") matches group 3=[6,9)
+    let ng6 = regex::captures_bounds_anchored_buf(re, b, 0, n, 6, out)
+    if ng6 != 4 || arr_get(out, 6) != 6 || arr_get(out, 7) != 9 { return 12 }
+    assert_eq(ng6, 4)
+    assert_eq(arr_get(out, 0), 6)
+    assert_eq(arr_get(out, 1), 9)
+    assert_eq(arr_get(out, 6), 6)
+    assert_eq(arr_get(out, 7), 9)
+
+    // Anchored at 5 (space) must fail and clear out to len 0
+    let ng_miss = regex::captures_bounds_anchored_buf(re, b, 0, n, 5, out)
+    if ng_miss != 0 || arr_len(out) != 0 { return 13 }
+    assert_eq(ng_miss, 0)
+    assert_eq(arr_len(out), 0)
+    assert_eq(regex::find_bounds_anchored_buf(re, b, 0, n, 5), -1)
+
+    // Anchored find_bounds_anchored_buf at 6 ("foo") packs (6 << 32) | 9
+    let p_foo = regex::find_bounds_anchored_buf(re, b, 0, n, 6)
+    if (p_foo >> 32) != 6 || (p_foo & 4294967295) != 9 { return 14 }
+    assert_eq(p_foo >> 32, 6)
+    assert_eq(p_foo & 4294967295, 9)
+
+    // regex_find_all_bounds_buf clears stale elements in out_arr before writing
+    let _ = arr_push(out, 999)
+    let _ = arr_push(out, 888)
+    let re_word = regex::compile("[a-z]+")
+    let cnt = regex_find_all_bounds_buf(re_word, b, 0, n, out)
+    if cnt != 2 || arr_len(out) != 4 { return 15 }
+    assert_eq(cnt, 2)
+    assert_eq(arr_len(out), 4)
+    assert_eq(arr_get(out, 0), 6)
+    assert_eq(arr_get(out, 1), 9)
+    assert_eq(arr_get(out, 2), 15)
+    assert_eq(arr_get(out, 3), 18)
+
+    let _ = regex::free(re)
+    let _ = regex::free(re_word)
+    let _ = arr_free(out)
+    let _ = buf_free(b)
+    let _ = stdout_write("V046_REGEX_OK\n")
+    return 0
+}
+"#,
+    )
+    .expect("write regex_bounds_v046.tek");
+
+    let jit = tektite_cmd()
+        .args(["run", "--jit", src.to_str().unwrap()])
+        .output()
+        .expect("run jit regex v046");
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "V046_REGEX_OK",
+        "JIT regex v046 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    let bin = td.path().join("regex_bounds_v046_rel");
+    let b = tektite_cmd()
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build release regex v046");
+    assert!(
+        b.status.success(),
+        "release build regex v046 failed:\nstderr={}",
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let r = Command::new(&bin).output().expect("run release regex v046");
+    assert!(
+        r.status.success() && String::from_utf8_lossy(&r.stdout).trim() == "V046_REGEX_OK",
+        "release regex v046 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&r.stdout),
+        String::from_utf8_lossy(&r.stderr)
+    );
+}
+
+#[test]
+fn v046_openai_and_decisions_stdlib_jit_and_release() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ai server");
+    let port = listener.local_addr().expect("addr").port();
+
+    // Serve 8 total requests (4 for JIT + 4 for C11 release) on a background thread.
+    let srv = std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = stream.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr_str = String::from_utf8_lossy(&req_buf[..pos]);
+                    for line in hdr_str.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(he) = header_end
+                    && req_buf.len() >= he + content_len
+                {
+                    break;
+                }
+            }
+            let req_str = String::from_utf8_lossy(&req_buf);
+            let first_line = req_str.lines().next().unwrap_or("");
+            let body_str = header_end
+                .map(|he| String::from_utf8_lossy(&req_buf[he..]).to_string())
+                .unwrap_or_default();
+            let lower_req = req_str.to_ascii_lowercase();
+
+            if first_line.contains("/v1/chat/completions") && body_str.contains("\"stream\":true") {
+                assert!(lower_req.contains("x-litellm-team: core"));
+                assert!(lower_req.contains("authorization: bearer sk-litellm"));
+                let chunks = [
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Step \"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"1.\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Tektite\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ];
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                for c in chunks {
+                    let frame = format!("{:x}\r\n{}\r\n", c.len(), c);
+                    let _ = stream.write_all(frame.as_bytes());
+                }
+                let _ = stream.write_all(b"0\r\n\r\n");
+                let _ = stream.flush();
+            } else if first_line.contains("/v1/chat/completions") {
+                assert!(lower_req.contains("x-litellm-team: core"));
+                let resp = r#"{"id":"chatcmpl-1","model":"llama-3.3","choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"Calling tool","reasoning_content":"Need weather","tool_calls":[{"id":"call_42","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"NYC\"}"}}]}}],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}"#;
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+                let _ = stream.write_all(wire.as_bytes());
+            } else if first_line.contains("/v1/decisions") {
+                assert!(lower_req.contains("x-decider: jev"));
+                let resp = r#"{"id":"dec-1","model":"litellm/decider","answers":[{"type":"predicate","probability":0.92},{"type":"choice","selected":"billing","probabilities":{"billing":0.85,"tech":0.15}}],"usage":{"prompt_tokens":9,"total_tokens":9}}"#;
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+                let _ = stream.write_all(wire.as_bytes());
+            } else if first_line.contains("/v1/systemone") {
+                assert!(lower_req.contains("authorization: bearer sk-dec"));
+                let resp = r#"{"id":"sys1-1","model":"systemone-v1","answers":{"is_urgent":{"type":"noul","probability":0.87},"severity":{"type":"score","score":0.75}},"usage":{"prompt_tokens":7,"total_tokens":7}}"#;
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+                let _ = stream.write_all(wire.as_bytes());
+            }
+        }
+    });
+
+    let td = tempfile::tempdir().expect("tempdir");
+    let src = td.path().join("openai_decisions_v046.tek");
+    std::fs::write(
+        &src,
+        format!(
+            r#"import std::openai as ai
+import std::decisions as dec
+
+fn main() -> i64 {{
+    let base = "http://127.0.0.1:{port}/v1"
+    let c = ai::with_header(ai::client(base, "sk-litellm"), "X-LiteLLM-Team", "core")
+    let m0 = ai::msg_user("weather in NYC?")
+    let msgs = f"[{{m0}}]"
+    let tool = ai::tool_fn("get_weather", "Lookup weather", "{{\"type\":\"object\"}}")
+    let r = ai::chat_opts(c, "llama-3.3", msgs, f"\"tools\":[{{tool}}]")
+    assert_eq(r.status, 200)
+    assert_eq(str_eq(r.content, "Calling tool"), 1)
+    assert_eq(str_eq(r.reasoning, "Need weather"), 1)
+    assert_eq(ai::tool_calls_count(r.tool_calls_json), 1)
+    assert_eq(str_eq(ai::tool_call_name(r.tool_calls_json, 0), "get_weather"), 1)
+    assert_eq(r.total_tokens, 20)
+
+    let sh = ai::chat_stream(c, "llama-3.3", msgs)
+    assert(sh > 0)
+    assert_eq(ai::stream_status(sh), 200)
+    var got_r = ""
+    var got_c = ""
+    var done = 0
+    while done == 0 {{
+        let ch = ai::stream_next(sh)
+        if ch.done != 0 {{
+            done = 1
+        }} else {{
+            if str_len(ch.reasoning) > 0 {{ got_r = f"{{got_r}}{{ch.reasoning}}" }}
+            if str_len(ch.content) > 0 {{ got_c = f"{{got_c}}{{ch.content}}" }}
+        }}
+    }}
+    let _ = ai::stream_close(sh)
+    assert_eq(str_eq(got_r, "Step 1."), 1)
+    assert_eq(str_eq(got_c, "Hi Tektite"), 1)
+
+    let dc = dec::with_header(dec::client(base, "sk-dec"), "X-Decider", "jev")
+    let q0 = dec::q_predicate("Is this a billing issue?")
+    let q1 = dec::q_choice("Route ticket", "[\"billing\",\"tech\"]")
+    let dr = dec::decide(dc, "litellm/decider", "\"Refund my invoice\"", f"[{{q0}},{{q1}}]")
+    assert_eq(dr.status, 200)
+    let a0 = dec::answer_at(dr, 0)
+    let a1 = dec::answer_at(dr, 1)
+    assert_eq(dec::answer_prob_pct(a0), 92)
+    assert_eq(str_eq(dec::answer_selected(a1), "billing"), 1)
+    assert(dec::answer_prob_for(a1, "billing") > 0.84)
+
+    let sq0 = dec::named_q("is_urgent", dec::q_noul("Urgent?"))
+    let sq1 = dec::named_q("severity", dec::q_score("Severity", "[\"low\",\"high\"]"))
+    let sr = dec::systemone(dc, "systemone-v1", "{{\"msg\":\"outage\"}}", f"{{{{{{sq0}},{{sq1}}}}}}")
+    assert_eq(sr.status, 200)
+    assert_eq(dec::answer_prob_pct(dec::answer_raw(sr, "is_urgent")), 87)
+    assert(dec::answer_score(dec::answer_raw(sr, "severity")) > 0.74)
+
+    let _ = stdout_write("V046_AI_STD_OK\n")
+    return 0
+}}
+"#
+        ),
+    )
+    .expect("write openai_decisions_v046.tek");
+
+    let jit = tektite_cmd()
+        .args(["run", "--jit", src.to_str().unwrap()])
+        .output()
+        .expect("run jit openai_decisions");
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "V046_AI_STD_OK",
+        "JIT openai_decisions failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    let bin = td.path().join("openai_decisions_v046_rel");
+    let b = tektite_cmd()
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build release openai_decisions");
+    assert!(
+        b.status.success(),
+        "release build openai_decisions failed:\nstderr={}",
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let r = Command::new(&bin)
+        .output()
+        .expect("run release openai_decisions");
+    assert!(
+        r.status.success() && String::from_utf8_lossy(&r.stdout).trim() == "V046_AI_STD_OK",
+        "release openai_decisions failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&r.stdout),
+        String::from_utf8_lossy(&r.stderr)
+    );
+    srv.join().expect("mock ai server thread");
+}
+
+#[test]
+fn v046_dom_chat_tables_json_hl_and_large_wasm_sbuf() {
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1. Native/JIT check for dom_chat GFM Markdown tables, highlight_json, and json_editor
+    let chat_src = td.path().join("dom_chat_v046.tek");
+    std::fs::write(
+        &chat_src,
+        r##"import std::dom
+import std::dom_ui
+import std::dom_chat as chat
+
+pub fn main() -> i64 {
+    let md = "| Type | Output | Latency |\n| :--- | :---: | ---: |\n| `predicate` | **bool** | 12ms |\n| choice | a\\|b <xss> | 18ms |"
+    let html = chat::render_markdown(md)
+    assert(str_contains(html, "<table class=\"tk-chat-tbl\">") == 1)
+    assert(str_contains(html, "<th class=\"tk-ta-c\">Output</th>") == 1)
+    assert(str_contains(html, "<th class=\"tk-ta-r\">Latency</th>") == 1)
+    assert(str_contains(html, "<code>predicate</code>") == 1)
+    assert(str_contains(html, "<strong>bool</strong>") == 1)
+    assert(str_contains(html, "&lt;xss&gt;") == 1)
+    assert(str_contains(html, "<script>") == 0)
+
+    let hl = chat::highlight_json("{\"ok\": true, \"n\": 42, \"s\": \"<hi>\"}")
+    assert(str_contains(hl, "tk-hl-key") == 1)
+    assert(str_contains(hl, "tk-hl-kw") == 1)
+    assert(str_contains(hl, "tk-hl-num") == 1)
+    assert(str_contains(hl, "&lt;hi&gt;") == 1)
+
+    let ed = chat::json_editor("dec-schema", "dq_json", "1", "{\"a\":1}", "Schema")
+    assert(str_contains(ed, "data-sync-pre=\"#dec-schema-hl-pre\"") == 1)
+    assert(str_contains(ed, "id=\"dec-schema-hl\"") == 1)
+
+    let _ = stdout_write("V046_DOM_CHAT_OK\n")
+    return 0
+}
+"##,
+    )
+    .expect("write dom_chat_v046.tek");
+
+    let run = Command::new(tektite_bin())
+        .args(["run", chat_src.to_str().unwrap()])
+        .output()
+        .expect("run dom_chat_v046.tek");
+    assert!(
+        run.status.success() && String::from_utf8_lossy(&run.stdout).trim() == "V046_DOM_CHAT_OK",
+        "dom_chat_v046 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // 2. WASM regression check: building >512 KiB string via `sbuf_push_str` / `f"..."` must grow
+    // exact linear-memory pages without trapping OOB (regression for >128 KiB multimodal uploads).
+    let wasm_src = td.path().join("big_sbuf.tek");
+    std::fs::write(
+        &wasm_src,
+        r#"pub fn build_big(repeats: i64) -> i64 {
+    var chunk = "0123456789abcdef"
+    var k = 0
+    while k < 14 {
+        chunk = f"{chunk}{chunk}"
+        k = k + 1
+    }
+    // chunk is 16 * 2^14 = 262,144 bytes (4 WASM pages > old 2-page grow bug)
+    let _ = sbuf_begin()
+    var i = 0
+    while i < repeats {
+        let _ = sbuf_push_str(chunk)
+        i = i + 1
+    }
+    let big = sbuf_finish()
+    return str_len(big)
+}
+"#,
+    )
+    .expect("write big_sbuf.tek");
+
+    let wasm_out = td.path().join("big_sbuf.wasm");
+    let wb = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--target",
+            "wasm32",
+            wasm_src.to_str().unwrap(),
+            "-o",
+            wasm_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build big_sbuf.wasm");
+    assert!(
+        wb.status.success(),
+        "wasm build failed:\nstderr={}",
+        String::from_utf8_lossy(&wb.stderr)
+    );
+
+    let node = Command::new("node")
+        .args([
+            "-e",
+            &format!(
+                "const fs=require('fs');WebAssembly.instantiate(fs.readFileSync({})).then(({{instance}})=>{{const n=instance.exports.build_big(10n);console.log(String(n));process.exit(n===2621440n?0:1);}});",
+                serde_json::to_string(wasm_out.to_str().unwrap()).unwrap()
+            ),
+        ])
+        .output()
+        .expect("run node big_sbuf.wasm");
+    assert!(
+        node.status.success() && String::from_utf8_lossy(&node.stdout).trim() == "2621440",
+        "WASM big sbuf test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&node.stdout),
+        String::from_utf8_lossy(&node.stderr)
+    );
+}

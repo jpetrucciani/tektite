@@ -1,0 +1,612 @@
+//! 67_ai_chat_decisions_workbench / server.tek — Full-Stack Pure-`.tek` AI Chat & Multimodal Decisions Workbench!
+//!
+//! Features:
+//! - Chat tab: proxies to any OpenAI-compatible server (`OPENAI_BASE_URL` / `LITELLM_BASE_URL`)
+//!   with embedded Tektite stdlib docs in the system prompt, automatic `/v1/models` discovery,
+//!   arbitrary headers (`OPENAI_EXTRA_HEADER`), and live SSE streaming (`reasoning_content` + `content` + `tool_calls`).
+//! - Decisions tab: proxies multimodal (`text`, `image`, `audio`, `video`) + custom-schema requests
+//!   to `DECISION_BASE_URL` / `DECISIONS_BASE_URL` (`/v1/decisions` & `/v1/systemone`).
+//!
+//! Build & run:
+//!   tektite build --release examples/67_ai_chat_decisions_workbench/server.tek -o /tmp/tek-ai-workbench
+//!   OPENAI_BASE_URL=http://100.65.145.59:8021 DECISION_BASE_URL=http://100.66.137.28:8015 \
+//!     /tmp/tek-ai-workbench --host 100.77.205.38 --port 8087
+
+import std::dom
+import std::dom_ui
+import std::dom_chat
+import std::openai as ai
+import std::decisions as dec
+
+cmd(name = "tek-ai-workbench", version = "0.4.6", about = "Full-stack Tektite WASM AI Chat & Multimodal Decisions Workbench")
+derive(Cli)
+struct WorkbenchArgs {
+    arg(short = "H", env = "HOST", help = "Bind host address")
+    host: Str = "127.0.0.1",
+
+    arg(short = "p", env = "PORT", help = "TCP listen port")
+    port: i64 = 8087,
+
+    arg(short = "u", env = "OPENAI_BASE_URL", help = "OpenAI-compatible base URL (e.g. http://100.65.145.59:8021)")
+    upstream_url: Str = "",
+
+    arg(short = "d", env = "DECISION_BASE_URL", help = "Decisions / System One base URL (e.g. http://100.66.137.28:8015)")
+    decision_url: Str = "",
+
+    arg(short = "n", env = "MAX_REQUESTS", help = "Stop after serving N requests (0 = unlimited)")
+    max_requests: i64 = 0,
+}
+
+fn tektite_docs_system_prompt() -> Str {
+    return "You are a concise, expert assistant for the Tektite programming language (.tek) running inside the Tektite AI Workbench. Answer briefly and directly using ONLY the verified APIs below (keep reasoning very short — 2-3 sentences max).\n\nKey Tektite (.tek) syntax & stdlib APIs:\n- Syntax: `import std::openai as ai`, `fn main() -> i64 { ... }`, `let` (immutable), `var` (mutable), f-strings `f\"hi {x}\"`, `while cond { ... }`, `str_eq(a, b) == 1`, `str_len(s)`, `stdout_write(s)`. No semicolons needed.\n- `std::openai` (LiteLLM, llama-server, vLLM, OpenAI):\n  - `let c = ai::with_header(ai::client(base_url, api_key), \"X-LiteLLM-Team\", \"core\")` (or `ai::from_env()`)\n  - Messages & tools: `ai::msg_system(s)`, `ai::msg_user(s)`, `ai::msg_assistant(s)`, `ai::tool_fn(name, desc, schema_json)`\n  - Non-streaming: `let r = ai::chat_opts(c, model, msgs_json, extra_json)` -> `r.status`, `r.content`, `r.reasoning`, `r.tool_calls_json`, `r.total_tokens`\n  - Streaming SSE example:\n    ```tektite\n    import std::openai as ai\n    let c = ai::with_header(ai::client(\"http://127.0.0.1:4000/v1\", \"sk-key\"), \"X-Team\", \"core\")\n    let msgs = f\"[{ai::msg_user(\"Hello\")}]\"\n    let extra = f\"\\\"tools\\\":[{ai::tool_fn(\"lookup\", \"Lookup\", \"{\\\"type\\\":\\\"object\\\"}\")}]\"\n    let sh = ai::chat_stream_opts(c, \"llama-3.3-70b\", msgs, extra)\n    var done = 0\n    while done == 0 {\n        let ch = ai::stream_next(sh)\n        if ch.done != 0 { done = 1 } else {\n            if str_len(ch.reasoning) > 0 { let _ = stdout_write(ch.reasoning) }\n            if str_len(ch.content) > 0 { let _ = stdout_write(ch.content) }\n            if str_len(ch.tool_call_name) > 0 { let _ = stdout_write(ch.tool_call_name) }\n        }\n    }\n    let _ = ai::stream_close(sh)\n    ```\n- `std::decisions` (`/v1/decisions` & `/v1/systemone`):\n  - `let dc = dec::with_header(dec::client(base, key), \"X-Team\", \"sre\")` (or `dec::from_env()` reading `DECISION_BASE_URL` / `DECISIONS_BASE_URL`)\n  - Multimodal parts: `dec::part_text(t)`, `dec::part_image_url(u)`, `dec::part_audio_b64(b64, \"wav\")`, `dec::part_audio_url(u)`, `dec::part_video_url(u)`, wrapped via `dec::input_multipart(f\"[{p0},{p1}]\")`\n  - Questions: `dec::q_predicate(inst)`, `dec::q_predicate_named(name, inst)`, `dec::q_noul(inst)`, `dec::q_choice(inst, choices_json)`, `dec::q_score(inst, levels_json)`, `dec::named_q(name, q_json)`\n  - Calls: `dec::decide(dc, model, input_json, questions_json)` and `dec::systemone(dc, model, state_json, questions_map_json)`\n  - Extractors: `dec::answer_at(r, i)`, `dec::answer_raw(r, name)`, `dec::answer_prob_pct(a)`, `dec::answer_selected(a)`, `dec::answer_score(a)`\n- Full-Stack WASM (`std::dom`, `std::dom_ui`, `std::dom_chat`):\n  - Keyed DOM morphing: `dom::html_begin()` / `dom::html_push(...)` / `dom::html_patch(\"#sel\")` (preserves focus, `<details>` open state, and scroll unlike `innerHTML`).\n  - Streaming & controls: `dom::post_stream(url, hdrs, body, \"on_chunk\", \"on_done\")`, `dom::stream_abort()`, `dom::scroll_bottom(\"#sel\", 1)`, `dom::set_theme(\"toggle\")`.\n  - Layouts & Chat UI: `dom_ui::layout_sidebar`, `layout_split`, `layout_bento`, `layout_reader`, `layout_kanban`, `layout_chat`; `dom_chat::msg_user`, `msg_assistant`, `thought_block`, `tool_card`, `decision_card`, `branch_nav`, `composer`, `render_markdown`."
+}
+
+fn normalize_v1_base(url: Str) -> Str {
+    let n = str_len(url)
+    if n == 0 {
+        return ""
+    }
+    let trimmed = if str_ends_with(url, "/") == 1 { str_slice(url, 0, n - 1) } else { url }
+    if str_ends_with(trimmed, "/v1") == 1 {
+        return trimmed
+    }
+    return f"{trimmed}/v1"
+}
+
+fn make_openai_client(base_v1: Str, api_key: Str) -> OpenAiClient {
+    let custom_hdr = env_get("OPENAI_EXTRA_HEADER")
+    if str_len(custom_hdr) > 0 {
+        return ai::client_with_headers(base_v1, api_key, custom_hdr, 180000)
+    }
+    return ai::client_with_headers(base_v1, api_key, "", 180000)
+}
+
+fn make_decision_client(base_v1: Str, api_key: Str, extra_hdr: Str) -> DecisionsClient {
+    let env_hdr = env_get("DECISION_EXTRA_HEADER")
+    let hdr = if str_len(extra_hdr) > 0 && str_len(env_hdr) > 0 {
+        f"{env_hdr}\r\n{extra_hdr}"
+    } else if str_len(extra_hdr) > 0 {
+        extra_hdr
+    } else {
+        env_hdr
+    }
+    return dec::client_with_headers(base_v1, api_key, hdr, 60000)
+}
+
+fn first_model_id_from_raw(raw: Str) -> Str {
+    let data = json_get_raw(raw, "data")
+    if json_arr_len(data) > 0 {
+        let item = json_arr_get(data, 0)
+        let mid = json_get_raw(item, "id")
+        if str_len(mid) > 0 {
+            return mid
+        }
+    }
+    let models = json_get_raw(raw, "models")
+    if json_arr_len(models) > 0 {
+        let item = json_arr_get(models, 0)
+        let mid = json_get_raw(item, "id")
+        if str_len(mid) > 0 {
+            return mid
+        }
+        let nm = json_get_raw(item, "name")
+        if str_len(nm) > 0 {
+            return nm
+        }
+    }
+    return ""
+}
+
+fn build_config_json(upstream_v1: Str, api_key: Str, dec_v1: Str, dec_key: Str) -> Str {
+    // Chat upstream discovery
+    var chat_mode = "mock"
+    var chat_base = "local-mock"
+    var chat_def = "llama-3.3-70b"
+    if str_len(upstream_v1) > 0 {
+        chat_mode = "live"
+        chat_base = upstream_v1
+        let c = make_openai_client(upstream_v1, api_key)
+        let first_m = first_model_id_from_raw(ai::models_raw(c))
+        let env_m = env_get("OPENAI_MODEL")
+        chat_def = if str_len(env_m) > 0 { env_m } else if str_len(first_m) > 0 { first_m } else { "default" }
+    }
+
+    // Decision upstream discovery
+    var dec_mode = "mock"
+    var dec_base = "local-mock"
+    var dec_def = "systemone-v1"
+    if str_len(dec_v1) > 0 {
+        dec_mode = "live"
+        dec_base = dec_v1
+        let dc = make_decision_client(dec_v1, dec_key, "")
+        let first_d = first_model_id_from_raw(dec::models_raw(dc))
+        let env_d = env_get("DECISION_MODEL")
+        dec_def = if str_len(env_d) > 0 { env_d } else if str_len(first_d) > 0 { first_d } else { "default" }
+    }
+
+    let ecm = json_escape(chat_mode)
+    let ecb = json_escape(chat_base)
+    let ecd = json_escape(chat_def)
+    let edm = json_escape(dec_mode)
+    let edb = json_escape(dec_base)
+    let edd = json_escape(dec_def)
+    return f"{{\"mode\":\"{ecm}\",\"base_url\":\"{ecb}\",\"default_model\":\"{ecd}\",\"decision_mode\":\"{edm}\",\"decision_base_url\":\"{edb}\",\"decision_model\":\"{edd}\"}}"
+}
+
+fn render_page() -> Str {
+    let logo = dom::brand_svg()
+    let theme_btn = dom_ui::theme_toggle_btn("toggle_theme")
+    let side_btn = "<button id=\"btn-sidebar\" type=\"button\" class=\"tk-icon-btn active\" data-action=\"toggle_sidebar\" data-id=\"1\" aria-label=\"Toggle conversations sidebar\" title=\"Toggle sidebar\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"2\"/><path d=\"M9 3v18\"/></svg></button>"
+    let insp_btn = "<button id=\"btn-inspector\" type=\"button\" class=\"tk-icon-btn active\" data-action=\"toggle_inspector\" data-id=\"1\" aria-label=\"Toggle inspector panel\" title=\"Toggle inspector\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"2\"/><path d=\"M15 3v18\"/></svg></button>"
+    let mode_tabs = "<div class=\"tk-seg-group\" role=\"tablist\" aria-label=\"Workspace layout\"><button id=\"mode-0\" type=\"button\" class=\"tk-seg-btn active\" data-action=\"set_mode\" data-id=\"0\">Chat</button><button id=\"mode-5\" type=\"button\" class=\"tk-seg-btn\" data-action=\"set_mode\" data-id=\"5\">Decisions</button><button id=\"mode-1\" type=\"button\" class=\"tk-seg-btn\" data-action=\"set_mode\" data-id=\"1\">Bento</button><button id=\"mode-2\" type=\"button\" class=\"tk-seg-btn\" data-action=\"set_mode\" data-id=\"2\">Split</button><button id=\"mode-3\" type=\"button\" class=\"tk-seg-btn\" data-action=\"set_mode\" data-id=\"3\">Kanban</button><button id=\"mode-4\" type=\"button\" class=\"tk-seg-btn\" data-action=\"set_mode\" data-id=\"4\">Reader</button></div>"
+    let topbar = f"<div class=\"tk-top-left\">{side_btn}<span class=\"tk-brand\">{logo}Tektite</span><span class=\"tk-sep\">/</span><span class=\"tk-crumb\">AI Workbench</span></div><div class=\"tk-top-right\">{mode_tabs}{insp_btn}{theme_btn}</div>"
+
+    let sidebar = "<div class=\"tk-chat-side-hd\"><strong>Conversations</strong><button type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\" data-action=\"new_thread\" data-id=\"1\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" aria-hidden=\"true\"><path d=\"M12 5v14\"/><path d=\"M5 12h14\"/></svg><span>New</span></button></div><div id=\"thread-list\" class=\"tk-chat-threads\"></div>"
+
+    let jump = dom_chat::jump_bottom_btn("#chat-scroll")
+    let main_html = f"<div id=\"chat-view\" class=\"tk-chat-view\"><div id=\"chat-scroll\" class=\"tk-chat-scroll\" data-scroll-watch=\"1\"><div id=\"chat-stream\" class=\"tk-chat-stream\"></div></div>{jump}<div id=\"composer-host\"></div></div><div id=\"layout-showcase\" class=\"tk-main tk-chat-showcase hidden\"></div>"
+
+    let inspector = "<div id=\"inspector-body\" class=\"tk-chat-insp-body\"></div>"
+    let body = dom_ui::layout_chat(topbar, sidebar, main_html, inspector)
+    return dom_ui::page_shell("Tektite AI Chat & Decisions Workbench", "", body)
+}
+
+fn emit_sse_json(conn: i64, json_payload: Str) -> i64 {
+    return web_sse_send(conn, "message", json_payload)
+}
+
+fn prepend_system_prompt(messages_json: Str, prompt: Str) -> Str {
+    let sys_msg = ai::msg_system(tektite_docs_system_prompt())
+    if str_len(messages_json) > 2 && str_byte_at(messages_json, 0) == 91 {
+        let inner = str_slice(messages_json, 1, str_len(messages_json) - 1)
+        if str_len(inner) > 0 {
+            return f"[{sys_msg},{inner}]"
+        }
+    }
+    let m0 = ai::msg_user(prompt)
+    return f"[{sys_msg},{m0}]"
+}
+
+fn stream_live_openai(conn: i64, base_v1: Str, api_key: Str, model: Str, prompt: Str, messages_json: Str, thinking: i64, effort: Str) -> i64 {
+    let c = make_openai_client(base_v1, api_key)
+    let msgs = prepend_system_prompt(messages_json, prompt)
+    let eff = if thinking == 0 || str_eq(effort, "none") == 1 {
+        "none"
+    } else if str_eq(effort, "high") == 1 {
+        "high"
+    } else if str_eq(effort, "medium") == 1 {
+        "medium"
+    } else {
+        "low"
+    }
+    let extra = if str_eq(eff, "none") == 1 {
+        "\"chat_template_kwargs\":{\"enable_thinking\":false},\"reasoning_effort\":\"none\""
+    } else {
+        f"\"reasoning_effort\":\"{eff}\""
+    }
+    let sh = ai::chat_stream_opts(c, model, msgs, extra)
+    let st = if sh > 0 { ai::stream_status(sh) } else { 0 }
+    if sh <= 0 || st < 200 || st >= 300 {
+        if sh > 0 {
+            let _ = ai::stream_close(sh)
+        }
+        let emsg = json_escape(f"Upstream {base_v1}/chat/completions returned HTTP {st}")
+        let _ = emit_sse_json(conn, f"{{\"type\":\"error\",\"message\":\"{emsg}\"}}")
+        return 0
+    }
+    var done = 0
+    while done == 0 {
+        let ch = ai::stream_next(sh)
+        if ch.done != 0 {
+            done = 1
+        } else {
+            if str_len(ch.reasoning) > 0 {
+                let er = json_escape(ch.reasoning)
+                let _ = emit_sse_json(conn, f"{{\"type\":\"thought\",\"delta\":\"{er}\"}}")
+            }
+            if str_len(ch.content) > 0 {
+                let ec = json_escape(ch.content)
+                let _ = emit_sse_json(conn, f"{{\"type\":\"content\",\"delta\":\"{ec}\"}}")
+            }
+            if str_len(ch.tool_call_name) > 0 {
+                let en = json_escape(ch.tool_call_name)
+                let ea = json_escape(ch.tool_call_args)
+                let _ = emit_sse_json(conn, f"{{\"type\":\"tool\",\"name\":\"{en}\",\"args\":\"{ea}\",\"result\":\"dispatched\"}}")
+            }
+        }
+    }
+    let _ = ai::stream_close(sh)
+    return 1
+}
+
+fn stream_mock_response(conn: i64, prompt: Str, thinking: i64, variant: Str) -> i64 {
+    let is_dec = str_contains(prompt, "decision") == 1 || str_contains(prompt, "systemone") == 1 || str_contains(prompt, "outage") == 1
+    let is_code = str_contains(prompt, "LiteLLM") == 1 || str_contains(prompt, "stream") == 1 || str_contains(prompt, "code") == 1
+    let is_fork = str_contains(variant, "branch-") == 1
+
+    if is_dec {
+        let _ = emit_sse_json(conn, "{\"type\":\"decision\",\"selected\":\"decisions\",\"p_arch\":\"11\",\"p_debug\":\"14\",\"p_code\":\"9\",\"p_dec\":\"66\"}")
+    } else if is_code {
+        let _ = emit_sse_json(conn, "{\"type\":\"decision\",\"selected\":\"codegen\",\"p_arch\":\"21\",\"p_debug\":\"6\",\"p_code\":\"70\",\"p_dec\":\"3\"}")
+    } else {
+        let _ = emit_sse_json(conn, "{\"type\":\"decision\",\"selected\":\"architecture\",\"p_arch\":\"84\",\"p_debug\":\"7\",\"p_code\":\"6\",\"p_dec\":\"3\"}")
+    }
+
+    if thinking != 0 {
+        let t0 = if is_fork { "Exploring alternate branch strategy... " } else { "Analyzing request intent via /v1/decisions... " }
+        let _ = emit_sse_json(conn, f"{{\"type\":\"thought\",\"delta\":\"{t0}\"}}")
+        let _ = time_sleep_ms(90)
+        let _ = emit_sse_json(conn, "{\"type\":\"thought\",\"delta\":\"Selecting concise std::openai + std::decisions example and verifying zero-flicker WASM morphing invariants.\\n\"}")
+        let _ = time_sleep_ms(90)
+    }
+
+    if is_dec {
+        let _ = emit_sse_json(conn, "{\"type\":\"tool\",\"name\":\"decisions.systemone\",\"args\":\"{\\\"endpoint\\\":\\\"/v1/systemone\\\",\\\"questions\\\":[\\\"is_urgent\\\",\\\"route\\\"]}\",\"result\":\"{\\\"is_urgent\\\":0.88,\\\"route\\\":\\\"incident-p1\\\"}\"}")
+        let _ = time_sleep_ms(70)
+    } else {
+        let _ = emit_sse_json(conn, "{\"type\":\"tool\",\"name\":\"openai.chat_stream\",\"args\":\"{\\\"endpoint\\\":\\\"/v1/chat/completions\\\",\\\"stream\\\":true}\",\"result\":\"200 OK · text/event-stream\"}")
+        let _ = time_sleep_ms(70)
+    }
+
+    let c1 = if is_fork {
+        "**Forked branch response** — here is an alternative high-throughput pattern:\n\n"
+    } else if is_dec {
+        "Here is how to run calibrated triage with `std::decisions` against LiteLLM or System One:\n\n"
+    } else {
+        "Here is a clean, end-to-end Tektite integration with arbitrary headers and live SSE streaming:\n\n"
+    }
+    let c2 = if is_dec {
+        "```tektite\nimport std::decisions as dec\nlet dc = dec::with_header(dec::client(base, key), \"X-Team\", \"sre\")\nlet r = dec::systemone(dc, \"systemone-v1\", state_json, questions_json)\nlet pct = dec::answer_prob_pct(dec::answer_raw(r, \"is_urgent\"))\n```\n\n"
+    } else {
+        "```tektite\nimport std::openai as ai\nlet c = ai::with_header(ai::client(base, key), \"X-LiteLLM-Team\", \"core\")\nlet sh = ai::chat_stream(c, \"llama-3.3-70b\", msgs)\n```\n\n"
+    }
+    let c3 = "- **Arbitrary headers:** chain `with_header` for LiteLLM virtual keys, proxy auth, or tracing IDs.\n- **Live UI:** `dom::html_patch` preserves your open thought stream while tokens land smoothly.\n- **Branching:** click **Fork** on any message to compare variants inline."
+
+    var chunks_sent = 0
+    while chunks_sent < 3 {
+        let seg = if chunks_sent == 0 { c1 } else if chunks_sent == 1 { c2 } else { c3 }
+        let n = str_len(seg)
+        var p = 0
+        while p < n {
+            var e = p + 18
+            if e > n { e = n }
+            let part = json_escape(str_slice(seg, p, e))
+            let _ = emit_sse_json(conn, f"{{\"type\":\"content\",\"delta\":\"{part}\"}}")
+            let _ = time_sleep_ms(18)
+            p = e
+        }
+        chunks_sent = chunks_sent + 1
+    }
+    return 1
+}
+
+fn strip_data_uri_b64(uri: Str) -> Str {
+    let idx = str_index_of(uri, "base64,")
+    if idx >= 0 {
+        return str_slice(uri, idx + 7, str_len(uri))
+    }
+    return uri
+}
+
+fn build_multimodal_input_json(text: Str, media_kind: Str, media_url: Str, media_fmt: Str) -> Str {
+    // Plain string when text-only (cleaner & higher-signal on Quartz / LiteLLM / System One)
+    if str_len(media_url) == 0 || str_eq(media_kind, "none") == 1 {
+        let t = json_escape(if str_len(text) > 0 { text } else { "Evaluate input." })
+        return f"\"{t}\""
+    }
+    var parts = ""
+    if str_len(text) > 0 {
+        parts = dec::part_text(text)
+    }
+    let mpart = if str_eq(media_kind, "image") == 1 {
+        dec::part_image_url(media_url)
+    } else if str_eq(media_kind, "audio") == 1 {
+        if str_contains(media_url, "base64,") == 1 {
+            dec::part_audio_b64(strip_data_uri_b64(media_url), media_fmt)
+        } else {
+            dec::part_audio_url(media_url)
+        }
+    } else if str_eq(media_kind, "video") == 1 {
+        dec::part_video_url(media_url)
+    } else {
+        ""
+    }
+    if str_len(mpart) > 0 {
+        if str_len(parts) > 0 {
+            parts = f"{parts},{mpart}"
+        } else {
+            parts = mpart
+        }
+    }
+    if str_len(parts) == 0 {
+        parts = dec::part_text("Evaluate input.")
+    }
+    return dec::input_multipart(f"[{parts}]")
+}
+
+/// Convert a probability `0.0..=1.0` to integer percentage `0..=100`.
+fn prob_to_pct(p: f64) -> i64 {
+    let scaled = (p * 100.0) + 0.5
+    var pct = 0
+    var pf = 0.0
+    while pf + 1.0 <= scaled && pct < 100 {
+        pct = pct + 1
+        pf = pf + 1.0
+    }
+    return pct
+}
+
+/// Parse a flat JSON object `{"k1":0.9,"k2":0.1}` into calibrated `decision_bar` HTML rows.
+fn render_probs_obj_bars(probs_json: Str, winner: Str) -> Str {
+    let n = str_len(probs_json)
+    if n < 2 || str_byte_at(probs_json, 0) != 123 {
+        return ""
+    }
+    var out = ""
+    var i = 1
+    while i < n {
+        while i < n && str_byte_at(probs_json, i) != 34 { i = i + 1 }
+        if i >= n { break }
+        let ks = i + 1
+        var ke = ks
+        while ke < n && str_byte_at(probs_json, ke) != 34 { ke = ke + 1 }
+        if ke >= n { break }
+        let key = str_slice(probs_json, ks, ke)
+        let p = json_get_f64(probs_json, key, -1.0)
+        if p >= 0.0 {
+            let pct = prob_to_pct(p)
+            let hi = if str_eq(key, winner) == 1 { 1 } else { 0 }
+            let bar = dom_chat::decision_bar(key, pct, hi)
+            out = f"{out}{bar}"
+        }
+        // Advance past value to next ',' or '}'
+        i = ke + 1
+        while i < n && str_byte_at(probs_json, i) != 44 && str_byte_at(probs_json, i) != 125 {
+            i = i + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Build visual calibrated decision cards HTML for a keyed map `answers`/`decisions` JSON object.
+fn render_decision_cards_html(answers_json: Str, model: Str) -> Str {
+    let n = str_len(answers_json)
+    if n < 2 {
+        return ""
+    }
+    var out = ""
+    if str_byte_at(answers_json, 0) == 123 {
+        // Object map: {"is_urgent": {...}, "route": {...}}
+        var i = 1
+        while i < n {
+            while i < n && (str_byte_at(answers_json, i) == 32 || str_byte_at(answers_json, i) == 10 || str_byte_at(answers_json, i) == 13 || str_byte_at(answers_json, i) == 9 || str_byte_at(answers_json, i) == 44) {
+                i = i + 1
+            }
+            if i >= n || str_byte_at(answers_json, i) != 34 { break }
+            let ks = i + 1
+            var ke = ks
+            while ke < n && str_byte_at(answers_json, ke) != 34 { ke = ke + 1 }
+            if ke >= n { break }
+            let qname = str_slice(answers_json, ks, ke)
+            // Find start of value object '{'
+            var vs = ke + 1
+            while vs < n && str_byte_at(answers_json, vs) != 123 { vs = vs + 1 }
+            if vs >= n { break }
+            var depth = 0
+            var in_str = 0
+            var ve = vs
+            while ve < n {
+                let b = str_byte_at(answers_json, ve)
+                if b == 34 && (ve == 0 || str_byte_at(answers_json, ve - 1) != 92) {
+                    in_str = if in_str == 0 { 1 } else { 0 }
+                } else if in_str == 0 {
+                    if b == 123 { depth = depth + 1 }
+                    else if b == 125 {
+                        depth = depth - 1
+                        if depth == 0 { ve = ve + 1; break }
+                    }
+                }
+                ve = ve + 1
+            }
+            let ans = str_slice(answers_json, vs, ve)
+            let qtype = json_get_raw(ans, "type")
+            let sel = dec::answer_selected(ans)
+            let probs = dec::answer_probs_json(ans)
+            let pct = dec::answer_prob_pct(ans)
+            let win_lbl = if str_len(sel) > 0 { sel } else if pct >= 50 { "yes" } else { "no" }
+            var bars = render_probs_obj_bars(probs, win_lbl)
+            if str_len(bars) == 0 {
+                let b_yes = dom_chat::decision_bar("yes", pct, if pct >= 50 { 1 } else { 0 })
+                let b_no = dom_chat::decision_bar("no", 100 - pct, if pct < 50 { 1 } else { 0 })
+                bars = f"{b_yes}{b_no}"
+            }
+            let sub = if str_len(qtype) > 0 { f"{qtype} · {model}" } else { model }
+            let card = dom_chat::decision_card(qname, sub, win_lbl, pct, bars)
+            out = f"{out}{card}"
+            i = ve
+        }
+    } else if str_byte_at(answers_json, 0) == 91 {
+        // Array: [{...}, {...}]
+        let cnt = json_arr_len(answers_json)
+        var k = 0
+        while k < cnt && k < 12 {
+            let ans = json_arr_get(answers_json, k)
+            let nm = json_get_raw(ans, "name")
+            let qname = if str_len(nm) > 0 { nm } else { f"question_{k + 1}" }
+            let qtype = json_get_raw(ans, "type")
+            let sel = dec::answer_selected(ans)
+            let probs = dec::answer_probs_json(ans)
+            let pct = dec::answer_prob_pct(ans)
+            let win_lbl = if str_len(sel) > 0 { sel } else if pct >= 50 { "yes" } else { "no" }
+            var bars = render_probs_obj_bars(probs, win_lbl)
+            if str_len(bars) == 0 {
+                let b_yes = dom_chat::decision_bar("yes", pct, if pct >= 50 { 1 } else { 0 })
+                let b_no = dom_chat::decision_bar("no", 100 - pct, if pct < 50 { 1 } else { 0 })
+                bars = f"{b_yes}{b_no}"
+            }
+            let sub = if str_len(qtype) > 0 { f"{qtype} · {model}" } else { model }
+            let card = dom_chat::decision_card(qname, sub, win_lbl, pct, bars)
+            out = f"{out}{card}"
+            k = k + 1
+        }
+    }
+    return out
+}
+
+fn handle_decide_post(body: Str, dec_v1: Str, dec_key: Str) -> Str {
+    let endpoint = json_get_raw(body, "endpoint")
+    let model = json_get_raw(body, "model")
+    let text = json_get_raw(body, "text")
+    let media_kind = json_get_raw(body, "media_kind")
+    let media_url = json_get_raw(body, "media_url")
+    let media_fmt = json_get_raw(body, "media_format")
+    let q_json = json_get_raw(body, "questions_json")
+    let extra_hdr = json_get_raw(body, "extra_headers")
+
+    let is_sys1 = str_eq(endpoint, "systemone") == 1
+    let use_model = if str_len(model) > 0 { model } else { "systemone-v1" }
+    let input_json = build_multimodal_input_json(text, media_kind, media_url, media_fmt)
+    let questions = if str_len(q_json) > 1 {
+        q_json
+    } else if is_sys1 {
+        "{\"is_urgent\":{\"type\":\"noul\",\"instructions\":\"Does this require immediate incident response?\"},\"route\":{\"type\":\"choice\",\"instructions\":\"Select the owning team\",\"choices\":[\"engineering\",\"security\",\"support\"]}}"
+    } else {
+        "[{\"type\":\"predicate\",\"name\":\"is_urgent\",\"instructions\":\"Does this require immediate incident response?\"},{\"type\":\"choice\",\"name\":\"route\",\"instructions\":\"Select the owning team\",\"choices\":[\"engineering\",\"security\",\"support\"]}]"
+    }
+
+    let em = json_escape(use_model)
+    let req_preview = if is_sys1 {
+        f"{{\"model\":\"{em}\",\"state\":{input_json},\"questions\":{questions}}}"
+    } else {
+        f"{{\"model\":\"{em}\",\"input\":{input_json},\"questions\":{questions}}}"
+    }
+    let req_disp = if str_len(req_preview) > 2200 {
+        f"{str_slice(req_preview, 0, 2200)}... (truncated base64 preview)"
+    } else {
+        req_preview
+    }
+
+    let ep_path = if is_sys1 { "/v1/systemone" } else { "/v1/decisions" }
+    let erp = json_escape(req_disp)
+
+    if str_len(dec_v1) > 0 {
+        let dc = make_decision_client(dec_v1, dec_key, extra_hdr)
+        let dr = if is_sys1 {
+            dec::systemone(dc, use_model, input_json, questions)
+        } else {
+            dec::decide(dc, use_model, input_json, questions)
+        }
+        let raw_s = if str_len(dr.raw) > 0 { dr.raw } else { f"{{\"error\":\"Could not reach {dec_v1}{ep_path} (HTTP {dr.status})\"}}" }
+        let cards_html = render_decision_cards_html(dr.answers_json, use_model)
+        let eraw = json_escape(raw_s)
+        let ecards = json_escape(cards_html)
+        let eep = json_escape(f"{dec_v1}{if is_sys1 { \"/systemone\" } else { \"/decisions\" }}")
+        return f"{{\"status\":{dr.status},\"mode\":\"live\",\"endpoint\":\"{eep}\",\"cards_html\":\"{ecards}\",\"request_preview\":\"{erp}\",\"raw\":\"{eraw}\"}}"
+    }
+
+    let mock_raw = if is_sys1 {
+        "{\"id\":\"sys1-mock-1\",\"model\":\"systemone-v1\",\"answers\":{\"is_urgent\":{\"type\":\"noul\",\"probability\":0.88},\"route\":{\"type\":\"choice\",\"selected\":\"engineering\",\"probabilities\":{\"engineering\":0.74,\"security\":0.19,\"support\":0.07}}},\"usage\":{\"prompt_tokens\":42,\"total_tokens\":42}}"
+    } else {
+        "{\"id\":\"dec-mock-1\",\"model\":\"litellm/decider\",\"answers\":[{\"type\":\"predicate\",\"name\":\"is_urgent\",\"probability\":0.88},{\"type\":\"choice\",\"name\":\"route\",\"selected\":\"engineering\",\"probabilities\":{\"engineering\":0.74,\"security\":0.19,\"support\":0.07}}],\"usage\":{\"prompt_tokens\":42,\"total_tokens\":42}}"
+    }
+    let mock_ans = json_get_raw(mock_raw, "answers")
+    let cards_html = render_decision_cards_html(mock_ans, use_model)
+    let emr = json_escape(mock_raw)
+    let ecards = json_escape(cards_html)
+    return f"{{\"status\":200,\"mode\":\"mock\",\"endpoint\":\"local-mock{ep_path}\",\"cards_html\":\"{ecards}\",\"request_preview\":\"{erp}\",\"raw\":\"{emr}\"}}"
+}
+
+pub fn main() -> i64 {
+    let args = WorkbenchArgs::parse()
+    let wasm_asset = embed_wasm("examples/67_ai_chat_decisions_workbench/frontend.tek")
+    let max_reqs = args.max_requests
+
+    let raw_upstream = if str_len(args.upstream_url) > 0 { args.upstream_url } else { env_get("LITELLM_BASE_URL") }
+    let upstream_v1 = normalize_v1_base(raw_upstream)
+    let live_key = env_get("OPENAI_API_KEY")
+    let litellm_key = env_get("LITELLM_API_KEY")
+    let upstream_key = if str_len(live_key) > 0 { live_key } else { litellm_key }
+
+    let raw_dec = if str_len(args.decision_url) > 0 { args.decision_url } else { env_get("DECISIONS_BASE_URL") }
+    let dec_v1 = normalize_v1_base(raw_dec)
+    let dk1 = env_get("DECISION_API_KEY")
+    let dk2 = env_get("DECISIONS_API_KEY")
+    let dec_key = if str_len(dk1) > 0 { dk1 } else if str_len(dk2) > 0 { dk2 } else { upstream_key }
+
+    let addr = f"{args.host}:{args.port}"
+    let router = web_router_new()
+    let _ = web_route(router, "GET", "/", "home")
+    let _ = web_route(router, "GET", "/boot.js", "boot")
+    let _ = web_route(router, "GET", "/ui.css", "css")
+    let _ = web_route(router, "GET", "/favicon.svg", "favicon")
+    let _ = web_route(router, "GET", "/app.wasm", "wasm")
+    let _ = web_route(router, "GET", "/api/config", "config")
+    let _ = web_route(router, "POST", "/api/chat/stream", "chat_stream")
+    let _ = web_route(router, "POST", "/api/decide", "decide")
+
+    let listener = web_listen(addr)
+    if listener <= 0 {
+        let _ = stdout_write(f"failed to listen on {addr}\n")
+        return 1
+    }
+    let chat_desc = if str_len(upstream_v1) > 0 { upstream_v1 } else { "mock" }
+    let dec_desc = if str_len(dec_v1) > 0 { dec_v1 } else { "mock" }
+    let _ = stdout_write(f"tektite ai workbench ready on http://{addr} (chat={chat_desc}, decisions={dec_desc})\n")
+    let _ = stdout_flush()
+
+    let page_html = render_page()
+    let boot_script = dom::boot_js("/app.wasm")
+    let ui_css = dom::ui_css()
+    let favicon_svg = dom::brand_svg()
+    let sec_hdrs = dom_ui::security_headers()
+    let cache_hdrs = "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n"
+
+    var served = 0
+    while max_reqs <= 0 || served < max_reqs {
+        let conn = web_accept_dispatch(listener, router, 100)
+        if conn <= 0 {
+            continue
+        }
+        let tag = web_req_tag(conn)
+        if tag.eq("home") == 1 {
+            let _ = web_resp_send(conn, 200, "text/html; charset=utf-8", sec_hdrs, page_html)
+        } else if tag.eq("boot") == 1 {
+            let _ = web_resp_send(conn, 200, "application/javascript; charset=utf-8", cache_hdrs, boot_script)
+        } else if tag.eq("css") == 1 {
+            let _ = web_resp_send(conn, 200, "text/css; charset=utf-8", cache_hdrs, ui_css)
+        } else if tag.eq("favicon") == 1 {
+            let _ = web_resp_send(conn, 200, "image/svg+xml", cache_hdrs, favicon_svg)
+        } else if tag.eq("wasm") == 1 {
+            let _ = web_resp_asset_conn(conn, wasm_asset)
+        } else if tag.eq("config") == 1 {
+            let cfg_json = build_config_json(upstream_v1, upstream_key, dec_v1, dec_key)
+            let _ = web_resp_send(conn, 200, "application/json", "Cache-Control: no-store\r\n", cfg_json)
+        } else if tag.eq("chat_stream") == 1 {
+            let body = web_req_field(conn, "body", "")
+            let prompt = json_get_raw(body, "prompt")
+            let model = json_get_raw(body, "model")
+            let thinking = json_get_i64_or(body, "thinking", 1)
+            let effort = json_get_raw(body, "reasoning_effort")
+            let variant = json_get_raw(body, "variant")
+            let messages_json = json_get_raw(body, "messages")
+            let _ = web_sse_begin(conn)
+            if str_len(upstream_v1) > 0 {
+                let _ = stream_live_openai(conn, upstream_v1, upstream_key, model, prompt, messages_json, thinking, effort)
+            } else {
+                let _ = stream_mock_response(conn, prompt, thinking, variant)
+            }
+            let _ = emit_sse_json(conn, "[DONE]")
+        } else if tag.eq("decide") == 1 {
+            let body = web_req_field(conn, "body", "")
+            let out_json = handle_decide_post(body, dec_v1, dec_key)
+            let _ = web_resp_send(conn, 200, "application/json", "Cache-Control: no-store\r\n", out_json)
+        } else {
+            let _ = web_resp_send(conn, 404, "text/plain", "", "not found")
+        }
+        let _ = web_conn_close(conn)
+        served = served + 1
+    }
+    let _ = web_listener_close(listener)
+    return 0
+}

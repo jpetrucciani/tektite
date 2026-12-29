@@ -2212,6 +2212,20 @@ pub extern "C" fn tk_rt_json_get_raw(json_id: i64, key_id: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_arr_len(json_id: i64) -> i64 {
+    with_str(json_id, tektite_runtime_core::http_data_core::json_arr_len).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_arr_get(json_id: i64, idx: i64) -> i64 {
+    let s = with_str(json_id, |j| {
+        tektite_runtime_core::http_data_core::json_arr_get(j, idx)
+    })
+    .unwrap_or_default();
+    insert_str(s)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_json_get_i64_or(json_id: i64, key_id: i64, def: i64) -> i64 {
     with_str2(json_id, key_id, |j, k| {
         tektite_runtime_core::http_data_core::json_get_i64_or(j, k, def)
@@ -3952,6 +3966,43 @@ pub extern "C" fn tk_rt_http_resp_body(resp: i64) -> i64 {
 pub extern "C" fn tk_rt_http_resp_free(resp: i64) -> i64 {
     tektite_runtime_core::http_data_core::http_resp_free(resp)
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_stream_open(
+    method: i64,
+    url: i64,
+    headers: i64,
+    body: i64,
+    timeout_ms: i64,
+) -> i64 {
+    let m = get_str_cloned(method).unwrap_or_else(|| "POST".to_string());
+    let u = get_str_cloned(url).unwrap_or_default();
+    let h = get_str_cloned(headers).unwrap_or_default();
+    let b = get_str_cloned(body).unwrap_or_default();
+    tektite_runtime_core::http_data_core::http_stream_open(&m, &u, &h, &b, timeout_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_stream_status(handle: i64) -> i64 {
+    tektite_runtime_core::http_data_core::http_stream_status(handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_stream_eof(handle: i64) -> i64 {
+    tektite_runtime_core::http_data_core::http_stream_eof(handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_stream_read_sse(handle: i64) -> i64 {
+    insert_str(tektite_runtime_core::http_data_core::http_stream_read_sse(
+        handle,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_stream_close(handle: i64) -> i64 {
+    tektite_runtime_core::http_data_core::http_stream_close(handle)
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_time_utc_rfc3339() -> i64 {
     insert_str(tektite_runtime_core::http_data_core::utc_rfc3339_now())
@@ -5576,6 +5627,23 @@ impl FastLinearRegex {
 struct CompiledRegex {
     re: regex::Regex,
     fast: Option<FastLinearRegex>,
+    pattern: String,
+    anchored: OnceLock<Option<regex::Regex>>,
+}
+
+impl CompiledRegex {
+    #[inline]
+    fn anchored_re(&self) -> Option<&regex::Regex> {
+        self.anchored
+            .get_or_init(|| {
+                let pat = format!("\\A(?:{})", self.pattern);
+                regex::RegexBuilder::new(&pat)
+                    .size_limit(4 * 1024 * 1024)
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+    }
 }
 
 static REGEX_TABLE: OnceLock<RwLock<SlabTable<Arc<CompiledRegex>>>> = OnceLock::new();
@@ -5624,7 +5692,12 @@ pub extern "C" fn tk_rt_regex_compile(pat: i64) -> i64 {
             .build()
             .ok()?;
         let fast = FastLinearRegex::try_compile(p);
-        Some(CompiledRegex { re, fast })
+        Some(CompiledRegex {
+            re,
+            fast,
+            pattern: p.to_string(),
+            anchored: OnceLock::new(),
+        })
     })
     .flatten();
     let Some(cre) = compiled else {
@@ -6033,6 +6106,231 @@ pub extern "C" fn tk_rt_regex_find_all_bounds_buf(
         arr.extend_from_slice(&pairs);
     }
     n
+}
+
+/// Anchored (`\A`-equivalent) regex match at `start_pos` over raw UTF-8 bytes.
+/// Returns `((start << 32) | end)` relative to `ptr` on match, or `-1` on no match.
+///
+/// # Safety
+/// If `len > 0`, `ptr` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_regex_find_bounds_anchored_raw(
+    re_id: i64,
+    ptr: *const u8,
+    len: i64,
+    start_pos: i64,
+) -> i64 {
+    if len < 0 || start_pos < 0 || start_pos > len {
+        return -1;
+    }
+    let bytes: &[u8] = if len == 0 || ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+    };
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return -1;
+    };
+    let sp = start_pos as usize;
+    if !s.is_char_boundary(sp) {
+        return -1;
+    }
+    with_regex(re_id, |cre| {
+        let are = cre.anchored_re()?;
+        let m = are.find(&s[sp..])?;
+        let ms = (sp + m.start()) as i64;
+        let me = (sp + m.end()) as i64;
+        Some((ms << 32) | (me & 0xFFFF_FFFF))
+    })
+    .flatten()
+    .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_find_bounds_anchored_buf(
+    re_id: i64,
+    buf_h: i64,
+    off: i64,
+    len: i64,
+    start_pos: i64,
+) -> i64 {
+    if off < 0 || len < 0 || start_pos < 0 {
+        return -1;
+    }
+    let bytes = buf_table().lock().ok().and_then(|t| {
+        let v = t.get(&buf_h)?;
+        let st = (off as usize).min(v.len());
+        let end = st.saturating_add(len as usize).min(v.len());
+        Some(v[st..end].to_vec())
+    });
+    let Some(bytes) = bytes else {
+        return -1;
+    };
+    unsafe {
+        tk_rt_regex_find_bounds_anchored_raw(re_id, bytes.as_ptr(), bytes.len() as i64, start_pos)
+    }
+}
+
+/// Zero-JSON regex capture group span extraction over raw UTF-8 bytes.
+/// Writes `(start, end)` pairs relative to `ptr` (or `(-1, -1)` for unmatched optional groups)
+/// for groups `0..N` into `out_pairs[0..2*N]` when `2*N <= out_cap`.
+/// Returns `N` (number of capture groups, `>= 1`) on match, `0` on no match, or `-1` on error.
+/// If `2*N > out_cap`, returns `N` after writing as many pairs as fit (caller can grow & retry).
+///
+/// # Safety
+/// If `len > 0`, `ptr` must point to `len` readable bytes. If `out_cap > 0`, `out_pairs` must
+/// point to `out_cap` writable `i64` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_regex_captures_bounds_raw(
+    re_id: i64,
+    ptr: *const u8,
+    len: i64,
+    start_pos: i64,
+    anchored: i64,
+    out_pairs: *mut i64,
+    out_cap: i64,
+) -> i64 {
+    if len < 0 || start_pos < 0 || start_pos > len {
+        return 0;
+    }
+    let bytes: &[u8] = if len == 0 || ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+    };
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return 0;
+    };
+    let sp = start_pos as usize;
+    if !s.is_char_boundary(sp) {
+        return 0;
+    }
+    with_regex(re_id, |cre| {
+        let mut locs = if anchored != 0 {
+            let are = cre.anchored_re()?;
+            let mut l = are.capture_locations();
+            are.captures_read(&mut l, &s[sp..])?;
+            l
+        } else {
+            let mut l = cre.re.capture_locations();
+            cre.re.captures_read_at(&mut l, s, sp)?;
+            l
+        };
+        let ngroups = locs.len();
+        let cap_pairs = if out_pairs.is_null() || out_cap <= 0 {
+            0usize
+        } else {
+            (out_cap as usize) / 2
+        };
+        let write_n = ngroups.min(cap_pairs);
+        let bias = if anchored != 0 { sp } else { 0 };
+        for i in 0..write_n {
+            let (gs, ge) = match locs.get(i) {
+                Some((a, b)) => ((a + bias) as i64, (b + bias) as i64),
+                None => (-1i64, -1i64),
+            };
+            unsafe {
+                *out_pairs.add(i * 2) = gs;
+                *out_pairs.add(i * 2 + 1) = ge;
+            }
+        }
+        let _ = &mut locs;
+        Some(ngroups as i64)
+    })
+    .flatten()
+    .unwrap_or(0)
+}
+
+fn regex_captures_bounds_buf_impl(
+    re_id: i64,
+    buf_h: i64,
+    off: i64,
+    len: i64,
+    start_pos: i64,
+    anchored: bool,
+    out_arr_h: i64,
+) -> i64 {
+    if let Ok(mut at) = arr_table().lock()
+        && let Some(arr) = at.get_mut(&out_arr_h)
+    {
+        arr.clear();
+    }
+    if off < 0 || len < 0 || start_pos < 0 {
+        return 0;
+    }
+    let bytes = buf_table().lock().ok().and_then(|t| {
+        let v = t.get(&buf_h)?;
+        let st = (off as usize).min(v.len());
+        let end = st.saturating_add(len as usize).min(v.len());
+        Some(v[st..end].to_vec())
+    });
+    let Some(bytes) = bytes else {
+        return 0;
+    };
+    let mut stack = [0i64; 256];
+    let n = unsafe {
+        tk_rt_regex_captures_bounds_raw(
+            re_id,
+            bytes.as_ptr(),
+            bytes.len() as i64,
+            start_pos,
+            i64::from(anchored),
+            stack.as_mut_ptr(),
+            stack.len() as i64,
+        )
+    };
+    if n <= 0 {
+        return 0;
+    }
+    let need = (n as usize) * 2;
+    let pairs: Vec<i64> = if need <= stack.len() {
+        stack[..need].to_vec()
+    } else {
+        let mut dyn_buf = vec![0i64; need];
+        let _ = unsafe {
+            tk_rt_regex_captures_bounds_raw(
+                re_id,
+                bytes.as_ptr(),
+                bytes.len() as i64,
+                start_pos,
+                i64::from(anchored),
+                dyn_buf.as_mut_ptr(),
+                dyn_buf.len() as i64,
+            )
+        };
+        dyn_buf
+    };
+    if let Ok(mut at) = arr_table().lock()
+        && let Some(arr) = at.get_mut(&out_arr_h)
+    {
+        arr.clear();
+        arr.extend_from_slice(&pairs);
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_captures_bounds_buf(
+    re_id: i64,
+    buf_h: i64,
+    off: i64,
+    len: i64,
+    start_pos: i64,
+    out_arr_h: i64,
+) -> i64 {
+    regex_captures_bounds_buf_impl(re_id, buf_h, off, len, start_pos, false, out_arr_h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_regex_captures_bounds_anchored_buf(
+    re_id: i64,
+    buf_h: i64,
+    off: i64,
+    len: i64,
+    start_pos: i64,
+    out_arr_h: i64,
+) -> i64 {
+    regex_captures_bounds_buf_impl(re_id, buf_h, off, len, start_pos, true, out_arr_h)
 }
 
 #[unsafe(no_mangle)]
@@ -8934,6 +9232,350 @@ pub extern "C" fn tk_rt_net_poll2(fd1: i64, fd2: i64, timeout_ms: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_tcp_listen_reuseport(host_id: i64, port: i64, backlog: i64) -> i64 {
+    tk_rt_net_tcp_listen(host_id, port, backlog)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_set_nonblock(fd: i64, nonblock: i64) -> i64 {
+    let nb = nonblock != 0;
+    let ok = net_sock_table()
+        .lock()
+        .ok()
+        .is_some_and(|tbl| match tbl.get(&fd) {
+            Some(NetSock::Tcp(s)) => s.set_nonblocking(nb).is_ok(),
+            Some(NetSock::Listener(l)) => l.set_nonblocking(nb).is_ok(),
+            Some(NetSock::Udp(u)) => u.set_nonblocking(nb).is_ok(),
+            #[cfg(unix)]
+            Some(NetSock::Unix(u)) => u.set_nonblocking(nb).is_ok(),
+            None => false,
+        });
+    i64::from(ok)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_tcp_accept_nb(listen_fd: i64) -> i64 {
+    let cloned = net_sock_table()
+        .lock()
+        .ok()
+        .and_then(|tbl| match tbl.get(&listen_fd) {
+            Some(NetSock::Listener(l)) => l.try_clone().ok(),
+            _ => None,
+        });
+    let Some(l) = cloned else {
+        return -1;
+    };
+    let _ = l.set_nonblocking(true);
+    match l.accept() {
+        Ok((s, _)) => {
+            let _ = s.set_nodelay(true);
+            let _ = s.set_nonblocking(true);
+            insert_net_sock(NetSock::Tcp(Arc::new(s)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => -2,
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_read_buf_nb(fd: i64, buf_h: i64, max_bytes: i64) -> i64 {
+    use std::io::Read as _;
+    if buf_h == 0 || max_bytes <= 0 || max_bytes > (64 << 20) {
+        return -1;
+    }
+    let want = max_bytes as usize;
+    enum SharedStream {
+        Tcp(Arc<std::net::TcpStream>),
+        #[cfg(unix)]
+        Unix(Arc<std::os::unix::net::UnixStream>),
+    }
+    let Some(stream) = net_sock_table()
+        .lock()
+        .ok()
+        .and_then(|tbl| match tbl.get(&fd) {
+            Some(NetSock::Tcp(s)) => Some(SharedStream::Tcp(Arc::clone(s))),
+            #[cfg(unix)]
+            Some(NetSock::Unix(s)) => Some(SharedStream::Unix(Arc::clone(s))),
+            _ => None,
+        })
+    else {
+        return -1;
+    };
+    TL_NET_READ_SCRATCH.with(|cell| {
+        let mut tmp = cell.borrow_mut();
+        if tmp.len() < want {
+            tmp.resize(want, 0);
+        }
+        let slice = &mut tmp[..want];
+        let res = match stream {
+            SharedStream::Tcp(s) => {
+                let _ = s.set_nonblocking(true);
+                (&*s).read(slice)
+            }
+            #[cfg(unix)]
+            SharedStream::Unix(s) => {
+                let _ = s.set_nonblocking(true);
+                (&*s).read(slice)
+            }
+        };
+        match res {
+            Ok(n) => {
+                if let Ok(mut t) = buf_table().lock()
+                    && let Some(v) = t.get_mut(&buf_h)
+                {
+                    v.extend_from_slice(&slice[..n]);
+                    return n as i64;
+                }
+                -1
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => -2,
+            Err(_) => -1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_write_buf_nb(fd: i64, buf_h: i64, off: i64, len: i64) -> i64 {
+    use std::io::Write as _;
+    if buf_h == 0 {
+        return -1;
+    }
+    let Some(chunk) = buf_table().lock().ok().and_then(|t| {
+        let v = t.get(&buf_h)?;
+        if off < 0 || len <= 0 || off as usize >= v.len() {
+            return Some(Vec::new());
+        }
+        let rem = (len as usize).min(v.len() - off as usize);
+        Some(v[off as usize..off as usize + rem].to_vec())
+    }) else {
+        return -1;
+    };
+    if chunk.is_empty() {
+        return 0;
+    }
+    enum SharedW {
+        Tcp(Arc<std::net::TcpStream>),
+        #[cfg(unix)]
+        Unix(Arc<std::os::unix::net::UnixStream>),
+    }
+    let Some(s) = net_sock_table()
+        .lock()
+        .ok()
+        .and_then(|tbl| match tbl.get(&fd) {
+            Some(NetSock::Tcp(s)) => Some(SharedW::Tcp(Arc::clone(s))),
+            #[cfg(unix)]
+            Some(NetSock::Unix(s)) => Some(SharedW::Unix(Arc::clone(s))),
+            _ => None,
+        })
+    else {
+        return -1;
+    };
+    let res = match s {
+        SharedW::Tcp(s) => {
+            let _ = s.set_nonblocking(true);
+            (&*s).write(&chunk)
+        }
+        #[cfg(unix)]
+        SharedW::Unix(s) => {
+            let _ = s.set_nonblocking(true);
+            (&*s).write(&chunk)
+        }
+    };
+    match res {
+        Ok(n) => n as i64,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => -2,
+        Err(_) => -1,
+    }
+}
+
+struct JitNetPoller {
+    entries: Vec<(i64, i64, i64)>, // (sock_handle, token, events)
+}
+
+fn jit_net_pollers() -> &'static Mutex<HashMap<i64, JitNetPoller>> {
+    static MAP: OnceLock<Mutex<HashMap<i64, JitNetPoller>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static NEXT_POLLER_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_poll_new() -> i64 {
+    let id = NEXT_POLLER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut m) = jit_net_pollers().lock() {
+        m.insert(
+            id,
+            JitNetPoller {
+                entries: Vec::new(),
+            },
+        );
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_poll_add(poller: i64, fd: i64, token: i64, events: i64) -> i64 {
+    if fd < 0 {
+        return 0;
+    }
+    let _ = tk_rt_net_set_nonblock(fd, 1);
+    if let Ok(mut m) = jit_net_pollers().lock()
+        && let Some(p) = m.get_mut(&poller)
+    {
+        if let Some(e) = p.entries.iter_mut().find(|e| e.0 == fd) {
+            e.1 = token;
+            e.2 = events;
+        } else {
+            p.entries.push((fd, token, events));
+        }
+        return 1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_poll_mod(poller: i64, fd: i64, token: i64, events: i64) -> i64 {
+    if let Ok(mut m) = jit_net_pollers().lock()
+        && let Some(p) = m.get_mut(&poller)
+        && let Some(e) = p.entries.iter_mut().find(|e| e.0 == fd)
+    {
+        e.1 = token;
+        e.2 = events;
+        return 1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_poll_del(poller: i64, fd: i64) -> i64 {
+    if let Ok(mut m) = jit_net_pollers().lock()
+        && let Some(p) = m.get_mut(&poller)
+        && let Some(pos) = p.entries.iter().position(|e| e.0 == fd)
+    {
+        p.entries.swap_remove(pos);
+        return 1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_poll_wait(
+    poller: i64,
+    out_tokens: i64,
+    out_events: i64,
+    max_events: i64,
+    timeout_ms: i64,
+) -> i64 {
+    let _ = tk_rt_arr_clear(out_tokens);
+    let _ = tk_rt_arr_clear(out_events);
+    let limit = max_events.clamp(1, 4096) as usize;
+    let snapshot: Option<Vec<(i64, i64, i64)>> = jit_net_pollers()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&poller).map(|p| p.entries.clone()));
+    let Some(entries) = snapshot else {
+        return -1;
+    };
+    if entries.is_empty() {
+        if timeout_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+        }
+        return 0;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        let mut guards: Vec<Option<NetSock>> = Vec::with_capacity(entries.len());
+        let mut pfds: Vec<TkPollFd> = Vec::with_capacity(entries.len());
+        let mut meta: Vec<i64> = Vec::with_capacity(entries.len());
+        for (h, tok, ev) in entries {
+            let cloned = net_sock_table()
+                .lock()
+                .ok()
+                .and_then(|tbl| match tbl.get(&h) {
+                    Some(NetSock::Tcp(s)) => Some(NetSock::Tcp(Arc::clone(s))),
+                    Some(NetSock::Listener(l)) => l.try_clone().ok().map(NetSock::Listener),
+                    Some(NetSock::Udp(u)) => u.try_clone().ok().map(NetSock::Udp),
+                    Some(NetSock::Unix(u)) => Some(NetSock::Unix(Arc::clone(u))),
+                    None => None,
+                });
+            let raw = match &cloned {
+                Some(NetSock::Tcp(s)) => s.as_raw_fd(),
+                Some(NetSock::Listener(l)) => l.as_raw_fd(),
+                Some(NetSock::Udp(u)) => u.as_raw_fd(),
+                Some(NetSock::Unix(u)) => u.as_raw_fd(),
+                None => -1,
+            };
+            let mut pe: i16 = 0;
+            if (ev & 1) != 0 {
+                pe |= 1; // POLLIN
+            }
+            if (ev & 2) != 0 {
+                pe |= 4; // POLLOUT
+            }
+            guards.push(cloned);
+            pfds.push(TkPollFd {
+                fd: raw,
+                events: if raw >= 0 { pe } else { 0 },
+                revents: 0,
+            });
+            meta.push(tok);
+        }
+        let tms = if timeout_ms < 0 {
+            -1
+        } else {
+            timeout_ms.min(i64::from(i32::MAX)) as i32
+        };
+        let r = unsafe { poll(pfds.as_mut_ptr(), pfds.len(), tms) };
+        drop(guards);
+        if r < 0 {
+            return -1;
+        }
+        if r == 0 {
+            return 0;
+        }
+        let mut count = 0usize;
+        for (idx, pfd) in pfds.iter().enumerate() {
+            if pfd.revents != 0 {
+                let mut mask = 0i64;
+                if (pfd.revents & 1) != 0 {
+                    mask |= 1;
+                }
+                if (pfd.revents & 4) != 0 {
+                    mask |= 2;
+                }
+                if (pfd.revents & (8 | 16 | 32)) != 0 {
+                    mask |= 4;
+                }
+                let _ = tk_rt_arr_push(out_tokens, meta[idx]);
+                let _ = tk_rt_arr_push(out_events, mask);
+                count += 1;
+                if count >= limit {
+                    break;
+                }
+            }
+        }
+        count as i64
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (limit, timeout_ms);
+        -1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_net_poll_free(poller: i64) -> i64 {
+    i64::from(
+        jit_net_pollers()
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&poller))
+            .is_some(),
+    )
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_net_peer_ip(fd: i64) -> i64 {
     let ip = net_sock_table()
         .lock()
@@ -10136,6 +10778,22 @@ fn jit_mutexes() -> &'static Mutex<HashMap<i64, std::sync::Arc<JitMutexSlot>>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+struct JitRwLockState {
+    readers: usize,
+    writer: bool,
+    waiting_writers: usize,
+}
+
+struct JitRwLockSlot {
+    st: std::sync::Mutex<JitRwLockState>,
+    cv: std::sync::Condvar,
+}
+
+fn jit_rwlocks() -> &'static Mutex<HashMap<i64, std::sync::Arc<JitRwLockSlot>>> {
+    static MAP: OnceLock<Mutex<HashMap<i64, std::sync::Arc<JitRwLockSlot>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 struct JitSyncChanState {
     ring: std::collections::VecDeque<i64>,
     cap: usize,
@@ -10392,6 +11050,90 @@ pub extern "C" fn tk_rt_mutex_unlock(h: i64) -> i64 {
 pub extern "C" fn tk_rt_mutex_free(h: i64) -> i64 {
     i64::from(
         jit_mutexes()
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&h))
+            .is_some(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_rwlock_new() -> i64 {
+    let id = NEXT_SYNC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut m) = jit_rwlocks().lock() {
+        m.insert(
+            id,
+            std::sync::Arc::new(JitRwLockSlot {
+                st: std::sync::Mutex::new(JitRwLockState {
+                    readers: 0,
+                    writer: false,
+                    waiting_writers: 0,
+                }),
+                cv: std::sync::Condvar::new(),
+            }),
+        );
+    }
+    id
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_rwlock_read_lock(h: i64) -> i64 {
+    let Some(slot) = jit_rwlocks().lock().ok().and_then(|m| m.get(&h).cloned()) else {
+        return 0;
+    };
+    let mut g = slot.st.lock().unwrap_or_else(|e| e.into_inner());
+    while g.writer || g.waiting_writers > 0 {
+        g = slot.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    g.readers += 1;
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_rwlock_read_unlock(h: i64) -> i64 {
+    let Some(slot) = jit_rwlocks().lock().ok().and_then(|m| m.get(&h).cloned()) else {
+        return 0;
+    };
+    let mut g = slot.st.lock().unwrap_or_else(|e| e.into_inner());
+    if g.readers > 0 {
+        g.readers -= 1;
+        if g.readers == 0 {
+            slot.cv.notify_all();
+        }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_rwlock_write_lock(h: i64) -> i64 {
+    let Some(slot) = jit_rwlocks().lock().ok().and_then(|m| m.get(&h).cloned()) else {
+        return 0;
+    };
+    let mut g = slot.st.lock().unwrap_or_else(|e| e.into_inner());
+    g.waiting_writers += 1;
+    while g.writer || g.readers > 0 {
+        g = slot.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    g.waiting_writers -= 1;
+    g.writer = true;
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_rwlock_write_unlock(h: i64) -> i64 {
+    let Some(slot) = jit_rwlocks().lock().ok().and_then(|m| m.get(&h).cloned()) else {
+        return 0;
+    };
+    let mut g = slot.st.lock().unwrap_or_else(|e| e.into_inner());
+    g.writer = false;
+    slot.cv.notify_all();
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_rwlock_free(h: i64) -> i64 {
+    i64::from(
+        jit_rwlocks()
             .lock()
             .ok()
             .and_then(|mut m| m.remove(&h))
@@ -11350,6 +12092,76 @@ pub extern "C" fn tk_rt_dom_webauthn_get(options_json: i64, cb: i64) -> i64 {
     let o = get_str_cloned(options_json).unwrap_or_default();
     let c = get_str_cloned(cb).unwrap_or_default();
     tektite_runtime_core::dom_core::dom_webauthn_get(&o, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_patch_html(sel: i64, html: i64) -> i64 {
+    let s = get_str_cloned(sel).unwrap_or_default();
+    let h = get_str_cloned(html).unwrap_or_default();
+    tektite_runtime_core::dom_core::dom_patch_html(&s, &h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_html_patch(sel: i64) -> i64 {
+    let s = get_str_cloned(sel).unwrap_or_default();
+    tektite_runtime_core::dom_core::dom_html_patch(&s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_append_text(sel: i64, text: i64) -> i64 {
+    let s = get_str_cloned(sel).unwrap_or_default();
+    let t = get_str_cloned(text).unwrap_or_default();
+    tektite_runtime_core::dom_core::dom_append_text(&s, &t)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_scroll_bottom(sel: i64, only_if_near: i64) -> i64 {
+    let s = get_str_cloned(sel).unwrap_or_default();
+    tektite_runtime_core::dom_core::dom_scroll_bottom(&s, only_if_near)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_is_near_bottom(sel: i64) -> i64 {
+    let s = get_str_cloned(sel).unwrap_or_default();
+    tektite_runtime_core::dom_core::dom_is_near_bottom(&s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_post_stream(
+    url: i64,
+    headers_json: i64,
+    body: i64,
+    on_chunk: i64,
+    on_done: i64,
+) -> i64 {
+    let u = get_str_cloned(url).unwrap_or_default();
+    let h = get_str_cloned(headers_json).unwrap_or_default();
+    let b = get_str_cloned(body).unwrap_or_default();
+    let oc = get_str_cloned(on_chunk).unwrap_or_default();
+    let od = get_str_cloned(on_done).unwrap_or_default();
+    tektite_runtime_core::dom_core::dom_post_stream(&u, &h, &b, &oc, &od)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_stream_abort() -> i64 {
+    tektite_runtime_core::dom_core::dom_stream_abort()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_request_frame(cb: i64) -> i64 {
+    let c = get_str_cloned(cb).unwrap_or_default();
+    tektite_runtime_core::dom_core::dom_request_frame(&c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_set_theme(theme: i64) -> i64 {
+    let t = get_str_cloned(theme).unwrap_or_default();
+    tektite_runtime_core::dom_core::dom_set_theme(&t)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_get_theme() -> i64 {
+    insert_str(tektite_runtime_core::dom_core::dom_get_theme())
 }
 
 #[unsafe(no_mangle)]

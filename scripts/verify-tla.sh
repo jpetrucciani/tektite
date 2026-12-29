@@ -120,4 +120,9 @@ run_expect_fail 12 tla/CrossThreadBufReclaimBrokenNoAliveBit.cfg tla/CrossThread
 run_expect_fail 12 tla/CrossThreadBufReclaimBrokenNoRemoteFree.cfg tla/CrossThreadBufReclaim.tla
 run_expect_fail 12 tla/CrossThreadBufReclaimBrokenJobCleanup.cfg tla/CrossThreadBufReclaim.tla
 
-echo "All 24 TLA+ model checks and 40 mutation-kill checks passed."
+run_pass tla/NetPollReactor.tla tla/NetPollReactor.cfg
+run_expect_fail 12 tla/NetPollReactorBrokenNoGenCheck.cfg tla/NetPollReactor.tla
+run_expect_fail 12 tla/NetPollReactorBrokenImmediateClose.cfg tla/NetPollReactor.tla
+run_expect_fail 12 tla/NetPollReactorBrokenNoClearOnDel.cfg tla/NetPollReactor.tla
+
+echo "All 25 TLA+ model checks and 43 mutation-kill checks passed."

@@ -8,7 +8,7 @@
 //! 5. Global Dead Code Elimination (`dce`).
 
 use crate::verify::{
-    compute_dominators, inst_def, term_successors, visit_inst_uses, visit_term_uses,
+    compute_idom, idom_dominates, inst_def, term_successors, visit_inst_uses, visit_term_uses,
 };
 use crate::{
     BasicBlock, BlockId, LocalId, MirBinOp, MirFunction, MirInst, MirLocal, MirSimdOp, MirType,
@@ -372,21 +372,16 @@ pub fn gvn_and_dse(f: &mut MirFunction) -> bool {
         }
     }
 
-    let (reachable, doms) = compute_dominators(f);
-    // Compute immediate dominator tree children for scoped DFS.
+    let (reachable, idom) = compute_idom(f);
+    // Immediate dominator tree children for scoped DFS (O(B) via Cooper-Harvey-Kennedy idom).
     let mut dom_children: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for &b in &reachable {
-        if b == 0 {
+    for (b, &is_reach) in reachable.iter().enumerate() {
+        if !is_reach || b == 0 {
             continue;
         }
-        let b_doms = &doms[&b];
-        // Immediate dominator is the strict dominator with the largest dominator set size.
-        if let Some(&idom) = b_doms
-            .iter()
-            .filter(|&&d| d != b)
-            .max_by_key(|&&d| doms[&d].len())
-        {
-            dom_children.entry(idom).or_default().push(b);
+        let parent = idom[b];
+        if parent != usize::MAX && parent != b {
+            dom_children.entry(parent).or_default().push(b);
         }
     }
 
@@ -549,25 +544,31 @@ pub fn licm(f: &mut MirFunction) -> bool {
     for (i, bb) in f.blocks.iter().enumerate() {
         id_to_idx.insert(bb.id, i);
     }
-    let (reachable, doms) = compute_dominators(f);
+    let (reachable, idom) = compute_idom(f);
 
     // Build reverse edges for natural loop body discovery
-    let mut preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for &u in &reachable {
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
+    for (u, &is_reach) in reachable.iter().enumerate() {
+        if !is_reach {
+            continue;
+        }
         for succ_id in term_successors(&f.blocks[u].term) {
             if let Some(&v) = id_to_idx.get(&succ_id) {
-                preds.entry(v).or_default().push(u);
+                preds[v].push(u);
             }
         }
     }
 
     // Group natural loops by header index (skip entry block 0 as header)
     let mut loops: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for &u in &reachable {
+    for (u, &is_reach) in reachable.iter().enumerate() {
+        if !is_reach {
+            continue;
+        }
         for succ_id in term_successors(&f.blocks[u].term) {
             if let Some(&hdr) = id_to_idx.get(&succ_id)
                 && hdr != 0
-                && doms[&u].contains(&hdr)
+                && idom_dominates(&idom, hdr, u)
             {
                 let body = loops.entry(hdr).or_default();
                 body.insert(hdr);
@@ -576,11 +577,9 @@ pub fn licm(f: &mut MirFunction) -> bool {
                     q.push_back(u);
                 }
                 while let Some(cur) = q.pop_front() {
-                    if let Some(ps) = preds.get(&cur) {
-                        for &p in ps {
-                            if reachable.contains(&p) && body.insert(p) {
-                                q.push_back(p);
-                            }
+                    for &p in &preds[cur] {
+                        if reachable[p] && body.insert(p) {
+                            q.push_back(p);
                         }
                     }
                 }
@@ -595,7 +594,7 @@ pub fn licm(f: &mut MirFunction) -> bool {
     // Process one loop per call (caller iterates) so block indices stay fresh and simple.
     for (hdr, body) in loops {
         let outside_preds: Vec<usize> = preds
-            .get(&hdr)
+            .get(hdr)
             .into_iter()
             .flatten()
             .copied()

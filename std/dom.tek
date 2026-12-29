@@ -276,6 +276,62 @@ pub fn html_commit(selector: Str) -> i64 {
     return dom_html_commit(selector)
 }
 
+/// Keyed DOM morph flush of the accumulated HTML builder buffer (preserves focus, `<details>`, & scroll).
+pub fn html_patch(selector: Str) -> i64 {
+    return dom_html_patch(selector)
+}
+
+/// Keyed DOM morph of `html` directly into `selector`.
+pub fn patch_html(selector: Str, html: Str) -> i64 {
+    return dom_patch_html(selector, html)
+}
+
+/// O(1) live text append to a target element's trailing text node (60fps streaming tokens).
+pub fn append_text(selector: Str, text: Str) -> i64 {
+    return dom_append_text(selector, text)
+}
+
+/// Scroll a scrollable container to the bottom; when `only_if_near != 0`, only scrolls if user is already near bottom.
+pub fn scroll_bottom(selector: Str, only_if_near: i64) -> i64 {
+    return dom_scroll_bottom(selector, only_if_near)
+}
+
+/// Returns `1` if the scrollable container is near the bottom (<= 120px), `0` otherwise.
+pub fn is_near_bottom(selector: Str) -> i64 {
+    return dom_is_near_bottom(selector)
+}
+
+/// Open a native `fetch()` ReadableStream POST SSE stream with optional JSON headers and abort support.
+pub fn post_stream(
+    url: Str,
+    headers_json: Str,
+    body: Str,
+    on_chunk_export: Str,
+    on_done_export: Str,
+) -> i64 {
+    return dom_post_stream(url, headers_json, body, on_chunk_export, on_done_export)
+}
+
+/// Abort any active `post_stream` immediately (`AbortController.abort()`).
+pub fn stream_abort() -> i64 {
+    return dom_stream_abort()
+}
+
+/// Coalesced `requestAnimationFrame` callback (deduped per export name per animation frame).
+pub fn request_frame(cb_export: Str) -> i64 {
+    return dom_request_frame(cb_export)
+}
+
+/// Switch and persist UI theme (`"dark"`, `"light"`, `"system"`, or `"toggle"`).
+pub fn set_theme(theme: Str) -> i64 {
+    return dom_set_theme(theme)
+}
+
+/// Read the active UI theme (`"dark"` or `"light"`).
+pub fn get_theme() -> Str {
+    return dom_get_theme()
+}
+
 pub fn toast(kind: Str, msg: Str, duration_ms: i64) -> i64 {
     return dom_toast(kind, msg, duration_ms)
 }

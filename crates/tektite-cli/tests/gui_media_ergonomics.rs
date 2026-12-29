@@ -1381,13 +1381,13 @@ fn wasm_size_perf_bytecode_and_github_pages_drift_guards() {
     let css_gz = gzip_compress(dom_core::dom_ui_css().as_bytes());
     let boot_gz = gzip_compress(dom_core::dom_boot_js("./app.wasm").as_bytes());
     assert!(
-        css_gz.len() <= 26_000,
-        "ui.css gzipped {} exceeded 26 KB budget",
+        css_gz.len() <= 28_000,
+        "ui.css gzipped {} exceeded 28 KB budget",
         css_gz.len()
     );
     assert!(
-        boot_gz.len() <= 16_000,
-        "boot.js gzipped {} exceeded 16 KB budget",
+        boot_gz.len() <= 18_500,
+        "boot.js gzipped {} exceeded 18.5 KB budget",
         boot_gz.len()
     );
 

@@ -1,0 +1,1745 @@
+//! 67_ai_chat_decisions_workbench / frontend.tek — Pure-`.tek` WASM Reactive AI Chat & Decisions Workbench.
+//!
+//! Exercises:
+//! - Keyed DOM morphing (`dom::html_patch`) preserving `<details>` thought streams & focus
+//! - Native browser `fetch()` ReadableStream POST SSE (`dom::post_stream` + `dom::stream_abort`)
+//! - Live thinking indicator pill + toggleable thought stream + markdown fenced code copy
+//! - True conversation forking & inline branch navigation (`← 1 / 2 →`) + regeneration
+//! - Inline tool-call cards & Decisions / System One calibrated probability bars
+//! - Default layout switcher (`Chat`, `Bento`, `Split`, `Kanban`, `Reader`) + Dark/Light theme toggle
+
+import std::dom
+import std::dom_ui
+import std::dom_chat
+
+// State slots (disjoint i64 registers in WASM linear memory)
+// 0: streaming (0|1)
+// 1: thinking_enabled (1=on, 0=off)
+// 2: active_thread_idx (0..N-1)
+// 3: thread_count
+// 4: next_msg_id
+// 5: active_stream_msg_id
+// 6: view_mode (0=Chat, 1=Bento, 2=Split, 3=Kanban, 4=Reader)
+// 7: thought_phase (0=idle, 1=thinking, 2=streaming)
+// 8: stream_token_count
+// 9: stream_start_us
+
+fn json_esc(s: Str) -> Str {
+    let n = str_len(s)
+    let _ = sbuf_begin()
+    var seg = 0
+    var i = 0
+    while i < n {
+        let b = str_byte_at(s, i)
+        if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 {
+            if i > seg {
+                let _ = sbuf_push_str(str_slice(s, seg, i))
+            }
+            if b == 34 {
+                let _ = sbuf_push_str("\\\"")
+            } else if b == 92 {
+                let _ = sbuf_push_str("\\\\")
+            } else if b == 10 {
+                let _ = sbuf_push_str("\\n")
+            } else if b == 13 {
+                let _ = sbuf_push_str("\\r")
+            } else {
+                let _ = sbuf_push_str("\\t")
+            }
+            seg = i + 1
+        }
+        i = i + 1
+    }
+    if n > seg {
+        let _ = sbuf_push_str(str_slice(s, seg, n))
+    }
+    return sbuf_finish()
+}
+
+fn parse_i64(s: Str) -> i64 {
+    let n = str_len(s)
+    if n == 0 {
+        return 0
+    }
+    var neg = 0
+    var i = 0
+    if str_byte_at(s, 0) == 45 {
+        neg = 1
+        i = 1
+    }
+    var acc = 0
+    while i < n {
+        let c = str_byte_at(s, i)
+        if c >= 48 && c <= 57 {
+            acc = acc * 10 + (c - 48)
+        } else {
+            break
+        }
+        i = i + 1
+    }
+    return if neg == 1 { 0 - acc } else { acc }
+}
+
+fn get_active_thread_id() -> Str {
+    let idx = dom::state_get(2)
+    return f"t{idx}"
+}
+
+fn get_thread_title(tid: Str) -> Str {
+    let t = dom::store_get("_t_title", tid)
+    return if str_len(t) > 0 { t } else { "New conversation" }
+}
+
+fn get_thread_model() -> Str {
+    let m = dom::store_get("_cfg", "model")
+    return if str_len(m) > 0 { m } else { "llama-3.3-70b" }
+}
+
+fn get_turn_count(tid: Str) -> i64 {
+    return parse_i64(dom::store_get("_t_turns", tid))
+}
+
+fn set_turn_count(tid: Str, cnt: i64) -> i64 {
+    return dom::store_put("_t_turns", tid, f"{cnt}")
+}
+
+fn get_branch_count(tid: Str, turn: i64) -> i64 {
+    let v = parse_i64(dom::store_get("_b_cnt", f"{tid}:{turn}"))
+    return if v > 0 { v } else { 1 }
+}
+
+fn get_active_branch(tid: Str, turn: i64) -> i64 {
+    let v = parse_i64(dom::store_get("_b_cur", f"{tid}:{turn}"))
+    return if v > 0 { v } else { 1 }
+}
+
+fn turn_key(tid: Str, turn: i64, br: i64) -> Str {
+    return f"{tid}:{turn}:{br}"
+}
+
+fn max_thread_branches(tid: Str) -> i64 {
+    let turns = get_turn_count(tid)
+    var best = 1
+    var i = 0
+    while i < turns {
+        let bc = get_branch_count(tid, i)
+        if bc > best {
+            best = bc
+        }
+        i = i + 1
+    }
+    return best
+}
+
+fn seed_demo_thread() -> i64 {
+    let tid = "t0"
+    let _ = dom::store_put("_t_title", tid, "LiteLLM routing & WASM morphs")
+    let _ = dom::store_put("_t_sub", tid, "2 turns · Decisions active")
+    let _ = set_turn_count(tid, 2)
+
+    // Turn 0 (user)
+    let k0 = turn_key(tid, 0, 1)
+    let _ = dom::store_put("_b_cnt", f"{tid}:0", "1")
+    let _ = dom::store_put("_b_cur", f"{tid}:0", "1")
+    let _ = dom::store_put("_m_role", k0, "user")
+    let _ = dom::store_put("_m_text", k0, "How do I stream SSE tokens from a LiteLLM proxy into a reactive Tektite WASM chat UI without losing focus?")
+
+    // Turn 1 (assistant with 2 pre-seeded branches so forking/branch-switching is immediately visible!)
+    let _ = dom::store_put("_b_cnt", f"{tid}:1", "2")
+    let _ = dom::store_put("_b_cur", f"{tid}:1", "1")
+
+    let k1a = turn_key(tid, 1, 1)
+    let _ = dom::store_put("_m_role", k1a, "assistant")
+    let _ = dom::store_put("_m_model", k1a, "llama-3.3-70b")
+    let _ = dom::store_put("_m_meta", k1a, "148 tok · 94 tok/s")
+    let _ = dom::store_put("_m_thought", k1a, "1. Server side: open std::openai::chat_stream against LiteLLM /v1/chat/completions with custom headers.\n2. Relay chunks via web_sse_begin + web_sse_send so browser ReadableStream receives frames immediately.\n3. Client side: use dom::post_stream + keyed dom::html_patch so <details> thought blocks and textarea focus never reset.")
+    let _ = dom::store_put("_m_text", k1a, "Pair `std::openai::chat_stream` on the Tektite server with `dom::post_stream` and keyed `dom::html_patch` in WASM:\n\n```tektite\nlet c = ai::with_header(ai::client(base, key), \"X-LiteLLM-Team\", \"platform\")\nlet sh = ai::chat_stream(c, \"llama-3.3-70b\", msgs)\nwhile ai::stream_open(sh) {\n    let ch = ai::stream_next(sh)\n    if ch.done != 0 { break }\n    let _ = web_sse_send(conn, \"chunk\", ch.raw)\n}\n```\n\n- **Zero focus loss:** `dom::html_patch` morphs children by `data-key` and leaves focused inputs and toggled `<details>` intact.\n- **Smart scroll:** `dom::scroll_bottom(\"#chat-scroll\", 1)` stops chasing the bottom the instant you scroll up to read.")
+    let _ = dom::store_put("_m_tool_name", k1a, "decisions.route_query")
+    let _ = dom::store_put("_m_tool_args", k1a, "{\"endpoint\":\"/v1/decisions\",\"choices\":[\"architecture\",\"debugging\",\"codegen\",\"decisions\"]}")
+    let _ = dom::store_put("_m_tool_res", k1a, "{\"selected\":\"architecture\",\"probability\":0.89,\"needs_code\":0.94}")
+    let _ = dom::store_put("_m_dec_win", k1a, "architecture")
+    let _ = dom::store_put("_m_dec_p0", k1a, "89")
+    let _ = dom::store_put("_m_dec_p1", k1a, "7")
+    let _ = dom::store_put("_m_dec_p2", k1a, "3")
+    let _ = dom::store_put("_m_dec_p3", k1a, "1")
+
+    let k1b = turn_key(tid, 1, 2)
+    let _ = dom::store_put("_m_role", k1b, "assistant")
+    let _ = dom::store_put("_m_model", k1b, "qwen3-coder-30b")
+    let _ = dom::store_put("_m_meta", k1b, "112 tok · 118 tok/s · Forked branch")
+    let _ = dom::store_put("_m_thought", k1b, "Alternate branch: emphasize the ultra-low-latency direct append_text path for high-throughput local llama-server deployments.")
+    let _ = dom::store_put("_m_text", k1b, "For **120+ tok/s local `llama-server`** setups, combine `dom::html_patch` for structural updates with `dom::append_text` on the active prose node:\n\n```tektite\nlet _ = dom::post_stream(\"/api/chat/stream\", \"\", payload, \"on_chunk\", \"on_done\")\n```\n\n- Click **Stop** at any time to invoke `dom::stream_abort()` (`AbortController`).\n- Switch between branches inline with `← 1 / 2 →` without losing prior reasoning traces.")
+    let _ = dom::store_put("_m_dec_win", k1b, "codegen")
+    let _ = dom::store_put("_m_dec_p0", k1b, "18")
+    let _ = dom::store_put("_m_dec_p1", k1b, "9")
+    let _ = dom::store_put("_m_dec_p2", k1b, "71")
+    let _ = dom::store_put("_m_dec_p3", k1b, "2")
+
+    // Thread 1 (clean blank thread ready for starter chips)
+    let _ = dom::store_put("_t_title", "t1", "System One triage sandbox")
+    let _ = dom::store_put("_t_sub", "t1", "Empty · click a starter")
+    let _ = set_turn_count("t1", 0)
+
+    let _ = dom::state_set(2, 0)
+    let _ = dom::state_set(3, 2)
+    let _ = dom::state_set(4, 10)
+    return 1
+}
+
+fn render_threads() -> i64 {
+    let count = dom::state_get(3)
+    let active_idx = dom::state_get(2)
+    let _ = dom::html_begin()
+    var i = 0
+    while i < count {
+        let tid = f"t{i}"
+        let title = get_thread_title(tid)
+        let sub = dom::store_get("_t_sub", tid)
+        let act = if i == active_idx { 1 } else { 0 }
+        let br = max_thread_branches(tid)
+        let _ = dom::html_push(dom_chat::thread_item(tid, title, sub, act, br))
+        i = i + 1
+    }
+    let _ = dom::html_patch("#thread-list")
+    return 1
+}
+
+fn render_decision_for_key(mk: Str) -> Str {
+    let win = dom::store_get("_m_dec_win", mk)
+    if str_len(win) == 0 {
+        return ""
+    }
+    let p0 = parse_i64(dom::store_get("_m_dec_p0", mk))
+    let p1 = parse_i64(dom::store_get("_m_dec_p1", mk))
+    let p2 = parse_i64(dom::store_get("_m_dec_p2", mk))
+    let p3 = parse_i64(dom::store_get("_m_dec_p3", mk))
+    let hi0 = if str_eq(win, "architecture") == 1 { 1 } else { 0 }
+    let hi1 = if str_eq(win, "debugging") == 1 { 1 } else { 0 }
+    let hi2 = if str_eq(win, "codegen") == 1 { 1 } else { 0 }
+    let hi3 = if str_eq(win, "decisions") == 1 { 1 } else { 0 }
+    let win_pct = if hi0 == 1 { p0 } else if hi1 == 1 { p1 } else if hi2 == 1 { p2 } else { p3 }
+    let b0 = dom_chat::decision_bar("architecture", p0, hi0)
+    let b1 = dom_chat::decision_bar("debugging", p1, hi1)
+    let b2 = dom_chat::decision_bar("codegen", p2, hi2)
+    let b3 = dom_chat::decision_bar("decisions", p3, hi3)
+    return dom_chat::decision_card("Intent Route (/v1/decisions)", "systemone-router", win, win_pct, f"{b0}{b1}{b2}{b3}")
+}
+
+fn render_inspector() -> i64 {
+    let tid = get_active_thread_id()
+    let turns = get_turn_count(tid)
+    var last_dec = ""
+    var t = turns - 1
+    while t >= 0 {
+        let br = get_active_branch(tid, t)
+        let mk = turn_key(tid, t, br)
+        let d = render_decision_for_key(mk)
+        if str_len(d) > 0 {
+            last_dec = d
+            break
+        }
+        t = t - 1
+    }
+    let model = get_thread_model()
+    let think_on = dom::state_get(1)
+    let think_lbl = if think_on != 0 { "Enabled" } else { "Hidden" }
+    let think_var = if think_on != 0 { "done" } else { "neutral" }
+    let stream_on = dom::state_get(0)
+    let state_lbl = if stream_on != 0 { "Streaming SSE" } else { "Ready" }
+    let state_var = if stream_on != 0 { "open" } else { "done" }
+
+    let _ = dom::html_begin()
+    let _ = dom::html_push("<div class=\"tk-chat-insp-hd\"><h3>Inspector</h3>")
+    let _ = dom::html_push(dom_ui::tag(state_lbl, state_var))
+    let _ = dom::html_push("</div>")
+
+    let _ = dom::html_push("<div class=\"tk-chat-insp-sec\">")
+    let up_mode = dom::store_get("_cfg", "mode")
+    let up_url = dom::store_get("_cfg", "base_url")
+    let up_lbl = if str_eq(up_mode, "live") == 1 { "Live" } else { "Local Mock" }
+    let up_var = if str_eq(up_mode, "live") == 1 { "done" } else { "warn" }
+    let _ = dom::html_push("<div class=\"tk-chat-insp-kv\"><span class=\"tk-kv-k\">Backend</span><span class=\"tk-kv-v\">")
+    let _ = dom::html_push(dom_ui::tag(up_lbl, up_var))
+    let _ = dom::html_push("</span></div>")
+    if str_len(up_url) > 0 {
+        let esc_url = dom::escape_html(up_url)
+        let _ = dom::html_push(f"<div class=\"tk-chat-insp-kv\"><span class=\"tk-kv-k\">Endpoint</span><span class=\"tk-kv-v tk-mono\" title=\"{esc_url}\">{esc_url}</span></div>")
+    }
+    let esc_model = dom::escape_html(model)
+    let _ = dom::html_push(f"<div class=\"tk-chat-insp-kv\"><span class=\"tk-kv-k\">Model</span><span class=\"tk-kv-v tk-mono\" title=\"{esc_model}\">{esc_model}</span></div>")
+    let _ = dom::html_push("<div class=\"tk-chat-insp-kv\"><span class=\"tk-kv-k\">Thought stream</span><span class=\"tk-kv-v\">")
+    let _ = dom::html_push(dom_ui::tag(think_lbl, think_var))
+    let _ = dom::html_push("</span></div>")
+    let _ = dom::html_push("<div class=\"tk-chat-insp-kv\"><span class=\"tk-kv-k\">Transport</span><span class=\"tk-kv-v\">POST SSE · Keyed Morph</span></div>")
+    let _ = dom::html_push("</div>")
+
+    if str_len(last_dec) > 0 {
+        let _ = dom::html_push("<div class=\"tk-chat-insp-sec\">")
+        let _ = dom::html_push(last_dec)
+        let _ = dom::html_push("</div>")
+    }
+
+    let _ = dom::html_push("<div class=\"tk-chat-insp-sec\"><div class=\"tk-chat-dec-title\">Actions</div><div class=\"tk-chat-quick-acts\">")
+    let _ = dom::html_push(dom_ui::action_btn("Probe /v1/systemone", "secondary", "probe_systemone", "1"))
+    let _ = dom::html_push(dom_ui::action_btn("New chat", "ghost", "new_thread", "1"))
+    let _ = dom::html_push("</div></div>")
+
+    let _ = dom::html_patch("#inspector-body")
+    return 1
+}
+
+fn ico_brain() -> Str {
+    return "<svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z\"/><path d=\"M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z\"/><path d=\"M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4\"/><path d=\"M17.599 6.5a3 3 0 0 0 .399-1.375\"/><path d=\"M6.003 5.125A3 3 0 0 0 6.401 6.5\"/><path d=\"M3.477 10.896a4 4 0 0 1 .585-.396\"/><path d=\"M19.938 10.5a4 4 0 0 1 .585.396\"/><path d=\"M6 18a4 4 0 0 1-1.967-.516\"/><path d=\"M19.967 17.484A4 4 0 0 1 18 18\"/></svg>"
+}
+
+fn effort_str(lvl: i64) -> Str {
+    if lvl >= 3 { return "high" }
+    if lvl == 2 { return "medium" }
+    return "low"
+}
+
+fn effort_label(lvl: i64) -> Str {
+    if lvl >= 3 { return "High" }
+    if lvl == 2 { return "Med" }
+    return "Low"
+}
+
+fn render_composer() -> i64 {
+    let streaming = dom::state_get(0)
+    let think_on = dom::state_get(1)
+    let eff_lvl = dom::state_get(14)
+    let eff_n = if eff_lvl >= 1 && eff_lvl <= 3 { eff_lvl } else { 1 }
+    let model = get_thread_model()
+    let up_mode = dom::store_get("_cfg", "mode")
+    let live_def = dom::store_get("_cfg", "default_model")
+    var opts = ""
+    if str_eq(up_mode, "live") == 1 && str_len(live_def) > 0 {
+        let esc_m = dom::escape_html(live_def)
+        let sel = if str_eq(model, live_def) == 1 { " selected" } else { "" }
+        opts = f"<option value=\"{esc_m}\"{sel}>{esc_m}</option>"
+    } else {
+        let m_llama = if str_eq(model, "llama-3.3-70b") == 1 { " selected" } else { "" }
+        let m_qwen = if str_eq(model, "qwen3-coder-30b") == 1 { " selected" } else { "" }
+        let m_claude = if str_eq(model, "claude-sonnet-4") == 1 { " selected" } else { "" }
+        let m_gpt = if str_eq(model, "gpt-4.1") == 1 { " selected" } else { "" }
+        opts = f"<option value=\"llama-3.3-70b\"{m_llama}>llama-3.3-70b</option><option value=\"qwen3-coder-30b\"{m_qwen}>qwen3-coder-30b</option><option value=\"claude-sonnet-4\"{m_claude}>claude-sonnet-4</option><option value=\"gpt-4.1\"{m_gpt}>gpt-4.1</option>"
+    }
+    let brain = ico_brain()
+    let think_cls = if think_on != 0 { "tk-chat-pill-btn on" } else { "tk-chat-pill-btn" }
+    let think_title = if think_on != 0 { "Thinking enabled (click to turn off)" } else { "Thinking off (click to enable)" }
+    let b1 = if think_on != 0 && eff_n >= 1 { "b1 lit" } else { "b1" }
+    let b2 = if think_on != 0 && eff_n >= 2 { "b2 lit" } else { "b2" }
+    let b3 = if think_on != 0 && eff_n >= 3 { "b3 lit" } else { "b3" }
+    let eff_lbl = if think_on != 0 { effort_label(eff_n) } else { "Off" }
+    let eff_cls = if think_on != 0 { "tk-chat-pill-btn" } else { "tk-chat-pill-btn" }
+    let right_html = f"<select id=\"model-select\" class=\"tk-chat-select\" aria-label=\"Select model\">{opts}</select><button type=\"button\" class=\"{think_cls}\" data-action=\"toggle_thinking\" data-id=\"1\" title=\"{think_title}\" aria-label=\"Toggle thinking\">{brain}<span>Think</span></button><button type=\"button\" class=\"{eff_cls}\" data-action=\"cycle_effort\" data-id=\"1\" title=\"Cycle reasoning effort (Low / Med / High)\" aria-label=\"Reasoning effort\"><span class=\"tk-eff-bars\" aria-hidden=\"true\"><span class=\"{b1}\"></span><span class=\"{b2}\"></span><span class=\"{b3}\"></span></span><span>{eff_lbl}</span></button>"
+    let html = dom_chat::composer(
+        "chat-input",
+        "Ask about Tektite, LiteLLM streaming, or /v1/decisions...",
+        "send_msg",
+        "stop_stream",
+        streaming,
+        "",
+        right_html,
+    )
+    let _ = dom::patch_html("#composer-host", html)
+    return 1
+}
+
+fn render_stream() -> i64 {
+    let tid = get_active_thread_id()
+    let turns = get_turn_count(tid)
+    let streaming = dom::state_get(0)
+    let think_on = dom::state_get(1)
+    let active_turn = dom::state_get(5)
+    let phase = dom::state_get(7)
+
+    let _ = dom::html_begin()
+    if turns == 0 {
+        let s1 = dom_chat::starter_chip("s1", "Stream from LiteLLM proxy", "Show custom headers, reasoning tokens, and tool calling in std::openai")
+        let s2 = dom_chat::starter_chip("s2", "Evaluate /v1/decisions", "Classify a support escalation with predicate + choice probabilities")
+        let s3 = dom_chat::starter_chip("s3", "Zero-flicker WASM morphing", "Compare dom::html_patch vs innerHTML while streaming tokens")
+        let s4 = dom_chat::starter_chip("s4", "Fork & compare models", "Generate an answer, fork the turn, and switch branches inline")
+        let _ = dom::html_push(dom_chat::empty_state(
+            "Tektite AI Workbench",
+            "Pure-.tek WebAssembly chat with live SSE streaming, toggleable thought traces, conversation forking, and Decisions API routing.",
+            f"{s1}{s2}{s3}{s4}",
+        ))
+    } else {
+        var i = 0
+        while i < turns {
+            let br = get_active_branch(tid, i)
+            let btot = get_branch_count(tid, i)
+            let mk = turn_key(tid, i, br)
+            let role = dom::store_get("_m_role", mk)
+            let text = dom::store_get("_m_text", mk)
+            let mid = f"{i}"
+            let bnav = dom_chat::branch_nav(mid, br, btot)
+            if str_eq(role, "user") == 1 {
+                let _ = dom::html_push(dom_chat::msg_user(mid, text, bnav))
+            } else {
+                let is_cur = if streaming != 0 && i == active_turn { 1 } else { 0 }
+                let model = dom::store_get("_m_model", mk)
+                let meta = dom::store_get("_m_meta", mk)
+                let thought = dom::store_get("_m_thought", mk)
+                var thought_html = ""
+                if think_on != 0 {
+                    if is_cur != 0 && phase == 1 && str_len(thought) == 0 {
+                        thought_html = dom_chat::thinking_pill("Thinking through routing & response...", 1)
+                    } else if str_len(thought) > 0 {
+                        let t_lbl = if is_cur != 0 && phase == 1 { "Thinking..." } else { "Thought process" }
+                        let t_open = if is_cur != 0 && phase == 1 { 1 } else { 0 }
+                        thought_html = dom_chat::thought_block(mid, t_lbl, thought, t_open, if is_cur != 0 && phase == 1 { 1 } else { 0 })
+                    }
+                } else if is_cur != 0 && phase == 1 {
+                    thought_html = dom_chat::thinking_pill("Thinking...", 1)
+                }
+
+                let body_html = if str_len(text) > 0 {
+                    dom_chat::render_markdown(text)
+                } else if is_cur != 0 {
+                    ""
+                } else {
+                    "<p class=\"tk-chat-meta\">(stopped before output)</p>"
+                }
+
+                var extras = ""
+                let tname = dom::store_get("_m_tool_name", mk)
+                if str_len(tname) > 0 {
+                    let targs = dom::store_get("_m_tool_args", mk)
+                    let tres = dom::store_get("_m_tool_res", mk)
+                    let tc = dom_chat::tool_card(mid, tname, "ok", targs, tres)
+                    extras = f"{extras}{tc}"
+                }
+
+                let _ = dom::html_push(dom_chat::msg_assistant(
+                    mid,
+                    if str_len(model) > 0 { model } else { get_thread_model() },
+                    meta,
+                    thought_html,
+                    body_html,
+                    extras,
+                    bnav,
+                    text,
+                    is_cur,
+                ))
+            }
+            i = i + 1
+        }
+    }
+    let _ = dom::html_patch("#chat-stream")
+    return 1
+}
+
+fn trim_ws(s: Str) -> Str {
+    let n = str_len(s)
+    var lo = 0
+    while lo < n && (str_byte_at(s, lo) == 32 || str_byte_at(s, lo) == 9 || str_byte_at(s, lo) == 10 || str_byte_at(s, lo) == 13) {
+        lo = lo + 1
+    }
+    var hi = n
+    while hi > lo && (str_byte_at(s, hi - 1) == 32 || str_byte_at(s, hi - 1) == 9 || str_byte_at(s, hi - 1) == 10 || str_byte_at(s, hi - 1) == 13) {
+        hi = hi - 1
+    }
+    return str_slice(s, lo, hi)
+}
+
+fn csv_to_json_array(csv: Str) -> Str {
+    let n = str_len(csv)
+    var out = ""
+    var p = 0
+    while p <= n {
+        var e = p
+        while e < n && str_byte_at(csv, e) != 44 { e = e + 1 }
+        let tok = trim_ws(str_slice(csv, p, e))
+        if str_len(tok) > 0 {
+            let et = json_esc(tok)
+            if str_len(out) > 0 { out = f"{out}, \"{et}\"" } else { out = f"\"{et}\"" }
+        }
+        p = e + 1
+    }
+    return f"[{out}]"
+}
+
+fn json_array_to_csv(arr_json: Str) -> Str {
+    let n = str_len(arr_json)
+    var out = ""
+    var i = 0
+    while i < n {
+        if str_byte_at(arr_json, i) == 34 {
+            let s0 = i + 1
+            var j = s0
+            while j < n && str_byte_at(arr_json, j) != 34 {
+                if str_byte_at(arr_json, j) == 92 && j + 1 < n { j = j + 2 } else { j = j + 1 }
+            }
+            let item = str_slice(arr_json, s0, j)
+            if str_len(out) > 0 { out = f"{out}, {item}" } else { out = item }
+            i = j + 1
+        } else {
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn dq_needs_options(qt: Str) -> i64 {
+    if str_eq(qt, "choice") == 1 || str_eq(qt, "multi_choice") == 1 || str_eq(qt, "score") == 1 {
+        return 1
+    }
+    return 0
+}
+
+fn dq_serialize_json(is_sys1: i64) -> Str {
+    let cnt = dom::state_get(15)
+    var items = ""
+    var i = 0
+    while i < cnt {
+        let idx = f"{i}"
+        let raw_nm = trim_ws(dom::store_get("_dq_name", idx))
+        let nm = if str_len(raw_nm) > 0 { raw_nm } else { f"q_{i + 1}" }
+        let raw_ty = dom::store_get("_dq_type", idx)
+        let ty = if str_len(raw_ty) > 0 { raw_ty } else { "predicate" }
+        let inst = dom::store_get("_dq_inst", idx)
+        let opts_csv = dom::store_get("_dq_opts", idx)
+
+        let enm = json_esc(nm)
+        let ety = json_esc(ty)
+        let einst = json_esc(inst)
+        var extra = ""
+        if str_eq(ty, "choice") == 1 || str_eq(ty, "multi_choice") == 1 {
+            let arr = csv_to_json_array(if str_len(opts_csv) > 0 { opts_csv } else { "option_a, option_b" })
+            extra = f", \"choices\": {arr}"
+        } else if str_eq(ty, "score") == 1 {
+            let arr = csv_to_json_array(if str_len(opts_csv) > 0 { opts_csv } else { "low, medium, high" })
+            extra = f", \"levels\": {arr}"
+        }
+
+        let entry = if is_sys1 != 0 {
+            f"  \"{enm}\": {{\"type\": \"{ety}\", \"instructions\": \"{einst}\"{extra}}}"
+        } else {
+            f"  {{\"type\": \"{ety}\", \"name\": \"{enm}\", \"instructions\": \"{einst}\"{extra}}}"
+        }
+        if str_len(items) > 0 { items = f"{items},\n{entry}" } else { items = entry }
+        i = i + 1
+    }
+    if is_sys1 != 0 {
+        return f"{{\n{items}\n}}"
+    }
+    return f"[\n{items}\n]"
+}
+
+fn dq_load_preset(kind: Str) -> i64 {
+    if str_eq(kind, "safety") == 1 {
+        let _ = dom::state_set(15, 3)
+        let _ = dom::store_put("_dq_name", "0", "safe_content")
+        let _ = dom::store_put("_dq_type", "0", "predicate")
+        let _ = dom::store_put("_dq_inst", "0", "Is this text/image/audio/video safe for production display?")
+        let _ = dom::store_put("_dq_opts", "0", "")
+
+        let _ = dom::store_put("_dq_name", "1", "contains_pii")
+        let _ = dom::store_put("_dq_type", "1", "predicate")
+        let _ = dom::store_put("_dq_inst", "1", "Does the input expose personal or secret data?")
+        let _ = dom::store_put("_dq_opts", "1", "")
+
+        let _ = dom::store_put("_dq_name", "2", "verdict")
+        let _ = dom::store_put("_dq_type", "2", "choice")
+        let _ = dom::store_put("_dq_inst", "2", "Select moderation action")
+        let _ = dom::store_put("_dq_opts", "2", "allow, review, block")
+    } else {
+        let _ = dom::state_set(15, 3)
+        let _ = dom::store_put("_dq_name", "0", "is_urgent")
+        let _ = dom::store_put("_dq_type", "0", "predicate")
+        let _ = dom::store_put("_dq_inst", "0", "Does this require immediate incident response?")
+        let _ = dom::store_put("_dq_opts", "0", "")
+
+        let _ = dom::store_put("_dq_name", "1", "route")
+        let _ = dom::store_put("_dq_type", "1", "choice")
+        let _ = dom::store_put("_dq_inst", "1", "Select the owning team")
+        let _ = dom::store_put("_dq_opts", "1", "engineering, security, support")
+
+        let _ = dom::store_put("_dq_name", "2", "severity")
+        let _ = dom::store_put("_dq_type", "2", "score")
+        let _ = dom::store_put("_dq_inst", "2", "Rate incident severity")
+        let _ = dom::store_put("_dq_opts", "2", "low, medium, high")
+    }
+    let ep = dom::store_get("_dec", "endpoint")
+    let is_sys1 = if str_eq(ep, "systemone") == 1 { 1 } else { 0 }
+    let _ = dom::store_put("_dec", "schema", dq_serialize_json(is_sys1))
+    let _ = dom::state_set(16, 0)
+    return 1
+}
+
+/// Parse user-edited JSON (either `/v1/decisions` array `[...]` or `/v1/systemone` map `{...}`)
+/// back into the visual form rows. Returns `1` on valid parse, `0` if invalid/incomplete JSON.
+fn dq_parse_json_to_form(raw: Str) -> i64 {
+    let s = trim_ws(raw)
+    let n = str_len(s)
+    if n < 2 { return 0 }
+    let first = str_byte_at(s, 0)
+    let last = str_byte_at(s, n - 1)
+    if !((first == 91 && last == 93) || (first == 123 && last == 125)) {
+        return 0
+    }
+    // Verify balanced braces/brackets/quotes first
+    var depth_b = 0
+    var depth_sq = 0
+    var in_q = 0
+    var k = 0
+    while k < n {
+        let ch = str_byte_at(s, k)
+        if ch == 34 && (k == 0 || str_byte_at(s, k - 1) != 92) {
+            in_q = if in_q == 0 { 1 } else { 0 }
+        } else if in_q == 0 {
+            if ch == 123 { depth_b = depth_b + 1 }
+            else if ch == 125 { depth_b = depth_b - 1; if depth_b < 0 { return 0 } }
+            else if ch == 91 { depth_sq = depth_sq + 1 }
+            else if ch == 93 { depth_sq = depth_sq - 1; if depth_sq < 0 { return 0 } }
+        }
+        k = k + 1
+    }
+    if in_q != 0 || depth_b != 0 || depth_sq != 0 { return 0 }
+
+    var count = 0
+    var i = 1
+    while i < n - 1 && count < 12 {
+        while i < n - 1 && (str_byte_at(s, i) == 32 || str_byte_at(s, i) == 9 || str_byte_at(s, i) == 10 || str_byte_at(s, i) == 13 || str_byte_at(s, i) == 44) {
+            i = i + 1
+        }
+        if i >= n - 1 { break }
+        var map_key = ""
+        if first == 123 {
+            if str_byte_at(s, i) != 34 { return 0 }
+            let ks = i + 1
+            var ke = ks
+            while ke < n && str_byte_at(s, ke) != 34 { ke = ke + 1 }
+            if ke >= n { return 0 }
+            map_key = str_slice(s, ks, ke)
+            i = ke + 1
+            while i < n && str_byte_at(s, i) != 123 { i = i + 1 }
+        }
+        if i >= n || str_byte_at(s, i) != 123 { return 0 }
+        let os = i
+        var d = 0
+        var iq = 0
+        var oe = os
+        while oe < n {
+            let b = str_byte_at(s, oe)
+            if b == 34 && (oe == 0 || str_byte_at(s, oe - 1) != 92) {
+                iq = if iq == 0 { 1 } else { 0 }
+            } else if iq == 0 {
+                if b == 123 { d = d + 1 }
+                else if b == 125 {
+                    d = d - 1
+                    if d == 0 { oe = oe + 1; break }
+                }
+            }
+            oe = oe + 1
+        }
+        let obj = str_slice(s, os, oe)
+        let qtype = dom::json_get(obj, "type")
+        if str_len(qtype) == 0 { return 0 }
+        let qname_raw = dom::json_get(obj, "name")
+        let qname = if str_len(map_key) > 0 { map_key } else if str_len(qname_raw) > 0 { qname_raw } else { f"q_{count + 1}" }
+        let qinst = dom::json_get(obj, "instructions")
+        let ch_arr = dom::json_get(obj, "choices")
+        let lv_arr = dom::json_get(obj, "levels")
+        let sc_arr = dom::json_get(obj, "scale")
+        let opts_arr = if str_len(ch_arr) > 0 { ch_arr } else if str_len(lv_arr) > 0 { lv_arr } else { sc_arr }
+        let opts_csv = json_array_to_csv(opts_arr)
+
+        let idx = f"{count}"
+        let _ = dom::store_put("_dq_name", idx, qname)
+        let _ = dom::store_put("_dq_type", idx, qtype)
+        let _ = dom::store_put("_dq_inst", idx, qinst)
+        let _ = dom::store_put("_dq_opts", idx, opts_csv)
+        count = count + 1
+        i = oe
+    }
+    if count == 0 { return 0 }
+    let _ = dom::state_set(15, count)
+    return 1
+}
+
+fn dq_type_opt(cur: Str, val: Str, lbl: Str) -> Str {
+    let sel = if str_eq(cur, val) == 1 { " selected" } else { "" }
+    return f"<option value=\"{val}\"{sel}>{lbl}</option>"
+}
+
+fn dq_render_chips_html(q_idx: i64, csv: Str) -> Str {
+    let n = str_len(csv)
+    var out = ""
+    var i = 0
+    var k = 0
+    while i < n {
+        var j = i
+        while j < n && str_byte_at(csv, j) != 44 {
+            j = j + 1
+        }
+        let item = trim_ws(str_slice(csv, i, j))
+        if str_len(item) > 0 {
+            let ei = dom::escape_html(item)
+            out = f"{out}<span class=\"tk-chip-rm\" data-key=\"dq-c-{q_idx}-{k}\"><span>{ei}</span><button type=\"button\" class=\"tk-chip-x\" data-action=\"dq_opt_del\" data-id=\"{q_idx}:{k}\" title=\"Remove {ei}\" aria-label=\"Remove {ei}\">&times;</button></span>"
+            k = k + 1
+        }
+        i = j + 1
+    }
+    if k == 0 {
+        return "<span class=\"tk-chat-meta\">No items yet — type below and press Enter</span>"
+    }
+    return out
+}
+
+fn dq_csv_contains(csv: Str, target: Str) -> i64 {
+    let n = str_len(csv)
+    var i = 0
+    while i < n {
+        var j = i
+        while j < n && str_byte_at(csv, j) != 44 {
+            j = j + 1
+        }
+        let item = trim_ws(str_slice(csv, i, j))
+        if str_eq(item, target) == 1 {
+            return 1
+        }
+        i = j + 1
+    }
+    return 0
+}
+
+fn dq_csv_append(csv: Str, add_raw: Str) -> Str {
+    var out = trim_ws(csv)
+    let n = str_len(add_raw)
+    var i = 0
+    while i < n {
+        var j = i
+        while j < n && str_byte_at(add_raw, j) != 44 {
+            j = j + 1
+        }
+        let item = trim_ws(str_slice(add_raw, i, j))
+        if str_len(item) > 0 && dq_csv_contains(out, item) == 0 {
+            out = if str_len(out) > 0 { f"{out}, {item}" } else { item }
+        }
+        i = j + 1
+    }
+    return out
+}
+
+fn dq_csv_remove_at(csv: Str, rm_idx: i64) -> Str {
+    let n = str_len(csv)
+    var out = ""
+    var i = 0
+    var k = 0
+    while i < n {
+        var j = i
+        while j < n && str_byte_at(csv, j) != 44 {
+            j = j + 1
+        }
+        let item = trim_ws(str_slice(csv, i, j))
+        if str_len(item) > 0 {
+            if k != rm_idx {
+                out = if str_len(out) > 0 { f"{out}, {item}" } else { item }
+            }
+            k = k + 1
+        }
+        i = j + 1
+    }
+    return out
+}
+
+fn dq_render_qlist_html() -> Str {
+    let cnt = dom::state_get(15)
+    var out = ""
+    var i = 0
+    while i < cnt {
+        let idx = f"{i}"
+        let nm = dom::escape_html(dom::store_get("_dq_name", idx))
+        let ty = dom::store_get("_dq_type", idx)
+        let inst = dom::escape_html(dom::store_get("_dq_inst", idx))
+        let opts_raw = dom::store_get("_dq_opts", idx)
+        let o0 = dq_type_opt(ty, "predicate", "predicate")
+        let o1 = dq_type_opt(ty, "noul", "noul")
+        let o2 = dq_type_opt(ty, "choice", "choice")
+        let o3 = dq_type_opt(ty, "score", "score")
+        let o4 = dq_type_opt(ty, "multi_choice", "multi_choice")
+        let o5 = dq_type_opt(ty, "box", "box")
+        let o6 = dq_type_opt(ty, "time_span", "time_span")
+        let o7 = dq_type_opt(ty, "text_span", "text_span")
+        let opts_row = if dq_needs_options(ty) != 0 {
+            let ph = if str_eq(ty, "score") == 1 { "Type a level (e.g. critical) and press Enter..." } else { "Type a choice (e.g. billing) and press Enter..." }
+            let lbl = if str_eq(ty, "score") == 1 { "Levels" } else { "Choices" }
+            let chips = dq_render_chips_html(i, opts_raw)
+            f"<div class=\"tk-field\"><label for=\"dq-opt-in-{i}\">{lbl}</label><div class=\"tk-ms-box\"><div class=\"tk-ms-tags\">{chips}</div><div class=\"tk-input-group\"><input id=\"dq-opt-in-{i}\" class=\"tk-input\" data-enter-action=\"dq_opt_add_{i}\" placeholder=\"{ph}\" aria-label=\"{lbl}\"/><button type=\"button\" class=\"tk-btn tk-btn-secondary\" data-action=\"dq_opt_add_{i}\" data-id=\"{i}\" title=\"Add item\">+ Add</button></div></div></div>"
+        } else {
+            ""
+        }
+        let card = f"<div class=\"tk-dec-qcard\" data-key=\"dq-{i}\"><div class=\"tk-dec-qrow\"><input id=\"dq-name-{i}\" class=\"tk-input tk-mono\" data-action=\"dq_name\" data-id=\"{i}\" placeholder=\"question_name\" value=\"{nm}\" aria-label=\"Question name\"/><select id=\"dq-type-{i}\" class=\"tk-chat-select\" data-action=\"dq_type\" data-id=\"{i}\" aria-label=\"Question type\">{o0}{o1}{o2}{o3}{o4}{o5}{o6}{o7}</select><button type=\"button\" class=\"tk-icon-btn\" data-action=\"dq_del\" data-id=\"{i}\" title=\"Remove question\" aria-label=\"Remove question\">&times;</button></div><div class=\"tk-field\"><input id=\"dq-inst-{i}\" class=\"tk-input tk-full\" data-action=\"dq_inst\" data-id=\"{i}\" placeholder=\"Instructions for the decision model...\" value=\"{inst}\" aria-label=\"Instructions\"/></div>{opts_row}</div>"
+        out = f"{out}{card}"
+        i = i + 1
+    }
+    return out
+}
+
+fn dh_render_rows_html() -> Str {
+    let cnt = dom::state_get(17)
+    var out = ""
+    var i = 0
+    while i < cnt {
+        let idx = f"{i}"
+        let k = dom::escape_html(dom::store_get("_dh_key", idx))
+        let v = dom::escape_html(dom::store_get("_dh_val", idx))
+        let row = f"<div class=\"tk-hdr-row\" data-key=\"dh-{i}\"><input id=\"dh-key-{i}\" class=\"tk-input tk-mono\" data-action=\"dh_key\" data-id=\"{i}\" placeholder=\"Header key\" value=\"{k}\" aria-label=\"Header name\"/><input id=\"dh-val-{i}\" class=\"tk-input tk-mono\" data-action=\"dh_val\" data-id=\"{i}\" placeholder=\"Header value\" value=\"{v}\" aria-label=\"Header value\"/><button type=\"button\" class=\"tk-icon-btn\" data-action=\"dh_del\" data-id=\"{i}\" title=\"Remove header\" aria-label=\"Remove header\">&times;</button></div>"
+        out = f"{out}{row}"
+        i = i + 1
+    }
+    return out
+}
+
+fn dh_serialize_headers() -> Str {
+    let cnt = dom::state_get(17)
+    var out = ""
+    var i = 0
+    while i < cnt {
+        let idx = f"{i}"
+        let k = dom::store_get("_dh_key", idx)
+        let v = dom::store_get("_dh_val", idx)
+        if str_len(k) > 0 && str_len(v) > 0 {
+            out = if str_len(out) > 0 { f"{out}\r\n{k}: {v}" } else { f"{k}: {v}" }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn render_decisions_lab() -> Str {
+    if dom::state_get(15) <= 0 {
+        let _ = dq_load_preset("triage")
+    }
+    if dom::state_get(17) <= 0 {
+        let _ = dom::state_set(17, 1)
+    }
+    let ep = dom::store_get("_dec", "endpoint")
+    let is_sys1 = if str_eq(ep, "systemone") == 1 { 1 } else { 0 }
+    let dmodel = dom::store_get("_dec", "model")
+    let use_model = if str_len(dmodel) > 0 { dmodel } else { "quartz-4b-v8-int8" }
+    let dtext = dom::store_get("_dec", "text")
+    let use_text = if str_len(dtext) > 0 { dtext } else { "Production p99 latency jumped 5x after deploy and checkout is failing." }
+    let mkind = dom::store_get("_dec", "media_kind")
+    let use_mkind = if str_len(mkind) > 0 { mkind } else { "none" }
+    let mname = dom::store_get("_dec", "media_name")
+    let msize = dom::store_get("_dec", "media_size")
+    let mdata = dom::store_get("_dec", "media_data_url")
+    let murl = dom::store_get("_dec", "media_url_input")
+    let schema = dom::store_get("_dec", "schema")
+    let use_schema = if str_len(schema) > 0 { schema } else { dq_serialize_json(is_sys1) }
+    let running = dom::state_get(12)
+    let sync_err = dom::state_get(16)
+
+    let dec_mode = dom::store_get("_cfg", "decision_mode")
+    let dec_base = dom::store_get("_cfg", "decision_base_url")
+    let mode_tag = dom_ui::tag(
+        if str_eq(dec_mode, "live") == 1 { "Live" } else { "Mock" },
+        if str_eq(dec_mode, "live") == 1 { "done" } else { "warn" },
+    )
+    let sync_tag = dom_ui::tag(
+        if sync_err != 0 { "Invalid JSON" } else { "Synced" },
+        if sync_err != 0 { "warn" } else { "done" },
+    )
+    let ep_dec_cls = if is_sys1 == 0 { "tk-seg-btn active" } else { "tk-seg-btn" }
+    let ep_s1_cls = if is_sys1 == 1 { "tk-seg-btn active" } else { "tk-seg-btn" }
+
+    let mk_none = if str_eq(use_mkind, "none") == 1 { " active" } else { "" }
+    let mk_img = if str_eq(use_mkind, "image") == 1 { " active" } else { "" }
+    let mk_aud = if str_eq(use_mkind, "audio") == 1 { " active" } else { "" }
+    let mk_vid = if str_eq(use_mkind, "video") == 1 { " active" } else { "" }
+
+    let esc_m = dom::escape_html(use_model)
+    let esc_t = dom::escape_html(use_text)
+    let esc_u = dom::escape_html(murl)
+    let schema_ed = dom_chat::json_editor("dec-schema", "dq_json", "1", use_schema, "Questions JSON schema")
+    let esc_base = dom::escape_html(if str_len(dec_base) > 0 { dec_base } else { "Set DECISION_BASE_URL" })
+
+    let preview_src = if str_len(mdata) > 0 { mdata } else { murl }
+    let file_status = if str_len(mname) > 0 || str_len(preview_src) > 0 {
+        let emn = dom::escape_html(if str_len(mname) > 0 { mname } else { preview_src })
+        let sub_meta = if str_len(msize) > 0 { f"{use_mkind} · {msize}" } else { use_mkind }
+        let esc_psrc = dom::escape_html(preview_src)
+        let visual = if str_len(preview_src) > 0 && str_eq(use_mkind, "image") == 1 {
+            f"<img class=\"tk-dec-thumb\" src=\"{esc_psrc}\" alt=\"{emn}\"/>"
+        } else if str_len(preview_src) > 0 && str_eq(use_mkind, "video") == 1 {
+            f"<video class=\"tk-dec-thumb\" muted playsinline src=\"{esc_psrc}\"></video>"
+        } else if str_len(preview_src) > 0 && str_eq(use_mkind, "audio") == 1 {
+            f"<audio class=\"tk-dec-audio\" controls src=\"{esc_psrc}\"></audio>"
+        } else {
+            ""
+        }
+        f"<div class=\"tk-dec-preview\">{visual}<div class=\"tk-dec-pmeta\"><span class=\"tk-dec-pname tk-mono\" title=\"{emn}\">{emn}</span><span class=\"tk-chat-meta\">{sub_meta}</span></div><button type=\"button\" class=\"tk-btn tk-btn-ghost tk-btn-sm\" data-action=\"dec_clear_media\" data-id=\"1\">Clear</button></div>"
+    } else {
+        ""
+    }
+    let media_block = if str_eq(use_mkind, "none") == 1 {
+        "<span class=\"tk-chat-meta\">Sending text-only input. Pick Image, Audio, or Video to attach multimodal media.</span>"
+    } else {
+        f"<div id=\"dec-file-drop\" class=\"tk-dec-drop\" data-read-dataurl=\"1\"><span>Drop or browse {use_mkind} file (base64 data URI, up to 16 MiB)</span><span class=\"tk-chat-meta\">Browse</span></div>{file_status}<input id=\"dec-media-url\" class=\"tk-input tk-full\" data-action=\"dec_media_url\" data-id=\"1\" placeholder=\"Or paste {use_mkind} URL (https://... or data:{use_mkind}/...;base64,...)\" value=\"{esc_u}\"/>"
+    }
+
+    let eval_lbl = if running != 0 { "Evaluating..." } else { "Evaluate Decision" }
+    let eval_ico = "<svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polygon points=\"6 3 20 12 6 21 6 3\"/></svg>"
+    let qlist_html = dq_render_qlist_html()
+    let hdr_rows_html = dh_render_rows_html()
+
+    // Top bar: endpoint + live URL + model selector
+    let top_bar = f"<div class=\"tk-dec-bar\"><div class=\"tk-chat-comp-l\"><div class=\"tk-seg-group\"><button type=\"button\" class=\"{ep_dec_cls}\" data-action=\"dec_ep\" data-id=\"decisions\">/v1/decisions</button><button type=\"button\" class=\"{ep_s1_cls}\" data-action=\"dec_ep\" data-id=\"systemone\">/v1/systemone</button></div>{mode_tag}<span class=\"tk-chat-meta tk-mono\">{esc_base}</span></div><div class=\"tk-chat-comp-r\"><input id=\"dec-model\" class=\"tk-input tk-mono\" placeholder=\"Model ID\" value=\"{esc_m}\" aria-label=\"Decision model\"/></div></div>"
+
+    // Section 1: Multimodal Input (Text + Image/Audio/Video + Key/Value Custom Headers)
+    let hdrs_block = f"<div class=\"tk-dec-sec-hd\"><span class=\"tk-kv-k\">Custom Headers</span><button type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\" data-action=\"dh_add\" data-id=\"1\" title=\"Add header row\" aria-label=\"Add custom header\">+</button></div><div id=\"dec-hdr-rows\" class=\"tk-hdr-rows\">{hdr_rows_html}</div>"
+    let input_sec = f"<section class=\"tk-dec-sec\"><div class=\"tk-dec-sec-hd\"><h3>Input</h3><div class=\"tk-seg-group\"><button type=\"button\" class=\"tk-seg-btn{mk_none}\" data-action=\"dec_media\" data-id=\"none\">Text only</button><button type=\"button\" class=\"tk-seg-btn{mk_img}\" data-action=\"dec_media\" data-id=\"image\">Image</button><button type=\"button\" class=\"tk-seg-btn{mk_aud}\" data-action=\"dec_media\" data-id=\"audio\">Audio</button><button type=\"button\" class=\"tk-seg-btn{mk_vid}\" data-action=\"dec_media\" data-id=\"video\">Video</button></div></div><div class=\"tk-dec-grid-2\"><textarea id=\"dec-text\" class=\"tk-dec-ta\" placeholder=\"Text or state for the decision model to evaluate...\" aria-label=\"Decision text input\">{esc_t}</textarea><div class=\"tk-chat-insp-body\">{media_block}{hdrs_block}</div></div></section>"
+
+    // Section 2: Bidirectional Schema Builder (Resizable Form <-> Syntax-Highlighted JSON + Primary Evaluate CTA)
+    let schema_sec = f"<section class=\"tk-dec-sec\"><div class=\"tk-dec-sec-hd\"><h3>Decision Schema (Form &harr; JSON)</h3><div class=\"tk-chat-comp-r\"><button type=\"button\" class=\"tk-btn tk-btn-ghost tk-btn-sm\" data-action=\"dec_preset\" data-id=\"triage\">Triage preset</button><button type=\"button\" class=\"tk-btn tk-btn-ghost tk-btn-sm\" data-action=\"dec_preset\" data-id=\"safety\">Safety preset</button><button type=\"button\" class=\"tk-btn tk-btn-secondary tk-btn-sm\" data-action=\"dq_add\" data-id=\"1\">+ Add question</button><span id=\"dec-sync-badge\">{sync_tag}</span></div></div><div class=\"tk-splitter tk-dec-splitter\"><div class=\"tk-split-pane\"><div id=\"dec-qlist\" class=\"tk-dec-qlist\">{qlist_html}</div></div><div class=\"tk-split-gutter\" title=\"Drag to resize · double-click to reset\"></div><div class=\"tk-split-pane\">{schema_ed}<button type=\"button\" class=\"tk-btn tk-btn-primary tk-btn-eval\" data-action=\"dec_run\" data-id=\"1\">{eval_ico}<span>{eval_lbl}</span></button></div></div></section>"
+
+    // Section 3: Calibrated Results + Wire Inspector
+    let res_status = dom::store_get("_dec_res", "status")
+    let res_ep = dom::store_get("_dec_res", "endpoint")
+    let res_raw = dom::store_get("_dec_res", "raw")
+    let res_cards = dom::store_get("_dec_res", "cards_html")
+    let res_req = dom::store_get("_dec_res", "request_preview")
+    let res_ms = dom::store_get("_dec_res", "ms")
+
+    var res_body = ""
+    if str_len(res_raw) == 0 {
+        res_body = "<span class=\"tk-chat-meta\">Click Evaluate Decision above to score your input against the live model and inspect calibrated probabilities.</span>"
+    } else {
+        let st_i = parse_i64(res_status)
+        let st_tag = dom_ui::tag(f"HTTP {res_status}", if st_i >= 200 && st_i < 300 { "done" } else { "danger" })
+        let esc_rep = dom::escape_html(res_ep)
+        let cb_res = dom_chat::code_block("json", res_raw)
+        let cb_req = dom_chat::code_block("json", res_req)
+        let cards_block = if str_len(res_cards) > 0 { f"<div class=\"tk-dec-res-grid\">{res_cards}</div>" } else { "" }
+        res_body = f"<div class=\"tk-dec-sec-hd\"><span class=\"tk-chat-meta tk-mono\">{esc_rep}</span><div class=\"tk-chat-comp-r\"><span class=\"tk-chat-meta\">{res_ms} ms</span>{st_tag}</div></div>{cards_block}<details class=\"tk-chat-thought\" data-key=\"dec-res-raw\"><summary><span class=\"tk-chat-thought-l\"><span>Raw Response JSON</span></span></summary>{cb_res}</details><details class=\"tk-chat-thought\" data-key=\"dec-req-wire\"><summary><span class=\"tk-chat-thought-l\"><span>Sent Wire Request Payload</span></span></summary>{cb_req}</details>"
+    }
+    let res_sec = f"<section class=\"tk-dec-sec\"><div class=\"tk-dec-sec-hd\"><h3>Results</h3></div>{res_body}</section>"
+
+    return f"<div class=\"tk-dec-page\">{top_bar}{input_sec}{schema_sec}{res_sec}</div>"
+}
+
+fn render_layout_showcase() -> i64 {
+    let mode = dom::state_get(6)
+    let _ = dom::set_visible("#chat-view", if mode == 0 { 1 } else { 0 })
+    let _ = dom::set_visible("#layout-showcase", if mode != 0 { 1 } else { 0 })
+    if mode == 0 {
+        return 0
+    }
+    let _ = dom::html_begin()
+    if mode == 5 {
+        let _ = dom::html_push(render_decisions_lab())
+    } else if mode == 1 {
+        let c1 = dom_ui::bento_cell(4, "<div class=\"tk-kpi-label\">Decisions P95</div><div class=\"tk-kpi-val\">18.4 ms</div><div class=\"tk-kpi-sub\">Local System One router</div>")
+        let c2 = dom_ui::bento_cell(4, "<div class=\"tk-kpi-label\">Stream Throughput</div><div class=\"tk-kpi-val\">114 tok/s</div><div class=\"tk-kpi-sub\">Zero-copy ReadableStream</div>")
+        let c3 = dom_ui::bento_cell(4, "<div class=\"tk-kpi-label\">DOM Morph Cost</div><div class=\"tk-kpi-val\">0.3 ms</div><div class=\"tk-kpi-sub\">Keyed patch &middot; zero flicker</div>")
+        let c4 = dom_ui::bento_cell(6, f"<h3>Bento Dashboard Layout (std::dom_ui::layout_bento)</h3><p class=\"tk-chat-meta\">12-column responsive CSS grid with Obsidian hairline surfaces and zero nested card clutter.</p>{dom_ui::meter_group_3(\"Architecture\", 54, \"Codegen\", 31, \"Decisions\", 15)}")
+        let c5 = dom_ui::bento_cell(6, "<h3>Active Endpoints</h3><div class=\"tk-kv-list\"><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">OpenAI</span><span class=\"tk-kv-v tk-mono\">/v1/chat/completions</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Decisions</span><span class=\"tk-kv-v tk-mono\">/v1/decisions</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">System One</span><span class=\"tk-kv-v tk-mono\">/v1/systemone</span></div></div>")
+        let _ = dom::html_push(dom_ui::layout_bento(f"{c1}{c2}{c3}{c4}{c5}"))
+    } else if mode == 2 {
+        let left = "<h3>Split Workspace Left Pane (std::dom_ui::layout_split)</h3><p>Ideal for side-by-side prompt drafting, JSON schema editing, or diff review.</p><pre class=\"tk-chat-tool-pre\">POST /v1/decisions\n{\"model\":\"systemone-v1\",\"questions\":[{\"type\":\"predicate\"}]}</pre>"
+        let right = f"<h3>Split Workspace Right Pane</h3><p>Live calibrated decision probabilities update alongside your draft.</p>{dom_chat::decision_card(\"Policy Check\", \"systemone-v1\", \"allow\", 96, dom_chat::decision_bar(\"allow\", 96, 1))}"
+        let _ = dom::html_push(dom_ui::layout_split(left, right))
+    } else if mode == 3 {
+        let k1 = dom_ui::kanban_col("Queued Prompts", 2, "todo", "<div class=\"tk-surface-box\"><strong>Audit LiteLLM headers</strong><div class=\"tk-chat-meta\">Verify x-litellm-api-key forwarding</div></div><div class=\"tk-surface-box\"><strong>Tune thought collapse</strong><div class=\"tk-chat-meta\">Preserve details open on morph</div></div>")
+        let k2 = dom_ui::kanban_col("Streaming", 1, "doing", "<div class=\"tk-surface-box\"><strong>llama-3.3-70b branch 2/2</strong><div class=\"tk-chat-meta\">94 tok/s · SSE active</div></div>")
+        let k3 = dom_ui::kanban_col("Decided", 2, "done", "<div class=\"tk-surface-box\"><strong>Route: architecture (89%)</strong><div class=\"tk-chat-meta\">POST /v1/decisions</div></div><div class=\"tk-surface-box\"><strong>Urgency: low (14%)</strong><div class=\"tk-chat-meta\">POST /v1/systemone</div></div>")
+        let _ = dom::html_push(dom_ui::layout_kanban(f"{k1}{k2}{k3}"))
+    } else {
+        let body = "<h1>Editorial Reader Layout (std::dom_ui::layout_reader)</h1><p>A focused 72ch reading measure paired with a sticky table of contents for documentation, postmortems, and long-form model outputs.</p><h2>Keyed DOM Morphing</h2><p>Instead of replacing innerHTML on every token, dom::html_patch reconciles nodes by data-key so expanded thought blocks, focused textareas, and scroll offsets remain completely undisturbed.</p><h2>OpenAI &amp; Decisions Stdlib</h2><p>Both std::openai and std::decisions accept arbitrary headers, Bearer tokens, and custom endpoints so you can point a single Tektite binary at LiteLLM, llama-server, vLLM, or OpenAI.</p>"
+        let toc = "<strong>On this page</strong><span>Keyed DOM Morphing</span><span>OpenAI &amp; Decisions Stdlib</span>"
+        let _ = dom::html_push(dom_ui::layout_reader(body, toc))
+    }
+    let _ = dom::html_patch("#layout-showcase")
+    if mode == 5 {
+        let _ = dom::file_bind("#dec-file-drop", "on_dec_files")
+    }
+    return 1
+}
+
+fn render_mode_tabs() -> i64 {
+    let mode = dom::state_get(6)
+    let _ = dom::set_class("#mode-0", "active", if mode == 0 { 1 } else { 0 })
+    let _ = dom::set_class("#mode-5", "active", if mode == 5 { 1 } else { 0 })
+    let _ = dom::set_class("#mode-1", "active", if mode == 1 { 1 } else { 0 })
+    let _ = dom::set_class("#mode-2", "active", if mode == 2 { 1 } else { 0 })
+    let _ = dom::set_class("#mode-3", "active", if mode == 3 { 1 } else { 0 })
+    let _ = dom::set_class("#mode-4", "active", if mode == 4 { 1 } else { 0 })
+    return 1
+}
+
+fn render_all() -> i64 {
+    let _ = render_mode_tabs()
+    let _ = render_layout_showcase()
+    let _ = render_threads()
+    let _ = render_stream()
+    let _ = render_composer()
+    let _ = render_inspector()
+    return 1
+}
+
+fn build_branch_messages_json(tid: Str, stop_before_turn: i64) -> Str {
+    var inner = ""
+    var i = 0
+    while i < stop_before_turn {
+        let br = get_active_branch(tid, i)
+        let mk = turn_key(tid, i, br)
+        let role = dom::store_get("_m_role", mk)
+        let txt = dom::store_get("_m_text", mk)
+        if str_len(role) > 0 && str_len(txt) > 0 {
+            let er = json_esc(role)
+            let et = json_esc(txt)
+            let obj = f"{{\"role\":\"{er}\",\"content\":\"{et}\"}}"
+            if str_len(inner) > 0 {
+                inner = f"{inner},{obj}"
+            } else {
+                inner = obj
+            }
+        }
+        i = i + 1
+    }
+    return f"[{inner}]"
+}
+
+fn start_stream_for_turn(tid: Str, asst_turn: i64, br: i64, prompt: Str, variant_hint: Str) -> i64 {
+    let mk = turn_key(tid, asst_turn, br)
+    let model = get_thread_model()
+    let _ = dom::store_put("_m_role", mk, "assistant")
+    let _ = dom::store_put("_m_model", mk, model)
+    let _ = dom::store_put("_m_meta", mk, "Connecting...")
+    let _ = dom::store_put("_m_thought", mk, "")
+    let _ = dom::store_put("_m_text", mk, "")
+    let _ = dom::store_put("_m_tool_name", mk, "")
+    let _ = dom::store_put("_m_tool_args", mk, "")
+    let _ = dom::store_put("_m_tool_res", mk, "")
+
+    let _ = dom::state_set(0, 1)
+    let _ = dom::state_set(5, asst_turn)
+    let _ = dom::state_set(7, 1)
+    let _ = dom::state_set(8, 0)
+    let _ = dom::state_set(9, dom::now_us())
+    let _ = dom::store_put("_stream", "key", mk)
+
+    let _ = render_stream()
+    let _ = render_composer()
+    let _ = render_inspector()
+    let _ = dom::scroll_bottom("#chat-scroll", 0)
+
+    let ep = json_esc(prompt)
+    let em = json_esc(model)
+    let ev = json_esc(variant_hint)
+    let msgs_json = build_branch_messages_json(tid, asst_turn)
+    let think_flag = dom::state_get(1)
+    let eff = if think_flag == 0 { "none" } else { effort_str(dom::state_get(14)) }
+    let body = f"{{\"model\":\"{em}\",\"prompt\":\"{ep}\",\"messages\":{msgs_json},\"thinking\":{think_flag},\"reasoning_effort\":\"{eff}\",\"variant\":\"{ev}\"}}"
+    let _ = dom::post_stream("/api/chat/stream", "", body, "on_stream_chunk", "on_stream_done")
+    return 1
+}
+
+fn submit_prompt(raw_prompt: Str) -> i64 {
+    if str_len(raw_prompt) == 0 || dom::state_get(0) != 0 {
+        return 0
+    }
+    let tid = get_active_thread_id()
+    let turns = get_turn_count(tid)
+    if turns == 0 {
+        let short_t = if str_len(raw_prompt) > 34 { str_slice(raw_prompt, 0, 34) } else { raw_prompt }
+        let _ = dom::store_put("_t_title", tid, short_t)
+    }
+    let u_turn = turns
+    let a_turn = turns + 1
+    let _ = set_turn_count(tid, turns + 2)
+    let _ = dom::store_put("_t_sub", tid, f"{turns + 2} turns · active")
+
+    let uk = turn_key(tid, u_turn, 1)
+    let _ = dom::store_put("_b_cnt", f"{tid}:{u_turn}", "1")
+    let _ = dom::store_put("_b_cur", f"{tid}:{u_turn}", "1")
+    let _ = dom::store_put("_m_role", uk, "user")
+    let _ = dom::store_put("_m_text", uk, raw_prompt)
+
+    let _ = dom::store_put("_b_cnt", f"{tid}:{a_turn}", "1")
+    let _ = dom::store_put("_b_cur", f"{tid}:{a_turn}", "1")
+    let _ = dom::set_value("#chat-input", "")
+    let _ = render_threads()
+    let _ = start_stream_for_turn(tid, a_turn, 1, raw_prompt, "primary")
+    return 1
+}
+
+pub fn on_stream_chunk(data: Str) -> i64 {
+    let mk = dom::store_get("_stream", "key")
+    if str_len(mk) == 0 {
+        return 0
+    }
+    let kind = dom::json_get(data, "type")
+    if str_eq(kind, "decision") == 1 {
+        let _ = dom::store_put("_m_dec_win", mk, dom::json_get(data, "selected"))
+        let _ = dom::store_put("_m_dec_p0", mk, dom::json_get(data, "p_arch"))
+        let _ = dom::store_put("_m_dec_p1", mk, dom::json_get(data, "p_debug"))
+        let _ = dom::store_put("_m_dec_p2", mk, dom::json_get(data, "p_code"))
+        let _ = dom::store_put("_m_dec_p3", mk, dom::json_get(data, "p_dec"))
+        let _ = render_inspector()
+        return 1
+    }
+    if str_eq(kind, "thought") == 1 {
+        let delta = dom::json_get(data, "delta")
+        let prev = dom::store_get("_m_thought", mk)
+        let _ = dom::store_put("_m_thought", mk, f"{prev}{delta}")
+        let _ = dom::state_set(7, 1)
+        let _ = dom::request_frame("on_raf_render")
+        return 1
+    }
+    if str_eq(kind, "tool") == 1 {
+        let _ = dom::store_put("_m_tool_name", mk, dom::json_get(data, "name"))
+        let _ = dom::store_put("_m_tool_args", mk, dom::json_get(data, "args"))
+        let _ = dom::store_put("_m_tool_res", mk, dom::json_get(data, "result"))
+        let _ = dom::request_frame("on_raf_render")
+        return 1
+    }
+    if str_eq(kind, "error") == 1 {
+        let emsg = dom::json_get(data, "message")
+        let _ = dom::store_put("_m_text", mk, f"**Upstream error:** `{emsg}`")
+        let _ = dom::store_put("_m_meta", mk, "Error")
+        let _ = dom::toast("danger", emsg, 4200)
+        let _ = dom::request_frame("on_raf_render")
+        return 1
+    }
+    if str_eq(kind, "content") == 1 {
+        let delta = dom::json_get(data, "delta")
+        let prev = dom::store_get("_m_text", mk)
+        let _ = dom::store_put("_m_text", mk, f"{prev}{delta}")
+        let toks = dom::state_get(8) + 1
+        let _ = dom::state_set(8, toks)
+        let _ = dom::state_set(7, 2)
+        let elapsed_us = dom::now_us() - dom::state_get(9)
+        let tps = if elapsed_us > 10000 { (toks * 1000000) / elapsed_us } else { toks * 40 }
+        let _ = dom::store_put("_m_meta", mk, f"{toks} tok · {tps} tok/s")
+        let _ = dom::request_frame("on_raf_render")
+        return 1
+    }
+    return 0
+}
+
+pub fn on_raf_render() -> i64 {
+    let _ = render_stream()
+    let _ = dom::scroll_bottom("#chat-scroll", 1)
+    return 1
+}
+
+pub fn on_stream_done(status: Str) -> i64 {
+    let mk = dom::store_get("_stream", "key")
+    let _ = dom::state_set(0, 0)
+    let _ = dom::state_set(7, 0)
+    if str_eq(status, "aborted") == 1 && str_len(mk) > 0 {
+        let prev_meta = dom::store_get("_m_meta", mk)
+        let _ = dom::store_put("_m_meta", mk, f"{prev_meta} · stopped")
+        let _ = dom::toast("warn", "Generation stopped", 2200)
+    } else if str_contains(status, "error:") == 1 {
+        let _ = dom::toast("danger", f"Stream error: {status}", 3600)
+    }
+    let _ = render_stream()
+    let _ = render_composer()
+    let _ = render_inspector()
+    let _ = render_threads()
+    let _ = dom::scroll_bottom("#chat-scroll", 1)
+    return 1
+}
+
+pub fn on_model_change() -> i64 {
+    let v = dom::value("#model-select")
+    if str_len(v) > 0 {
+        let _ = dom::store_put("_cfg", "model", v)
+        let _ = render_inspector()
+    }
+    return 1
+}
+
+pub fn on_dec_files(files_json: Str) -> i64 {
+    // Parse first file entry from [{"name":...,"type":...,"data_url":...}]
+    if str_len(files_json) < 4 {
+        return 0
+    }
+    // Trim leading '[' and trailing ']' so dom::json_get parses the first object
+    let inner = str_slice(files_json, 1, str_len(files_json) - 1)
+    let fname = dom::json_get(inner, "name")
+    let fsize_s = dom::json_get(inner, "size")
+    let ftype = dom::json_get(inner, "type")
+    let data_url = dom::json_get(inner, "data_url")
+    if str_len(fname) == 0 {
+        return 0
+    }
+    let fbytes = parse_i64(fsize_s)
+    let sz_lbl = if fbytes >= 1048576 {
+        let tenths = (fbytes * 10) / 1048576
+        f"{tenths / 10}.{tenths % 10} MB"
+    } else if fbytes >= 1024 {
+        f"{fbytes / 1024} KB"
+    } else if fbytes > 0 {
+        f"{fbytes} B"
+    } else {
+        ""
+    }
+    let _ = dom::store_put("_dec", "media_name", fname)
+    let _ = dom::store_put("_dec", "media_size", sz_lbl)
+    let _ = dom::store_put("_dec", "media_data_url", data_url)
+    if str_contains(ftype, "image/") == 1 {
+        let _ = dom::store_put("_dec", "media_kind", "image")
+    } else if str_contains(ftype, "audio/") == 1 {
+        let _ = dom::store_put("_dec", "media_kind", "audio")
+        let fmt = if str_contains(ftype, "mpeg") == 1 || str_contains(fname, ".mp3") == 1 {
+            "mp3"
+        } else if str_contains(ftype, "ogg") == 1 {
+            "ogg"
+        } else {
+            "wav"
+        }
+        let _ = dom::store_put("_dec", "media_format", fmt)
+    } else if str_contains(ftype, "video/") == 1 {
+        let _ = dom::store_put("_dec", "media_kind", "video")
+    }
+    let _ = dom::toast("ok", f"Attached {fname}", 2000)
+    let _ = render_layout_showcase()
+    return 1
+}
+
+pub fn on_decide_done(resp: Str) -> i64 {
+    let _ = dom::state_set(12, 0)
+    let dt_ms = (dom::now_us() - dom::state_get(13)) / 1000
+    let _ = dom::store_put("_dec_res", "ms", f"{dt_ms}")
+    if str_len(resp) == 0 {
+        let _ = dom::store_put("_dec_res", "status", "0")
+        let _ = dom::store_put("_dec_res", "raw", "{\"error\":\"Empty response or network timeout\"}")
+        let _ = dom::toast("danger", "Decision request failed", 2800)
+    } else {
+        let st = dom::json_get(resp, "status")
+        let _ = dom::store_put("_dec_res", "status", st)
+        let _ = dom::store_put("_dec_res", "endpoint", dom::json_get(resp, "endpoint"))
+        let _ = dom::store_put("_dec_res", "raw", dom::json_get(resp, "raw"))
+        let _ = dom::store_put("_dec_res", "cards_html", dom::json_get(resp, "cards_html"))
+        let _ = dom::store_put("_dec_res", "request_preview", dom::json_get(resp, "request_preview"))
+        let st_i = parse_i64(st)
+        let _ = dom::toast(if st_i >= 200 && st_i < 300 { "ok" } else { "warn" }, f"Decision HTTP {st} ({dt_ms} ms)", 2600)
+    }
+    let _ = render_layout_showcase()
+    return 1
+}
+
+pub fn on_probe_done(resp: Str) -> i64 {
+    let _ = on_decide_done(resp)
+    let _ = dom::state_set(6, 5)
+    let _ = render_mode_tabs()
+    let _ = render_layout_showcase()
+    return 1
+}
+
+pub fn on_dec_form_input() -> i64 {
+    let act = dom::event_action()
+    let id = dom::event_id()
+    let ep = dom::store_get("_dec", "endpoint")
+    let is_sys1 = if str_eq(ep, "systemone") == 1 { 1 } else { 0 }
+
+    if str_eq(act, "dec_media_url") == 1 {
+        let v = dom::value("#dec-media-url")
+        let _ = dom::store_put("_dec", "media_url_input", v)
+        return 1
+    }
+    if str_eq(act, "dh_key") == 1 {
+        let v = dom::value(f"#dh-key-{id}")
+        let _ = dom::store_put("_dh_key", id, v)
+        return 1
+    }
+    if str_eq(act, "dh_val") == 1 {
+        let v = dom::value(f"#dh-val-{id}")
+        let _ = dom::store_put("_dh_val", id, v)
+        return 1
+    }
+    if str_eq(act, "dq_name") == 1 {
+        let v = dom::value(f"#dq-name-{id}")
+        let _ = dom::store_put("_dq_name", id, v)
+        let js = dq_serialize_json(is_sys1)
+        let _ = dom::store_put("_dec", "schema", js)
+        let _ = dom::set_value("#dec-schema", js)
+        let _ = dom::set_html("#dec-schema-hl", dom_chat::highlight_json(js))
+        let _ = dom::state_set(16, 0)
+        let _ = dom::patch_html("#dec-sync-badge", dom_ui::tag("Synced", "done"))
+        return 1
+    }
+    if str_eq(act, "dq_inst") == 1 {
+        let v = dom::value(f"#dq-inst-{id}")
+        let _ = dom::store_put("_dq_inst", id, v)
+        let js = dq_serialize_json(is_sys1)
+        let _ = dom::store_put("_dec", "schema", js)
+        let _ = dom::set_value("#dec-schema", js)
+        let _ = dom::set_html("#dec-schema-hl", dom_chat::highlight_json(js))
+        let _ = dom::state_set(16, 0)
+        let _ = dom::patch_html("#dec-sync-badge", dom_ui::tag("Synced", "done"))
+        return 1
+    }
+    if str_eq(act, "dq_opts") == 1 {
+        let v = dom::value(f"#dq-opts-{id}")
+        let _ = dom::store_put("_dq_opts", id, v)
+        let js = dq_serialize_json(is_sys1)
+        let _ = dom::store_put("_dec", "schema", js)
+        let _ = dom::set_value("#dec-schema", js)
+        let _ = dom::set_html("#dec-schema-hl", dom_chat::highlight_json(js))
+        let _ = dom::state_set(16, 0)
+        let _ = dom::patch_html("#dec-sync-badge", dom_ui::tag("Synced", "done"))
+        return 1
+    }
+    if str_eq(act, "dq_type") == 1 {
+        let v = dom::value(f"#dq-type-{id}")
+        let _ = dom::store_put("_dq_type", id, v)
+        if dq_needs_options(v) != 0 && str_len(dom::store_get("_dq_opts", id)) == 0 {
+            let def_o = if str_eq(v, "score") == 1 { "low, medium, high" } else { "option_a, option_b" }
+            let _ = dom::store_put("_dq_opts", id, def_o)
+        }
+        let js = dq_serialize_json(is_sys1)
+        let _ = dom::store_put("_dec", "schema", js)
+        let _ = dom::set_value("#dec-schema", js)
+        let _ = dom::set_html("#dec-schema-hl", dom_chat::highlight_json(js))
+        let _ = dom::state_set(16, 0)
+        let _ = dom::patch_html("#dec-qlist", dq_render_qlist_html())
+        let _ = dom::patch_html("#dec-sync-badge", dom_ui::tag("Synced", "done"))
+        return 1
+    }
+    if str_eq(act, "dq_json") == 1 {
+        let raw = dom::value("#dec-schema")
+        let _ = dom::store_put("_dec", "schema", raw)
+        let _ = dom::set_html("#dec-schema-hl", dom_chat::highlight_json(raw))
+        if dq_parse_json_to_form(raw) != 0 {
+            let _ = dom::state_set(16, 0)
+            let _ = dom::patch_html("#dec-qlist", dq_render_qlist_html())
+            let _ = dom::patch_html("#dec-sync-badge", dom_ui::tag("Synced", "done"))
+        } else {
+            let _ = dom::state_set(16, 1)
+            let _ = dom::patch_html("#dec-sync-badge", dom_ui::tag("Invalid JSON", "warn"))
+        }
+        return 1
+    }
+    return 0
+}
+
+pub fn on_action() -> i64 {
+    let act = dom::event_action()
+    let id = dom::event_id()
+
+    if str_eq(act, "toggle_theme") == 1 {
+        let is_light = dom::set_theme("toggle")
+        let _ = dom::toast("info", if is_light == 1 { "Switched to Warm Pumice (Light)" } else { "Switched to Satin Obsidian (Dark)" }, 1800)
+        return 1
+    }
+    if str_eq(act, "toggle_sidebar") == 1 {
+        let cur = dom::state_get(10)
+        let next = if cur != 0 { 0 } else { 1 }
+        let _ = dom::state_set(10, next)
+        let _ = dom::set_class(".tk-chat-shell", "sidebar-collapsed", next)
+        let _ = dom::set_class("#btn-sidebar", "active", if next == 0 { 1 } else { 0 })
+        return 1
+    }
+    if str_eq(act, "toggle_inspector") == 1 {
+        let cur = dom::state_get(11)
+        let next = if cur != 0 { 0 } else { 1 }
+        let _ = dom::state_set(11, next)
+        let _ = dom::set_class(".tk-chat-shell", "no-inspector", next)
+        let _ = dom::set_class("#btn-inspector", "active", if next == 0 { 1 } else { 0 })
+        return 1
+    }
+    if str_eq(act, "set_mode") == 1 {
+        let _ = dom::state_set(6, parse_i64(id))
+        let _ = render_mode_tabs()
+        let _ = render_layout_showcase()
+        return 1
+    }
+    if str_eq(act, "toggle_thinking") == 1 {
+        let cur = dom::state_get(1)
+        let _ = dom::state_set(1, if cur != 0 { 0 } else { 1 })
+        let _ = render_composer()
+        let _ = render_stream()
+        let _ = render_inspector()
+        return 1
+    }
+    if str_eq(act, "cycle_effort") == 1 {
+        if dom::state_get(1) == 0 {
+            let _ = dom::state_set(1, 1)
+            let _ = dom::state_set(14, 1)
+        } else {
+            let cur = dom::state_get(14)
+            let next = if cur >= 3 { 1 } else if cur <= 0 { 2 } else { cur + 1 }
+            let _ = dom::state_set(14, next)
+        }
+        let _ = render_composer()
+        return 1
+    }
+    if str_eq(act, "send_msg") == 1 {
+        let txt = dom::value("#chat-input")
+        return submit_prompt(txt)
+    }
+    if str_eq(act, "stop_stream") == 1 {
+        let _ = dom::stream_abort()
+        return 1
+    }
+    if str_eq(act, "new_thread") == 1 {
+        if dom::state_get(0) != 0 {
+            let _ = dom::stream_abort()
+        }
+        let idx = dom::state_get(3)
+        let tid = f"t{idx}"
+        let _ = dom::state_set(3, idx + 1)
+        let _ = dom::state_set(2, idx)
+        let _ = dom::state_set(6, 0)
+        let _ = dom::store_put("_t_title", tid, "New conversation")
+        let _ = dom::store_put("_t_sub", tid, "Empty · ready")
+        let _ = set_turn_count(tid, 0)
+        let _ = render_all()
+        let _ = dom::focus("#chat-input")
+        return 1
+    }
+    if str_eq(act, "select_thread") == 1 {
+        if str_len(id) > 1 {
+            let idx = parse_i64(str_slice(id, 1, str_len(id)))
+            let _ = dom::state_set(2, idx)
+            let _ = dom::state_set(6, 0)
+            let _ = render_all()
+        }
+        return 1
+    }
+    if str_eq(act, "starter") == 1 {
+        let p = if str_eq(id, "s1") == 1 {
+            "Show how to stream from a LiteLLM proxy with custom headers, thinking tokens, and tool calling in std::openai."
+        } else if str_eq(id, "s2") == 1 {
+            "Evaluate a production outage escalation using std::decisions (/v1/decisions and /v1/systemone)."
+        } else if str_eq(id, "s3") == 1 {
+            "Explain why keyed dom::html_patch beats innerHTML for live streaming chat UIs."
+        } else {
+            "Compare branching conversation strategies and show how to fork a turn cleanly."
+        }
+        return submit_prompt(p)
+    }
+    if str_eq(act, "branch_prev") == 1 {
+        let tid = get_active_thread_id()
+        let turn = parse_i64(id)
+        let cur = get_active_branch(tid, turn)
+        if cur > 1 {
+            let _ = dom::store_put("_b_cur", f"{tid}:{turn}", f"{cur - 1}")
+            let _ = render_stream()
+            let _ = render_inspector()
+        }
+        return 1
+    }
+    if str_eq(act, "branch_next") == 1 {
+        let tid = get_active_thread_id()
+        let turn = parse_i64(id)
+        let cur = get_active_branch(tid, turn)
+        let tot = get_branch_count(tid, turn)
+        if cur < tot {
+            let _ = dom::store_put("_b_cur", f"{tid}:{turn}", f"{cur + 1}")
+            let _ = render_stream()
+            let _ = render_inspector()
+        }
+        return 1
+    }
+    if str_eq(act, "fork_msg") == 1 || str_eq(act, "regen_msg") == 1 {
+        if dom::state_get(0) != 0 {
+            return 0
+        }
+        let tid = get_active_thread_id()
+        let turn = parse_i64(id)
+        let cur_br = get_active_branch(tid, turn)
+        let mk = turn_key(tid, turn, cur_br)
+        let role = dom::store_get("_m_role", mk)
+        if str_eq(role, "user") == 1 {
+            // Fork user turn into a new thread preserving history up to this prompt!
+            let new_idx = dom::state_get(3)
+            let new_tid = f"t{new_idx}"
+            let _ = dom::state_set(3, new_idx + 1)
+            let _ = dom::state_set(2, new_idx)
+            let _ = dom::store_put("_t_title", new_tid, f"Fork: {get_thread_title(tid)}")
+            let _ = dom::store_put("_t_sub", new_tid, "Forked thread")
+            let _ = set_turn_count(new_tid, turn)
+            var j = 0
+            while j < turn {
+                let jb = get_active_branch(tid, j)
+                let src_k = turn_key(tid, j, jb)
+                let dst_k = turn_key(new_tid, j, 1)
+                let _ = dom::store_put("_b_cnt", f"{new_tid}:{j}", "1")
+                let _ = dom::store_put("_b_cur", f"{new_tid}:{j}", "1")
+                let _ = dom::store_put("_m_role", dst_k, dom::store_get("_m_role", src_k))
+                let _ = dom::store_put("_m_text", dst_k, dom::store_get("_m_text", src_k))
+                let _ = dom::store_put("_m_model", dst_k, dom::store_get("_m_model", src_k))
+                let _ = dom::store_put("_m_meta", dst_k, dom::store_get("_m_meta", src_k))
+                let _ = dom::store_put("_m_thought", dst_k, dom::store_get("_m_thought", src_k))
+                j = j + 1
+            }
+            let prompt_txt = dom::store_get("_m_text", mk)
+            let _ = render_all()
+            let _ = dom::set_value("#chat-input", prompt_txt)
+            let _ = dom::focus("#chat-input")
+            let _ = dom::toast("info", "Forked into new branch thread — edit & send", 2400)
+            return 1
+        }
+        // Assistant turn: add a new sibling branch in-place and stream a fresh response!
+        let next_br = get_branch_count(tid, turn) + 1
+        let _ = dom::store_put("_b_cnt", f"{tid}:{turn}", f"{next_br}")
+        let _ = dom::store_put("_b_cur", f"{tid}:{turn}", f"{next_br}")
+        let prev_u = if turn > 0 { turn - 1 } else { 0 }
+        let prev_ub = get_active_branch(tid, prev_u)
+        let prompt_txt = dom::store_get("_m_text", turn_key(tid, prev_u, prev_ub))
+        let _ = dom::toast("info", f"Forked branch {next_br} — streaming fresh response", 2000)
+        return start_stream_for_turn(tid, turn, next_br, prompt_txt, f"branch-{next_br}")
+    }
+    if str_eq(act, "dec_ep") == 1 {
+        let _ = dom::store_put("_dec", "endpoint", id)
+        let is_s1 = if str_eq(id, "systemone") == 1 { 1 } else { 0 }
+        let _ = dom::store_put("_dec", "schema", dq_serialize_json(is_s1))
+        let _ = dom::state_set(16, 0)
+        let _ = render_layout_showcase()
+        return 1
+    }
+    if str_eq(act, "dq_add") == 1 {
+        let cnt = dom::state_get(15)
+        if cnt < 12 {
+            let idx = f"{cnt}"
+            let _ = dom::store_put("_dq_name", idx, f"question_{cnt + 1}")
+            let _ = dom::store_put("_dq_type", idx, "predicate")
+            let _ = dom::store_put("_dq_inst", idx, "Evaluate this condition.")
+            let _ = dom::store_put("_dq_opts", idx, "")
+            let _ = dom::state_set(15, cnt + 1)
+            let is_s1 = if str_eq(dom::store_get("_dec", "endpoint"), "systemone") == 1 { 1 } else { 0 }
+            let js = dq_serialize_json(is_s1)
+            let _ = dom::store_put("_dec", "schema", js)
+            let _ = dom::state_set(16, 0)
+            let _ = dom::patch_html("#dec-qlist", dq_render_qlist_html())
+            let _ = dom::set_value("#dec-schema", js)
+            let _ = dom::set_html("#dec-schema-hl", dom_chat::highlight_json(js))
+            let _ = dom::patch_html("#dec-sync-badge", dom_ui::tag("Synced", "done"))
+        }
+        return 1
+    }
+    if str_eq(act, "dq_del") == 1 {
+        let del_i = parse_i64(id)
+        let cnt = dom::state_get(15)
+        if cnt > 1 && del_i >= 0 && del_i < cnt {
+            var j = del_i
+            while j + 1 < cnt {
+                let dst = f"{j}"
+                let src = f"{j + 1}"
+                let _ = dom::store_put("_dq_name", dst, dom::store_get("_dq_name", src))
+                let _ = dom::store_put("_dq_type", dst, dom::store_get("_dq_type", src))
+                let _ = dom::store_put("_dq_inst", dst, dom::store_get("_dq_inst", src))
+                let _ = dom::store_put("_dq_opts", dst, dom::store_get("_dq_opts", src))
+                j = j + 1
+            }
+            let _ = dom::state_set(15, cnt - 1)
+            let is_s1 = if str_eq(dom::store_get("_dec", "endpoint"), "systemone") == 1 { 1 } else { 0 }
+            let js = dq_serialize_json(is_s1)
+            let _ = dom::store_put("_dec", "schema", js)
+            let _ = dom::state_set(16, 0)
+            let _ = dom::patch_html("#dec-qlist", dq_render_qlist_html())
+            let _ = dom::set_value("#dec-schema", js)
+            let _ = dom::set_html("#dec-schema-hl", dom_chat::highlight_json(js))
+            let _ = dom::patch_html("#dec-sync-badge", dom_ui::tag("Synced", "done"))
+        }
+        return 1
+    }
+    if str_len(act) >= 11 && str_eq(str_slice(act, 0, 11), "dq_opt_add_") == 1 {
+        let raw_add = dom::value(f"#dq-opt-in-{id}")
+        if str_len(trim_ws(raw_add)) > 0 {
+            let next_csv = dq_csv_append(dom::store_get("_dq_opts", id), raw_add)
+            let _ = dom::store_put("_dq_opts", id, next_csv)
+            let _ = dom::set_value(f"#dq-opt-in-{id}", "")
+            let is_s1 = if str_eq(dom::store_get("_dec", "endpoint"), "systemone") == 1 { 1 } else { 0 }
+            let js = dq_serialize_json(is_s1)
+            let _ = dom::store_put("_dec", "schema", js)
+            let _ = dom::state_set(16, 0)
+            let _ = dom::patch_html("#dec-qlist", dq_render_qlist_html())
+            let _ = dom::set_value("#dec-schema", js)
+            let _ = dom::set_html("#dec-schema-hl", dom_chat::highlight_json(js))
+            let _ = dom::patch_html("#dec-sync-badge", dom_ui::tag("Synced", "done"))
+            let _ = dom::focus(f"#dq-opt-in-{id}")
+        }
+        return 1
+    }
+    if str_eq(act, "dq_opt_del") == 1 {
+        var colon = -1
+        var ci = 0
+        let id_len = str_len(id)
+        while ci < id_len {
+            if str_byte_at(id, ci) == 58 {
+                colon = ci
+                break
+            }
+            ci = ci + 1
+        }
+        if colon > 0 {
+            let qid = str_slice(id, 0, colon)
+            let rm_i = parse_i64(str_slice(id, colon + 1, id_len))
+            let next_csv = dq_csv_remove_at(dom::store_get("_dq_opts", qid), rm_i)
+            let _ = dom::store_put("_dq_opts", qid, next_csv)
+            let is_s1 = if str_eq(dom::store_get("_dec", "endpoint"), "systemone") == 1 { 1 } else { 0 }
+            let js = dq_serialize_json(is_s1)
+            let _ = dom::store_put("_dec", "schema", js)
+            let _ = dom::state_set(16, 0)
+            let _ = dom::patch_html("#dec-qlist", dq_render_qlist_html())
+            let _ = dom::set_value("#dec-schema", js)
+            let _ = dom::set_html("#dec-schema-hl", dom_chat::highlight_json(js))
+            let _ = dom::patch_html("#dec-sync-badge", dom_ui::tag("Synced", "done"))
+        }
+        return 1
+    }
+    if str_eq(act, "dh_add") == 1 {
+        let cnt = dom::state_get(17)
+        if cnt < 12 {
+            let idx = f"{cnt}"
+            let _ = dom::store_put("_dh_key", idx, "")
+            let _ = dom::store_put("_dh_val", idx, "")
+            let _ = dom::state_set(17, cnt + 1)
+            let _ = dom::patch_html("#dec-hdr-rows", dh_render_rows_html())
+        }
+        return 1
+    }
+    if str_eq(act, "dh_del") == 1 {
+        let del_i = parse_i64(id)
+        let cnt = dom::state_get(17)
+        if cnt <= 1 {
+            let _ = dom::store_put("_dh_key", "0", "")
+            let _ = dom::store_put("_dh_val", "0", "")
+            let _ = dom::set_value("#dh-key-0", "")
+            let _ = dom::set_value("#dh-val-0", "")
+        } else if del_i >= 0 && del_i < cnt {
+            var j = del_i
+            while j + 1 < cnt {
+                let dst = f"{j}"
+                let src = f"{j + 1}"
+                let _ = dom::store_put("_dh_key", dst, dom::store_get("_dh_key", src))
+                let _ = dom::store_put("_dh_val", dst, dom::store_get("_dh_val", src))
+                j = j + 1
+            }
+            let _ = dom::state_set(17, cnt - 1)
+            let _ = dom::patch_html("#dec-hdr-rows", dh_render_rows_html())
+        }
+        return 1
+    }
+    if str_eq(act, "dec_media") == 1 {
+        let _ = dom::store_put("_dec", "media_kind", id)
+        let _ = render_layout_showcase()
+        return 1
+    }
+    if str_eq(act, "dec_clear_media") == 1 {
+        let _ = dom::store_put("_dec", "media_name", "")
+        let _ = dom::store_put("_dec", "media_size", "")
+        let _ = dom::store_put("_dec", "media_data_url", "")
+        let _ = dom::store_put("_dec", "media_url_input", "")
+        let _ = render_layout_showcase()
+        return 1
+    }
+    if str_eq(act, "dec_preset") == 1 {
+        let _ = dq_load_preset(id)
+        let _ = render_layout_showcase()
+        return 1
+    }
+    if str_eq(act, "dec_run") == 1 {
+        let ep = dom::store_get("_dec", "endpoint")
+        let use_ep = if str_len(ep) > 0 { ep } else { "decisions" }
+        let m = dom::value("#dec-model")
+        let txt = dom::value("#dec-text")
+        let sch = dom::value("#dec-schema")
+        let hdrs = dh_serialize_headers()
+        let url_in = dom::value("#dec-media-url")
+        let _ = dom::store_put("_dec", "model", m)
+        let _ = dom::store_put("_dec", "text", txt)
+        let _ = dom::store_put("_dec", "schema", sch)
+        let _ = dom::store_put("_dec", "headers", hdrs)
+        let _ = dom::store_put("_dec", "media_url_input", url_in)
+
+        let mkind = dom::store_get("_dec", "media_kind")
+        let use_mkind = if str_len(mkind) > 0 { mkind } else { "none" }
+        let du = dom::store_get("_dec", "media_data_url")
+        let media_val = if str_len(du) > 0 { du } else { url_in }
+        let mfmt = dom::store_get("_dec", "media_format")
+
+        let e_ep = json_esc(use_ep)
+        let e_m = json_esc(m)
+        let e_t = json_esc(txt)
+        let e_mk = json_esc(use_mkind)
+        let e_mu = json_esc(media_val)
+        let e_mf = json_esc(mfmt)
+        let e_h = json_esc(hdrs)
+        let q_part = if str_len(sch) > 1 { sch } else { "[]" }
+        let body = f"{{\"endpoint\":\"{e_ep}\",\"model\":\"{e_m}\",\"text\":\"{e_t}\",\"media_kind\":\"{e_mk}\",\"media_url\":\"{e_mu}\",\"media_format\":\"{e_mf}\",\"extra_headers\":\"{e_h}\",\"questions_json\":{q_part}}}"
+        let _ = dom::state_set(12, 1)
+        let _ = dom::state_set(13, dom::now_us())
+        let _ = render_layout_showcase()
+        let _ = dom::post("/api/decide", body, "on_decide_done")
+        return 1
+    }
+    if str_eq(act, "probe_systemone") == 1 {
+        let _ = dom::state_set(12, 1)
+        let _ = dom::state_set(13, dom::now_us())
+        let _ = dom::post("/api/decide", "{\"endpoint\":\"systemone\",\"text\":\"Production p99 latency jumped 5x after deploy.\"}", "on_probe_done")
+        return 1
+    }
+    return 0
+}
+
+pub fn on_config_loaded(resp: Str) -> i64 {
+    if str_len(resp) == 0 {
+        return 0
+    }
+    let mode = dom::json_get(resp, "mode")
+    let base_url = dom::json_get(resp, "base_url")
+    let def_model = dom::json_get(resp, "default_model")
+    let dec_mode = dom::json_get(resp, "decision_mode")
+    let dec_base = dom::json_get(resp, "decision_base_url")
+    let dec_model = dom::json_get(resp, "decision_model")
+    if str_len(mode) > 0 {
+        let _ = dom::store_put("_cfg", "mode", mode)
+    }
+    if str_len(base_url) > 0 {
+        let _ = dom::store_put("_cfg", "base_url", base_url)
+    }
+    if str_len(def_model) > 0 {
+        let _ = dom::store_put("_cfg", "default_model", def_model)
+        let _ = dom::store_put("_cfg", "model", def_model)
+    }
+    if str_len(dec_mode) > 0 {
+        let _ = dom::store_put("_cfg", "decision_mode", dec_mode)
+    }
+    if str_len(dec_base) > 0 {
+        let _ = dom::store_put("_cfg", "decision_base_url", dec_base)
+    }
+    if str_len(dec_model) > 0 {
+        let _ = dom::store_put("_dec", "model", dec_model)
+    }
+    if str_eq(mode, "live") == 1 {
+        // Switch straight to the clean chat thread in calm focus mode (inspector toggleable in topbar)
+        let _ = dom::state_set(2, 1)
+        let _ = dom::state_set(11, 1)
+        let _ = dom::set_class(".tk-chat-shell", "no-inspector", 1)
+        let _ = dom::set_class("#btn-inspector", "active", 0)
+        let _ = dom::store_put("_t_title", "t1", f"Live · {def_model}")
+        let _ = dom::store_put("_t_sub", "t1", "Connected · ready")
+        let _ = dom::toast("ok", f"Connected to {def_model}", 2200)
+    }
+    let _ = render_all()
+    return 1
+}
+
+pub fn mount() -> i64 {
+    let _ = dom::toast_pos("top-right")
+    let _ = dom::state_set(0, 0)
+    let _ = dom::state_set(1, 1)
+    let _ = dom::state_set(6, 0)
+    let _ = dom::state_set(14, 1)
+    let _ = dom::state_set(17, 1)
+    let _ = dq_load_preset("triage")
+    let _ = seed_demo_thread()
+    let _ = render_all()
+    let _ = dom::on_delegate("body", "click", "on_action")
+    let _ = dom::on_delegate("#layout-showcase", "input", "on_dec_form_input")
+    let _ = dom::on_delegate("#layout-showcase", "change", "on_dec_form_input")
+    let _ = dom::on("#composer-host", "change", "on_model_change")
+    let _ = dom::fetch("/api/config", "on_config_loaded")
+    return 0
+}

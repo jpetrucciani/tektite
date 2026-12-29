@@ -3807,7 +3807,7 @@ fn next_ready_conn(listener_id: i64, timeout_ms: i64) -> Result<Option<ActiveCon
 }
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
-const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 24 * 1024 * 1024;
 const MAX_HTTP_HEADERS: usize = 128;
 const MAX_HTTP_URI_BYTES: usize = 8 * 1024;
 

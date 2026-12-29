@@ -272,10 +272,15 @@ fn inline_c_intrinsic_name(name: &str) -> Option<&'static str> {
         "net_tcp_connect" => Some("tk_net_tcp_connect"),
         "net_unix_connect" => Some("tk_net_unix_connect"),
         "net_tcp_listen" => Some("tk_net_tcp_listen"),
+        "net_tcp_listen_reuseport" => Some("tk_net_tcp_listen_reuseport"),
         "net_tcp_accept" => Some("tk_net_tcp_accept"),
+        "net_tcp_accept_nb" => Some("tk_net_tcp_accept_nb"),
         "net_tcp_set_timeout" => Some("tk_net_tcp_set_timeout"),
+        "net_set_nonblock" => Some("tk_net_set_nonblock"),
         "net_read_buf" => Some("tk_net_read_buf"),
+        "net_read_buf_nb" => Some("tk_net_read_buf_nb"),
         "net_write_buf" => Some("tk_net_write_buf"),
+        "net_write_buf_nb" => Some("tk_net_write_buf_nb"),
         "net_close" => Some("tk_net_close"),
         "net_shutdown_write" => Some("tk_net_shutdown_write"),
         "net_udp_socket" => Some("tk_net_udp_socket"),
@@ -283,6 +288,12 @@ fn inline_c_intrinsic_name(name: &str) -> Option<&'static str> {
         "net_udp_send_to" => Some("tk_net_udp_send_to"),
         "net_udp_recv" => Some("tk_net_udp_recv"),
         "net_poll2" => Some("tk_net_poll2"),
+        "net_poll_new" => Some("tk_net_poll_new"),
+        "net_poll_add" => Some("tk_net_poll_add"),
+        "net_poll_mod" => Some("tk_net_poll_mod"),
+        "net_poll_del" => Some("tk_net_poll_del"),
+        "net_poll_wait" => Some("tk_net_poll_wait"),
+        "net_poll_free" => Some("tk_net_poll_free"),
         "net_peer_ip" => Some("tk_net_peer_ip"),
         "net_socket_fd" => Some("tk_net_socket_fd"),
         "net_tcp_port" => Some("tk_net_tcp_port"),
@@ -388,6 +399,12 @@ fn inline_c_intrinsic_name(name: &str) -> Option<&'static str> {
         "mutex_lock" => Some("tk_mutex_lock"),
         "mutex_unlock" => Some("tk_mutex_unlock"),
         "mutex_free" => Some("tk_mutex_free"),
+        "rwlock_new" => Some("tk_rwlock_new"),
+        "rwlock_read_lock" => Some("tk_rwlock_read_lock"),
+        "rwlock_read_unlock" => Some("tk_rwlock_read_unlock"),
+        "rwlock_write_lock" => Some("tk_rwlock_write_lock"),
+        "rwlock_write_unlock" => Some("tk_rwlock_write_unlock"),
+        "rwlock_free" => Some("tk_rwlock_free"),
         "sync_chan_new" => Some("tk_sync_chan_new"),
         "sync_chan_send" => Some("tk_sync_chan_send"),
         "sync_chan_recv" => Some("tk_sync_chan_recv"),
@@ -452,6 +469,8 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "ns_read_str" => Some(("tk_rt_ns_read_str", 2)),
         "json_get_str" => Some(("tk_rt_json_get_str", 2)),
         "json_get_raw" => Some(("tk_rt_json_get_raw", 2)),
+        "json_arr_len" => Some(("tk_rt_json_arr_len", 1)),
+        "json_arr_get" => Some(("tk_rt_json_arr_get", 2)),
         "json_get_i64" => Some(("tk_rt_json_get_i64", 2)),
         "json_get_i64_or" => Some(("tk_rt_json_get_i64_or", 3)),
         "json_get_f64_bits" => Some(("tk_rt_json_get_f64_bits", 3)),
@@ -631,6 +650,16 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "dom_html_push" => Some(("tk_rt_dom_html_push", 1)),
         "dom_html_push_esc" => Some(("tk_rt_dom_html_push_esc", 1)),
         "dom_html_commit" => Some(("tk_rt_dom_html_commit", 1)),
+        "dom_html_patch" => Some(("tk_rt_dom_html_patch", 1)),
+        "dom_patch_html" => Some(("tk_rt_dom_patch_html", 2)),
+        "dom_append_text" => Some(("tk_rt_dom_append_text", 2)),
+        "dom_scroll_bottom" => Some(("tk_rt_dom_scroll_bottom", 2)),
+        "dom_is_near_bottom" => Some(("tk_rt_dom_is_near_bottom", 1)),
+        "dom_post_stream" => Some(("tk_rt_dom_post_stream", 5)),
+        "dom_stream_abort" => Some(("tk_rt_dom_stream_abort", 0)),
+        "dom_request_frame" => Some(("tk_rt_dom_request_frame", 1)),
+        "dom_set_theme" => Some(("tk_rt_dom_set_theme", 1)),
+        "dom_get_theme" => Some(("tk_rt_dom_get_theme", 0)),
         "ui_divider" => Some(("tk_rt_ui_divider", 1)),
         "ui_spacer" => Some(("tk_rt_ui_spacer", 2)),
         "ui_click_at" => Some(("tk_rt_ui_click_at", 3)),
@@ -936,6 +965,11 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "http_resp_header" => Some(("tk_rt_http_resp_header", 2)),
         "http_resp_body" => Some(("tk_rt_http_resp_body", 1)),
         "http_resp_free" => Some(("tk_rt_http_resp_free", 1)),
+        "http_stream_open" => Some(("tk_rt_http_stream_open", 5)),
+        "http_stream_status" => Some(("tk_rt_http_stream_status", 1)),
+        "http_stream_eof" => Some(("tk_rt_http_stream_eof", 1)),
+        "http_stream_read_sse" => Some(("tk_rt_http_stream_read_sse", 1)),
+        "http_stream_close" => Some(("tk_rt_http_stream_close", 1)),
         "web_route_id" | "web_router_route_id" => Some(("tk_rt_web_route_id", 4)),
         "web_match_id" | "web_router_match_id" => Some(("tk_rt_web_match_id", 3)),
         "web_router_add_id" => Some(("tk_rt_web_router_add_id", 4)),
@@ -948,7 +982,12 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "regex_find" => Some(("tk_rt_regex_find", 2)),
         "regex_find_bounds" => Some(("tk_rt_regex_find_bounds", 3)),
         "regex_find_bounds_buf" => Some(("tk_rt_regex_find_bounds_buf", 5)),
+        "regex_find_bounds_anchored_buf" => Some(("tk_rt_regex_find_bounds_anchored_buf", 5)),
         "regex_find_all_bounds_buf" => Some(("tk_rt_regex_find_all_bounds_buf", 5)),
+        "regex_captures_bounds_buf" => Some(("tk_rt_regex_captures_bounds_buf", 6)),
+        "regex_captures_bounds_anchored_buf" => {
+            Some(("tk_rt_regex_captures_bounds_anchored_buf", 6))
+        }
         "regex_replace_all_buf" => Some(("tk_rt_regex_replace_all_buf", 8)),
         "regex_captures_json" => Some(("tk_rt_regex_captures_json", 2)),
         "regex_find_all_json" => Some(("tk_rt_regex_find_all_json", 2)),
@@ -1722,6 +1761,12 @@ fn emit_c11_unit(
                                 | "mutex_lock"
                                 | "mutex_unlock"
                                 | "mutex_free"
+                                | "rwlock_new"
+                                | "rwlock_read_lock"
+                                | "rwlock_read_unlock"
+                                | "rwlock_write_lock"
+                                | "rwlock_write_unlock"
+                                | "rwlock_free"
                                 | "sync_chan_new"
                                 | "sync_chan_send"
                                 | "sync_chan_recv"
@@ -1757,6 +1802,7 @@ fn emit_c11_unit(
                                 | "net_tcp_connect"
                                 | "net_unix_connect"
                                 | "net_tcp_listen"
+                                | "net_tcp_listen_reuseport"
                                 | "net_udp_bind"
                                 | "net_udp_send_to"
                                 | "net_peer_ip"
@@ -1778,7 +1824,10 @@ fn emit_c11_unit(
                             "sqlite_bind_buf"
                                 | "sqlite_col_to_buf"
                                 | "regex_find_bounds_buf"
+                                | "regex_find_bounds_anchored_buf"
                                 | "regex_find_all_bounds_buf"
+                                | "regex_captures_bounds_buf"
+                                | "regex_captures_bounds_anchored_buf"
                                 | "regex_replace_all_buf"
                                 | "regex_is_match_buf"
                                 | "web_router_match_buf"
@@ -1825,10 +1874,8 @@ fn emit_c11_unit(
     let regular_fn_indices: Vec<usize> = (0..reachable.len())
         .filter(|&i| !is_tiny_header_fn(i))
         .collect();
-    let sharded_mode = !library_mode
-        && max_shards >= 2
-        && regular_fn_indices.len() >= 4
-        && total_mir_insts >= 2200;
+    let sharded_mode =
+        !library_mode && max_shards >= 2 && regular_fn_indices.len() >= 3 && total_mir_insts >= 700;
     if !sharded_mode && (reachable.len() > 40 || total_mir_insts > 4000) {
         out.push_str("#define TK_LARGE_TU 1\n");
     }
@@ -1983,15 +2030,18 @@ static inline int64_t tk_runtime_bound(int64_t x) {
 #if !defined(__STRICT_ANSI__)
 #define TK_THREADED_FN __attribute__((optimize("no-crossjumping")))
 #define TK_THREADED_DISPATCH_FN __attribute__((optimize("no-crossjumping", "no-tree-vectorize")))
+#define TK_GIANT_DISPATCH_FN __attribute__((optimize("O2", "no-unroll-loops")))
 #else
 #define TK_THREADED_FN
 #define TK_THREADED_DISPATCH_FN
+#define TK_GIANT_DISPATCH_FN
 #endif
 #else
 #define TK_NOIPA TK_NOINLINE
 #define TK_COLD_NOIPA TK_COLD
 #define TK_THREADED_FN
 #define TK_THREADED_DISPATCH_FN
+#define TK_GIANT_DISPATCH_FN
 #endif
 #define TK_TINY_INLINE static inline __attribute__((always_inline))
 #ifdef TK_LARGE_TU
@@ -2441,6 +2491,7 @@ static inline int64_t tk_c11_regex_find_all_bounds_buf(int64_t re_id, int64_t bu
     TkBuf* b = tk_buf_lookup(buf_h);\n\
     TkArr* a = tk_arr_lookup(out_arr_h);\n\
     if (__builtin_expect(!b || !a, 0)) return 0;\n\
+    a->len = 0;\n\
     int64_t st = off < b->len ? off : b->len;\n\
     int64_t avail = b->len - st;\n\
     int64_t n = len < avail ? len : avail;\n\
@@ -2466,6 +2517,65 @@ static inline int64_t tk_c11_regex_find_all_bounds_buf(int64_t re_id, int64_t bu
     return total;\n\
 }\n\
 #define tk_rt_regex_find_all_bounds_buf tk_c11_regex_find_all_bounds_buf\n",
+                );
+            }
+            if used_intrinsics
+                .iter()
+                .any(|(s, _)| *s == "tk_rt_regex_find_bounds_anchored_buf")
+            {
+                out.push_str(
+                    "extern int64_t tk_rt_regex_find_bounds_anchored_raw(int64_t re_id, const uint8_t* ptr, int64_t len, int64_t start_pos);\n\
+static inline int64_t tk_c11_regex_find_bounds_anchored_buf(int64_t re_id, int64_t buf_h, int64_t off, int64_t len, int64_t start_pos) {\n\
+    if (off < 0 || len < 0 || start_pos < 0) return -1;\n\
+    TkBuf* b = tk_buf_lookup(buf_h);\n\
+    if (__builtin_expect(!b, 0)) return -1;\n\
+    int64_t st = off < b->len ? off : b->len;\n\
+    int64_t avail = b->len - st;\n\
+    int64_t n = len < avail ? len : avail;\n\
+    if (start_pos > n) return -1;\n\
+    return tk_rt_regex_find_bounds_anchored_raw(re_id, b->ptr ? (b->ptr + st) : NULL, n, start_pos);\n\
+}\n\
+#define tk_rt_regex_find_bounds_anchored_buf tk_c11_regex_find_bounds_anchored_buf\n",
+                );
+            }
+            if used_intrinsics.iter().any(|(s, _)| {
+                *s == "tk_rt_regex_captures_bounds_buf"
+                    || *s == "tk_rt_regex_captures_bounds_anchored_buf"
+            }) {
+                out.push_str(
+                    "extern int64_t tk_rt_regex_captures_bounds_raw(int64_t re_id, const uint8_t* ptr, int64_t len, int64_t start_pos, int64_t anchored, int64_t* out_pairs, int64_t out_cap);\n\
+static inline int64_t tk_c11_regex_captures_bounds_impl(int64_t re_id, int64_t buf_h, int64_t off, int64_t len, int64_t start_pos, int64_t anchored, int64_t out_arr_h) {\n\
+    TkArr* a = tk_arr_lookup(out_arr_h);\n\
+    if (a) a->len = 0;\n\
+    if (off < 0 || len < 0 || start_pos < 0 || !a) return 0;\n\
+    TkBuf* b = tk_buf_lookup(buf_h);\n\
+    if (__builtin_expect(!b, 0)) return 0;\n\
+    int64_t st = off < b->len ? off : b->len;\n\
+    int64_t avail = b->len - st;\n\
+    int64_t n = len < avail ? len : avail;\n\
+    if (start_pos > n) return 0;\n\
+    const uint8_t* base = b->ptr ? (b->ptr + st) : NULL;\n\
+    int64_t stack_pairs[256];\n\
+    int64_t ng = tk_rt_regex_captures_bounds_raw(re_id, base, n, start_pos, anchored, stack_pairs, 256);\n\
+    if (ng <= 0) return 0;\n\
+    int64_t need = ng * 2;\n\
+    if (need > a->cap) tk_arr_grow(a, need);\n\
+    if (need <= 256) {\n\
+        memcpy(a->ptr, stack_pairs, (size_t)need * sizeof(int64_t));\n\
+    } else {\n\
+        (void)tk_rt_regex_captures_bounds_raw(re_id, base, n, start_pos, anchored, a->ptr, need);\n\
+    }\n\
+    a->len = need;\n\
+    return ng;\n\
+}\n\
+static inline int64_t tk_c11_regex_captures_bounds_buf(int64_t re_id, int64_t buf_h, int64_t off, int64_t len, int64_t start_pos, int64_t out_arr_h) {\n\
+    return tk_c11_regex_captures_bounds_impl(re_id, buf_h, off, len, start_pos, 0, out_arr_h);\n\
+}\n\
+static inline int64_t tk_c11_regex_captures_bounds_anchored_buf(int64_t re_id, int64_t buf_h, int64_t off, int64_t len, int64_t start_pos, int64_t out_arr_h) {\n\
+    return tk_c11_regex_captures_bounds_impl(re_id, buf_h, off, len, start_pos, 1, out_arr_h);\n\
+}\n\
+#define tk_rt_regex_captures_bounds_buf tk_c11_regex_captures_bounds_buf\n\
+#define tk_rt_regex_captures_bounds_anchored_buf tk_c11_regex_captures_bounds_anchored_buf\n",
                 );
             }
             if used_intrinsics
@@ -3452,6 +3562,9 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                 | "vec_free"
                 | "web_router_match_buf"
                 | "regex_find_all_bounds_buf"
+                | "regex_captures_bounds_buf"
+                | "regex_captures_bounds_anchored_buf"
+                | "net_poll_wait"
                 | "__drop_handle"
         ) || name.starts_with("closure_call")
     };
@@ -3505,6 +3618,7 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                 | "buf_readdir"
                 | "buf_readdir_typed"
                 | "net_read_buf"
+                | "net_read_buf_nb"
                 | "net_udp_recv"
                 | "net_udp_recv_from"
                 | "tls_read_buf"
@@ -3698,11 +3812,14 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                 )?;
             }
         }
-        let num_shards = (total_mir_insts / 1200)
+        let num_shards = (total_mir_insts / 350)
             .clamp(2, max_shards.min(32))
             .min(regular_fn_indices.len());
         let mut shard_fn_lists: Vec<Vec<usize>> = vec![Vec::new(); num_shards];
         shard_inst_loads = vec![0usize; num_shards];
+        // Account for shard 0's `TK_SHARD_IMPL` globals + `tk_init_lits`/`main` weight so LPT
+        // gives the largest non-main user function its own dedicated core instead of piling onto shard 0.
+        shard_inst_loads[0] = (shard0_defs.len() / 24).saturating_add(400);
         // Sort non-tiny functions largest-first (LPT) so huge functions get their own core
         // while keeping `main` in shard 0.
         let mut sorted_reg = regular_fn_indices.clone();
@@ -4262,6 +4379,8 @@ fn emit_fn_impl(
         fn_attrs.push_str("TK_THREADED_DISPATCH_FN ");
     } else if has_dense_switch {
         fn_attrs.push_str("TK_THREADED_FN ");
+    } else if !f.codegen_hints.hot && f.blocks.len() > 350 {
+        fn_attrs.push_str("TK_GIANT_DISPATCH_FN ");
     }
     let emitted_fn_name = if ib_fast_proof.is_some() {
         format!("{}_ibfast", c_fn_name(&f.name))
@@ -4734,7 +4853,12 @@ fn emit_fn_impl(
                             || (callee == "crypto_hmac_sha256_range" && matches!(ai, 0 | 3 | 6))
                             || (callee == "web_router_match_buf" && matches!(ai, 2 | 5))
                             || (callee == "regex_find_bounds_buf" && ai == 1)
-                            || (callee == "regex_find_all_bounds_buf" && matches!(ai, 1 | 4));
+                            || (callee == "regex_find_bounds_anchored_buf" && ai == 1)
+                            || (callee == "regex_find_all_bounds_buf" && matches!(ai, 1 | 4))
+                            || (matches!(
+                                callee.as_str(),
+                                "regex_captures_bounds_buf" | "regex_captures_bounds_anchored_buf"
+                            ) && matches!(ai, 1 | 5));
                         if !non_escaping_arg {
                             mark_vreg_escaped(a, &mut escaped_locals);
                         }
@@ -4791,7 +4915,12 @@ fn emit_fn_impl(
                             || (callee == "crypto_hmac_sha256_range" && matches!(ai, 0 | 3 | 6))
                             || (callee == "web_router_match_buf" && matches!(ai, 2 | 5))
                             || (callee == "regex_find_bounds_buf" && ai == 1)
-                            || (callee == "regex_find_all_bounds_buf" && matches!(ai, 1 | 4));
+                            || (callee == "regex_find_bounds_anchored_buf" && ai == 1)
+                            || (callee == "regex_find_all_bounds_buf" && matches!(ai, 1 | 4))
+                            || (matches!(
+                                callee.as_str(),
+                                "regex_captures_bounds_buf" | "regex_captures_bounds_anchored_buf"
+                            ) && matches!(ai, 1 | 5));
                         if !non_escaping_arg {
                             mark_vreg_escaped(a, &mut escaped_locals);
                         }
@@ -4956,6 +5085,8 @@ fn emit_fn_impl(
                             | "vec_free"
                             | "web_router_match_buf"
                             | "regex_find_all_bounds_buf"
+                            | "regex_captures_bounds_buf"
+                            | "regex_captures_bounds_anchored_buf"
                             | "__drop_handle"
                     )
                 {
@@ -5067,6 +5198,46 @@ fn emit_fn_impl(
             c_ty_for_fn(&l.ty, l.is_inout_ptr, is_exp, structs),
             l.id.0
         );
+    }
+    // Prune `buf_shadows` and `arr_shadows` in huge non-hot functions (>120 BBs) where
+    // reloading shadows across 100+ call sites bloats the CFG and causes quadratic GCC LRA/DF time.
+    if !f.codegen_hints.hot && f.blocks.len() > 350 {
+        buf_shadows.clear();
+        arr_shadows.clear();
+    } else if !f.codegen_hints.hot && f.blocks.len() > 120 {
+        let mut total_calls = 0usize;
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let MirInst::Call { callee, .. } = inst
+                    && (fn_map.contains_key(callee.as_str())
+                        || matches!(
+                            callee.as_str(),
+                            "buf_push"
+                                | "buf_push_str"
+                                | "buf_push_i64"
+                                | "buf_push_buf"
+                                | "buf_resize"
+                                | "buf_clear"
+                                | "net_read_buf"
+                                | "net_read_buf_nb"
+                                | "arr_push"
+                                | "arr_resize"
+                                | "arr_clear"
+                                | "net_poll_wait"
+                        ))
+                {
+                    total_calls += 1;
+                }
+            }
+        }
+        if total_calls > 48 {
+            if buf_shadows.len() * total_calls > 256 {
+                buf_shadows.clear();
+            }
+            if arr_shadows.len() * total_calls > 256 {
+                arr_shadows.clear();
+            }
+        }
     }
     for &lid in &buf_shadows {
         if fresh_unique_bufs.contains(&lid) {
@@ -5772,7 +5943,11 @@ fn emit_fn_impl(
     const MAX_HOT_SHADOW_RELOADS: usize = 8192;
     let is_cold_fn = f.codegen_hints.cold;
     let is_hot_fn = f.codegen_hints.hot;
-    if is_cold_fn {
+    // Huge non-hot dispatchers (>350 basic blocks, e.g. HTTP/S3/SQLite routers) suffer
+    // quadratic GCC LRA/DF compile-time blowups from hundreds of shadow-reload branches across
+    // hundreds of call sites without benefiting at runtime. Skip shadow hoisting on them.
+    let is_giant_dispatcher = !is_hot_fn && f.blocks.len() > 350;
+    if is_cold_fn || is_giant_dispatcher {
         arr_ptr_shadows.clear();
         reassigned_arr_ptr_shadows.clear();
         obj_shadows.clear();
@@ -5790,7 +5965,7 @@ fn emit_fn_impl(
     {
         let cap_k = if is_hot_fn {
             (arr_reload_budget / arr_slot_reload_sites).max(16)
-        } else if has_loops {
+        } else if has_loops && arr_slot_reload_sites <= 64 {
             (arr_reload_budget / arr_slot_reload_sites).max(8)
         } else {
             arr_reload_budget / arr_slot_reload_sites
@@ -5828,7 +6003,7 @@ fn emit_fn_impl(
     {
         let cap_k = if is_hot_fn {
             (obj_reload_budget / obj_slot_reload_sites).max(8)
-        } else if has_loops {
+        } else if has_loops && obj_slot_reload_sites <= 64 {
             (obj_reload_budget / obj_slot_reload_sites).max(4)
         } else {
             obj_reload_budget / obj_slot_reload_sites
@@ -6049,8 +6224,10 @@ fn emit_fn_impl(
         {
             let cap_k = if is_hot_fn {
                 (ofb_budget / obj_field_buf_reload_sites).max(8)
-            } else if has_loops {
+            } else if has_loops && obj_field_buf_reload_sites <= 64 {
                 (ofb_budget / obj_field_buf_reload_sites).max(4)
+            } else if obj_field_buf_reload_sites > 128 {
+                0
             } else {
                 ofb_budget / obj_field_buf_reload_sites
             };
@@ -6162,8 +6339,10 @@ fn emit_fn_impl(
         {
             let cap_k = if is_hot_fn {
                 (ofa_budget / obj_field_arr_reload_sites).max(16)
-            } else if has_loops {
+            } else if has_loops && obj_field_arr_reload_sites <= 64 {
                 (ofa_budget / obj_field_arr_reload_sites).max(8)
+            } else if obj_field_arr_reload_sites > 128 {
+                0
             } else {
                 ofa_budget / obj_field_arr_reload_sites
             };
@@ -6352,6 +6531,17 @@ fn emit_fn_impl(
                             mutated_arr_lids.insert(lid);
                         }
                         if let Some(&of) = scan_of.get(&args[4]) {
+                            mutated_of_arrs.insert(of);
+                        }
+                    } else if matches!(
+                        callee.as_str(),
+                        "regex_captures_bounds_buf" | "regex_captures_bounds_anchored_buf"
+                    ) && args.len() >= 6
+                    {
+                        if let Some(&lid) = vreg_to_local.get(&args[5]) {
+                            mutated_arr_lids.insert(lid);
+                        }
+                        if let Some(&of) = scan_of.get(&args[5]) {
                             mutated_of_arrs.insert(of);
                         }
                     } else if callee == "buf_sha256_hex_range" && args.len() >= 4 {
@@ -8934,6 +9124,46 @@ fn emit_fn_impl(
                                         args[6].0
                                     );
                                 }
+                                // Prune `buf_shadows` and `arr_shadows` in huge non-hot functions (>120 BBs) where
+                                // reloading shadows across 100+ call sites bloats the CFG and causes quadratic GCC LRA/DF time.
+                                if !f.codegen_hints.hot && f.blocks.len() > 350 {
+                                    buf_shadows.clear();
+                                    arr_shadows.clear();
+                                } else if !f.codegen_hints.hot && f.blocks.len() > 120 {
+                                    let mut total_calls = 0usize;
+                                    for bb in &f.blocks {
+                                        for inst in &bb.insts {
+                                            if let MirInst::Call { callee, .. } = inst
+                                                && (fn_map.contains_key(callee.as_str())
+                                                    || matches!(
+                                                        callee.as_str(),
+                                                        "buf_push"
+                                                            | "buf_push_str"
+                                                            | "buf_push_i64"
+                                                            | "buf_push_buf"
+                                                            | "buf_resize"
+                                                            | "buf_clear"
+                                                            | "net_read_buf"
+                                                            | "net_read_buf_nb"
+                                                            | "arr_push"
+                                                            | "arr_resize"
+                                                            | "arr_clear"
+                                                            | "net_poll_wait"
+                                                    ))
+                                            {
+                                                total_calls += 1;
+                                            }
+                                        }
+                                    }
+                                    if total_calls > 48 {
+                                        if buf_shadows.len() * total_calls > 256 {
+                                            buf_shadows.clear();
+                                        }
+                                        if arr_shadows.len() * total_calls > 256 {
+                                            arr_shadows.clear();
+                                        }
+                                    }
+                                }
                                 for &lid in &buf_shadows {
                                     if out_lid == Some(lid)
                                         || (!fresh_unique_bufs.contains(&lid)
@@ -8985,9 +9215,14 @@ fn emit_fn_impl(
                                     None => true,
                                 };
                                 if must_refresh {
+                                    let arr_lk = if f.blocks.len() > 48 {
+                                        "tk_arr_lookup_cold"
+                                    } else {
+                                        "tk_arr_lookup"
+                                    };
                                     let _ = writeln!(
                                         out,
-                                        "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
+                                        "    {{ TkArr* _ta = {arr_lk}(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
                                         lid.0
                                     );
                                 }
@@ -10051,15 +10286,60 @@ fn emit_fn_impl(
                             }
                             // Fall through to shadow refresh below
                             let arg0_lid = args.first().and_then(|a| vreg_to_local.get(a)).copied();
+                            // Prune `buf_shadows` and `arr_shadows` in huge non-hot functions (>120 BBs) where
+                            // reloading shadows across 100+ call sites bloats the CFG and causes quadratic GCC LRA/DF time.
+                            if !f.codegen_hints.hot && f.blocks.len() > 350 {
+                                buf_shadows.clear();
+                                arr_shadows.clear();
+                            } else if !f.codegen_hints.hot && f.blocks.len() > 120 {
+                                let mut total_calls = 0usize;
+                                for bb in &f.blocks {
+                                    for inst in &bb.insts {
+                                        if let MirInst::Call { callee, .. } = inst
+                                            && (fn_map.contains_key(callee.as_str())
+                                                || matches!(
+                                                    callee.as_str(),
+                                                    "buf_push"
+                                                        | "buf_push_str"
+                                                        | "buf_push_i64"
+                                                        | "buf_push_buf"
+                                                        | "buf_resize"
+                                                        | "buf_clear"
+                                                        | "net_read_buf"
+                                                        | "net_read_buf_nb"
+                                                        | "arr_push"
+                                                        | "arr_resize"
+                                                        | "arr_clear"
+                                                        | "net_poll_wait"
+                                                ))
+                                        {
+                                            total_calls += 1;
+                                        }
+                                    }
+                                }
+                                if total_calls > 48 {
+                                    if buf_shadows.len() * total_calls > 256 {
+                                        buf_shadows.clear();
+                                    }
+                                    if arr_shadows.len() * total_calls > 256 {
+                                        arr_shadows.clear();
+                                    }
+                                }
+                            }
                             for &lid in &buf_shadows {
                                 if arg0_lid == Some(lid)
                                     || (!fresh_unique_bufs.contains(&lid)
                                         && arg0_lid
                                             .is_none_or(|a0| !fresh_unique_bufs.contains(&a0)))
                                 {
+                                    let buf_lk = if f.blocks.len() > 48 {
+                                        "tk_buf_lookup_cold"
+                                    } else {
+                                        "tk_buf_lookup"
+                                    };
                                     let _ = writeln!(
                                         out,
-                                        "    {{ TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0; }}",
+                                        "    {{ TkBuf* _tb = {buf_lk}(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0; }}",
                                         lid.0
                                     );
                                 }
@@ -10179,6 +10459,7 @@ fn emit_fn_impl(
                                         | "buf_readdir"
                                         | "buf_readdir_typed"
                                         | "net_read_buf"
+                                        | "net_read_buf_nb"
                                         | "net_udp_recv"
                                         | "net_udp_recv_from"
                                         | "tls_read_buf"
@@ -10208,6 +10489,9 @@ fn emit_fn_impl(
                                         | "vec_free"
                                         | "web_router_match_buf"
                                         | "regex_find_all_bounds_buf"
+                                        | "regex_captures_bounds_buf"
+                                        | "regex_captures_bounds_anchored_buf"
+                                        | "net_poll_wait"
                                         | "__drop_handle"
                                 );
                             let may_touch_arr_slots = (is_user_fn
@@ -10253,6 +10537,7 @@ fn emit_fn_impl(
                                         callee.as_str(),
                                         "__drop_handle"
                                             | "net_read_buf"
+                                            | "net_read_buf_nb"
                                             | "net_udp_recv"
                                             | "net_udp_recv_from"
                                             | "tls_read_buf"
@@ -10275,6 +10560,46 @@ fn emit_fn_impl(
                                         !const_ints.contains_key(a)
                                             && !vreg_to_local.contains_key(a)
                                     });
+                                // Prune `buf_shadows` and `arr_shadows` in huge non-hot functions (>120 BBs) where
+                                // reloading shadows across 100+ call sites bloats the CFG and causes quadratic GCC LRA/DF time.
+                                if !f.codegen_hints.hot && f.blocks.len() > 350 {
+                                    buf_shadows.clear();
+                                    arr_shadows.clear();
+                                } else if !f.codegen_hints.hot && f.blocks.len() > 120 {
+                                    let mut total_calls = 0usize;
+                                    for bb in &f.blocks {
+                                        for inst in &bb.insts {
+                                            if let MirInst::Call { callee, .. } = inst
+                                                && (fn_map.contains_key(callee.as_str())
+                                                    || matches!(
+                                                        callee.as_str(),
+                                                        "buf_push"
+                                                            | "buf_push_str"
+                                                            | "buf_push_i64"
+                                                            | "buf_push_buf"
+                                                            | "buf_resize"
+                                                            | "buf_clear"
+                                                            | "net_read_buf"
+                                                            | "net_read_buf_nb"
+                                                            | "arr_push"
+                                                            | "arr_resize"
+                                                            | "arr_clear"
+                                                            | "net_poll_wait"
+                                                    ))
+                                            {
+                                                total_calls += 1;
+                                            }
+                                        }
+                                    }
+                                    if total_calls > 48 {
+                                        if buf_shadows.len() * total_calls > 256 {
+                                            buf_shadows.clear();
+                                        }
+                                        if arr_shadows.len() * total_calls > 256 {
+                                            arr_shadows.clear();
+                                        }
+                                    }
+                                }
                                 for &lid in &buf_shadows {
                                     let must_refresh = if is_user_fn {
                                         !fresh_unique_bufs.contains(&lid)
@@ -10300,9 +10625,14 @@ fn emit_fn_impl(
                                     if !must_refresh {
                                         continue;
                                     }
+                                    let buf_lk = if f.blocks.len() > 48 {
+                                        "tk_buf_lookup_cold"
+                                    } else {
+                                        "tk_buf_lookup"
+                                    };
                                     let _ = writeln!(
                                         out,
-                                        "    {{ TkBuf* _tb = tk_buf_lookup(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0; }}",
+                                        "    {{ TkBuf* _tb = {buf_lk}(l_{0}); l_{0}_ptr = _tb ? _tb->ptr : NULL; l_{0}_len = _tb ? _tb->len : 0; }}",
                                         lid.0
                                     );
                                 }
@@ -10314,6 +10644,15 @@ fn emit_fn_impl(
                                     args.get(5).and_then(|a| vreg_to_local.get(a)).copied()
                                 } else if callee == "regex_find_all_bounds_buf" {
                                     args.get(4).and_then(|a| vreg_to_local.get(a)).copied()
+                                } else if matches!(
+                                    callee.as_str(),
+                                    "regex_captures_bounds_buf"
+                                        | "regex_captures_bounds_anchored_buf"
+                                ) {
+                                    args.get(5).and_then(|a| vreg_to_local.get(a)).copied()
+                                } else if callee == "net_poll_wait" {
+                                    // Mutates two output arrays (`args[1]` and `args[2]`).
+                                    None
                                 } else {
                                     arg0_lid
                                 };
@@ -10334,9 +10673,14 @@ fn emit_fn_impl(
                                     if !must_refresh {
                                         continue;
                                     }
+                                    let arr_lk = if f.blocks.len() > 48 {
+                                        "tk_arr_lookup_cold"
+                                    } else {
+                                        "tk_arr_lookup"
+                                    };
                                     let _ = writeln!(
                                         out,
-                                        "    {{ TkArr* _ta = tk_arr_lookup(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
+                                        "    {{ TkArr* _ta = {arr_lk}(l_{0}); l_{0}_ptr = _ta ? _ta->ptr : NULL; l_{0}_len = _ta ? _ta->len : 0; }}",
                                         lid.0
                                     );
                                 }

@@ -9,7 +9,7 @@ import std::dom
 
 /// Strict CSP (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'`) + hardened security headers.
 pub fn security_headers() -> Str {
-    return "Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\n"
+    return "Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: https:; media-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\n"
 }
 
 /// Complete CSP-safe HTML5 shell linking `/ui.css`, `/favicon.svg`, and `/boot.js`.
@@ -22,7 +22,7 @@ pub fn page_shell(title: Str, csrf_tok: Str, body_html: Str) -> Str {
 /// Static relative-path HTML shell for zero-backend deployments (GitHub Pages, S3, Cloudflare Pages).
 pub fn page_shell_static(title: Str, body_html: Str) -> Str {
     let safe_title = dom::escape_html(title)
-    return f"<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"./favicon.svg\"><link rel=\"stylesheet\" href=\"./ui.css\"><title>{safe_title}</title></head><body>{body_html}<script src=\"./boot.js\" defer></script></body></html>"
+    return f"<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: https:; media-src 'self' data: https:; connect-src 'self'\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"./favicon.svg\"><link rel=\"stylesheet\" href=\"./ui.css\"><title>{safe_title}</title></head><body>{body_html}<script src=\"./boot.js\" defer></script></body></html>"
 }
 
 /// Register zero-FFI static routes for `/boot.js`, `/ui.css`, `/favicon.svg`, and Brotli-11 `/app.wasm`.
@@ -590,4 +590,74 @@ pub fn df_auto_rows(tbody_sel: Str, table: Str, cols_spec: Str, start_idx: i64, 
     }
     let _ = dom::html_commit(tbody_sel)
     return row_n
+}
+
+/// Persisted Dark / Light theme toggle button with authored sun/moon SVGs (`data-action`).
+pub fn theme_toggle_btn(action: Str) -> Str {
+    let act = dom::escape_html(action)
+    return f"<button type=\"button\" class=\"tk-theme-btn\" data-action=\"{act}\" data-id=\"1\" aria-label=\"Toggle dark or light theme\" title=\"Toggle theme\"><span class=\"tk-ico-sun\" aria-hidden=\"true\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2\"/><path d=\"M12 20v2\"/><path d=\"m4.93 4.93 1.41 1.41\"/><path d=\"m17.66 17.66 1.41 1.41\"/><path d=\"M2 12h2\"/><path d=\"M20 12h2\"/><path d=\"m6.34 17.66-1.41 1.41\"/><path d=\"m19.07 4.93-1.41 1.41\"/></svg></span><span class=\"tk-ico-moon\" aria-hidden=\"true\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z\"/></svg></span></button>"
+}
+
+/// Default Layout 1: AppShell with topbar, sticky left navigation sidebar, and main content area.
+pub fn layout_sidebar(topbar_html: Str, sidebar_html: Str, main_html: Str) -> Str {
+    return f"<header class=\"tk-topbar\">{topbar_html}</header><div class=\"tk-layout-sidebar\"><aside class=\"tk-sidebar\">{sidebar_html}</aside><main class=\"tk-main\">{main_html}</main></div>"
+}
+
+/// Default Layout 2: Balanced two-pane split workspace (`left_html`, `right_html`).
+pub fn layout_split(left_html: Str, right_html: Str) -> Str {
+    return f"<div class=\"tk-layout-split\"><section class=\"tk-bento-cell\">{left_html}</section><section class=\"tk-bento-cell\">{right_html}</section></div>"
+}
+
+/// Default Layout 3: 12-column responsive Bento dashboard grid (`bento_cell(span, html)`).
+pub fn layout_bento(cells_html: Str) -> Str {
+    return f"<div class=\"tk-layout-bento\">{cells_html}</div>"
+}
+
+/// Bento grid cell spanning `span` columns (`3`, `4`, `6`, `8`, or `12`).
+pub fn bento_cell(span: i64, content_html: Str) -> Str {
+    let scls = if span <= 3 {
+        "tk-bento-3"
+    } else if span <= 4 {
+        "tk-bento-4"
+    } else if span <= 6 {
+        "tk-bento-6"
+    } else if span <= 8 {
+        "tk-bento-8"
+    } else {
+        "tk-bento-12"
+    }
+    return f"<section class=\"tk-bento-cell {scls}\">{content_html}</section>"
+}
+
+/// Default Layout 4: Editorial 72ch reader with optional sticky right table of contents.
+pub fn layout_reader(content_html: Str, toc_html: Str) -> Str {
+    if str_len(toc_html) == 0 {
+        return f"<div class=\"tk-layout-reader\"><article class=\"tk-reader-body\">{content_html}</article></div>"
+    }
+    return f"<div class=\"tk-layout-reader\"><article class=\"tk-reader-body\">{content_html}</article><aside class=\"tk-reader-toc\" aria-label=\"On this page\">{toc_html}</aside></div>"
+}
+
+/// Default Layout 5: Horizontal multi-column Kanban workflow board (`kanban_col`).
+pub fn layout_kanban(columns_html: Str) -> Str {
+    return f"<div class=\"tk-layout-kanban\">{columns_html}</div>"
+}
+
+/// Single Kanban column with drag-and-drop `data-drop-zone` and tabular item counter.
+pub fn kanban_col(title: Str, count: i64, drop_zone: Str, cards_html: Str) -> Str {
+    let st = dom::escape_html(title)
+    let dz = dom::escape_html(drop_zone)
+    return f"<section class=\"tk-kanban-col\" data-drop-zone=\"{dz}\"><div class=\"tk-kanban-col-hd\"><span>{st}</span><span class=\"tk-kanban-cnt\">{count}</span></div>{cards_html}</section>"
+}
+
+/// Default Layout 6: Full-viewport AI Chat shell (topbar + thread rail + stream/composer + optional inspector).
+pub fn layout_chat(
+    topbar_html: Str,
+    sidebar_html: Str,
+    main_html: Str,
+    inspector_html: Str,
+) -> Str {
+    if str_len(inspector_html) == 0 {
+        return f"<div class=\"tk-chat-app\"><header class=\"tk-topbar\">{topbar_html}</header><div class=\"tk-chat-shell no-inspector\"><aside class=\"tk-chat-sidebar\">{sidebar_html}</aside><main class=\"tk-chat-main\">{main_html}</main></div></div>"
+    }
+    return f"<div class=\"tk-chat-app\"><header class=\"tk-topbar\">{topbar_html}</header><div class=\"tk-chat-shell\"><aside class=\"tk-chat-sidebar\">{sidebar_html}</aside><main class=\"tk-chat-main\">{main_html}</main><aside class=\"tk-chat-inspector\">{inspector_html}</aside></div></div>"
 }

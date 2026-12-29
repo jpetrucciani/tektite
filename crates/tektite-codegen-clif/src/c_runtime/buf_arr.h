@@ -50,6 +50,11 @@ static void tk_wsa_init(void) {
 #include <netinet/tcp.h>
 #include <netdb.h>
 #include <poll.h>
+#ifdef __linux__
+#include <sys/epoll.h>
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+#include <sys/event.h>
+#endif
 static inline int tk_socket_cloexec(int domain, int type, int proto) {
 #ifdef SOCK_CLOEXEC
     int s = socket(domain, type | SOCK_CLOEXEC, proto);
@@ -3549,6 +3554,243 @@ static TK_NOINLINE int64_t tk_net_tcp_port(int64_t fd) {
     }
     return -1;
 }
+
+#ifdef TK_HAS_RT_DROP
+static TK_NOINLINE int64_t tk_net_tcp_listen_reuseport(int64_t host_id, int64_t port, int64_t backlog) {
+    return tk_net_tcp_listen(host_id, port, backlog);
+}
+#endif
+
+static TK_NOINLINE int64_t tk_net_set_nonblock(int64_t fd, int64_t nonblock) {
+    if (fd < 0) return 0;
+    u_long mode = nonblock ? 1 : 0;
+    return ioctlsocket((SOCKET)fd, FIONBIO, &mode) == 0 ? 1 : 0;
+}
+
+static TK_NOINLINE int64_t tk_net_tcp_accept_nb(int64_t listen_fd) {
+    if (listen_fd < 0) return -1;
+    SOCKET c = accept((SOCKET)listen_fd, NULL, NULL);
+    if (c == INVALID_SOCKET) {
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK) return -2;
+        return -1;
+    }
+    u_long mode = 1;
+    (void)ioctlsocket(c, FIONBIO, &mode);
+    BOOL one = TRUE;
+    (void)setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
+    return (int64_t)c;
+}
+
+static TK_NOINLINE int64_t tk_net_read_buf_nb(int64_t fd, int64_t buf_h, int64_t max_bytes) {
+    if (fd < 0 || max_bytes <= 0 || max_bytes > (64LL << 20)) return -1;
+    TkBuf* b = tk_buf_lookup(buf_h);
+    if (!b) return -1;
+    if (max_bytes > b->cap - b->len) tk_buf_grow(b, b->len + max_bytes);
+    int n = recv((SOCKET)fd, (char*)(b->ptr + b->len), (int)max_bytes, 0);
+    if (n < 0) {
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK) return -2;
+        return -1;
+    }
+    b->len += (int64_t)n;
+    return (int64_t)n;
+}
+
+static TK_NOINLINE int64_t tk_net_write_buf_nb(int64_t fd, int64_t buf_h, int64_t off, int64_t len) {
+    if (fd < 0) return -1;
+    TkBuf* b = tk_buf_lookup(buf_h);
+    if (!b) return -1;
+    if (off < 0 || len <= 0 || off >= b->len) return 0;
+    int64_t avail = b->len - off;
+    int64_t rem = len < avail ? len : avail;
+    if (rem > (1LL << 30)) rem = (1LL << 30);
+    int n = send((SOCKET)fd, (const char*)(b->ptr + off), (int)rem, 0);
+    if (n < 0) {
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK) return -2;
+        return -1;
+    }
+    return (int64_t)n;
+}
+
+typedef struct {
+    int64_t fd;
+    int64_t token;
+    int64_t events;
+} TkWinPollEntry;
+
+typedef struct {
+    uint64_t gen;
+    int alive;
+    TkWinPollEntry* entries;
+    int64_t len;
+    int64_t cap;
+} TkWinPollSlot;
+
+#define TK_WIN_POLL_SLOTS 4096
+TK_GLOBAL_NOINIT(TkWinPollSlot tk_win_poll_slots[TK_WIN_POLL_SLOTS]);
+TK_GLOBAL(SRWLOCK tk_win_poll_mu, SRWLOCK_INIT);
+
+static TK_NOINLINE int64_t tk_net_poll_new(void) {
+    tk_wsa_init();
+    AcquireSRWLockExclusive(&tk_win_poll_mu);
+    for (int64_t i = 1; i < TK_WIN_POLL_SLOTS; i++) {
+        if (!tk_win_poll_slots[i].alive) {
+            uint64_t g = tk_win_poll_slots[i].gen + 1;
+            if (g == 0) g = 1;
+            tk_win_poll_slots[i].gen = g;
+            tk_win_poll_slots[i].alive = 1;
+            tk_win_poll_slots[i].len = 0;
+            ReleaseSRWLockExclusive(&tk_win_poll_mu);
+            return (int64_t)((g << 16) | (uint64_t)i);
+        }
+    }
+    ReleaseSRWLockExclusive(&tk_win_poll_mu);
+    return -1;
+}
+
+static TK_NOINLINE int64_t tk_net_poll_add(int64_t poller, int64_t fd, int64_t token, int64_t events) {
+    if (poller <= 0 || fd < 0) return 0;
+    uint64_t idx = (uint64_t)poller & 0xFFFFULL;
+    uint64_t g = (uint64_t)poller >> 16;
+    if (idx == 0 || idx >= TK_WIN_POLL_SLOTS || g == 0) return 0;
+    (void)tk_net_set_nonblock(fd, 1);
+    AcquireSRWLockExclusive(&tk_win_poll_mu);
+    TkWinPollSlot* s = &tk_win_poll_slots[idx];
+    if (!s->alive || s->gen != g) { ReleaseSRWLockExclusive(&tk_win_poll_mu); return 0; }
+    for (int64_t i = 0; i < s->len; i++) {
+        if (s->entries[i].fd == fd) {
+            s->entries[i].token = token;
+            s->entries[i].events = events;
+            ReleaseSRWLockExclusive(&tk_win_poll_mu);
+            return 1;
+        }
+    }
+    if (s->len >= s->cap) {
+        int64_t nc = s->cap > 0 ? s->cap * 2 : 32;
+        TkWinPollEntry* ne = (TkWinPollEntry*)realloc(s->entries, (size_t)nc * sizeof(TkWinPollEntry));
+        if (!ne) { ReleaseSRWLockExclusive(&tk_win_poll_mu); return 0; }
+        s->entries = ne;
+        s->cap = nc;
+    }
+    s->entries[s->len].fd = fd;
+    s->entries[s->len].token = token;
+    s->entries[s->len].events = events;
+    s->len++;
+    ReleaseSRWLockExclusive(&tk_win_poll_mu);
+    return 1;
+}
+
+static TK_NOINLINE int64_t tk_net_poll_mod(int64_t poller, int64_t fd, int64_t token, int64_t events) {
+    if (poller <= 0 || fd < 0) return 0;
+    uint64_t idx = (uint64_t)poller & 0xFFFFULL;
+    uint64_t g = (uint64_t)poller >> 16;
+    if (idx == 0 || idx >= TK_WIN_POLL_SLOTS || g == 0) return 0;
+    AcquireSRWLockExclusive(&tk_win_poll_mu);
+    TkWinPollSlot* s = &tk_win_poll_slots[idx];
+    if (!s->alive || s->gen != g) { ReleaseSRWLockExclusive(&tk_win_poll_mu); return 0; }
+    for (int64_t i = 0; i < s->len; i++) {
+        if (s->entries[i].fd == fd) {
+            s->entries[i].token = token;
+            s->entries[i].events = events;
+            ReleaseSRWLockExclusive(&tk_win_poll_mu);
+            return 1;
+        }
+    }
+    ReleaseSRWLockExclusive(&tk_win_poll_mu);
+    return 0;
+}
+
+static TK_NOINLINE int64_t tk_net_poll_del(int64_t poller, int64_t fd) {
+    if (poller <= 0 || fd < 0) return 0;
+    uint64_t idx = (uint64_t)poller & 0xFFFFULL;
+    uint64_t g = (uint64_t)poller >> 16;
+    if (idx == 0 || idx >= TK_WIN_POLL_SLOTS || g == 0) return 0;
+    AcquireSRWLockExclusive(&tk_win_poll_mu);
+    TkWinPollSlot* s = &tk_win_poll_slots[idx];
+    if (!s->alive || s->gen != g) { ReleaseSRWLockExclusive(&tk_win_poll_mu); return 0; }
+    for (int64_t i = 0; i < s->len; i++) {
+        if (s->entries[i].fd == fd) {
+            s->entries[i] = s->entries[s->len - 1];
+            s->len--;
+            ReleaseSRWLockExclusive(&tk_win_poll_mu);
+            return 1;
+        }
+    }
+    ReleaseSRWLockExclusive(&tk_win_poll_mu);
+    return 0;
+}
+
+static TK_NOINLINE int64_t tk_net_poll_wait(int64_t poller, int64_t out_tokens_h, int64_t out_events_h, int64_t max_events, int64_t timeout_ms) {
+    TkArr* tok_a = tk_arr_lookup(out_tokens_h);
+    TkArr* ev_a = tk_arr_lookup(out_events_h);
+    if (tok_a) tok_a->len = 0;
+    if (ev_a) ev_a->len = 0;
+    if (poller <= 0 || !tok_a || !ev_a) return -1;
+    uint64_t idx = (uint64_t)poller & 0xFFFFULL;
+    uint64_t g = (uint64_t)poller >> 16;
+    if (idx == 0 || idx >= TK_WIN_POLL_SLOTS || g == 0) return -1;
+    int64_t limit = max_events < 1 ? 1 : (max_events > 4096 ? 4096 : max_events);
+    AcquireSRWLockExclusive(&tk_win_poll_mu);
+    TkWinPollSlot* s = &tk_win_poll_slots[idx];
+    if (!s->alive || s->gen != g) { ReleaseSRWLockExclusive(&tk_win_poll_mu); return -1; }
+    int64_t nent = s->len;
+    TkWinPollEntry* snap = NULL;
+    if (nent > 0) {
+        snap = (TkWinPollEntry*)malloc((size_t)nent * sizeof(TkWinPollEntry));
+        if (snap) memcpy(snap, s->entries, (size_t)nent * sizeof(TkWinPollEntry));
+    }
+    ReleaseSRWLockExclusive(&tk_win_poll_mu);
+    if (nent == 0) {
+        if (timeout_ms > 0) Sleep((DWORD)(timeout_ms > 2147483647LL ? 2147483647LL : timeout_ms));
+        return 0;
+    }
+    if (!snap) return -1;
+    WSAPOLLFD* pfds = (WSAPOLLFD*)malloc((size_t)nent * sizeof(WSAPOLLFD));
+    if (!pfds) { free(snap); return -1; }
+    for (int64_t i = 0; i < nent; i++) {
+        pfds[i].fd = (SOCKET)snap[i].fd;
+        SHORT evm = 0;
+        if (snap[i].events & 1) evm |= POLLIN;
+        if (snap[i].events & 2) evm |= POLLOUT;
+        pfds[i].events = evm;
+        pfds[i].revents = 0;
+    }
+    INT tms = timeout_ms < 0 ? -1 : (timeout_ms > 2147483647LL ? 2147483647 : (INT)timeout_ms);
+    int r = WSAPoll(pfds, (ULONG)nent, tms);
+    if (r <= 0) { free(pfds); free(snap); return r < 0 ? -1 : 0; }
+    int64_t out_n = 0;
+    for (int64_t i = 0; i < nent && out_n < limit; i++) {
+        if (pfds[i].revents != 0) {
+            int64_t mask = 0;
+            if (pfds[i].revents & POLLIN) mask |= 1;
+            if (pfds[i].revents & POLLOUT) mask |= 2;
+            if (pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) mask |= 4;
+            tk_arr_push_ptr(tok_a, snap[i].token);
+            tk_arr_push_ptr(ev_a, mask);
+            out_n++;
+        }
+    }
+    free(pfds);
+    free(snap);
+    return out_n;
+}
+
+static TK_NOINLINE int64_t tk_net_poll_free(int64_t poller) {
+    if (poller <= 0) return 0;
+    uint64_t idx = (uint64_t)poller & 0xFFFFULL;
+    uint64_t g = (uint64_t)poller >> 16;
+    if (idx == 0 || idx >= TK_WIN_POLL_SLOTS || g == 0) return 0;
+    AcquireSRWLockExclusive(&tk_win_poll_mu);
+    TkWinPollSlot* s = &tk_win_poll_slots[idx];
+    if (!s->alive || s->gen != g) { ReleaseSRWLockExclusive(&tk_win_poll_mu); return 0; }
+    s->alive = 0;
+    s->len = 0;
+    if (s->entries) { free(s->entries); s->entries = NULL; s->cap = 0; }
+    ReleaseSRWLockExclusive(&tk_win_poll_mu);
+    return 1;
+}
 #else
 static TK_NOINLINE int64_t tk_net_tcp_set_timeout(int64_t fd, int64_t timeout_ms) {
     if (fd < 0 || fd > 2147483647LL) return 0;
@@ -3981,6 +4223,560 @@ static TK_NOINLINE int64_t tk_net_tcp_port(int64_t fd) {
         return (int64_t)ntohs(((struct sockaddr_in6*)&ss)->sin6_port);
     }
     return -1;
+}
+
+#ifdef TK_HAS_RT_DROP
+static TK_NOINLINE int64_t tk_net_tcp_listen_reuseport(int64_t host_id, int64_t port, int64_t backlog) {
+    char hbuf[512];
+    int64_t hlen = tk_rt_str_copy_to_buf(host_id, (uint8_t*)hbuf, (int64_t)sizeof(hbuf) - 1);
+    if (hlen < 0 || hlen >= (int64_t)sizeof(hbuf) || port < 0 || port > 65535) return -1;
+    if (hlen > 0 && memchr(hbuf, 0, (size_t)hlen) != NULL) return -1;
+    hbuf[hlen] = '\0';
+    int bl = backlog <= 0 ? 1024 : (backlog > 65535 ? 65535 : (int)backlog);
+    char pbuf[16];
+    snprintf(pbuf, sizeof(pbuf), "%lld", (long long)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(hlen > 0 ? hbuf : NULL, pbuf, &hints, &res) != 0 || !res) return -1;
+    int fd = -1;
+    for (struct addrinfo* rp = res; rp; rp = rp->ai_next) {
+        int s = tk_socket_cloexec(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (s < 0) continue;
+        int one = 1;
+        (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+        (void)setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+        if (bind(s, rp->ai_addr, rp->ai_addrlen) == 0 && listen(s, bl) == 0) {
+            fd = s;
+            break;
+        }
+        close(s);
+    }
+    freeaddrinfo(res);
+    return (int64_t)fd;
+}
+#endif
+
+static TK_NOINLINE int64_t tk_net_set_nonblock(int64_t fd, int64_t nonblock) {
+    if (fd < 0 || fd > 2147483647LL) return 0;
+    int flags = fcntl((int)fd, F_GETFL, 0);
+    if (flags < 0) return 0;
+    int nflags = nonblock ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+    if (nflags == flags) return 1;
+    return fcntl((int)fd, F_SETFL, nflags) == 0 ? 1 : 0;
+}
+
+static TK_NOINLINE int64_t tk_net_tcp_accept_nb(int64_t listen_fd) {
+    if (listen_fd < 0 || listen_fd > 2147483647LL) return -1;
+    int c;
+#if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+    do { c = accept4((int)listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
+#else
+    do { c = accept((int)listen_fd, NULL, NULL); } while (c < 0 && errno == EINTR);
+    if (c >= 0) {
+        (void)fcntl(c, F_SETFD, FD_CLOEXEC);
+        (void)tk_net_set_nonblock((int64_t)c, 1);
+    }
+#endif
+    if (c < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return -2;
+        return -1;
+    }
+    int nodelay = 1;
+    (void)setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+#ifdef TCP_QUICKACK
+    (void)setsockopt(c, IPPROTO_TCP, TCP_QUICKACK, &nodelay, sizeof(nodelay));
+#endif
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &nodelay, sizeof(nodelay));
+#endif
+    return (int64_t)c;
+}
+
+static TK_NOINLINE int64_t tk_net_read_buf_nb(int64_t fd, int64_t buf_h, int64_t max_bytes) {
+    if (fd < 0 || fd > 2147483647LL || max_bytes <= 0 || max_bytes > (64LL << 20)) return -1;
+    TkBuf* b = tk_buf_lookup(buf_h);
+    if (!b) return -1;
+    if (max_bytes > b->cap - b->len) tk_buf_grow(b, b->len + max_bytes);
+    uint8_t* dst = b->ptr + b->len;
+    ssize_t nr;
+#ifdef MSG_DONTWAIT
+    do { nr = recv((int)fd, dst, (size_t)max_bytes, MSG_DONTWAIT); } while (nr < 0 && errno == EINTR);
+    if (nr < 0 && errno == ENOTSOCK) {
+        do { nr = read((int)fd, dst, (size_t)max_bytes); } while (nr < 0 && errno == EINTR);
+    }
+#else
+    do { nr = read((int)fd, dst, (size_t)max_bytes); } while (nr < 0 && errno == EINTR);
+#endif
+    if (nr < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return -2;
+        return -1;
+    }
+    b->len += (int64_t)nr;
+    return (int64_t)nr;
+}
+
+static TK_NOINLINE int64_t tk_net_write_buf_nb(int64_t fd, int64_t buf_h, int64_t off, int64_t len) {
+    if (fd < 0 || fd > 2147483647LL) return -1;
+    TkBuf* b = tk_buf_lookup(buf_h);
+    if (!b) return -1;
+    if (off < 0 || len <= 0 || off >= b->len) return 0;
+    int64_t avail = b->len - off;
+    int64_t rem = len < avail ? len : avail;
+    if (rem > (1LL << 30)) rem = (1LL << 30);
+    ssize_t nw;
+#if defined(MSG_NOSIGNAL) && defined(MSG_DONTWAIT)
+    do { nw = send((int)fd, b->ptr + off, (size_t)rem, MSG_NOSIGNAL | MSG_DONTWAIT); } while (nw < 0 && errno == EINTR);
+    if (nw < 0 && errno == ENOTSOCK) {
+        do { nw = write((int)fd, b->ptr + off, (size_t)rem); } while (nw < 0 && errno == EINTR);
+    }
+#elif defined(MSG_DONTWAIT)
+    do { nw = send((int)fd, b->ptr + off, (size_t)rem, MSG_DONTWAIT); } while (nw < 0 && errno == EINTR);
+    if (nw < 0 && errno == ENOTSOCK) {
+        do { nw = write((int)fd, b->ptr + off, (size_t)rem); } while (nw < 0 && errno == EINTR);
+    }
+#else
+    do { nw = write((int)fd, b->ptr + off, (size_t)rem); } while (nw < 0 && errno == EINTR);
+#endif
+    if (nw < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return -2;
+        return -1;
+    }
+    return (int64_t)nw;
+}
+
+#if !defined(__linux__) && !(defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__))
+typedef struct {
+    int fd;
+    int64_t token;
+    int64_t events;
+} TkPosixPollEntry;
+#endif
+
+/* Generational lock-free reactor slot table.
+ * state layout: bits [63:2] = generation (>= 1), bits [1:0] = status (0=FREE, 1=LIVE, 2=CLOSING, 3=INIT).
+ * Handle layout: (gen << 16) | slot_idx (slot_idx in 1..4095, handle > 0).
+ */
+typedef struct {
+#ifdef TK_MT
+    _Atomic uint64_t state;
+    _Atomic int32_t active_ops;
+#else
+    uint64_t state;
+    int32_t active_ops;
+#endif
+    int rfd;
+#if !defined(__linux__) && !(defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__))
+    TkPosixPollEntry* entries;
+    int64_t len;
+    int64_t cap;
+#endif
+} TkPollSlot;
+
+#define TK_POLL_SLOTS 4096
+TK_GLOBAL_NOINIT(TkPollSlot tk_poll_slots[TK_POLL_SLOTS]);
+
+static inline void tk_poll_teardown_owned(TkPollSlot* s, uint64_t next_gen) {
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    if (s->rfd >= 0) {
+        close(s->rfd);
+        s->rfd = -1;
+    }
+#else
+    if (s->entries) {
+        free(s->entries);
+        s->entries = NULL;
+    }
+    s->len = 0;
+    s->cap = 0;
+    s->rfd = -1;
+#endif
+#ifdef TK_MT
+    atomic_store_explicit(&s->state, (next_gen << 2) | 0ULL, memory_order_release);
+#else
+    s->state = (next_gen << 2) | 0ULL;
+#endif
+}
+
+static inline void tk_poll_unpin(TkPollSlot* s) {
+#ifdef TK_MT
+    int32_t prev = atomic_fetch_sub_explicit(&s->active_ops, 1, memory_order_seq_cst);
+    if (prev == 1) {
+        uint64_t st = atomic_load_explicit(&s->state, memory_order_seq_cst);
+        if ((st & 3ULL) == 2ULL) {
+            uint64_t ng = (st >> 2) + 1ULL;
+            if (ng == 0 || ng >= (1ULL << 46)) ng = 1ULL;
+            uint64_t claim = (ng << 2) | 3ULL;
+            if (atomic_compare_exchange_strong_explicit(&s->state, &st, claim, memory_order_acq_rel, memory_order_acquire)) {
+                tk_poll_teardown_owned(s, ng);
+            }
+        }
+    }
+#else
+    s->active_ops--;
+    if (s->active_ops == 0 && (s->state & 3ULL) == 2ULL) {
+        uint64_t ng = (s->state >> 2) + 1ULL;
+        if (ng == 0 || ng >= (1ULL << 46)) ng = 1ULL;
+        s->state = (ng << 2) | 3ULL;
+        tk_poll_teardown_owned(s, ng);
+    }
+#endif
+}
+
+static inline TkPollSlot* tk_poll_pin(int64_t handle) {
+    if (handle <= 0) return NULL;
+    uint64_t idx = (uint64_t)handle & 0xFFFFULL;
+    uint64_t g = (uint64_t)handle >> 16;
+    if (idx == 0 || idx >= TK_POLL_SLOTS || g == 0) return NULL;
+    TkPollSlot* s = &tk_poll_slots[idx];
+    uint64_t expect = (g << 2) | 1ULL;
+#ifdef TK_MT
+    if (atomic_load_explicit(&s->state, memory_order_acquire) != expect) return NULL;
+    atomic_fetch_add_explicit(&s->active_ops, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&s->state, memory_order_seq_cst) != expect) {
+        tk_poll_unpin(s);
+        return NULL;
+    }
+    return s;
+#else
+    if (s->state != expect) return NULL;
+    s->active_ops++;
+    return s;
+#endif
+}
+
+static TK_NOINLINE int64_t tk_net_poll_new(void) {
+    int rfd = 0;
+#ifdef __linux__
+    rfd = epoll_create1(EPOLL_CLOEXEC);
+    if (rfd < 0) return -1;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    rfd = kqueue();
+    if (rfd < 0) return -1;
+    (void)fcntl(rfd, F_SETFD, FD_CLOEXEC);
+#endif
+    for (uint64_t i = 1; i < TK_POLL_SLOTS; i++) {
+        TkPollSlot* s = &tk_poll_slots[i];
+#ifdef TK_MT
+        uint64_t st = atomic_load_explicit(&s->state, memory_order_acquire);
+        if ((st & 3ULL) != 0ULL) continue;
+        if (atomic_load_explicit(&s->active_ops, memory_order_acquire) != 0) continue;
+        uint64_t g = (st >> 2);
+        if (g == 0 || g >= (1ULL << 46)) g = 1ULL;
+        uint64_t init_st = (g << 2) | 3ULL;
+        if (!atomic_compare_exchange_strong_explicit(&s->state, &st, init_st, memory_order_acq_rel, memory_order_relaxed)) {
+            continue;
+        }
+        s->rfd = rfd;
+        atomic_store_explicit(&s->state, (g << 2) | 1ULL, memory_order_release);
+        return (int64_t)((g << 16) | i);
+#else
+        if ((s->state & 3ULL) != 0ULL) continue;
+        uint64_t g = (s->state >> 2);
+        if (g == 0 || g >= (1ULL << 46)) g = 1ULL;
+        s->rfd = rfd;
+        s->state = (g << 2) | 1ULL;
+        return (int64_t)((g << 16) | i);
+#endif
+    }
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    close(rfd);
+#endif
+    return -1;
+}
+
+static TK_NOINLINE int64_t tk_net_poll_add(int64_t poller, int64_t fd, int64_t token, int64_t events) {
+    if (fd < 0 || fd > 2147483647LL) return 0;
+    TkPollSlot* s = tk_poll_pin(poller);
+    if (!s) return 0;
+    (void)tk_net_set_nonblock(fd, 1);
+    int64_t ok = 0;
+#ifdef __linux__
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    uint32_t mask = 0;
+    if (events & 1) mask |= EPOLLIN;
+    if (events & 2) mask |= EPOLLOUT;
+#ifdef EPOLLRDHUP
+    mask |= EPOLLRDHUP;
+#endif
+    ev.events = mask;
+    ev.data.u64 = (uint64_t)token;
+    if (epoll_ctl(s->rfd, EPOLL_CTL_ADD, (int)fd, &ev) == 0) {
+        ok = 1;
+    } else if (errno == EEXIST && epoll_ctl(s->rfd, EPOLL_CTL_MOD, (int)fd, &ev) == 0) {
+        ok = 1;
+    }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    struct kevent chg[2];
+    int nchg = 0;
+    EV_SET(&chg[nchg++], (uintptr_t)fd, EVFILT_READ, (events & 1) ? (EV_ADD | EV_ENABLE) : EV_DELETE, 0, 0, (void*)(intptr_t)token);
+    EV_SET(&chg[nchg++], (uintptr_t)fd, EVFILT_WRITE, (events & 2) ? (EV_ADD | EV_ENABLE) : EV_DELETE, 0, 0, (void*)(intptr_t)token);
+    for (int ci = 0; ci < nchg; ci++) {
+        if (kevent(s->rfd, &chg[ci], 1, NULL, 0, NULL) == 0) {
+            if ((ci == 0 && (events & 1)) || (ci == 1 && (events & 2))) ok = 1;
+        }
+    }
+    if ((events & 3) == 0) ok = 1;
+#else
+    for (int64_t i = 0; i < s->len; i++) {
+        if (s->entries[i].fd == (int)fd) {
+            s->entries[i].token = token;
+            s->entries[i].events = events;
+            tk_poll_unpin(s);
+            return 1;
+        }
+    }
+    if (s->len >= s->cap) {
+        int64_t nc = s->cap > 0 ? s->cap * 2 : 32;
+        TkPosixPollEntry* ne = (TkPosixPollEntry*)realloc(s->entries, (size_t)nc * sizeof(TkPosixPollEntry));
+        if (!ne) { tk_poll_unpin(s); return 0; }
+        s->entries = ne;
+        s->cap = nc;
+    }
+    s->entries[s->len].fd = (int)fd;
+    s->entries[s->len].token = token;
+    s->entries[s->len].events = events;
+    s->len++;
+    ok = 1;
+#endif
+    tk_poll_unpin(s);
+    return ok;
+}
+
+static TK_NOINLINE int64_t tk_net_poll_mod(int64_t poller, int64_t fd, int64_t token, int64_t events) {
+    if (fd < 0 || fd > 2147483647LL) return 0;
+    TkPollSlot* s = tk_poll_pin(poller);
+    if (!s) return 0;
+    int64_t ok = 0;
+#ifdef __linux__
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    uint32_t mask = 0;
+    if (events & 1) mask |= EPOLLIN;
+    if (events & 2) mask |= EPOLLOUT;
+#ifdef EPOLLRDHUP
+    mask |= EPOLLRDHUP;
+#endif
+    ev.events = mask;
+    ev.data.u64 = (uint64_t)token;
+    if (epoll_ctl(s->rfd, EPOLL_CTL_MOD, (int)fd, &ev) == 0) ok = 1;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    struct kevent chg[2];
+    EV_SET(&chg[0], (uintptr_t)fd, EVFILT_READ, (events & 1) ? (EV_ADD | EV_ENABLE) : EV_DELETE, 0, 0, (void*)(intptr_t)token);
+    EV_SET(&chg[1], (uintptr_t)fd, EVFILT_WRITE, (events & 2) ? (EV_ADD | EV_ENABLE) : EV_DELETE, 0, 0, (void*)(intptr_t)token);
+    for (int ci = 0; ci < 2; ci++) {
+        if (kevent(s->rfd, &chg[ci], 1, NULL, 0, NULL) == 0) {
+            if ((ci == 0 && (events & 1)) || (ci == 1 && (events & 2))) ok = 1;
+        }
+    }
+    if ((events & 3) == 0) ok = 1;
+#else
+    for (int64_t i = 0; i < s->len; i++) {
+        if (s->entries[i].fd == (int)fd) {
+            s->entries[i].token = token;
+            s->entries[i].events = events;
+            ok = 1;
+            break;
+        }
+    }
+#endif
+    tk_poll_unpin(s);
+    return ok;
+}
+
+static TK_NOINLINE int64_t tk_net_poll_del(int64_t poller, int64_t fd) {
+    if (fd < 0 || fd > 2147483647LL) return 0;
+    TkPollSlot* s = tk_poll_pin(poller);
+    if (!s) return 0;
+    int64_t ok = 0;
+#ifdef __linux__
+    if (epoll_ctl(s->rfd, EPOLL_CTL_DEL, (int)fd, NULL) == 0) ok = 1;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    struct kevent chg[2];
+    EV_SET(&chg[0], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    EV_SET(&chg[1], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+    if (kevent(s->rfd, &chg[0], 1, NULL, 0, NULL) == 0) ok = 1;
+    if (kevent(s->rfd, &chg[1], 1, NULL, 0, NULL) == 0) ok = 1;
+#else
+    for (int64_t i = 0; i < s->len; i++) {
+        if (s->entries[i].fd == (int)fd) {
+            s->entries[i] = s->entries[s->len - 1];
+            s->len--;
+            ok = 1;
+            break;
+        }
+    }
+#endif
+    tk_poll_unpin(s);
+    return ok;
+}
+
+static TK_NOINLINE int64_t tk_net_poll_wait(int64_t poller, int64_t out_tokens_h, int64_t out_events_h, int64_t max_events, int64_t timeout_ms) {
+    TkArr* tok_a = tk_arr_lookup(out_tokens_h);
+    TkArr* ev_a = tk_arr_lookup(out_events_h);
+    if (tok_a) tok_a->len = 0;
+    if (ev_a) ev_a->len = 0;
+    if (!tok_a || !ev_a) return -1;
+    TkPollSlot* s = tk_poll_pin(poller);
+    if (!s) return -1;
+    int64_t limit = max_events < 1 ? 1 : (max_events > 4096 ? 4096 : max_events);
+    int64_t out_n = 0;
+#ifdef __linux__
+    struct epoll_event stack_evs[256];
+    struct epoll_event* evs = stack_evs;
+    if (limit > 256) {
+        evs = (struct epoll_event*)malloc((size_t)limit * sizeof(struct epoll_event));
+        if (!evs) { tk_poll_unpin(s); return -1; }
+    }
+    int tms = timeout_ms < 0 ? -1 : (timeout_ms > 2147483647LL ? 2147483647 : (int)timeout_ms);
+    int nr = epoll_wait(s->rfd, evs, (int)limit, tms);
+    if (nr < 0) {
+        int saved_err = errno;
+        if (evs != stack_evs) free(evs);
+        tk_poll_unpin(s);
+        return saved_err == EINTR ? 0 : -1;
+    }
+    if (nr > 0) {
+        if (tok_a->cap < nr) tk_arr_grow(tok_a, (int64_t)nr);
+        if (ev_a->cap < nr) tk_arr_grow(ev_a, (int64_t)nr);
+        for (int i = 0; i < nr; i++) {
+            uint32_t e = evs[i].events;
+            int64_t mask = 0;
+            if (e & EPOLLIN) mask |= 1;
+            if (e & EPOLLOUT) mask |= 2;
+#ifdef EPOLLRDHUP
+            if (e & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) mask |= 4;
+#else
+            if (e & (EPOLLERR | EPOLLHUP)) mask |= 4;
+#endif
+            tok_a->ptr[i] = (int64_t)evs[i].data.u64;
+            ev_a->ptr[i] = mask;
+        }
+        tok_a->len = (int64_t)nr;
+        ev_a->len = (int64_t)nr;
+        out_n = (int64_t)nr;
+    }
+    if (evs != stack_evs) free(evs);
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    struct kevent stack_evs[256];
+    struct kevent* evs = stack_evs;
+    if (limit > 256) {
+        evs = (struct kevent*)malloc((size_t)limit * sizeof(struct kevent));
+        if (!evs) { tk_poll_unpin(s); return -1; }
+    }
+    struct timespec ts;
+    struct timespec* tsp = NULL;
+    if (timeout_ms >= 0) {
+        ts.tv_sec = (time_t)(timeout_ms / 1000);
+        ts.tv_nsec = (long)((timeout_ms % 1000) * 1000000LL);
+        tsp = &ts;
+    }
+    int nr = kevent(s->rfd, NULL, 0, evs, (int)limit, tsp);
+    if (nr < 0) {
+        int saved_err = errno;
+        if (evs != stack_evs) free(evs);
+        tk_poll_unpin(s);
+        return saved_err == EINTR ? 0 : -1;
+    }
+    if (nr > 0) {
+        if (tok_a->cap < nr) tk_arr_grow(tok_a, (int64_t)nr);
+        if (ev_a->cap < nr) tk_arr_grow(ev_a, (int64_t)nr);
+        for (int i = 0; i < nr; i++) {
+            int64_t mask = 0;
+            if (evs[i].filter == EVFILT_READ) mask |= 1;
+            if (evs[i].filter == EVFILT_WRITE) mask |= 2;
+            if (evs[i].flags & (EV_EOF | EV_ERROR)) mask |= 4;
+            tok_a->ptr[i] = (int64_t)(intptr_t)evs[i].udata;
+            ev_a->ptr[i] = mask;
+        }
+        tok_a->len = (int64_t)nr;
+        ev_a->len = (int64_t)nr;
+        out_n = (int64_t)nr;
+    }
+    if (evs != stack_evs) free(evs);
+#else
+    if (s->len == 0) {
+        if (timeout_ms > 0) {
+            struct timespec ts;
+            ts.tv_sec = (time_t)(timeout_ms / 1000);
+            ts.tv_nsec = (long)((timeout_ms % 1000) * 1000000LL);
+            nanosleep(&ts, NULL);
+        }
+        tk_poll_unpin(s);
+        return 0;
+    }
+    struct pollfd* pfds = (struct pollfd*)malloc((size_t)s->len * sizeof(struct pollfd));
+    if (!pfds) { tk_poll_unpin(s); return -1; }
+    for (int64_t i = 0; i < s->len; i++) {
+        pfds[i].fd = s->entries[i].fd;
+        short evm = 0;
+        if (s->entries[i].events & 1) evm |= POLLIN;
+        if (s->entries[i].events & 2) evm |= POLLOUT;
+        pfds[i].events = evm;
+        pfds[i].revents = 0;
+    }
+    int tms = timeout_ms < 0 ? -1 : (timeout_ms > 2147483647LL ? 2147483647 : (int)timeout_ms);
+    int nr = poll(pfds, (nfds_t)s->len, tms);
+    if (nr < 0) {
+        int saved_err = errno;
+        free(pfds);
+        tk_poll_unpin(s);
+        return saved_err == EINTR ? 0 : -1;
+    }
+    for (int64_t i = 0; i < s->len && out_n < limit; i++) {
+        if (pfds[i].revents != 0) {
+            int64_t mask = 0;
+            if (pfds[i].revents & POLLIN) mask |= 1;
+            if (pfds[i].revents & POLLOUT) mask |= 2;
+            if (pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) mask |= 4;
+            tk_arr_push_ptr(tok_a, s->entries[i].token);
+            tk_arr_push_ptr(ev_a, mask);
+            out_n++;
+        }
+    }
+    free(pfds);
+#endif
+    tk_poll_unpin(s);
+    return out_n;
+}
+
+static TK_NOINLINE int64_t tk_net_poll_free(int64_t poller) {
+    if (poller <= 0) return 0;
+    uint64_t idx = (uint64_t)poller & 0xFFFFULL;
+    uint64_t g = (uint64_t)poller >> 16;
+    if (idx == 0 || idx >= TK_POLL_SLOTS || g == 0) return 0;
+    TkPollSlot* s = &tk_poll_slots[idx];
+    uint64_t live = (g << 2) | 1ULL;
+    uint64_t closing = (g << 2) | 2ULL;
+#ifdef TK_MT
+    if (!atomic_compare_exchange_strong_explicit(&s->state, &live, closing, memory_order_seq_cst, memory_order_acquire)) {
+        return 0;
+    }
+    if (atomic_load_explicit(&s->active_ops, memory_order_seq_cst) == 0) {
+        uint64_t ng = g + 1ULL;
+        if (ng == 0 || ng >= (1ULL << 46)) ng = 1ULL;
+        uint64_t claim = (ng << 2) | 3ULL;
+        if (atomic_compare_exchange_strong_explicit(&s->state, &closing, claim, memory_order_acq_rel, memory_order_acquire)) {
+            tk_poll_teardown_owned(s, ng);
+        }
+    }
+#else
+    if (s->state != live) return 0;
+    s->state = closing;
+    if (s->active_ops == 0) {
+        uint64_t ng = g + 1ULL;
+        if (ng == 0 || ng >= (1ULL << 46)) ng = 1ULL;
+        s->state = (ng << 2) | 3ULL;
+        tk_poll_teardown_owned(s, ng);
+    }
+#endif
+    return 1;
 }
 #endif
 #endif

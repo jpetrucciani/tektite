@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Run all MIR optimization passes on `module`.
 pub fn optimize_module(module: &mut MirModule) {
+    let show_t = std::env::var_os("TEKTITE_TIMINGS").is_some_and(|v| v != "0" && !v.is_empty());
+    let t_inl0 = std::time::Instant::now();
     // 4 rounds of leaf-first inlining handles nested helpers (e.g. main -> has_quorum -> quorum_size)
     // while strictly preventing infinite expansion on recursive functions.
     for _ in 0..4 {
@@ -19,17 +21,64 @@ pub fn optimize_module(module: &mut MirModule) {
             break;
         }
     }
+    let t_inl = t_inl0.elapsed();
 
+    let mut dt = [std::time::Duration::ZERO; 9];
     for func in &mut module.functions {
-        promote_inlined_inout_ptrs(func);
-        fuse_temp_composite_locals(func);
-        sroa_non_escaping_composites(func);
-        sroa_flat_struct_vecs(func);
-        simplify_constants(func);
-        hoist_loop_accumulator_masks(func);
-        lower_nonneg_div_rem(func);
-        if_convert_pure_diamonds(func);
-        crate::ssa_opt::optimize_function_ssa(func);
+        if show_t {
+            let t0 = std::time::Instant::now();
+            promote_inlined_inout_ptrs(func);
+            dt[0] += t0.elapsed();
+            let t1 = std::time::Instant::now();
+            fuse_temp_composite_locals(func);
+            dt[1] += t1.elapsed();
+            let t2 = std::time::Instant::now();
+            sroa_non_escaping_composites(func);
+            dt[2] += t2.elapsed();
+            let t3 = std::time::Instant::now();
+            sroa_flat_struct_vecs(func);
+            dt[3] += t3.elapsed();
+            let t4 = std::time::Instant::now();
+            simplify_constants(func);
+            dt[4] += t4.elapsed();
+            let t5 = std::time::Instant::now();
+            hoist_loop_accumulator_masks(func);
+            dt[5] += t5.elapsed();
+            let t6 = std::time::Instant::now();
+            lower_nonneg_div_rem(func);
+            dt[6] += t6.elapsed();
+            let t7 = std::time::Instant::now();
+            if_convert_pure_diamonds(func);
+            dt[7] += t7.elapsed();
+            let t8 = std::time::Instant::now();
+            crate::ssa_opt::optimize_function_ssa(func);
+            dt[8] += t8.elapsed();
+        } else {
+            promote_inlined_inout_ptrs(func);
+            fuse_temp_composite_locals(func);
+            sroa_non_escaping_composites(func);
+            sroa_flat_struct_vecs(func);
+            simplify_constants(func);
+            hoist_loop_accumulator_masks(func);
+            lower_nonneg_div_rem(func);
+            if_convert_pure_diamonds(func);
+            crate::ssa_opt::optimize_function_ssa(func);
+        }
+    }
+    if show_t {
+        eprintln!(
+            "[timings:mir-opt] inline={:.2}ms inout={:.2}ms fuse={:.2}ms sroa={:.2}ms sroa_vec={:.2}ms const={:.2}ms mask={:.2}ms div={:.2}ms ifcvt={:.2}ms ssa={:.2}ms",
+            t_inl.as_secs_f64() * 1e3,
+            dt[0].as_secs_f64() * 1e3,
+            dt[1].as_secs_f64() * 1e3,
+            dt[2].as_secs_f64() * 1e3,
+            dt[3].as_secs_f64() * 1e3,
+            dt[4].as_secs_f64() * 1e3,
+            dt[5].as_secs_f64() * 1e3,
+            dt[6].as_secs_f64() * 1e3,
+            dt[7].as_secs_f64() * 1e3,
+            dt[8].as_secs_f64() * 1e3,
+        );
     }
 }
 
@@ -1610,10 +1659,12 @@ fn hoist_loop_accumulator_masks(f: &mut MirFunction) {
         bb_index.insert(bb.id, idx);
     }
 
-    // Compute predecessor lists and global constant integers + address-taken locals
+    // Compute predecessor lists and global constant integers + address-taken locals + BitAnd mask candidates
     let mut preds: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
     let mut const_ints: BTreeMap<VReg, i64> = BTreeMap::new();
     let mut addr_taken: BTreeSet<LocalId> = BTreeSet::new();
+    let mut mask_vregs: BTreeSet<VReg> = BTreeSet::new();
+    let mut candidate_locals: BTreeSet<LocalId> = BTreeSet::new();
     for bb in &f.blocks {
         for inst in &bb.insts {
             match inst {
@@ -1626,6 +1677,31 @@ fn hoist_loop_accumulator_masks(f: &mut MirFunction) {
                 _ => {}
             }
         }
+    }
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                MirInst::BinOp(d, MirBinOp::BitAnd, a, b) => {
+                    let is_mask = |v: &VReg| {
+                        const_ints
+                            .get(v)
+                            .is_some_and(|&m| m > 0 && (m & (m.wrapping_add(1))) == 0)
+                    };
+                    if is_mask(a) || is_mask(b) {
+                        mask_vregs.insert(*d);
+                    }
+                }
+                MirInst::StoreLocal(lid, sv) if mask_vregs.contains(sv) => {
+                    candidate_locals.insert(*lid);
+                }
+                _ => {}
+            }
+        }
+    }
+    if candidate_locals.is_empty() {
+        return;
+    }
+    for bb in &f.blocks {
         match &bb.term {
             Terminator::Jump(t) => preds.entry(*t).or_default().push(bb.id),
             Terminator::Branch {
@@ -1723,9 +1799,10 @@ fn hoist_loop_accumulator_masks(f: &mut MirFunction) {
             continue;
         };
 
-        // Check every `I64`/`U64` local for single `acc = (acc op ...) & MASK` update in `body_set`
+        // Check candidate `I64`/`U64` locals that have a masked `StoreLocal`
         for loc in &f.locals {
-            if !matches!(loc.ty, MirType::I64 | MirType::U64)
+            if !candidate_locals.contains(&loc.id)
+                || !matches!(loc.ty, MirType::I64 | MirType::U64)
                 || loc.is_inout_ptr
                 || addr_taken.contains(&loc.id)
             {
@@ -2956,50 +3033,71 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
     };
 
     let merge_linear_blocks = |f: &mut MirFunction| -> bool {
-        let mut did_merge = false;
-        let mut merge_changed = true;
-        while merge_changed {
-            merge_changed = false;
-            let mut bmap: BTreeMap<BlockId, usize> = BTreeMap::new();
-            let mut pcnt: BTreeMap<BlockId, usize> = BTreeMap::new();
-            for (i, bb) in f.blocks.iter().enumerate() {
-                bmap.insert(bb.id, i);
-                match &bb.term {
-                    Terminator::Jump(t) => *pcnt.entry(*t).or_default() += 1,
-                    Terminator::Branch {
-                        then_bb, else_bb, ..
-                    } => {
-                        *pcnt.entry(*then_bb).or_default() += 1;
-                        *pcnt.entry(*else_bb).or_default() += 1;
+        let n = f.blocks.len();
+        if n <= 1 {
+            return false;
+        }
+        let mut bmap: BTreeMap<BlockId, usize> = BTreeMap::new();
+        for (i, bb) in f.blocks.iter().enumerate() {
+            bmap.insert(bb.id, i);
+        }
+        let mut pcnt = vec![0usize; n];
+        for bb in &f.blocks {
+            match &bb.term {
+                Terminator::Jump(t) => {
+                    if let Some(&ti) = bmap.get(t) {
+                        pcnt[ti] += 1;
                     }
-                    Terminator::SwitchInt {
-                        targets, otherwise, ..
-                    } => {
-                        for &(_, tb) in targets {
-                            *pcnt.entry(tb).or_default() += 1;
-                        }
-                        *pcnt.entry(*otherwise).or_default() += 1;
-                    }
-                    Terminator::Return(_) => {}
                 }
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    if let Some(&ti) = bmap.get(then_bb) {
+                        pcnt[ti] += 1;
+                    }
+                    if let Some(&ei) = bmap.get(else_bb) {
+                        pcnt[ei] += 1;
+                    }
+                }
+                Terminator::SwitchInt {
+                    targets, otherwise, ..
+                } => {
+                    for &(_, tb) in targets {
+                        if let Some(&ti) = bmap.get(&tb) {
+                            pcnt[ti] += 1;
+                        }
+                    }
+                    if let Some(&oi) = bmap.get(otherwise) {
+                        pcnt[oi] += 1;
+                    }
+                }
+                Terminator::Return(_) => {}
             }
-            for i in 0..f.blocks.len() {
-                if let Terminator::Jump(t) = f.blocks[i].term
-                    && t != f.blocks[i].id
-                    && t != BlockId(0)
-                    && pcnt.get(&t).copied() == Some(1)
-                    && let Some(&ti) = bmap.get(&t)
-                {
-                    let mut tail_insts = Vec::new();
-                    std::mem::swap(&mut tail_insts, &mut f.blocks[ti].insts);
-                    let tail_term = f.blocks[ti].term.clone();
-                    f.blocks[i].insts.extend(tail_insts);
-                    f.blocks[i].term = tail_term;
-                    f.blocks[ti].term = Terminator::Return(None);
-                    merge_changed = true;
-                    did_merge = true;
+        }
+        let mut dead = vec![false; n];
+        let mut did_merge = false;
+        for i in 0..n {
+            if dead[i] {
+                continue;
+            }
+            while let Terminator::Jump(t) = f.blocks[i].term {
+                if t == f.blocks[i].id || t == BlockId(0) {
                     break;
                 }
+                let Some(&ti) = bmap.get(&t) else {
+                    break;
+                };
+                if dead[ti] || ti == i || pcnt[ti] != 1 {
+                    break;
+                }
+                let mut tail_insts = Vec::new();
+                std::mem::swap(&mut tail_insts, &mut f.blocks[ti].insts);
+                let tail_term = std::mem::replace(&mut f.blocks[ti].term, Terminator::Return(None));
+                f.blocks[i].insts.extend(tail_insts);
+                f.blocks[i].term = tail_term;
+                dead[ti] = true;
+                pcnt[ti] = 0;
+                did_merge = true;
             }
         }
         did_merge
@@ -3110,8 +3208,63 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
             }
         }
 
+        const VREG_UNUSED: u32 = u32::MAX;
+        const VREG_MULTI: u32 = u32::MAX - 1;
+        let rebuild_use_maps = |f: &MirFunction| -> (Vec<u32>, Vec<u32>) {
+            let n_locals = f.locals.len();
+            let mut local_bb_cnt = vec![0u32; n_locals];
+            let mut local_last_bb = vec![u32::MAX; n_locals];
+            let max_v = max_vreg_in_fn(f) as usize;
+            let mut vreg_use_bb = vec![VREG_UNUSED; max_v.max(1)];
+            for (bi, bb) in f.blocks.iter().enumerate() {
+                let bi_u32 = bi as u32;
+                let mut record_v = |v: VReg| {
+                    let idx = v.0 as usize;
+                    if idx >= vreg_use_bb.len() {
+                        vreg_use_bb.resize(idx + 1, VREG_UNUSED);
+                    }
+                    let cur = vreg_use_bb[idx];
+                    if cur == VREG_UNUSED {
+                        vreg_use_bb[idx] = bi_u32;
+                    } else if cur != bi_u32 {
+                        vreg_use_bb[idx] = VREG_MULTI;
+                    }
+                };
+                for inst in &bb.insts {
+                    match inst {
+                        MirInst::LoadLocal(_, l)
+                        | MirInst::StoreLocal(l, _)
+                        | MirInst::AddrOfLocal(_, l) => {
+                            let li = l.0 as usize;
+                            if li < n_locals && local_last_bb[li] != bi_u32 {
+                                local_last_bb[li] = bi_u32;
+                                local_bb_cnt[li] += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                    visit_vregs(inst, &mut record_v);
+                }
+                match &bb.term {
+                    Terminator::Branch { cond: c, .. } => record_v(*c),
+                    Terminator::SwitchInt { scrutinee: s, .. } => record_v(*s),
+                    Terminator::Return(Some(v)) => record_v(*v),
+                    _ => {}
+                }
+            }
+            (local_bb_cnt, vreg_use_bb)
+        };
+        let (mut local_bb_cnt, mut vreg_use_bb) = rebuild_use_maps(f);
+        let mut maps_dirty = false;
+
         let num_blocks = f.blocks.len();
         for pi in 0..num_blocks {
+            if maps_dirty {
+                let (lbc, vub) = rebuild_use_maps(f);
+                local_bb_cnt = lbc;
+                vreg_use_bb = vub;
+                maps_dirty = false;
+            }
             let pred_id = f.blocks[pi].id;
             // (A) Pure multi-arm `SwitchInt` diamond if-conversion (up to 8 pure arms -> branchless selects!)
             if let Terminator::SwitchInt {
@@ -3177,36 +3330,12 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
                         }
                     }
                     if all_arms_ok && !arm_blocks.is_empty() {
-                        // Compute locals referenced in any block outside each arm (to separate
-                        // live output locals from strictly arm-private scratch locals).
-                        let arm_set: BTreeSet<BlockId> = arm_blocks.iter().copied().collect();
-                        let mut local_used_outside_arms: BTreeSet<LocalId> = BTreeSet::new();
-                        let mut local_arm_count: BTreeMap<LocalId, usize> = BTreeMap::new();
-                        for bb in &f.blocks {
-                            let in_arm = arm_set.contains(&bb.id);
-                            let mut seen_in_bb: BTreeSet<LocalId> = BTreeSet::new();
-                            for inst in &bb.insts {
-                                match inst {
-                                    MirInst::LoadLocal(_, l)
-                                    | MirInst::StoreLocal(l, _)
-                                    | MirInst::AddrOfLocal(_, l) => {
-                                        if !in_arm {
-                                            local_used_outside_arms.insert(*l);
-                                        } else if seen_in_bb.insert(*l) {
-                                            *local_arm_count.entry(*l).or_default() += 1;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-
                         // Validate every arm is pure, defines no escaping VRegs, writes <= 4 live
                         // integer/bool locals (at most once per arm, with no read-after-write!).
                         let mut out_locals: BTreeSet<LocalId> = BTreeSet::new();
                         let mut arm_stores: BTreeMap<BlockId, BTreeMap<LocalId, VReg>> =
                             BTreeMap::new();
-                        let mut all_arm_defs: BTreeSet<VReg> = BTreeSet::new();
+                        let mut all_arm_defs: Vec<(usize, VReg)> = Vec::new();
 
                         for &ab in &arm_blocks {
                             let ai = bb_idx[&ab];
@@ -3228,8 +3357,10 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
                                             all_arms_ok = false;
                                             break;
                                         }
-                                        let is_live_out = local_used_outside_arms.contains(lid)
-                                            || local_arm_count.get(lid).copied().unwrap_or(0) > 1;
+                                        // Live outside this single arm iff touched in > 1 block total.
+                                        let is_live_out =
+                                            local_bb_cnt.get(lid.0 as usize).copied().unwrap_or(0)
+                                                > 1;
                                         if !is_live_out {
                                             // Strictly private to this single arm!
                                             continue;
@@ -3247,7 +3378,7 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
                                             all_arms_ok = false;
                                             break;
                                         }
-                                        all_arm_defs.insert(*d);
+                                        all_arm_defs.push((ai, *d));
                                     }
                                     other => {
                                         if !is_pure_hoistable(other, &const_ints) {
@@ -3259,7 +3390,7 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
                                             | MirInst::ConstBool(d, _)
                                             | MirInst::UnaryOp(d, _, _)
                                             | MirInst::BinOp(d, _, _, _) => {
-                                                all_arm_defs.insert(*d);
+                                                all_arm_defs.push((ai, *d));
                                             }
                                             _ => {}
                                         }
@@ -3273,36 +3404,14 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
                         }
 
                         if all_arms_ok && !out_locals.is_empty() && out_locals.len() <= 4 {
-                            // Verify no arm-defined VReg escapes outside the arms
-                            let mut escapes = false;
-                            for bb in &f.blocks {
-                                if arm_set.contains(&bb.id) {
-                                    continue;
-                                }
-                                for inst in &bb.insts {
-                                    visit_vregs(inst, &mut |v| {
-                                        if all_arm_defs.contains(&v) {
-                                            escapes = true;
-                                        }
-                                    });
-                                }
-                                match &bb.term {
-                                    Terminator::Branch { cond: c, .. }
-                                        if all_arm_defs.contains(c) =>
-                                    {
-                                        escapes = true;
-                                    }
-                                    Terminator::SwitchInt { scrutinee: s, .. }
-                                        if all_arm_defs.contains(s) =>
-                                    {
-                                        escapes = true;
-                                    }
-                                    Terminator::Return(Some(v)) if all_arm_defs.contains(v) => {
-                                        escapes = true;
-                                    }
-                                    _ => {}
-                                }
-                            }
+                            // Verify no arm-defined VReg escapes outside its defining arm in O(1)!
+                            let escapes = all_arm_defs.iter().any(|&(ai, v)| {
+                                let u = vreg_use_bb
+                                    .get(v.0 as usize)
+                                    .copied()
+                                    .unwrap_or(VREG_UNUSED);
+                                u != VREG_UNUSED && u != ai as u32
+                            });
                             if !escapes {
                                 let mut nv = || {
                                     let v = VReg(next_vreg);
@@ -3408,6 +3517,7 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
                                 }
                                 f.blocks[pi].term = Terminator::Jump(m);
                                 round_changed = true;
+                                maps_dirty = true;
                                 continue;
                             }
                         }
@@ -3445,19 +3555,16 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
                 && f.blocks[ti].insts.len() <= 16
                 && f.blocks[ei].insts.len() <= 16
             {
-                let mut local_used_outside: BTreeSet<LocalId> = BTreeSet::new();
-                for (oi, obb) in f.blocks.iter().enumerate() {
-                    if oi == ti || oi == ei {
-                        continue;
-                    }
-                    for inst in &obb.insts {
-                        match inst {
-                            MirInst::LoadLocal(_, l)
-                            | MirInst::StoreLocal(l, _)
-                            | MirInst::AddrOfLocal(_, l) => {
-                                local_used_outside.insert(*l);
-                            }
-                            _ => {}
+                let mut in_pair_cnt: BTreeMap<LocalId, u32> = BTreeMap::new();
+                for ai in [ti, ei] {
+                    let mut seen_here: BTreeSet<LocalId> = BTreeSet::new();
+                    for inst in &f.blocks[ai].insts {
+                        if let MirInst::LoadLocal(_, l)
+                        | MirInst::StoreLocal(l, _)
+                        | MirInst::AddrOfLocal(_, l) = inst
+                            && seen_here.insert(*l)
+                        {
+                            *in_pair_cnt.entry(*l).or_default() += 1;
                         }
                     }
                 }
@@ -3465,7 +3572,7 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
                 let mut out_locals: BTreeSet<LocalId> = BTreeSet::new();
                 let mut then_stores: BTreeMap<LocalId, VReg> = BTreeMap::new();
                 let mut else_stores: BTreeMap<LocalId, VReg> = BTreeMap::new();
-                let mut arm_defs: BTreeSet<VReg> = BTreeSet::new();
+                let mut arm_defs: Vec<(usize, VReg)> = Vec::new();
                 for (ai, stores_map) in [(ti, &mut then_stores), (ei, &mut else_stores)] {
                     let mut written_out: BTreeSet<LocalId> = BTreeSet::new();
                     for inst in &f.blocks[ai].insts {
@@ -3484,7 +3591,10 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
                                     ok = false;
                                     break;
                                 }
-                                if !local_used_outside.contains(lid) {
+                                let used_outside =
+                                    local_bb_cnt.get(lid.0 as usize).copied().unwrap_or(0)
+                                        > in_pair_cnt.get(lid).copied().unwrap_or(0);
+                                if !used_outside {
                                     continue;
                                 }
                                 if stores_map.contains_key(lid) {
@@ -3500,7 +3610,7 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
                                     ok = false;
                                     break;
                                 }
-                                arm_defs.insert(*d);
+                                arm_defs.push((ai, *d));
                             }
                             other => {
                                 if !is_pure_hoistable(other, &const_ints) {
@@ -3512,7 +3622,7 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
                                     | MirInst::ConstBool(d, _)
                                     | MirInst::UnaryOp(d, _, _)
                                     | MirInst::BinOp(d, _, _, _) => {
-                                        arm_defs.insert(*d);
+                                        arm_defs.push((ai, *d));
                                     }
                                     _ => {}
                                 }
@@ -3524,29 +3634,13 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
                     }
                 }
                 if ok && !out_locals.is_empty() && out_locals.len() <= 4 {
-                    let mut escapes = false;
-                    for (oi, obb) in f.blocks.iter().enumerate() {
-                        if oi == ti || oi == ei {
-                            continue;
-                        }
-                        for inst in &obb.insts {
-                            visit_vregs(inst, &mut |v| {
-                                if arm_defs.contains(&v) {
-                                    escapes = true;
-                                }
-                            });
-                        }
-                        match &obb.term {
-                            Terminator::Branch { cond: c, .. } if arm_defs.contains(c) => {
-                                escapes = true;
-                            }
-                            Terminator::SwitchInt { scrutinee: s, .. } if arm_defs.contains(s) => {
-                                escapes = true;
-                            }
-                            Terminator::Return(Some(v)) if arm_defs.contains(v) => escapes = true,
-                            _ => {}
-                        }
-                    }
+                    let escapes = arm_defs.iter().any(|&(ai, v)| {
+                        let u = vreg_use_bb
+                            .get(v.0 as usize)
+                            .copied()
+                            .unwrap_or(VREG_UNUSED);
+                        u != VREG_UNUSED && u != ai as u32
+                    });
                     // Also reject if any non-live scratch local is shared between `ti` and `ei`
                     let mut then_scratch: BTreeSet<LocalId> = BTreeSet::new();
                     for inst in &f.blocks[ti].insts {
@@ -3638,6 +3732,7 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
                         }
                         f.blocks[pi].term = Terminator::Jump(tm);
                         round_changed = true;
+                        maps_dirty = true;
                         continue;
                     }
                 }
@@ -3669,22 +3764,6 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
             // Verify body_bb contains ONLY pure hoistable instructions + at most ONE StoreLocal
             // to a local that is live outside `body_bb` (scratch/inlined-temp locals used purely
             // inside `body_bb` are 100% safe to hoist unconditionally!).
-            let mut local_used_outside: BTreeSet<LocalId> = BTreeSet::new();
-            for (oi, obb) in f.blocks.iter().enumerate() {
-                if oi == bi {
-                    continue;
-                }
-                for inst in &obb.insts {
-                    match inst {
-                        MirInst::LoadLocal(_, l)
-                        | MirInst::StoreLocal(l, _)
-                        | MirInst::AddrOfLocal(_, l) => {
-                            local_used_outside.insert(*l);
-                        }
-                        _ => {}
-                    }
-                }
-            }
             let mut store_idx: Option<(usize, LocalId, VReg)> = None;
             let mut ok = true;
             for (ii, inst) in f.blocks[bi].insts.iter().enumerate() {
@@ -3699,7 +3778,7 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
                         ok = false;
                         break;
                     }
-                    if !local_used_outside.contains(lid) {
+                    if local_bb_cnt.get(lid.0 as usize).copied().unwrap_or(0) <= 1 {
                         // Purely body-local scratch variable (e.g. inlined helper param/ret)
                         continue;
                     }
@@ -3716,39 +3795,23 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
             if !ok {
                 continue;
             }
-            // Ensure no VReg defined in `body_bb` is referenced outside `body_bb`!
-            let mut body_defs: BTreeSet<VReg> = BTreeSet::new();
-            for inst in &f.blocks[bi].insts {
-                match inst {
-                    MirInst::ConstInt(d, _)
-                    | MirInst::ConstBool(d, _)
-                    | MirInst::LoadLocal(d, _)
-                    | MirInst::UnaryOp(d, _, _)
-                    | MirInst::BinOp(d, _, _, _) => {
-                        body_defs.insert(*d);
-                    }
-                    _ => {}
-                }
-            }
+            // Ensure no VReg defined in `body_bb` is referenced outside `body_bb` in O(1)!
             let mut escapes = false;
-            for (oi, obb) in f.blocks.iter().enumerate() {
-                if oi == bi {
-                    continue;
-                }
-                for inst in &obb.insts {
-                    visit_vregs(inst, &mut |v| {
-                        if body_defs.contains(&v) {
-                            escapes = true;
-                        }
-                    });
-                }
-                match &obb.term {
-                    Terminator::Branch { cond: c, .. } if body_defs.contains(c) => escapes = true,
-                    Terminator::SwitchInt { scrutinee: s, .. } if body_defs.contains(s) => {
+            for inst in &f.blocks[bi].insts {
+                if let MirInst::ConstInt(d, _)
+                | MirInst::ConstBool(d, _)
+                | MirInst::LoadLocal(d, _)
+                | MirInst::UnaryOp(d, _, _)
+                | MirInst::BinOp(d, _, _, _) = inst
+                {
+                    let u = vreg_use_bb
+                        .get(d.0 as usize)
+                        .copied()
+                        .unwrap_or(VREG_UNUSED);
+                    if u != VREG_UNUSED && u != bi as u32 {
                         escapes = true;
+                        break;
                     }
-                    Terminator::Return(Some(v)) if body_defs.contains(v) => escapes = true,
-                    _ => {}
                 }
             }
             if escapes {
@@ -3917,6 +3980,7 @@ fn if_convert_pure_diamonds(f: &mut MirFunction) {
             f.blocks[pi].term = Terminator::Jump(merge_id);
             f.blocks[bi].insts.clear();
             round_changed = true;
+            maps_dirty = true;
         }
 
         if merge_linear_blocks(f) {

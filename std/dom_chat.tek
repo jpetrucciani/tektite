@@ -1,0 +1,785 @@
+//! std::dom_chat — Native, XSS-safe Obsidian & Crimson AI Chat UI component library for `.tek` + WASM.
+//!
+//! Built to pair with `std::dom` (`html_patch`, `append_text`, `post_stream`, `stream_abort`, `scroll_bottom`),
+//! `std::openai` (chat completions + reasoning + tool calls), and `std::decisions` (`/v1/decisions` + `/v1/systemone`).
+//!
+//! Features:
+//! - Live streaming assistant messages with blinking caret & zero-flicker keyed DOM morphing
+//! - Quiet inline thinking indicator + toggleable `<details>` thought stream preserved across morphs
+//! - Full single-pass O(N) Markdown renderer (`#`/`##`/`###`, `**bold**`, `*italic*`, `` `code` ``,
+//!   `-`/`*` bullet lists, `1.` ordered lists, `>` blockquotes, `---` rules, fenced code blocks with Copy)
+//! - Click-to-copy full response & fenced code blocks (authored SVG copy/check feedback)
+//! - Conversation forking from any turn + inline branch switcher (`← 2 / 3 →`) & regenerate
+//! - Inline collapsible tool-call cards & Decisions / System One probability bar cards
+//! - Floating elevated composer (`Enter` send / `Shift+Enter` newline, Send/Stop swap)
+//! - Centered pure-WASM welcome empty state with starter prompt cards & floating "Jump to latest" pill
+
+import std::dom
+import std::dom_ui
+
+/// Pure-WASM 40x40 beveled Obsidian & Crimson interlocking Penrose prism mark (no server-only call).
+fn ico_brand_lg() -> Str {
+    return "<svg class=\"tk-chat-emblem\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\" width=\"40\" height=\"40\" aria-hidden=\"true\"><defs><linearGradient id=\"tkc-obs\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#525866\"/><stop offset=\"55%\" stop-color=\"#262933\"/><stop offset=\"100%\" stop-color=\"#111218\"/></linearGradient><linearGradient id=\"tkc-red\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#ff6b6e\"/><stop offset=\"45%\" stop-color=\"#dc3639\"/><stop offset=\"100%\" stop-color=\"#8f1215\"/></linearGradient></defs><polygon points=\"16,2 30,16 25,16 16,7 7,16 2,16\" fill=\"url(#tkc-obs)\"/><polygon points=\"2,16 7,16 16,25 16,30\" fill=\"#171920\"/><polygon points=\"16,2 16,7 7,16 2,16\" fill=\"#3a3f4d\"/><polygon points=\"18,9 30,16 16,30 16,25 25,16 18,12\" fill=\"url(#tkc-red)\"/><polygon points=\"18,9 18,14 9,23 6,20\" fill=\"#a81b1e\"/><line x1=\"16\" y1=\"2\" x2=\"2\" y2=\"16\" stroke=\"#8b95a3\" stroke-width=\"0.9\" stroke-linecap=\"round\"/><line x1=\"25\" y1=\"16\" x2=\"16\" y2=\"25\" stroke=\"#ffa6a8\" stroke-width=\"1\" stroke-linecap=\"round\"/><line x1=\"18\" y1=\"11.5\" x2=\"25\" y2=\"16\" stroke=\"#ff9ea0\" stroke-width=\"0.9\" stroke-linecap=\"round\"/></svg>"
+}
+
+/// Consistent 1.75-stroke authored inline SVGs (zero emoji icons).
+fn ico_copy() -> Str {
+    return "<span class=\"tk-ico-copy\" aria-hidden=\"true\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"9\" y=\"9\" width=\"13\" height=\"13\" rx=\"2\"/><path d=\"M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1\"/></svg></span><span class=\"tk-ico-check\" aria-hidden=\"true\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polyline points=\"20 6 9 17 4 12\"/></svg></span>"
+}
+
+fn ico_fork() -> Str {
+    return "<svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"18\" r=\"3\"/><circle cx=\"6\" cy=\"6\" r=\"3\"/><circle cx=\"18\" cy=\"6\" r=\"3\"/><path d=\"M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9\"/><path d=\"M12 12v3\"/></svg>"
+}
+
+fn ico_regen() -> Str {
+    return "<svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3 12a9 9 0 1 0 3-6.7L3 8\"/><path d=\"M3 3v5h5\"/></svg>"
+}
+
+fn ico_chev_r() -> Str {
+    return "<svg class=\"tk-chat-thought-chev\" width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polyline points=\"9 18 15 12 9 6\"/></svg>"
+}
+
+fn ico_chev_l() -> Str {
+    return "<svg width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polyline points=\"15 18 9 12 15 6\"/></svg>"
+}
+
+fn ico_chev_r_sm() -> Str {
+    return "<svg width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polyline points=\"9 18 15 12 9 6\"/></svg>"
+}
+
+fn ico_spark() -> Str {
+    return "<svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z\"/></svg>"
+}
+
+fn ico_tool() -> Str {
+    return "<svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z\"/></svg>"
+}
+
+fn ico_send() -> Str {
+    return "<svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 19V5\"/><path d=\"m5 12 7-7 7 7\"/></svg>"
+}
+
+fn ico_stop() -> Str {
+    return "<svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"currentColor\" aria-hidden=\"true\"><rect x=\"6\" y=\"6\" width=\"12\" height=\"12\" rx=\"2\"/></svg>"
+}
+
+fn ico_down() -> Str {
+    return "<svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 5v14\"/><path d=\"m19 12-7 7-7-7\"/></svg>"
+}
+
+fn ico_arrow_tr() -> Str {
+    return "<svg class=\"tk-chat-starter-ico\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M7 17 17 7\"/><path d=\"M7 7h10v10\"/></svg>"
+}
+
+/// Sidebar conversation thread item (`data-action="select_thread"` `data-id="{id}"`).
+pub fn thread_item(
+    id: Str,
+    title: Str,
+    subtitle: Str,
+    active: i64,
+    branch_count: i64,
+) -> Str {
+    let sid = dom::escape_html(id)
+    let st = dom::escape_html(title)
+    let ss = dom::escape_html(subtitle)
+    let cls = if active != 0 { "tk-chat-thread active" } else { "tk-chat-thread" }
+    let badge = if branch_count > 1 {
+        f"<span class=\"tk-chat-thread-badge\">{branch_count} br</span>"
+    } else {
+        ""
+    }
+    return f"<button type=\"button\" class=\"{cls}\" data-key=\"thr-{sid}\" data-action=\"select_thread\" data-id=\"{sid}\"><div class=\"tk-chat-thread-top\"><span class=\"tk-chat-thread-title\">{st}</span>{badge}</div><span class=\"tk-chat-thread-sub\">{ss}</span></button>"
+}
+
+/// Clickable starter prompt card for the empty state (`data-action="starter"` `data-id="{id}"`).
+pub fn starter_chip(id: Str, title: Str, desc: Str) -> Str {
+    let sid = dom::escape_html(id)
+    let st = dom::escape_html(title)
+    let sd = dom::escape_html(desc)
+    let arr = ico_arrow_tr()
+    return f"<button type=\"button\" class=\"tk-chat-starter\" data-action=\"starter\" data-id=\"{sid}\"><div class=\"tk-chat-starter-hd\"><strong>{st}</strong>{arr}</div><span>{sd}</span></button>"
+}
+
+/// Centered empty-state welcome view with pure-WASM Tektite emblem and starter prompt grid.
+pub fn empty_state(title: Str, subtitle: Str, starters_html: Str) -> Str {
+    let st = dom::escape_html(title)
+    let ss = dom::escape_html(subtitle)
+    let mark = ico_brand_lg()
+    return f"<div class=\"tk-chat-empty\" data-key=\"chat-empty\"><div class=\"tk-chat-empty-mark\">{mark}</div><h1>{st}</h1><p>{ss}</p><div class=\"tk-chat-starters\">{starters_html}</div></div>"
+}
+
+/// Inline conversation branch switcher (`← 2 / 3 →`) with `branch_prev` / `branch_next` delegated actions.
+pub fn branch_nav(msg_id: Str, idx_1based: i64, total: i64) -> Str {
+    if total <= 1 {
+        return ""
+    }
+    let sid = dom::escape_html(msg_id)
+    let prev_dis = if idx_1based <= 1 { " disabled" } else { "" }
+    let next_dis = if idx_1based >= total { " disabled" } else { "" }
+    let l = ico_chev_l()
+    let r = ico_chev_r_sm()
+    return f"<div class=\"tk-chat-branch\" role=\"group\" aria-label=\"Conversation branches\"><button type=\"button\" data-action=\"branch_prev\" data-id=\"{sid}\" aria-label=\"Previous branch\"{prev_dis}>{l}</button><span>{idx_1based} / {total}</span><button type=\"button\" data-action=\"branch_next\" data-id=\"{sid}\" aria-label=\"Next branch\"{next_dis}>{r}</button></div>"
+}
+
+/// Live animated thinking status indicator pill (`active != 0`).
+pub fn thinking_pill(label: Str, active: i64) -> Str {
+    if active == 0 {
+        return ""
+    }
+    let sl = dom::escape_html(label)
+    return f"<div class=\"tk-chat-thinking\" role=\"status\" aria-live=\"polite\"><span class=\"tk-chat-think-dot\" aria-hidden=\"true\"></span><span class=\"tk-chat-think-txt\">{sl}</span></div>"
+}
+
+/// Quiet inline collapsible `<details>` thought stream preserved across `dom::html_patch` morphs.
+pub fn thought_block(
+    msg_id: Str,
+    label: Str,
+    thought_text: Str,
+    open_default: i64,
+    streaming: i64,
+) -> Str {
+    if str_len(thought_text) == 0 && streaming == 0 {
+        return ""
+    }
+    let sid = dom::escape_html(msg_id)
+    let sl = dom::escape_html(label)
+    let st = dom::escape_html(thought_text)
+    let open_attr = if open_default != 0 { " open" } else { "" }
+    let chev = ico_chev_r()
+    let spk = ico_spark()
+    let dot = if streaming != 0 { "<span class=\"tk-chat-think-dot\" aria-hidden=\"true\"></span>" } else { "" }
+    let chars = str_len(thought_text)
+    let count_lbl = if streaming != 0 {
+        f"{chars} chars"
+    } else if chars > 0 {
+        f"~{chars / 4} tok"
+    } else {
+        ""
+    }
+    let sum_cls = if streaming != 0 { "tk-chat-thought-sum live" } else { "tk-chat-thought-sum" }
+    return f"<details class=\"tk-chat-thought\" data-key=\"thought-{sid}\" id=\"thought-{sid}\"{open_attr}><summary class=\"{sum_cls}\"><span class=\"tk-chat-thought-l\">{chev}{spk}<span>{sl}</span>{dot}</span><span class=\"tk-chat-meta\">{count_lbl}</span></summary><div class=\"tk-chat-thought-body\" id=\"thought-body-{sid}\">{st}</div></details>"
+}
+
+/// Single-pass O(N) XSS-safe JSON syntax highlighter (`tk-hl-key`, `tk-hl-str`, `tk-hl-num`, `tk-hl-kw`, `tk-hl-punc`).
+/// Safe for live code-editor underlays and fenced JSON code blocks with zero mid-`sbuf` heap allocations.
+pub fn highlight_json(raw: Str) -> Str {
+    let n = str_len(raw)
+    let _ = sbuf_begin()
+    var i = 0
+    while i < n {
+        let ch = str_byte_at(raw, i)
+        // Quoted string (distinguish object key vs string value by looking ahead for ':')
+        if ch == 34 {
+            var j = i + 1
+            while j < n {
+                let b = str_byte_at(raw, j)
+                if b == 92 && j + 1 < n {
+                    j = j + 2
+                } else if b == 34 {
+                    j = j + 1
+                    break
+                } else {
+                    j = j + 1
+                }
+            }
+            var k = j
+            while k < n && (str_byte_at(raw, k) == 32 || str_byte_at(raw, k) == 9 || str_byte_at(raw, k) == 10 || str_byte_at(raw, k) == 13) {
+                k = k + 1
+            }
+            let is_key = k < n && str_byte_at(raw, k) == 58
+            if is_key {
+                let _ = sbuf_push_str("<span class=\"tk-hl-key\">")
+            } else {
+                let _ = sbuf_push_str("<span class=\"tk-hl-str\">")
+            }
+            let _ = sbuf_push_esc_range(raw, i, j)
+            let _ = sbuf_push_str("</span>")
+            i = j
+            continue
+        }
+        // Number: -?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?
+        if (ch >= 48 && ch <= 57) || (ch == 45 && i + 1 < n && str_byte_at(raw, i + 1) >= 48 && str_byte_at(raw, i + 1) <= 57) {
+            var j = i + 1
+            while j < n {
+                let b = str_byte_at(raw, j)
+                if (b >= 48 && b <= 57) || b == 46 || b == 101 || b == 69 || b == 43 || b == 45 {
+                    j = j + 1
+                } else {
+                    break
+                }
+            }
+            let _ = sbuf_push_str("<span class=\"tk-hl-num\">")
+            let _ = sbuf_push_esc_range(raw, i, j)
+            let _ = sbuf_push_str("</span>")
+            i = j
+            continue
+        }
+        // Keywords: true / false / null
+        if ch == 116 && i + 4 <= n && str_eq(str_slice(raw, i, i + 4), "true") == 1 {
+            let _ = sbuf_push_str("<span class=\"tk-hl-kw\">true</span>")
+            i = i + 4
+            continue
+        }
+        if ch == 102 && i + 5 <= n && str_eq(str_slice(raw, i, i + 5), "false") == 1 {
+            let _ = sbuf_push_str("<span class=\"tk-hl-kw\">false</span>")
+            i = i + 5
+            continue
+        }
+        if ch == 110 && i + 4 <= n && str_eq(str_slice(raw, i, i + 4), "null") == 1 {
+            let _ = sbuf_push_str("<span class=\"tk-hl-kw\">null</span>")
+            i = i + 4
+            continue
+        }
+        // Structural punctuation: { } [ ] : ,
+        if ch == 123 || ch == 125 || ch == 91 || ch == 93 || ch == 58 || ch == 44 {
+            let _ = sbuf_push_str("<span class=\"tk-hl-punc\">")
+            let _ = sbuf_push_esc_range(raw, i, i + 1)
+            let _ = sbuf_push_str("</span>")
+            i = i + 1
+            continue
+        }
+        let _ = sbuf_push_esc_range(raw, i, i + 1)
+        i = i + 1
+    }
+    // Preserve trailing newline height in synced <pre> overlay
+    if n > 0 && str_byte_at(raw, n - 1) == 10 {
+        let _ = sbuf_push_str(" ")
+    }
+    return sbuf_finish()
+}
+
+/// Reusable live syntax-highlighted JSON code editor (transparent textarea over scroll-synced `<pre>`).
+/// Update `#{id}-hl` with `dom::set_html(f"#{id}-hl", dom_chat::highlight_json(val))` on input events.
+pub fn json_editor(id: Str, action: Str, data_id: Str, json_val: Str, aria_label: Str) -> Str {
+    let eid = dom::escape_html(id)
+    let eact = dom::escape_html(action)
+    let edid = dom::escape_html(data_id)
+    let earia = dom::escape_html(aria_label)
+    let esc_v = dom::escape_html(json_val)
+    let hl = highlight_json(json_val)
+    return f"<div class=\"tk-code-ed\"><pre id=\"{eid}-hl-pre\" class=\"tk-code-ed-pre\" aria-hidden=\"true\"><code id=\"{eid}-hl\">{hl}</code></pre><textarea id=\"{eid}\" class=\"tk-code-ed-ta\" spellcheck=\"false\" data-sync-pre=\"#{eid}-hl-pre\" data-action=\"{eact}\" data-id=\"{edid}\" aria-label=\"{earia}\">{esc_v}</textarea></div>"
+}
+
+/// Fenced code block with language header and instant one-click copy button (auto-highlights JSON).
+pub fn code_block(lang: Str, code: Str) -> Str {
+    let lg = if str_len(lang) > 0 { dom::escape_html(lang) } else { "code" }
+    let sc = dom::escape_html(code)
+    let rendered = if str_eq(lang, "json") == 1 { highlight_json(code) } else { sc }
+    let ic = ico_copy()
+    return f"<div class=\"tk-chat-code\"><div class=\"tk-chat-code-hd\"><span>{lg}</span><button type=\"button\" class=\"tk-copy-btn\" data-copy-text=\"{sc}\" aria-label=\"Copy code\">{ic}<span>Copy</span></button></div><pre><code>{rendered}</code></pre></div>"
+}
+
+/// Push `s[lo..hi]` into the active `sbuf` with full HTML entity escaping and ZERO intermediate heap allocations.
+fn sbuf_push_esc_range(s: Str, lo: i64, hi: i64) -> i64 {
+    var seg_start = lo
+    var p = lo
+    while p < hi {
+        let c = str_byte_at(s, p)
+        if c == 38 || c == 60 || c == 62 || c == 34 || c == 39 {
+            if p > seg_start {
+                let _ = sbuf_push_str(str_slice(s, seg_start, p))
+            }
+            if c == 38 {
+                let _ = sbuf_push_str("&amp;")
+            } else if c == 60 {
+                let _ = sbuf_push_str("&lt;")
+            } else if c == 62 {
+                let _ = sbuf_push_str("&gt;")
+            } else if c == 34 {
+                let _ = sbuf_push_str("&quot;")
+            } else {
+                let _ = sbuf_push_str("&#39;")
+            }
+            seg_start = p + 1
+        }
+        p = p + 1
+    }
+    if hi > seg_start {
+        let _ = sbuf_push_str(str_slice(s, seg_start, hi))
+    }
+    return 0
+}
+
+/// Render inline markdown (`**bold**`, `*italic*`, `` `code` ``) on a raw line segment (XSS-safe, O(N), zero mid-sbuf allocs).
+fn render_inline(line: Str) -> Str {
+    let n = str_len(line)
+    let _ = sbuf_begin()
+    var i = 0
+    while i < n {
+        let ch = str_byte_at(line, i)
+        // Backtick inline code
+        if ch == 96 {
+            var j = i + 1
+            while j < n && str_byte_at(line, j) != 96 {
+                j = j + 1
+            }
+            if j < n {
+                let _ = sbuf_push_str("<code>")
+                let _ = sbuf_push_esc_range(line, i + 1, j)
+                let _ = sbuf_push_str("</code>")
+                i = j + 1
+                continue
+            }
+        }
+        // Bold **text**
+        if ch == 42 && i + 1 < n && str_byte_at(line, i + 1) == 42 {
+            var j = i + 2
+            while j + 1 < n && !(str_byte_at(line, j) == 42 && str_byte_at(line, j + 1) == 42) {
+                j = j + 1
+            }
+            if j + 1 < n {
+                let _ = sbuf_push_str("<strong>")
+                let _ = sbuf_push_esc_range(line, i + 2, j)
+                let _ = sbuf_push_str("</strong>")
+                i = j + 2
+                continue
+            }
+        }
+        // Italic *text* (only when not followed by whitespace)
+        if ch == 42 && i + 1 < n && str_byte_at(line, i + 1) != 32 && str_byte_at(line, i + 1) != 42 {
+            var j = i + 1
+            while j < n && str_byte_at(line, j) != 42 {
+                j = j + 1
+            }
+            if j < n && j > i + 1 {
+                let _ = sbuf_push_str("<em>")
+                let _ = sbuf_push_esc_range(line, i + 1, j)
+                let _ = sbuf_push_str("</em>")
+                i = j + 1
+                continue
+            }
+        }
+        let _ = sbuf_push_esc_range(line, i, i + 1)
+        i = i + 1
+    }
+    return sbuf_finish()
+}
+
+/// Detect ordered list prefix (`"1. "`, `"12. "`) and return byte offset of item body, or `0` if not ordered list.
+fn ordered_list_offset(line: Str) -> i64 {
+    let n = str_len(line)
+    var p = 0
+    while p < n && p < 4 {
+        let b = str_byte_at(line, p)
+        if b >= 48 && b <= 57 {
+            p = p + 1
+        } else {
+            break
+        }
+    }
+    if p > 0 && p + 1 < n && str_byte_at(line, p) == 46 && str_byte_at(line, p + 1) == 32 {
+        return p + 2
+    }
+    return 0
+}
+
+fn md_trim_ws(s: Str) -> Str {
+    let n = str_len(s)
+    var a = 0
+    while a < n && (str_byte_at(s, a) == 32 || str_byte_at(s, a) == 9) {
+        a = a + 1
+    }
+    var b = n
+    while b > a && (str_byte_at(s, b - 1) == 32 || str_byte_at(s, b - 1) == 9) {
+        b = b - 1
+    }
+    return str_slice(s, a, b)
+}
+
+fn md_has_pipe(s: Str) -> i64 {
+    let n = str_len(s)
+    var i = 0
+    while i < n {
+        if str_byte_at(s, i) == 124 {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn md_strip_outer_pipes(s: Str) -> Str {
+    var t = md_trim_ws(s)
+    var n = str_len(t)
+    if n > 0 && str_byte_at(t, 0) == 124 {
+        t = str_slice(t, 1, n)
+        n = n - 1
+    }
+    if n > 0 && str_byte_at(t, n - 1) == 124 {
+        t = str_slice(t, 0, n - 1)
+    }
+    return t
+}
+
+fn md_is_table_sep(line: Str) -> i64 {
+    if md_has_pipe(line) == 0 {
+        return 0
+    }
+    let body = md_strip_outer_pipes(line)
+    let n = str_len(body)
+    if n == 0 {
+        return 0
+    }
+    var i = 0
+    var cells = 0
+    while i <= n {
+        var j = i
+        while j < n && str_byte_at(body, j) != 124 {
+            j = j + 1
+        }
+        let cell = md_trim_ws(str_slice(body, i, j))
+        let cn = str_len(cell)
+        if cn == 0 {
+            return 0
+        }
+        var k = 0
+        var dashes = 0
+        while k < cn {
+            let b = str_byte_at(cell, k)
+            if b == 45 {
+                dashes = dashes + 1
+            } else if b != 58 {
+                return 0
+            }
+            k = k + 1
+        }
+        if dashes == 0 {
+            return 0
+        }
+        cells = cells + 1
+        i = j + 1
+    }
+    return if cells > 0 { 1 } else { 0 }
+}
+
+fn md_table_aligns(sep_line: Str) -> Str {
+    let body = md_strip_outer_pipes(sep_line)
+    let n = str_len(body)
+    var out = ""
+    var i = 0
+    while i <= n {
+        var j = i
+        while j < n && str_byte_at(body, j) != 124 {
+            j = j + 1
+        }
+        let cell = md_trim_ws(str_slice(body, i, j))
+        let cn = str_len(cell)
+        let left_c = cn > 0 && str_byte_at(cell, 0) == 58
+        let right_c = cn > 0 && str_byte_at(cell, cn - 1) == 58
+        let ch = if left_c && right_c {
+            "c"
+        } else if right_c {
+            "r"
+        } else {
+            "l"
+        }
+        out = f"{out}{ch}"
+        i = j + 1
+    }
+    return out
+}
+
+fn md_render_table_row(line: Str, is_header: i64, aligns: Str) -> Str {
+    let body = md_strip_outer_pipes(line)
+    let n = str_len(body)
+    let tag = if is_header != 0 { "th" } else { "td" }
+    var cells_html = ""
+    var i = 0
+    var col = 0
+    while i <= n {
+        var j = i
+        while j < n {
+            let b = str_byte_at(body, j)
+            if b == 92 && j + 1 < n && str_byte_at(body, j + 1) == 124 {
+                j = j + 2
+            } else if b == 124 {
+                break
+            } else {
+                j = j + 1
+            }
+        }
+        let cell = md_trim_ws(str_slice(body, i, j))
+        let rendered = render_inline(cell)
+        let al = str_byte_at(aligns, col)
+        let cls = if al == 99 {
+            " class=\"tk-ta-c\""
+        } else if al == 114 {
+            " class=\"tk-ta-r\""
+        } else {
+            ""
+        }
+        cells_html = f"{cells_html}<{tag}{cls}>{rendered}</{tag}>"
+        col = col + 1
+        i = j + 1
+    }
+    return f"<tr>{cells_html}</tr>"
+}
+
+/// Pure-Tektite XSS-safe Markdown renderer for assistant prose:
+/// handles fenced code blocks (` ```lang ... ``` `) with copy buttons, GFM tables with alignment,
+/// headings (`#`/`##`/`###`), unordered (`- `, `* `) & ordered (`1. `) lists, blockquotes (`> `),
+/// horizontal rules (`---`), inline `` `code` ``, `**bold**`, `*italic*`, and paragraphs.
+pub fn render_markdown(raw: Str) -> Str {
+    let n = str_len(raw)
+    if n == 0 {
+        return ""
+    }
+    var out = ""
+    var i = 0
+    var in_code = 0
+    var code_lang = ""
+    var code_buf = ""
+    // list_kind: 0=none, 1=ul, 2=ol
+    var list_kind = 0
+    var in_tbl = 0
+    var tbl_aligns = ""
+    while i <= n {
+        var eol = i
+        while eol < n && str_byte_at(raw, eol) != 10 {
+            eol = eol + 1
+        }
+        var line_end = eol
+        if line_end > i && str_byte_at(raw, line_end - 1) == 13 {
+            line_end = line_end - 1
+        }
+        let line = str_slice(raw, i, line_end)
+        let ln = str_len(line)
+        let is_fence = ln >= 3 && str_eq(str_slice(line, 0, 3), "```") == 1
+        if in_tbl == 1 {
+            if ln > 0 && !is_fence && md_has_pipe(line) != 0 {
+                let row = md_render_table_row(line, 0, tbl_aligns)
+                out = f"{out}{row}"
+                i = eol + 1
+                continue
+            } else {
+                out = f"{out}</tbody></table></div>"
+                in_tbl = 0
+                tbl_aligns = ""
+            }
+        }
+        if is_fence {
+            if in_code == 0 {
+                if list_kind == 1 { out = f"{out}</ul>"; list_kind = 0 }
+                if list_kind == 2 { out = f"{out}</ol>"; list_kind = 0 }
+                in_code = 1
+                code_lang = str_slice(line, 3, ln)
+                code_buf = ""
+            } else {
+                let cb = code_block(code_lang, code_buf)
+                out = f"{out}{cb}"
+                in_code = 0
+                code_lang = ""
+                code_buf = ""
+            }
+        } else if in_code == 1 {
+            if str_len(code_buf) > 0 {
+                code_buf = f"{code_buf}\n{line}"
+            } else {
+                code_buf = line
+            }
+        } else if ln == 0 {
+            if list_kind == 1 { out = f"{out}</ul>"; list_kind = 0 }
+            if list_kind == 2 { out = f"{out}</ol>"; list_kind = 0 }
+        } else if md_has_pipe(line) != 0 && eol < n {
+            var next_eol = eol + 1
+            while next_eol < n && str_byte_at(raw, next_eol) != 10 {
+                next_eol = next_eol + 1
+            }
+            var next_end = next_eol
+            if next_end > eol + 1 && str_byte_at(raw, next_end - 1) == 13 {
+                next_end = next_end - 1
+            }
+            let next_line = str_slice(raw, eol + 1, next_end)
+            if md_is_table_sep(next_line) != 0 {
+                if list_kind == 1 { out = f"{out}</ul>"; list_kind = 0 }
+                if list_kind == 2 { out = f"{out}</ol>"; list_kind = 0 }
+                tbl_aligns = md_table_aligns(next_line)
+                let hdr_row = md_render_table_row(line, 1, tbl_aligns)
+                out = f"{out}<div class=\"tk-chat-tbl-wrap\"><table class=\"tk-chat-tbl\"><thead>{hdr_row}</thead><tbody>"
+                in_tbl = 1
+                i = next_eol + 1
+                continue
+            } else {
+                if list_kind == 1 { out = f"{out}</ul>"; list_kind = 0 }
+                if list_kind == 2 { out = f"{out}</ol>"; list_kind = 0 }
+                let p = render_inline(line)
+                out = f"{out}<p>{p}</p>"
+            }
+        } else if str_eq(line, "---") == 1 || str_eq(line, "***") == 1 {
+            if list_kind == 1 { out = f"{out}</ul>"; list_kind = 0 }
+            if list_kind == 2 { out = f"{out}</ol>"; list_kind = 0 }
+            out = f"{out}<hr class=\"tk-chat-hr\">"
+        } else if ln >= 4 && str_eq(str_slice(line, 0, 4), "### ") == 1 {
+            if list_kind == 1 { out = f"{out}</ul>"; list_kind = 0 }
+            if list_kind == 2 { out = f"{out}</ol>"; list_kind = 0 }
+            let h = render_inline(str_slice(line, 4, ln))
+            out = f"{out}<h4>{h}</h4>"
+        } else if ln >= 3 && str_eq(str_slice(line, 0, 3), "## ") == 1 {
+            if list_kind == 1 { out = f"{out}</ul>"; list_kind = 0 }
+            if list_kind == 2 { out = f"{out}</ol>"; list_kind = 0 }
+            let h = render_inline(str_slice(line, 3, ln))
+            out = f"{out}<h3>{h}</h3>"
+        } else if ln >= 2 && str_eq(str_slice(line, 0, 2), "# ") == 1 {
+            if list_kind == 1 { out = f"{out}</ul>"; list_kind = 0 }
+            if list_kind == 2 { out = f"{out}</ol>"; list_kind = 0 }
+            let h = render_inline(str_slice(line, 2, ln))
+            out = f"{out}<h2>{h}</h2>"
+        } else if ln >= 2 && str_eq(str_slice(line, 0, 2), "> ") == 1 {
+            if list_kind == 1 { out = f"{out}</ul>"; list_kind = 0 }
+            if list_kind == 2 { out = f"{out}</ol>"; list_kind = 0 }
+            let bq = render_inline(str_slice(line, 2, ln))
+            out = f"{out}<blockquote class=\"tk-chat-quote\">{bq}</blockquote>"
+        } else if ln >= 2 && (str_eq(str_slice(line, 0, 2), "- ") == 1 || str_eq(str_slice(line, 0, 2), "* ") == 1) {
+            if list_kind == 2 { out = f"{out}</ol>"; list_kind = 0 }
+            if list_kind == 0 { out = f"{out}<ul>"; list_kind = 1 }
+            let li = render_inline(str_slice(line, 2, ln))
+            out = f"{out}<li>{li}</li>"
+        } else {
+            let ol_off = ordered_list_offset(line)
+            if ol_off > 0 {
+                if list_kind == 1 { out = f"{out}</ul>"; list_kind = 0 }
+                if list_kind == 0 { out = f"{out}<ol>"; list_kind = 2 }
+                let li = render_inline(str_slice(line, ol_off, ln))
+                out = f"{out}<li>{li}</li>"
+            } else {
+                if list_kind == 1 { out = f"{out}</ul>"; list_kind = 0 }
+                if list_kind == 2 { out = f"{out}</ol>"; list_kind = 0 }
+                let p = render_inline(line)
+                out = f"{out}<p>{p}</p>"
+            }
+        }
+        i = eol + 1
+    }
+    if in_tbl == 1 { out = f"{out}</tbody></table></div>" }
+    if list_kind == 1 { out = f"{out}</ul>" }
+    if list_kind == 2 { out = f"{out}</ol>" }
+    if in_code == 1 {
+        let cb = code_block(code_lang, code_buf)
+        out = f"{out}{cb}"
+    }
+    return out
+}
+
+/// Inline collapsible tool-call card (`status`: `"running"` | `"ok"` | `"error"`).
+pub fn tool_card(
+    call_id: Str,
+    fn_name: Str,
+    status: Str,
+    args_json: Str,
+    result_text: Str,
+) -> Str {
+    let sid = dom::escape_html(call_id)
+    let fnm = dom::escape_html(fn_name)
+    let sargs = dom::escape_html(args_json)
+    let sres = dom::escape_html(result_text)
+    let variant = if str_eq(status, "ok") == 1 {
+        "done"
+    } else if str_eq(status, "error") == 1 {
+        "danger"
+    } else {
+        "open"
+    }
+    let badge = dom_ui::tag(status, variant)
+    let ic = ico_tool()
+    let res_html = if str_len(result_text) > 0 {
+        f"<div><span class=\"tk-chat-meta\">Result</span><pre class=\"tk-chat-tool-pre\">{sres}</pre></div>"
+    } else {
+        ""
+    }
+    return f"<details class=\"tk-chat-tool\" data-key=\"tool-{sid}\"><summary><span class=\"tk-chat-tool-l\">{ic}<span class=\"tk-chat-tool-name\">{fnm}</span></span>{badge}</summary><div class=\"tk-chat-tool-body\"><div><span class=\"tk-chat-meta\">Arguments</span><pre class=\"tk-chat-tool-pre\">{sargs}</pre></div>{res_html}</div></details>"
+}
+
+/// Single probability bar row inside a Decisions / System One card (`pct`: `0..=100`, `highlight`: `0|1`).
+pub fn decision_bar(label: Str, pct: i64, highlight: i64) -> Str {
+    let sl = dom::escape_html(label)
+    let clamped = if pct < 0 { 0 } else if pct > 100 { 100 } else { pct }
+    let fcls = if highlight != 0 { "tk-chat-dec-fill hi" } else { "tk-chat-dec-fill" }
+    let w_svg = clamped * 2
+    return f"<div class=\"tk-chat-dec-row\"><div class=\"tk-chat-dec-lbl\"><strong>{sl}</strong><span>{clamped}%</span></div><svg class=\"tk-chat-dec-track\" viewBox=\"0 0 200 6\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"{sl} {clamped} percent\"><rect class=\"{fcls}\" x=\"0\" y=\"0\" width=\"{w_svg}\" height=\"6\" rx=\"3\"/></svg></div>"
+}
+
+/// Inline Decisions API / System One summary card showing the winning route + calibrated probability bars.
+pub fn decision_card(
+    title: Str,
+    model: Str,
+    winner_label: Str,
+    winner_pct: i64,
+    bars_html: Str,
+) -> Str {
+    let st = dom::escape_html(title)
+    let sm = dom::escape_html(model)
+    let sw = dom::escape_html(winner_label)
+    let pill = dom_ui::tag(f"{sw} {winner_pct}%", "done")
+    return f"<div class=\"tk-chat-dec\"><div class=\"tk-chat-dec-hd\"><div><div class=\"tk-chat-dec-title\">{st}</div><div class=\"tk-chat-meta\">{sm}</div></div>{pill}</div><div class=\"tk-chat-dec-rows\">{bars_html}</div></div>"
+}
+
+/// User message bubble with optional branch switcher & hover-revealed fork/copy actions.
+pub fn msg_user(msg_id: Str, text: Str, branch_nav_html: Str) -> Str {
+    let sid = dom::escape_html(msg_id)
+    let st = dom::escape_html(text)
+    let ic_cp = ico_copy()
+    let ic_fk = ico_fork()
+    return f"<article class=\"tk-chat-msg tk-chat-msg-user\" data-key=\"msg-{sid}\" id=\"msg-{sid}\"><div class=\"tk-chat-user-bubble\">{st}</div><div class=\"tk-chat-foot tk-chat-foot-user\">{branch_nav_html}<div class=\"tk-chat-actions\"><button type=\"button\" class=\"tk-copy-btn\" data-copy-text=\"{st}\" aria-label=\"Copy prompt\">{ic_cp}<span>Copy</span></button><button type=\"button\" class=\"tk-chat-act\" data-action=\"fork_msg\" data-id=\"{sid}\" aria-label=\"Fork conversation from this prompt\">{ic_fk}<span>Fork</span></button></div></div></article>"
+}
+
+/// Assistant message block with live streaming caret, quiet thought disclosure, markdown prose,
+/// tool/decision cards, branch switcher, copy response, fork, and regenerate actions.
+pub fn msg_assistant(
+    msg_id: Str,
+    model: Str,
+    meta: Str,
+    thought_html: Str,
+    body_html: Str,
+    extras_html: Str,
+    branch_nav_html: Str,
+    copy_raw: Str,
+    streaming: i64,
+) -> Str {
+    let sid = dom::escape_html(msg_id)
+    let sm = dom::escape_html(model)
+    let smeta = dom::escape_html(meta)
+    let scopy = dom::escape_html(copy_raw)
+    let ic_spk = ico_spark()
+    let ic_cp = ico_copy()
+    let ic_fk = ico_fork()
+    let ic_rg = ico_regen()
+    let caret = if streaming != 0 { "<span class=\"tk-chat-cursor\" aria-hidden=\"true\"></span>" } else { "" }
+    let foot = if streaming != 0 {
+        f"<div class=\"tk-chat-foot\">{branch_nav_html}<span class=\"tk-chat-meta\">Streaming</span></div>"
+    } else {
+        f"<div class=\"tk-chat-foot\">{branch_nav_html}<div class=\"tk-chat-actions\"><button type=\"button\" class=\"tk-copy-btn\" data-copy-text=\"{scopy}\" aria-label=\"Copy response\">{ic_cp}<span>Copy</span></button><button type=\"button\" class=\"tk-chat-act\" data-action=\"fork_msg\" data-id=\"{sid}\" aria-label=\"Fork from this response\">{ic_fk}<span>Fork</span></button><button type=\"button\" class=\"tk-chat-act\" data-action=\"regen_msg\" data-id=\"{sid}\" aria-label=\"Regenerate response\">{ic_rg}<span>Regenerate</span></button></div></div>"
+    }
+    return f"<article class=\"tk-chat-msg tk-chat-msg-asst\" data-key=\"msg-{sid}\" id=\"msg-{sid}\"><div class=\"tk-chat-asst-hd\"><div class=\"tk-chat-asst-id\"><span class=\"tk-chat-avatar\" aria-hidden=\"true\">{ic_spk}</span><span class=\"tk-chat-model\">{sm}</span></div><span class=\"tk-chat-meta\">{smeta}</span></div><div class=\"tk-chat-asst-body\">{thought_html}<div class=\"tk-chat-prose\" id=\"msg-body-{sid}\">{body_html}{caret}</div>{extras_html}{foot}</div></article>"
+}
+
+/// Floating "Jump to latest" pill automatically toggled by `[data-scroll-watch]` in `dom_boot_js`.
+pub fn jump_bottom_btn(scroll_sel: Str) -> Str {
+    let sel = dom::escape_html(scroll_sel)
+    let ic = ico_down()
+    return f"<button type=\"button\" class=\"tk-chat-jump hidden\" data-jump-bottom=\"{sel}\" aria-label=\"Jump to latest message\">{ic}<span>Jump to latest</span></button>"
+}
+
+/// Floating elevated chat composer with auto-growing textarea (`Enter` send / `Shift+Enter` newline),
+/// custom left/right toolbar slots, tactile Send/Stop button, and subtle footer shortcut hint.
+pub fn composer(
+    input_id: Str,
+    placeholder: Str,
+    send_action: Str,
+    stop_action: Str,
+    streaming: i64,
+    toolbar_left_html: Str,
+    toolbar_right_html: Str,
+) -> Str {
+    let sid = dom::escape_html(input_id)
+    let sph = dom::escape_html(placeholder)
+    let sact = dom::escape_html(send_action)
+    let stact = dom::escape_html(stop_action)
+    let primary_btn = if streaming != 0 {
+        let ic = ico_stop()
+        f"<button type=\"button\" class=\"tk-chat-send stop\" data-action=\"{stact}\" data-id=\"1\" aria-label=\"Stop generating\">{ic}<span>Stop</span></button>"
+    } else {
+        let ic = ico_send()
+        f"<button type=\"button\" class=\"tk-chat-send\" data-action=\"{sact}\" data-id=\"1\" aria-label=\"Send message\">{ic}</button>"
+    }
+    return f"<div class=\"tk-chat-composer-dock\"><div class=\"tk-chat-composer\"><textarea id=\"{sid}\" class=\"tk-chat-input\" rows=\"1\" placeholder=\"{sph}\" data-enter-action=\"{sact}\" aria-label=\"Chat message input\"></textarea><div class=\"tk-chat-comp-bar\"><div class=\"tk-chat-comp-l\">{toolbar_left_html}</div><div class=\"tk-chat-comp-r\">{toolbar_right_html}{primary_btn}</div></div></div><div class=\"tk-chat-comp-foot\">Enter to send &middot; Shift+Enter for new line</div></div>"
+}

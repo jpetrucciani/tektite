@@ -472,6 +472,14 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_json_get_raw as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_json_arr_len",
+            tektite_runtime::stdlib_abi::tk_rt_json_arr_len as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_json_arr_get",
+            tektite_runtime::stdlib_abi::tk_rt_json_arr_get as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_json_get_i64",
             tektite_runtime::stdlib_abi::tk_rt_json_get_i64 as *const u8,
         );
@@ -1439,6 +1447,26 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_http_resp_free as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_http_stream_open",
+            tektite_runtime::stdlib_abi::tk_rt_http_stream_open as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_http_stream_status",
+            tektite_runtime::stdlib_abi::tk_rt_http_stream_status as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_http_stream_eof",
+            tektite_runtime::stdlib_abi::tk_rt_http_stream_eof as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_http_stream_read_sse",
+            tektite_runtime::stdlib_abi::tk_rt_http_stream_read_sse as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_http_stream_close",
+            tektite_runtime::stdlib_abi::tk_rt_http_stream_close as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_web_route_id",
             tektite_runtime::stdlib_abi::tk_rt_web_route_id as *const u8,
         );
@@ -1483,8 +1511,20 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_regex_find_bounds_buf as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_regex_find_bounds_anchored_buf",
+            tektite_runtime::stdlib_abi::tk_rt_regex_find_bounds_anchored_buf as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_regex_find_all_bounds_buf",
             tektite_runtime::stdlib_abi::tk_rt_regex_find_all_bounds_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_captures_bounds_buf",
+            tektite_runtime::stdlib_abi::tk_rt_regex_captures_bounds_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_regex_captures_bounds_anchored_buf",
+            tektite_runtime::stdlib_abi::tk_rt_regex_captures_bounds_anchored_buf as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_regex_replace_all_buf",
@@ -1585,6 +1625,30 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_mutex_free",
             tektite_runtime::stdlib_abi::tk_rt_mutex_free as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_rwlock_new",
+            tektite_runtime::stdlib_abi::tk_rt_rwlock_new as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_rwlock_read_lock",
+            tektite_runtime::stdlib_abi::tk_rt_rwlock_read_lock as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_rwlock_read_unlock",
+            tektite_runtime::stdlib_abi::tk_rt_rwlock_read_unlock as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_rwlock_write_lock",
+            tektite_runtime::stdlib_abi::tk_rt_rwlock_write_lock as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_rwlock_write_unlock",
+            tektite_runtime::stdlib_abi::tk_rt_rwlock_write_unlock as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_rwlock_free",
+            tektite_runtime::stdlib_abi::tk_rt_rwlock_free as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_sync_chan_new",
@@ -2481,6 +2545,50 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_net_poll2",
             tektite_runtime::stdlib_abi::tk_rt_net_poll2 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_net_tcp_listen_reuseport",
+            tektite_runtime::stdlib_abi::tk_rt_net_tcp_listen_reuseport as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_net_tcp_accept_nb",
+            tektite_runtime::stdlib_abi::tk_rt_net_tcp_accept_nb as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_net_set_nonblock",
+            tektite_runtime::stdlib_abi::tk_rt_net_set_nonblock as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_net_read_buf_nb",
+            tektite_runtime::stdlib_abi::tk_rt_net_read_buf_nb as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_net_write_buf_nb",
+            tektite_runtime::stdlib_abi::tk_rt_net_write_buf_nb as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_net_poll_new",
+            tektite_runtime::stdlib_abi::tk_rt_net_poll_new as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_net_poll_add",
+            tektite_runtime::stdlib_abi::tk_rt_net_poll_add as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_net_poll_mod",
+            tektite_runtime::stdlib_abi::tk_rt_net_poll_mod as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_net_poll_del",
+            tektite_runtime::stdlib_abi::tk_rt_net_poll_del as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_net_poll_wait",
+            tektite_runtime::stdlib_abi::tk_rt_net_poll_wait as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_net_poll_free",
+            tektite_runtime::stdlib_abi::tk_rt_net_poll_free as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_net_peer_ip",
@@ -3596,6 +3704,46 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_dom_webauthn_get as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_dom_patch_html",
+            tektite_runtime::stdlib_abi::tk_rt_dom_patch_html as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_html_patch",
+            tektite_runtime::stdlib_abi::tk_rt_dom_html_patch as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_append_text",
+            tektite_runtime::stdlib_abi::tk_rt_dom_append_text as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_scroll_bottom",
+            tektite_runtime::stdlib_abi::tk_rt_dom_scroll_bottom as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_is_near_bottom",
+            tektite_runtime::stdlib_abi::tk_rt_dom_is_near_bottom as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_post_stream",
+            tektite_runtime::stdlib_abi::tk_rt_dom_post_stream as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_stream_abort",
+            tektite_runtime::stdlib_abi::tk_rt_dom_stream_abort as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_request_frame",
+            tektite_runtime::stdlib_abi::tk_rt_dom_request_frame as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_set_theme",
+            tektite_runtime::stdlib_abi::tk_rt_dom_set_theme as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dom_get_theme",
+            tektite_runtime::stdlib_abi::tk_rt_dom_get_theme as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_dom_set_timeout",
             tektite_runtime::stdlib_abi::tk_rt_dom_set_timeout as *const u8,
         );
@@ -4468,6 +4616,12 @@ impl ClifJit {
                 "tk_rt_json_get_raw",
                 &[types::I64, types::I64],
             ),
+            ("json_arr_len", "tk_rt_json_arr_len", &[types::I64]),
+            (
+                "json_arr_get",
+                "tk_rt_json_arr_get",
+                &[types::I64, types::I64],
+            ),
             (
                 "json_get_i64",
                 "tk_rt_json_get_i64",
@@ -5273,6 +5427,27 @@ impl ClifJit {
             ("http_resp_body", "tk_rt_http_resp_body", &[types::I64]),
             ("http_resp_free", "tk_rt_http_resp_free", &[types::I64]),
             (
+                "http_stream_open",
+                "tk_rt_http_stream_open",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "http_stream_status",
+                "tk_rt_http_stream_status",
+                &[types::I64],
+            ),
+            ("http_stream_eof", "tk_rt_http_stream_eof", &[types::I64]),
+            (
+                "http_stream_read_sse",
+                "tk_rt_http_stream_read_sse",
+                &[types::I64],
+            ),
+            (
+                "http_stream_close",
+                "tk_rt_http_stream_close",
+                &[types::I64],
+            ),
+            (
                 "web_route_id",
                 "tk_rt_web_route_id",
                 &[types::I64, types::I64, types::I64, types::I64],
@@ -5333,9 +5508,38 @@ impl ClifJit {
                 &[types::I64, types::I64, types::I64, types::I64, types::I64],
             ),
             (
+                "regex_find_bounds_anchored_buf",
+                "tk_rt_regex_find_bounds_anchored_buf",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
                 "regex_find_all_bounds_buf",
                 "tk_rt_regex_find_all_bounds_buf",
                 &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "regex_captures_bounds_buf",
+                "tk_rt_regex_captures_bounds_buf",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "regex_captures_bounds_anchored_buf",
+                "tk_rt_regex_captures_bounds_anchored_buf",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
             ),
             (
                 "regex_replace_all_buf",
@@ -5427,6 +5631,24 @@ impl ClifJit {
             ("mutex_lock", "tk_rt_mutex_lock", &[types::I64]),
             ("mutex_unlock", "tk_rt_mutex_unlock", &[types::I64]),
             ("mutex_free", "tk_rt_mutex_free", &[types::I64]),
+            ("rwlock_new", "tk_rt_rwlock_new", &[]),
+            ("rwlock_read_lock", "tk_rt_rwlock_read_lock", &[types::I64]),
+            (
+                "rwlock_read_unlock",
+                "tk_rt_rwlock_read_unlock",
+                &[types::I64],
+            ),
+            (
+                "rwlock_write_lock",
+                "tk_rt_rwlock_write_lock",
+                &[types::I64],
+            ),
+            (
+                "rwlock_write_unlock",
+                "tk_rt_rwlock_write_unlock",
+                &[types::I64],
+            ),
+            ("rwlock_free", "tk_rt_rwlock_free", &[types::I64]),
             ("sync_chan_new", "tk_rt_sync_chan_new", &[types::I64]),
             (
                 "sync_chan_send",
@@ -5978,6 +6200,53 @@ impl ClifJit {
                 "tk_rt_net_poll2",
                 &[types::I64, types::I64, types::I64],
             ),
+            (
+                "net_tcp_listen_reuseport",
+                "tk_rt_net_tcp_listen_reuseport",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "net_tcp_accept_nb",
+                "tk_rt_net_tcp_accept_nb",
+                &[types::I64],
+            ),
+            (
+                "net_set_nonblock",
+                "tk_rt_net_set_nonblock",
+                &[types::I64, types::I64],
+            ),
+            (
+                "net_read_buf_nb",
+                "tk_rt_net_read_buf_nb",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "net_write_buf_nb",
+                "tk_rt_net_write_buf_nb",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("net_poll_new", "tk_rt_net_poll_new", &[]),
+            (
+                "net_poll_add",
+                "tk_rt_net_poll_add",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "net_poll_mod",
+                "tk_rt_net_poll_mod",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "net_poll_del",
+                "tk_rt_net_poll_del",
+                &[types::I64, types::I64],
+            ),
+            (
+                "net_poll_wait",
+                "tk_rt_net_poll_wait",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("net_poll_free", "tk_rt_net_poll_free", &[types::I64]),
             ("net_peer_ip", "tk_rt_net_peer_ip", &[types::I64]),
             ("time_mono_us", "tk_rt_time_mono_us", &[]),
             (
@@ -7066,6 +7335,40 @@ impl ClifJit {
                 "tk_rt_dom_webauthn_get",
                 &[types::I64, types::I64],
             ),
+            (
+                "dom_patch_html",
+                "tk_rt_dom_patch_html",
+                &[types::I64, types::I64],
+            ),
+            ("dom_html_patch", "tk_rt_dom_html_patch", &[types::I64]),
+            (
+                "dom_append_text",
+                "tk_rt_dom_append_text",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_scroll_bottom",
+                "tk_rt_dom_scroll_bottom",
+                &[types::I64, types::I64],
+            ),
+            (
+                "dom_is_near_bottom",
+                "tk_rt_dom_is_near_bottom",
+                &[types::I64],
+            ),
+            (
+                "dom_post_stream",
+                "tk_rt_dom_post_stream",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("dom_stream_abort", "tk_rt_dom_stream_abort", &[]),
+            (
+                "dom_request_frame",
+                "tk_rt_dom_request_frame",
+                &[types::I64],
+            ),
+            ("dom_set_theme", "tk_rt_dom_set_theme", &[types::I64]),
+            ("dom_get_theme", "tk_rt_dom_get_theme", &[]),
             (
                 "dom_set_timeout",
                 "tk_rt_dom_set_timeout",

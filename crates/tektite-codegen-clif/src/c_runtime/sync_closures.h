@@ -18,7 +18,8 @@ enum {
     TK_SKIND_ATOMIC = 2,
     TK_SKIND_MUTEX = 3,
     TK_SKIND_CHAN = 4,
-    TK_SKIND_THREAD = 5
+    TK_SKIND_THREAD = 5,
+    TK_SKIND_RWLOCK = 6
 };
 
 #define TK_SYNC_MAX_SLOTS 16384U
@@ -403,6 +404,67 @@ static TK_NOINLINE int64_t tk_mutex_free(int64_t h) {
 }
 
 typedef struct {
+    SRWLOCK rw;
+    _Atomic int64_t refs;
+} TkRwLock;
+
+static inline void tk_rwlock_release(TkRwLock* r) {
+    if (atomic_fetch_sub_explicit(&r->refs, 1, memory_order_acq_rel) == 1) {
+        free(r);
+    }
+}
+
+static inline TkRwLock* tk_rwlock_borrow(int64_t h) {
+    tk_sync_reg_lock();
+    TkRwLock* r = (TkRwLock*)tk_sync_reg_peek_locked(h, TK_SKIND_RWLOCK, NULL);
+    if (r) atomic_fetch_add_explicit(&r->refs, 1, memory_order_relaxed);
+    tk_sync_reg_unlock();
+    return r;
+}
+
+static TK_NOINLINE int64_t tk_rwlock_new(void) {
+    TkRwLock* r = (TkRwLock*)calloc(1, sizeof(TkRwLock));
+    if (!r) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    InitializeSRWLock(&r->rw);
+    atomic_init(&r->refs, 1);
+    return tk_sync_reg_alloc(TK_SKIND_RWLOCK, r);
+}
+static inline int64_t tk_rwlock_read_lock(int64_t h) {
+    TkRwLock* r = tk_rwlock_borrow(h);
+    if (!r) return 0;
+    AcquireSRWLockShared(&r->rw);
+    tk_rwlock_release(r);
+    return 1;
+}
+static inline int64_t tk_rwlock_read_unlock(int64_t h) {
+    TkRwLock* r = tk_rwlock_borrow(h);
+    if (!r) return 0;
+    ReleaseSRWLockShared(&r->rw);
+    tk_rwlock_release(r);
+    return 1;
+}
+static inline int64_t tk_rwlock_write_lock(int64_t h) {
+    TkRwLock* r = tk_rwlock_borrow(h);
+    if (!r) return 0;
+    AcquireSRWLockExclusive(&r->rw);
+    tk_rwlock_release(r);
+    return 1;
+}
+static inline int64_t tk_rwlock_write_unlock(int64_t h) {
+    TkRwLock* r = tk_rwlock_borrow(h);
+    if (!r) return 0;
+    ReleaseSRWLockExclusive(&r->rw);
+    tk_rwlock_release(r);
+    return 1;
+}
+static TK_NOINLINE int64_t tk_rwlock_free(int64_t h) {
+    TkRwLock* r = (TkRwLock*)tk_sync_reg_take(h, TK_SKIND_RWLOCK);
+    if (!r) return 0;
+    tk_rwlock_release(r);
+    return 1;
+}
+
+typedef struct {
     CRITICAL_SECTION cs;
     CONDITION_VARIABLE not_empty;
     CONDITION_VARIABLE not_full;
@@ -741,127 +803,416 @@ static TK_NOINLINE int64_t tk_mutex_free(int64_t h) {
     return 1;
 }
 
+// --- Lock-Free Cache-Line-Aligned `RwLock` Generational Slab ---
+#define TK_RWLOCK_CHUNK_SHIFT 8U
+#define TK_RWLOCK_CHUNK_SIZE (1U << TK_RWLOCK_CHUNK_SHIFT)
+#define TK_RWLOCK_MAX_CHUNKS 256U
+
 typedef struct {
+    _Alignas(64) _Atomic uint32_t gen; // odd = live, even/0 = freed
+    uint32_t initialized;
+    pthread_rwlock_t rw;
+} TkRwLockSlot;
+
+TK_GLOBAL_NOINIT(TkRwLockSlot* _Atomic tk_rwlock_chunks[TK_RWLOCK_MAX_CHUNKS]);
+TK_GLOBAL_NOINIT(void* tk_rwlock_chunks_raw[TK_RWLOCK_MAX_CHUNKS]);
+TK_GLOBAL(uint32_t tk_rwlock_used, 1);
+TK_GLOBAL(uint32_t* tk_rwlock_free_list, NULL);
+TK_GLOBAL(uint32_t tk_rwlock_free_len, 0);
+TK_GLOBAL(uint32_t tk_rwlock_free_cap, 0);
+
+static inline TkRwLockSlot* tk_rwlock_lookup(int64_t h) {
+    uint64_t uh = (uint64_t)h;
+    uint8_t kind = (uint8_t)((uh >> 60) & 0xFU);
+    uint32_t idx = (uint32_t)(uh & 0xFFFFFFFFULL);
+    uint32_t gen = (uint32_t)((uh >> 32) & 0x0FFFFFFFULL);
+    if (__builtin_expect(kind != TK_SKIND_RWLOCK || idx == 0U || (gen & 1U) == 0U, 0)) return NULL;
+    uint32_t cidx = idx >> TK_RWLOCK_CHUNK_SHIFT;
+    if (__builtin_expect(cidx >= TK_RWLOCK_MAX_CHUNKS, 0)) return NULL;
+    TkRwLockSlot* chunk = atomic_load_explicit(&tk_rwlock_chunks[cidx], memory_order_acquire);
+    if (__builtin_expect(!chunk, 0)) return NULL;
+    TkRwLockSlot* slot = &chunk[idx & (TK_RWLOCK_CHUNK_SIZE - 1U)];
+    if (__builtin_expect(atomic_load_explicit(&slot->gen, memory_order_acquire) != gen, 0)) return NULL;
+    return slot;
+}
+
+static TK_NOINLINE int64_t tk_rwlock_new(void) {
+    tk_sync_reg_lock();
+    uint32_t idx = 0;
+    if (tk_rwlock_free_len > 0U) {
+        idx = tk_rwlock_free_list[--tk_rwlock_free_len];
+    } else {
+        if (tk_rwlock_used >= TK_RWLOCK_MAX_CHUNKS * TK_RWLOCK_CHUNK_SIZE) {
+            tk_sync_reg_unlock();
+            fprintf(stderr, "tektite: rwlock handle table exhausted\n");
+            exit(1);
+        }
+        idx = tk_rwlock_used++;
+    }
+    uint32_t cidx = idx >> TK_RWLOCK_CHUNK_SHIFT;
+    TkRwLockSlot* chunk = atomic_load_explicit(&tk_rwlock_chunks[cidx], memory_order_relaxed);
+    if (!chunk) {
+        void* raw_ptr = calloc((size_t)TK_RWLOCK_CHUNK_SIZE + 1U, sizeof(TkRwLockSlot));
+        if (!raw_ptr) {
+            tk_sync_reg_unlock();
+            fprintf(stderr, "tektite: out of memory\n");
+            exit(1);
+        }
+        tk_rwlock_chunks_raw[cidx] = raw_ptr;
+        chunk = (TkRwLockSlot*)(((uintptr_t)raw_ptr + 63U) & ~(uintptr_t)63U);
+        atomic_store_explicit(&tk_rwlock_chunks[cidx], chunk, memory_order_release);
+    }
+    TkRwLockSlot* slot = &chunk[idx & (TK_RWLOCK_CHUNK_SIZE - 1U)];
+    if (!slot->initialized) {
+        pthread_rwlock_init(&slot->rw, NULL);
+        slot->initialized = 1U;
+    }
+    uint32_t prev = atomic_load_explicit(&slot->gen, memory_order_relaxed);
+    uint32_t gen = (prev == 0U) ? 1U : ((prev + 1U) & 0x0FFFFFFFU);
+    if ((gen & 1U) == 0U) gen = (gen + 1U) & 0x0FFFFFFFU;
+    if (gen == 0U) gen = 1U;
+    atomic_store_explicit(&slot->gen, gen, memory_order_release);
+    tk_sync_reg_unlock();
+    return tk_sync_pack_handle(TK_SKIND_RWLOCK, gen, idx);
+}
+
+static inline int64_t tk_rwlock_read_lock(int64_t h) {
+    TkRwLockSlot* s = tk_rwlock_lookup(h);
+    if (__builtin_expect(!s, 0)) return 0;
+#ifndef TK_TSAN_ACTIVE
+    if (__builtin_expect(pthread_rwlock_tryrdlock(&s->rw) == 0, 1)) return 1;
+    for (int sp = 0; sp < 48; sp++) {
+        for (int p = 0; p < 4; p++) tk_sync_cpu_pause();
+        if (pthread_rwlock_tryrdlock(&s->rw) == 0) return 1;
+    }
+#endif
+    pthread_rwlock_rdlock(&s->rw);
+    return 1;
+}
+
+static inline int64_t tk_rwlock_read_unlock(int64_t h) {
+    TkRwLockSlot* s = tk_rwlock_lookup(h);
+    if (__builtin_expect(!s, 0)) return 0;
+    pthread_rwlock_unlock(&s->rw);
+    return 1;
+}
+
+static inline int64_t tk_rwlock_write_lock(int64_t h) {
+    TkRwLockSlot* s = tk_rwlock_lookup(h);
+    if (__builtin_expect(!s, 0)) return 0;
+#ifndef TK_TSAN_ACTIVE
+    if (__builtin_expect(pthread_rwlock_trywrlock(&s->rw) == 0, 1)) return 1;
+    for (int sp = 0; sp < 48; sp++) {
+        for (int p = 0; p < 4; p++) tk_sync_cpu_pause();
+        if (pthread_rwlock_trywrlock(&s->rw) == 0) return 1;
+    }
+#endif
+    pthread_rwlock_wrlock(&s->rw);
+    return 1;
+}
+
+static inline int64_t tk_rwlock_write_unlock(int64_t h) {
+    TkRwLockSlot* s = tk_rwlock_lookup(h);
+    if (__builtin_expect(!s, 0)) return 0;
+    pthread_rwlock_unlock(&s->rw);
+    return 1;
+}
+
+static TK_NOINLINE int64_t tk_rwlock_free(int64_t h) {
+    uint64_t uh = (uint64_t)h;
+    uint8_t kind = (uint8_t)((uh >> 60) & 0xFU);
+    uint32_t idx = (uint32_t)(uh & 0xFFFFFFFFULL);
+    uint32_t gen = (uint32_t)((uh >> 32) & 0x0FFFFFFFULL);
+    if (kind != TK_SKIND_RWLOCK || idx == 0U || (gen & 1U) == 0U) return 0;
+    uint32_t cidx = idx >> TK_RWLOCK_CHUNK_SHIFT;
+    if (cidx >= TK_RWLOCK_MAX_CHUNKS) return 0;
+    tk_sync_reg_lock();
+    TkRwLockSlot* chunk = atomic_load_explicit(&tk_rwlock_chunks[cidx], memory_order_relaxed);
+    if (!chunk) { tk_sync_reg_unlock(); return 0; }
+    TkRwLockSlot* slot = &chunk[idx & (TK_RWLOCK_CHUNK_SIZE - 1U)];
+    if (atomic_load_explicit(&slot->gen, memory_order_relaxed) != gen) {
+        tk_sync_reg_unlock();
+        return 0;
+    }
+    uint32_t dead_gen = (gen + 1U) & 0x0FFFFFFFU; // even = dead
+    atomic_store_explicit(&slot->gen, dead_gen, memory_order_release);
+    if (tk_rwlock_free_len == tk_rwlock_free_cap) {
+        uint32_t ncap = tk_rwlock_free_cap ? (tk_rwlock_free_cap * 2U) : 256U;
+        uint32_t* nfl = (uint32_t*)realloc(tk_rwlock_free_list, (size_t)ncap * sizeof(uint32_t));
+        if (nfl) {
+            tk_rwlock_free_list = nfl;
+            tk_rwlock_free_cap = ncap;
+        }
+    }
+    if (tk_rwlock_free_len < tk_rwlock_free_cap) {
+        tk_rwlock_free_list[tk_rwlock_free_len++] = idx;
+    }
+    tk_sync_reg_unlock();
+    return 1;
+}
+
+// --- Lock-Free Slab `SyncChan` (zero global lock on send/recv, waiter signal elision, pow2 bitmask) ---
+#define TK_SCHAN_CHUNK_SHIFT 8U
+#define TK_SCHAN_CHUNK_SIZE (1U << TK_SCHAN_CHUNK_SHIFT)
+#define TK_SCHAN_MAX_CHUNKS 256U
+
+typedef struct {
+    _Alignas(64) _Atomic uint32_t gen; // odd = live, even/0 = freed
+    uint32_t initialized;
+    uint32_t slot_idx;
+    int closed;
+    int freed;
+    int empty_waiters;
+    int full_waiters;
+    int active_users;
     pthread_mutex_t mu;
     pthread_cond_t not_empty;
     pthread_cond_t not_full;
     int64_t* ring;
     int64_t cap;
+    uint64_t mask;
     int64_t head;
     int64_t len;
-    int closed;
-    _Atomic int64_t refs;
-} TkSyncChan;
+} TkSyncChanSlot;
 
-static inline void tk_sync_chan_release(TkSyncChan* ch) {
-    if (atomic_fetch_sub_explicit(&ch->refs, 1, memory_order_acq_rel) == 1) {
-        pthread_cond_destroy(&ch->not_empty);
-        pthread_cond_destroy(&ch->not_full);
-        pthread_mutex_destroy(&ch->mu);
-        free(ch->ring);
-        free(ch);
-    }
+TK_GLOBAL_NOINIT(TkSyncChanSlot* _Atomic tk_schan_chunks[TK_SCHAN_MAX_CHUNKS]);
+TK_GLOBAL_NOINIT(void* tk_schan_chunks_raw[TK_SCHAN_MAX_CHUNKS]);
+TK_GLOBAL(uint32_t tk_schan_used, 1);
+TK_GLOBAL(uint32_t* tk_schan_free_list, NULL);
+TK_GLOBAL(uint32_t tk_schan_free_len, 0);
+TK_GLOBAL(uint32_t tk_schan_free_cap, 0);
+
+static inline TkSyncChanSlot* tk_schan_lookup(int64_t h, uint32_t* out_gen) {
+    uint64_t uh = (uint64_t)h;
+    uint8_t kind = (uint8_t)((uh >> 60) & 0xFU);
+    uint32_t idx = (uint32_t)(uh & 0xFFFFFFFFULL);
+    uint32_t gen = (uint32_t)((uh >> 32) & 0x0FFFFFFFULL);
+    if (__builtin_expect(kind != TK_SKIND_CHAN || idx == 0U || (gen & 1U) == 0U, 0)) return NULL;
+    uint32_t cidx = idx >> TK_SCHAN_CHUNK_SHIFT;
+    if (__builtin_expect(cidx >= TK_SCHAN_MAX_CHUNKS, 0)) return NULL;
+    TkSyncChanSlot* chunk = atomic_load_explicit(&tk_schan_chunks[cidx], memory_order_acquire);
+    if (__builtin_expect(!chunk, 0)) return NULL;
+    TkSyncChanSlot* slot = &chunk[idx & (TK_SCHAN_CHUNK_SIZE - 1U)];
+    if (__builtin_expect(atomic_load_explicit(&slot->gen, memory_order_acquire) != gen, 0)) return NULL;
+    *out_gen = gen;
+    return slot;
 }
 
-static inline TkSyncChan* tk_sync_chan_borrow(int64_t h) {
+static inline void tk_schan_lock_mu(TkSyncChanSlot* s) {
+#ifndef TK_TSAN_ACTIVE
+    if (__builtin_expect(pthread_mutex_trylock(&s->mu) == 0, 1)) return;
+    for (int sp = 0; sp < 48; sp++) {
+        for (int p = 0; p < 4; p++) tk_sync_cpu_pause();
+        if (pthread_mutex_trylock(&s->mu) == 0) return;
+    }
+#endif
+    pthread_mutex_lock(&s->mu);
+}
+
+static TK_NOINLINE void tk_schan_recycle_slot(uint32_t idx, int64_t* old_ring) {
+    if (old_ring) free(old_ring);
     tk_sync_reg_lock();
-    TkSyncChan* ch = (TkSyncChan*)tk_sync_reg_peek_locked(h, TK_SKIND_CHAN, NULL);
-    if (ch) atomic_fetch_add_explicit(&ch->refs, 1, memory_order_relaxed);
+    if (tk_schan_free_len == tk_schan_free_cap) {
+        uint32_t ncap = tk_schan_free_cap ? (tk_schan_free_cap * 2U) : 256U;
+        uint32_t* nfl = (uint32_t*)realloc(tk_schan_free_list, (size_t)ncap * sizeof(uint32_t));
+        if (nfl) {
+            tk_schan_free_list = nfl;
+            tk_schan_free_cap = ncap;
+        }
+    }
+    if (tk_schan_free_len < tk_schan_free_cap) {
+        tk_schan_free_list[tk_schan_free_len++] = idx;
+    }
     tk_sync_reg_unlock();
-    return ch;
 }
 
 static TK_NOINLINE int64_t tk_sync_chan_new(int64_t cap) {
     int64_t c = cap > 0 ? cap : 16;
     if (c > (1LL << 24)) c = (1LL << 24);
-    TkSyncChan* ch = (TkSyncChan*)calloc(1, sizeof(TkSyncChan));
-    if (!ch) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
-    ch->ring = (int64_t*)calloc((size_t)c, sizeof(int64_t));
-    if (!ch->ring) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
-    ch->cap = c;
-    atomic_init(&ch->refs, 1);
-    pthread_mutex_init(&ch->mu, NULL);
-    pthread_cond_init(&ch->not_empty, NULL);
-    pthread_cond_init(&ch->not_full, NULL);
-    return tk_sync_reg_alloc(TK_SKIND_CHAN, ch);
+    uint64_t p2 = 1ULL;
+    while (p2 < (uint64_t)c) p2 <<= 1;
+    int64_t* ring = (int64_t*)calloc((size_t)p2, sizeof(int64_t));
+    if (!ring) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
+    tk_sync_reg_lock();
+    uint32_t idx = 0;
+    if (tk_schan_free_len > 0U) {
+        idx = tk_schan_free_list[--tk_schan_free_len];
+    } else {
+        if (tk_schan_used >= TK_SCHAN_MAX_CHUNKS * TK_SCHAN_CHUNK_SIZE) {
+            tk_sync_reg_unlock();
+            free(ring);
+            fprintf(stderr, "tektite: sync_chan handle table exhausted\n");
+            exit(1);
+        }
+        idx = tk_schan_used++;
+    }
+    uint32_t cidx = idx >> TK_SCHAN_CHUNK_SHIFT;
+    TkSyncChanSlot* chunk = atomic_load_explicit(&tk_schan_chunks[cidx], memory_order_relaxed);
+    if (!chunk) {
+        void* raw_ptr = calloc((size_t)TK_SCHAN_CHUNK_SIZE + 1U, sizeof(TkSyncChanSlot));
+        if (!raw_ptr) {
+            tk_sync_reg_unlock();
+            free(ring);
+            fprintf(stderr, "tektite: out of memory\n");
+            exit(1);
+        }
+        tk_schan_chunks_raw[cidx] = raw_ptr;
+        chunk = (TkSyncChanSlot*)(((uintptr_t)raw_ptr + 63U) & ~(uintptr_t)63U);
+        atomic_store_explicit(&tk_schan_chunks[cidx], chunk, memory_order_release);
+    }
+    TkSyncChanSlot* s = &chunk[idx & (TK_SCHAN_CHUNK_SIZE - 1U)];
+    int was_init = (s->initialized != 0U);
+    if (!was_init) {
+        pthread_mutex_init(&s->mu, NULL);
+        pthread_cond_init(&s->not_empty, NULL);
+        pthread_cond_init(&s->not_full, NULL);
+        s->initialized = 1U;
+    } else {
+        pthread_mutex_lock(&s->mu);
+    }
+    s->slot_idx = idx;
+    s->ring = ring;
+    s->cap = c;
+    s->mask = p2 - 1ULL;
+    s->head = 0;
+    s->len = 0;
+    s->closed = 0;
+    s->freed = 0;
+    s->empty_waiters = 0;
+    s->full_waiters = 0;
+    s->active_users = 0;
+    uint32_t prev = atomic_load_explicit(&s->gen, memory_order_relaxed);
+    uint32_t gen = (prev == 0U) ? 1U : ((prev + 1U) & 0x0FFFFFFFU);
+    if ((gen & 1U) == 0U) gen = (gen + 1U) & 0x0FFFFFFFU;
+    if (gen == 0U) gen = 1U;
+    atomic_store_explicit(&s->gen, gen, memory_order_release);
+    if (was_init) pthread_mutex_unlock(&s->mu);
+    tk_sync_reg_unlock();
+    return tk_sync_pack_handle(TK_SKIND_CHAN, gen, idx);
 }
 
 static TK_NOINLINE int64_t tk_sync_chan_send(int64_t h, int64_t val) {
-    TkSyncChan* ch = tk_sync_chan_borrow(h);
-    if (!ch) return 0;
-    pthread_mutex_lock(&ch->mu);
-    while (ch->len >= ch->cap && !ch->closed) {
-        pthread_cond_wait(&ch->not_full, &ch->mu);
+    uint32_t gen = 0U;
+    TkSyncChanSlot* s = tk_schan_lookup(h, &gen);
+    if (__builtin_expect(!s, 0)) return 0;
+    tk_schan_lock_mu(s);
+    if (__builtin_expect(atomic_load_explicit(&s->gen, memory_order_relaxed) != gen, 0)) {
+        pthread_mutex_unlock(&s->mu);
+        return 0;
+    }
+    s->active_users++;
+    while (s->len >= s->cap && !s->closed) {
+        s->full_waiters++;
+        pthread_cond_wait(&s->not_full, &s->mu);
+        s->full_waiters--;
     }
     int64_t ok = 0;
-    if (!ch->closed) {
-        int64_t tail = (ch->head + ch->len) % ch->cap;
-        ch->ring[tail] = val;
-        ch->len++;
-        pthread_cond_signal(&ch->not_empty);
+    if (!s->closed) {
+        uint64_t tail = ((uint64_t)s->head + (uint64_t)s->len) & s->mask;
+        s->ring[tail] = val;
+        s->len++;
+        if (s->empty_waiters > 0) pthread_cond_signal(&s->not_empty);
         ok = 1;
     }
-    pthread_mutex_unlock(&ch->mu);
-    tk_sync_chan_release(ch);
+    s->active_users--;
+    int do_recycle = (s->freed && s->active_users == 0);
+    int64_t* old_ring = do_recycle ? s->ring : NULL;
+    uint32_t ridx = s->slot_idx;
+    if (do_recycle) s->ring = NULL;
+    pthread_mutex_unlock(&s->mu);
+    if (__builtin_expect(do_recycle, 0)) tk_schan_recycle_slot(ridx, old_ring);
     return ok;
 }
 
 static TK_NOINLINE int64_t tk_sync_chan_recv(int64_t h) {
-    TkSyncChan* ch = tk_sync_chan_borrow(h);
-    if (!ch) return 0;
-    pthread_mutex_lock(&ch->mu);
-    while (ch->len == 0 && !ch->closed) {
-        pthread_cond_wait(&ch->not_empty, &ch->mu);
+    uint32_t gen = 0U;
+    TkSyncChanSlot* s = tk_schan_lookup(h, &gen);
+    if (__builtin_expect(!s, 0)) return 0;
+    tk_schan_lock_mu(s);
+    if (__builtin_expect(atomic_load_explicit(&s->gen, memory_order_relaxed) != gen, 0)) {
+        pthread_mutex_unlock(&s->mu);
+        return 0;
+    }
+    s->active_users++;
+    while (s->len == 0 && !s->closed) {
+        s->empty_waiters++;
+        pthread_cond_wait(&s->not_empty, &s->mu);
+        s->empty_waiters--;
     }
     int64_t val = 0;
-    if (ch->len > 0) {
-        val = ch->ring[ch->head];
-        ch->head = (ch->head + 1) % ch->cap;
-        ch->len--;
-        pthread_cond_signal(&ch->not_full);
+    if (s->len > 0) {
+        val = s->ring[s->head];
+        s->head = (int64_t)(((uint64_t)s->head + 1ULL) & s->mask);
+        s->len--;
+        if (s->full_waiters > 0) pthread_cond_signal(&s->not_full);
     }
-    pthread_mutex_unlock(&ch->mu);
-    tk_sync_chan_release(ch);
+    s->active_users--;
+    int do_recycle = (s->freed && s->active_users == 0);
+    int64_t* old_ring = do_recycle ? s->ring : NULL;
+    uint32_t ridx = s->slot_idx;
+    if (do_recycle) s->ring = NULL;
+    pthread_mutex_unlock(&s->mu);
+    if (__builtin_expect(do_recycle, 0)) tk_schan_recycle_slot(ridx, old_ring);
     return val;
 }
 
 static TK_NOINLINE int64_t tk_sync_chan_try_recv(int64_t h, int64_t def) {
-    TkSyncChan* ch = tk_sync_chan_borrow(h);
-    if (!ch) return def;
-    pthread_mutex_lock(&ch->mu);
-    int64_t val = def;
-    if (ch->len > 0) {
-        val = ch->ring[ch->head];
-        ch->head = (ch->head + 1) % ch->cap;
-        ch->len--;
-        pthread_cond_signal(&ch->not_full);
+    uint32_t gen = 0U;
+    TkSyncChanSlot* s = tk_schan_lookup(h, &gen);
+    if (__builtin_expect(!s, 0)) return def;
+    tk_schan_lock_mu(s);
+    if (__builtin_expect(atomic_load_explicit(&s->gen, memory_order_relaxed) != gen, 0)) {
+        pthread_mutex_unlock(&s->mu);
+        return def;
     }
-    pthread_mutex_unlock(&ch->mu);
-    tk_sync_chan_release(ch);
+    int64_t val = def;
+    if (s->len > 0) {
+        val = s->ring[s->head];
+        s->head = (int64_t)(((uint64_t)s->head + 1ULL) & s->mask);
+        s->len--;
+        if (s->full_waiters > 0) pthread_cond_signal(&s->not_full);
+    }
+    pthread_mutex_unlock(&s->mu);
     return val;
 }
 
 static TK_NOINLINE int64_t tk_sync_chan_close(int64_t h) {
-    TkSyncChan* ch = tk_sync_chan_borrow(h);
-    if (!ch) return 0;
-    pthread_mutex_lock(&ch->mu);
-    ch->closed = 1;
-    pthread_cond_broadcast(&ch->not_empty);
-    pthread_cond_broadcast(&ch->not_full);
-    pthread_mutex_unlock(&ch->mu);
-    tk_sync_chan_release(ch);
+    uint32_t gen = 0U;
+    TkSyncChanSlot* s = tk_schan_lookup(h, &gen);
+    if (__builtin_expect(!s, 0)) return 0;
+    tk_schan_lock_mu(s);
+    if (__builtin_expect(atomic_load_explicit(&s->gen, memory_order_relaxed) != gen, 0)) {
+        pthread_mutex_unlock(&s->mu);
+        return 0;
+    }
+    s->closed = 1;
+    if (s->empty_waiters > 0) pthread_cond_broadcast(&s->not_empty);
+    if (s->full_waiters > 0) pthread_cond_broadcast(&s->not_full);
+    pthread_mutex_unlock(&s->mu);
     return 1;
 }
 
 static TK_NOINLINE int64_t tk_sync_chan_free(int64_t h) {
-    TkSyncChan* ch = (TkSyncChan*)tk_sync_reg_take(h, TK_SKIND_CHAN);
-    if (!ch) return 0;
-    pthread_mutex_lock(&ch->mu);
-    ch->closed = 1;
-    pthread_cond_broadcast(&ch->not_empty);
-    pthread_cond_broadcast(&ch->not_full);
-    pthread_mutex_unlock(&ch->mu);
-    tk_sync_chan_release(ch);
+    uint32_t gen = 0U;
+    TkSyncChanSlot* s = tk_schan_lookup(h, &gen);
+    if (__builtin_expect(!s, 0)) return 0;
+    tk_schan_lock_mu(s);
+    if (__builtin_expect(atomic_load_explicit(&s->gen, memory_order_relaxed) != gen, 0)) {
+        pthread_mutex_unlock(&s->mu);
+        return 0;
+    }
+    uint32_t dead_gen = (gen + 1U) & 0x0FFFFFFFU; // even = dead
+    atomic_store_explicit(&s->gen, dead_gen, memory_order_release);
+    s->closed = 1;
+    s->freed = 1;
+    if (s->empty_waiters > 0) pthread_cond_broadcast(&s->not_empty);
+    if (s->full_waiters > 0) pthread_cond_broadcast(&s->not_full);
+    int do_recycle = (s->active_users == 0);
+    int64_t* old_ring = do_recycle ? s->ring : NULL;
+    uint32_t ridx = s->slot_idx;
+    if (do_recycle) s->ring = NULL;
+    pthread_mutex_unlock(&s->mu);
+    if (do_recycle) tk_schan_recycle_slot(ridx, old_ring);
     return 1;
 }
 
@@ -891,13 +1242,23 @@ typedef struct TkPoolWorker {
     struct TkPoolWorker* next_idle;
 } TkPoolWorker;
 
-#define TK_POOL_MAX 64
+#define TK_POOL_MAX 256
 TK_GLOBAL(pthread_mutex_t tk_pool_mu, PTHREAD_MUTEX_INITIALIZER);
 TK_GLOBAL(TkPoolWorker* tk_pool_idle, NULL);
 TK_GLOBAL_NOINIT(TkPoolWorker* tk_pool_all[TK_POOL_MAX]);
 TK_GLOBAL(int tk_pool_count, 0);
+TK_GLOBAL(int tk_pool_limit, 0);
 TK_GLOBAL(int tk_pool_shutting_down, 0);
 TK_GLOBAL(int tk_pool_atexit_reg, 0);
+
+static inline int tk_pool_get_limit_locked(void) {
+    if (__builtin_expect(tk_pool_limit > 0, 1)) return tk_pool_limit;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    int lim = (n > 64L) ? (int)n : 64;
+    if (lim > TK_POOL_MAX) lim = TK_POOL_MAX;
+    tk_pool_limit = lim;
+    return lim;
+}
 #ifndef TK_TSAN_ACTIVE
 TK_GLOBAL(_Atomic int32_t tk_pool_active_spinners, 0);
 TK_GLOBAL(_Atomic int32_t tk_pool_max_spinners, 0);
@@ -1075,7 +1436,7 @@ static int tk_pool_dispatch(TkThread* t) {
         pthread_mutex_unlock(&w->mu);
         return 1;
     }
-    if (tk_pool_count < TK_POOL_MAX) {
+    if (tk_pool_count < tk_pool_get_limit_locked()) {
         w = (TkPoolWorker*)calloc(1, sizeof(TkPoolWorker));
         if (w) {
             pthread_mutex_init(&w->mu, NULL);

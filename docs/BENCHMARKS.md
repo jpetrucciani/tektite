@@ -1,10 +1,10 @@
-# Tektite Performance Benchmarks (`v0.4.5`)
+# Tektite Performance Benchmarks (`v0.4.6`)
 
-> **Measured:** 2026-12-28 on **AMD Ryzen Threadripper 9960X** (24 cores / 48 logical threads, Linux `x86_64`, `glibc 2.44`).
+> **Measured:** 2026-12-29 on **AMD Ryzen Threadripper 9960X** (24 cores / 48 logical threads, Linux `x86_64`, `glibc 2.44`).
 >
 > **Toolchain Versions:**
 >
-> - **Tektite:** `tektite 0.4.5` (`cargo build --release --locked`, fat LTO, single codegen unit)
+> - **Tektite:** `tektite 0.4.6` (`cargo build --release --locked`, fat LTO, single codegen unit)
 > - **Rust:** `rustc 1.102.0-nightly (995a63205 2026-12-14)` (`--release` / `-O` / `-O3`)
 > - **Go:** `go 1.27.4 linux/amd64`
 > - **Python:** `Python 3.14.10`, `Polars 1.42.1`, `NumPy 2.5.4`
@@ -16,7 +16,7 @@
 
 ## Executive Highlights
 
-| Category           | Workload                                          |             Tektite (`v0.4.5`)  | Rust (`-O` / `--release`) | Go (`1.27`) |      Python (`3.14`) | Tektite Advantage                                               |
+| Category           | Workload                                          |             Tektite (`v0.4.6`)  | Rust (`-O` / `--release`) | Go (`1.27`) |      Python (`3.14`) | Tektite Advantage                                               |
 | :----------------- | :------------------------------------------------ | ------------------------------: | ------------------------: | ----------: | -------------------: | :-------------------------------------------------------------- |
 | **Vector Search**  | Hybrid 50k × 128d (20q, `tag='code'`) — IVF-Flat  |                     **0.72 ms** |                  14.30 ms |           — |   33.02 ms _(NumPy)_ | **19.9×** vs Rust, **45.9×** vs NumPy                           |
 | **Vector Search**  | 100k-Vec Search (`vector_search_100k`)            |                     **0.60 ms** |                   4.47 ms |     0.87 ms |             61.04 ms | **7.50×** vs Rust, **1.47×** vs Go, **102×** vs Python          |
@@ -169,7 +169,7 @@ Run with `python3 benches/compare/bench_compiles.py`. Tektite's BLAKE3 content-a
 
 Run with `python3 benches/compare/bench_pure_compute.py`. Head-to-head median wall-clock latency across 16 standalone native workloads (`tektite build --release` vs `rustc -O` vs `go build`), asserting identical output on every benchmark:
 
-| Workload                             | **Tektite (`v0.4.5`)** | Rust (`rustc -O`) | Go (`1.27`) |    vs Rust |     vs Go | Tek Binary |
+| Workload                             | **Tektite (`v0.4.6`)** | Rust (`rustc -O`) | Go (`1.27`) |    vs Rust |     vs Go | Tek Binary |
 | :----------------------------------- | ---------------------: | ----------------: | ----------: | ---------: | --------: | ---------: |
 | Startup (hello world)                |                0.69 ms |       **0.67 ms** |     1.61 ms |      0.97× | **2.32×** |    14.1 KB |
 | DNS+MQTT Wire (5M pkts)              |            **1.41 ms** |           4.73 ms |     4.27 ms |  **3.36×** | **3.04×** |    14.1 KB |
@@ -264,9 +264,9 @@ Run with `python3 benches/compare/bench_python_ext.py` (`examples/50_python_fast
 
 ## Table 10: Real-World Full-Runtime & Multi-Threaded Suite (`bench_realworld_full.py`)
 
-Run with `python3 benches/compare/bench_realworld_full.py` (comparing `tektite 0.4.5` C11 `--release` against fat-LTO Rust `1.102-nightly` with `rusqlite`/`regex`/`rayon`/`serde_json`, Go `1.27.4`, and `Python 3.14.10`; identical checksums, row counts, and command counts verified across all languages):
+Run with `python3 benches/compare/bench_realworld_full.py` (comparing `tektite 0.4.6` C11 `--release` against fat-LTO Rust `1.102-nightly` with `rusqlite`/`regex`/`rayon`/`serde_json`, Go `1.27.4`, and `Python 3.14.10`; identical checksums, row counts, and command counts verified across all languages):
 
-| Workload                                          | **Tektite (`v0.4.5`)** | Rust (`fat LTO`) | Go (`1.27`) | Python (`3.14`) |    vs Rust |      vs Go |     vs Py |
+| Workload                                          | **Tektite (`v0.4.6`)** | Rust (`fat LTO`) | Go (`1.27`) | Python (`3.14`) |    vs Rust |      vs Go |     vs Py |
 | :------------------------------------------------ | ---------------------: | ---------------: | ----------: | --------------: | ---------: | ---------: | --------: |
 | Bytecode VM 5M Steps (`Full` RT, `const` switch)  |            **2.15 ms** |          3.62 ms |     3.85 ms |       494.23 ms |  **1.68×** |  **1.79×** | **229.7×**|
 | Full-Runtime String + Linear Regex (50k lines)    |            **5.80 ms** |          9.85 ms |    26.87 ms |        35.27 ms |  **1.70×** |  **4.64×** | **6.08×** |
@@ -279,9 +279,9 @@ Run with `python3 benches/compare/bench_realworld_full.py` (comparing `tektite 0
 
 ## Table 11: Real-World Production & Tail-Latency Suite (`bench_realworld_v040.py`)
 
-Run with `python3 benches/compare/bench_realworld_v040.py` (comparing `tektite 0.4.5` C11 `--release` against fat-LTO Rust `1.102-nightly`, Go `1.27.4`, and `Python 3.14.10`; exact byte/checksum parity asserted on every workload):
+Run with `python3 benches/compare/bench_realworld_v040.py` (comparing `tektite 0.4.6` C11 `--release` against fat-LTO Rust `1.102-nightly`, Go `1.27.4`, and `Python 3.14.10`; exact byte/checksum parity asserted on every workload):
 
-| Workload                                              | **Tektite (`v0.4.5`)** | Rust (`fat LTO`) | Go (`1.27`) | Python (`3.14`) |   vs Rust |      vs Go |     vs Py |
+| Workload                                              | **Tektite (`v0.4.6`)** | Rust (`fat LTO`) | Go (`1.27`) | Python (`3.14`) |   vs Rust |      vs Go |     vs Py |
 | :---------------------------------------------------- | ---------------------: | ---------------: | ----------: | --------------: | --------: | ---------: | --------: |
 | `tail_latency_tcp` (8 clients × 4k HMAC-SHA256 KV)    |           **48.71 ms** |        458.64 ms |   760.51 ms |     6,625.44 ms | **9.42×** | **15.61×** | **136.0×**|
 | `ripgrep_merkle_mt` (MT ripgrep + Merkle BLAKE3)      |            **2.71 ms** |          7.81 ms |    15.20 ms |       281.53 ms | **2.89×** |  **5.61×** | **104.0×**|
@@ -307,7 +307,35 @@ Run with `python3 benches/compare/bench_realworld_v040.py` (comparing `tektite 0
   - **1M-Row Parallel Analytics (`examples/65_parallel_analytics_1m.tek`):** Lazy POSIX worker thread pool + lock-free chunked per-TID `TkArr`/`TkBuf`/`TkMap`/`TkSKeyMap`/`TkSoa` tables under `TK_MT` (TSan + ASan/LSan + UBSan clean) run 4-thread transform + group-by in **1.02 ms** (**1.52×** vs Rust Rayon, **1.41×** vs Go), and pure-`.tek` `std::sort::radix_sort_nonneg` sorts 1M latencies in **1.63 ms** (**4.31×** vs Rust `sort_unstable`, **25.5×** vs Go).
   - **Full-Runtime Strings + Linear Regex (`5.80 ms`, `1.70×` vs Rust / `4.64×` vs Go / `6.08×` vs Python):** Lock-free C11 `0x7E`/`0x7D`-tagged bump-arena strings with automatic loop-scoped `tk_fstr_arena_mark()`/`reset()` + zero-copy views + thread-local cached `regex` + raw-pointer FFI.
   - **SQLite WAL 10k Prepared + 100 JSON (`4.54 ms`, `1.81×` vs Rust `rusqlite` / `3.64×` vs Python `sqlite3`):** Live compiled `sqlite3_stmt*` handles inside `SqlitePool` bind directly via SQLite's C API with zero `prepare_cached` lookup and pre-escaped JSON column streaming.
-  - **Pure-Compute Suite (`bench_pure_compute.py`):** **15 / 16 wins** vs Rust (`1.05×–8.34×`, within `0.02 ms` on empty startup) and **16 / 16 wins** vs Go (`1.43×–9.86×`) in `14.1–22.2 KB` binaries.
+  - **Pure-Compute Suite (`bench_pure_compute.py`):** **16 / 16 wins** vs Rust (`1.07×–10.19×`) and **16 / 16 wins** vs Go (`1.37×–10.22×`) in `14.1–22.2 KB` binaries.
+
+---
+
+## Table 12: High-Concurrency Sync, Native `net_poll_*` Reactor & Compiler Speedup (`Unreleased`)
+
+### High-Concurrency Sync & Multiplexed Reactor Benchmarks
+
+- **`RwLock` vs `Mutex` (read-heavy 95% read / 5% write):** At 16 threads, lock-free `TkRwLockSlot` sustains **16 Mops/s** (`95.2 ms`) vs `TkMutexSlot` **4 Mops/s** (`366.2 ms`, **3.85× faster**; **2.54× faster** at 8 threads).
+- **Lock-Free `TkSyncChanSlot` MPMC (4 producers × 4 consumers, 1M msgs):** **3.15M msg/s** (`317.8 ms`) with `waiters > 0` signal elision and power-of-2 ring bitmasking.
+- **Pure-`.tek` 4-Thread `SO_REUSEPORT` + `net_poll_*` (`epoll`) TCP Echo Server:**
+  - `64` concurrent connections: `25,600/25,600` reqs — **42,670 RPS** (`p50 1.42 ms`, `p99 2.99 ms`)
+  - `256` concurrent connections: `51,200/51,200` reqs — **64,712 RPS** (`p50 3.59 ms`, `p99 6.99 ms`)
+  - `1,000` concurrent connections (4 worker threads): `100,000/100,000` reqs — **38,514 RPS** (`p50 25.7 ms`, `p99 29.1 ms`, `p99/p50 = 1.13×`)
+
+### Compiler & Build Pipeline Speedup (`v0.4.5` → `v0.4.6`)
+
+| Example                         | Metric              | `v0.4.5` Baseline | `v0.4.6` | Speedup       |
+| :------------------------------ | :------------------ | ----------------: | ---------------------: | ------------: |
+| `01_cli_grep.tek`               | `build --release` (warm) |          85.4 ms |            **3.7 ms** |   **23.1×**   |
+| `59_native_gui_studio.tek`      | `build --release` (cold) |       1,286.2 ms |          **969.5 ms** |   **1.33×**   |
+| `59_native_gui_studio.tek`      | `build` dev (cold / warm)|   325.9 / 325.9 ms |    **206.3 / 10.3 ms** | **1.58× / 31.6×** |
+| `64_mini_redis_resp_server.tek` | `build --release` (cold) |       2,160.3 ms |        **1,538.6 ms** |   **1.40×**   |
+| `64_mini_redis_resp_server.tek` | `build` dev (cold / warm)|   640.2 / 640.2 ms |    **385.7 / 35.7 ms** | **1.66× / 17.9×** |
+| `65_parallel_analytics_1m.tek`  | `build --release` (cold) |       1,457.1 ms |        **1,016.9 ms** |   **1.43×**   |
+| `65_parallel_analytics_1m.tek`  | `build` dev (cold / warm)|   476.5 / 476.5 ms |    **272.4 / 16.0 ms** | **1.75× / 29.8×** |
+| `66_local_s3_service.tek`       | `build --release` (cold) |      12,401.7 ms |        **3,117.7 ms** |   **3.98×**   |
+| `66_local_s3_service.tek`       | `build --release` (warm) |         116.5 ms |           **74.6 ms** |   **1.56×**   |
+| `66_local_s3_service.tek`       | `build` dev (cold / warm)| 2,334.2 / 2,334.2 ms | **1,193.3 / 84.5 ms** | **1.96× / 27.6×** |
 
 ---
 

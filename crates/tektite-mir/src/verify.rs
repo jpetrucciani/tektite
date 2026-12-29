@@ -10,7 +10,7 @@
 //!    earlier in the same block or in a strictly dominating block.
 
 use crate::{BasicBlock, BlockId, LocalId, MirFunction, MirInst, MirModule, Terminator, VReg};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyError {
@@ -28,75 +28,155 @@ impl std::fmt::Display for VerifyError {
     }
 }
 
+/// Compute reachability and immediate dominators (`idom`) for all blocks in `func` in $O(B)$
+/// time using the Cooper-Harvey-Kennedy iterative dominator algorithm.
+///
+/// For any reachable block `b`: `reachable[b] == true`, `idom[0] == 0`, and `idom[b]` is `b`'s
+/// immediate dominator block index. For unreachable blocks: `reachable[b] == false`, `idom[b] == usize::MAX`.
+#[must_use]
+pub fn compute_idom(func: &MirFunction) -> (Vec<bool>, Vec<usize>) {
+    let n = func.blocks.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut id_to_idx: BTreeMap<BlockId, usize> = BTreeMap::new();
+    for (i, bb) in func.blocks.iter().enumerate() {
+        id_to_idx.insert(bb.id, i);
+    }
+
+    // Iterative DFS to build reverse postorder (RPO) and predecessor lists for reachable blocks.
+    let mut visited = vec![false; n];
+    let mut postorder: Vec<usize> = Vec::with_capacity(n);
+    let mut stack: Vec<(usize, bool)> = Vec::with_capacity(n);
+    visited[0] = true;
+    stack.push((0, false));
+    while let Some((u, expanded)) = stack.pop() {
+        if expanded {
+            postorder.push(u);
+            continue;
+        }
+        stack.push((u, true));
+        for succ_id in term_successors(&func.blocks[u].term) {
+            if let Some(&v) = id_to_idx.get(&succ_id)
+                && !visited[v]
+            {
+                visited[v] = true;
+                stack.push((v, false));
+            }
+        }
+    }
+    let rpo_len = postorder.len();
+    let mut rpo: Vec<usize> = postorder;
+    rpo.reverse();
+    let mut rpo_num = vec![usize::MAX; n];
+    for (pos, &b) in rpo.iter().enumerate() {
+        rpo_num[b] = pos;
+    }
+
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &u in &rpo {
+        for succ_id in term_successors(&func.blocks[u].term) {
+            if let Some(&v) = id_to_idx.get(&succ_id)
+                && visited[v]
+            {
+                preds[v].push(u);
+            }
+        }
+    }
+
+    // Cooper-Harvey-Kennedy iterative idom in RPO order (`idom_rpo[pos]` stores RPO position).
+    let undef = usize::MAX;
+    let mut idom_rpo = vec![undef; rpo_len];
+    idom_rpo[0] = 0;
+
+    let intersect = |mut a: usize, mut b: usize, idom_rpo: &[usize]| -> usize {
+        while a != b {
+            while a > b {
+                a = idom_rpo[a];
+            }
+            while b > a {
+                b = idom_rpo[b];
+            }
+        }
+        a
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for pos in 1..rpo_len {
+            let b = rpo[pos];
+            let mut new_idom = undef;
+            for &p in &preds[b] {
+                let p_pos = rpo_num[p];
+                if idom_rpo[p_pos] != undef {
+                    new_idom = if new_idom == undef {
+                        p_pos
+                    } else {
+                        intersect(p_pos, new_idom, &idom_rpo)
+                    };
+                }
+            }
+            if new_idom != undef && idom_rpo[pos] != new_idom {
+                idom_rpo[pos] = new_idom;
+                changed = true;
+            }
+        }
+    }
+
+    let mut idom = vec![usize::MAX; n];
+    for (pos, &b) in rpo.iter().enumerate() {
+        let ip = idom_rpo[pos];
+        if ip != undef {
+            idom[b] = rpo[ip];
+        }
+    }
+    (visited, idom)
+}
+
+/// Returns `true` iff block index `dom` dominates block index `node` according to `idom`.
+#[inline]
+#[must_use]
+pub fn idom_dominates(idom: &[usize], dom: usize, mut node: usize) -> bool {
+    if node >= idom.len() || idom[node] == usize::MAX {
+        return false;
+    }
+    while node != dom {
+        let parent = idom[node];
+        if parent == node || parent == usize::MAX {
+            return false;
+        }
+        node = parent;
+    }
+    true
+}
+
 /// Compute predecessors and dominator sets for all reachable blocks in `func`.
 /// Returns `(reachable_indices, doms)` where `doms[idx]` is the set of block indices dominating `idx`.
 #[must_use]
 pub fn compute_dominators(
     func: &MirFunction,
 ) -> (BTreeSet<usize>, BTreeMap<usize, BTreeSet<usize>>) {
-    let mut id_to_idx: BTreeMap<BlockId, usize> = BTreeMap::new();
-    for (i, bb) in func.blocks.iter().enumerate() {
-        id_to_idx.insert(bb.id, i);
-    }
-
+    let (visited, idom) = compute_idom(func);
     let mut reachable = BTreeSet::new();
-    let mut preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    if func.blocks.is_empty() {
-        return (reachable, BTreeMap::new());
-    }
-
-    let mut q = VecDeque::new();
-    reachable.insert(0usize);
-    q.push_back(0usize);
-    while let Some(u) = q.pop_front() {
-        for succ_id in term_successors(&func.blocks[u].term) {
-            if let Some(&v) = id_to_idx.get(&succ_id) {
-                preds.entry(v).or_default().push(u);
-                if reachable.insert(v) {
-                    q.push_back(v);
-                }
-            }
-        }
-    }
-
     let mut doms: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for &b in &reachable {
-        if b == 0 {
-            let mut s = BTreeSet::new();
-            s.insert(0);
-            doms.insert(0, s);
-        } else {
-            doms.insert(b, reachable.clone());
+    for (b, &is_reach) in visited.iter().enumerate() {
+        if !is_reach {
+            continue;
         }
-    }
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in &reachable {
-            if b == 0 {
-                continue;
+        reachable.insert(b);
+        let mut set = BTreeSet::new();
+        let mut cur = b;
+        loop {
+            set.insert(cur);
+            let parent = idom[cur];
+            if parent == cur || parent == usize::MAX {
+                break;
             }
-            let Some(ps) = preds.get(&b) else {
-                continue;
-            };
-            let mut iter = ps.iter().filter(|p| reachable.contains(p));
-            let Some(&first_p) = iter.next() else {
-                continue;
-            };
-            let mut new_dom = doms[&first_p].clone();
-            for &p in iter {
-                let p_dom = &doms[&p];
-                new_dom.retain(|x| p_dom.contains(x));
-            }
-            new_dom.insert(b);
-            if new_dom != doms[&b] {
-                doms.insert(b, new_dom);
-                changed = true;
-            }
+            cur = parent;
         }
+        doms.insert(b, set);
     }
-
     (reachable, doms)
 }
 

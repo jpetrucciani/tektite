@@ -479,6 +479,90 @@ fn everystate_trace_conformance_real_runtime_behaviors_and_negative_kills() {
             "premature CrossThreadBufReclaim UAF trace MUST be rejected by everystate conform!"
         );
     }
+
+    // ------------------------------------------------------------------------
+    // 6. NetPollReactor: drive real `tk_rt_net_poll_*` lifecycle (create ->
+    //    register -> deliver ready event -> del -> deferred/clean free ->
+    //    stale handle rejection -> gen-2 reuse) and check conformance against
+    //    `tla/NetPollReactor.tla` plus a negative stale-accept trace kill.
+    // ------------------------------------------------------------------------
+    {
+        let host =
+            unsafe { tektite_runtime::stdlib_abi::tk_rt_str_intern(b"127.0.0.1".as_ptr(), 9) };
+        let lfd = tektite_runtime::stdlib_abi::tk_rt_net_tcp_listen_reuseport(host, 0, 16);
+        assert!(lfd > 0);
+        let port = tektite_runtime::stdlib_abi::tk_rt_net_tcp_port(lfd);
+        assert!(port > 0);
+        let p1 = tektite_runtime::stdlib_abi::tk_rt_net_poll_new();
+        assert!(p1 > 0);
+        assert_eq!(
+            tektite_runtime::stdlib_abi::tk_rt_net_poll_add(p1, lfd, 1, 1),
+            1
+        );
+        let cfd = tektite_runtime::stdlib_abi::tk_rt_net_tcp_connect(host, port, 1000);
+        assert!(cfd > 0);
+        let out_tok = tektite_runtime::stdlib_abi::tk_rt_arr_new(8);
+        let out_ev = tektite_runtime::stdlib_abi::tk_rt_arr_new(8);
+        let ready = tektite_runtime::stdlib_abi::tk_rt_net_poll_wait(p1, out_tok, out_ev, 8, 500);
+        assert_eq!(ready, 1);
+        assert_eq!(tektite_runtime::stdlib_abi::tk_rt_arr_get(out_tok, 0), 1);
+        let acc = tektite_runtime::stdlib_abi::tk_rt_net_tcp_accept_nb(lfd);
+        assert!(acc > 0);
+        assert_eq!(tektite_runtime::stdlib_abi::tk_rt_net_poll_del(p1, lfd), 1);
+        assert_eq!(tektite_runtime::stdlib_abi::tk_rt_net_poll_free(p1), 1);
+        assert_eq!(tektite_runtime::stdlib_abi::tk_rt_net_poll_free(p1), 0);
+        assert_eq!(
+            tektite_runtime::stdlib_abi::tk_rt_net_poll_add(p1, lfd, 1, 1),
+            0
+        );
+        let p2 = tektite_runtime::stdlib_abi::tk_rt_net_poll_new();
+        assert!(p2 > 0 && p2 != p1);
+        assert_eq!(tektite_runtime::stdlib_abi::tk_rt_net_poll_free(p2), 1);
+        let _ = tektite_runtime::stdlib_abi::tk_rt_net_close(acc);
+        let _ = tektite_runtime::stdlib_abi::tk_rt_net_close(cfd);
+        let _ = tektite_runtime::stdlib_abi::tk_rt_net_close(lfd);
+        let _ = tektite_runtime::stdlib_abi::tk_rt_arr_free(out_tok);
+        let _ = tektite_runtime::stdlib_abi::tk_rt_arr_free(out_ev);
+
+        let trace = [
+            r#"{"state":{"slotStatus":"FREE","slotGen":1,"rfdOpen":false,"activeOps":0,"staleGens":[],"uafFault":false,"staleAcceptFault":false,"staleEventFault":false}}"#,
+            r#"{"action":"PollNew","state":{"slotStatus":"LIVE","slotGen":1,"rfdOpen":true,"activeOps":0}}"#,
+            r#"{"action":"PinStep1","params":["w1",1],"state":{"activeOps":1}}"#,
+            r#"{"action":"PinConfirm","params":["w1"],"state":{"activeOps":1,"staleAcceptFault":false}}"#,
+            r#"{"action":"PollAdd","params":["w1",1,1],"state":{"uafFault":false}}"#,
+            r#"{"action":"PollWaitDeliver","params":["w1",1],"state":{"uafFault":false,"staleEventFault":false}}"#,
+            r#"{"action":"PollDel","params":["w1",1],"state":{"uafFault":false}}"#,
+            r#"{"action":"PollFree","params":[1],"state":{"slotStatus":"CLOSING","slotGen":1,"rfdOpen":true,"activeOps":1}}"#,
+            r#"{"action":"Unpin","params":["w1"],"state":{"slotStatus":"FREE","slotGen":2,"rfdOpen":false,"activeOps":0}}"#,
+            r#"{"action":"PollNew","state":{"slotStatus":"LIVE","slotGen":2,"rfdOpen":true,"activeOps":0}}"#,
+            r#"{"action":"PollFree","params":[2],"state":{"slotStatus":"FREE","slotGen":3,"rfdOpen":false,"activeOps":0}}"#,
+        ];
+        let ok_path = tmp.path().join("net_poll_ok.jsonl");
+        std::fs::write(&ok_path, trace.join("\n") + "\n").expect("write net_poll trace");
+        let out = run_conform(&everystate, &ok_path, "tla/NetPollReactor.tla");
+        assert!(
+            out.status.success(),
+            "NetPollReactor trace failed conform:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Negative kill: closing rfd immediately while w1 holds a confirmed pin MUST be rejected!
+        let bad = [
+            trace[0],
+            trace[1],
+            trace[2],
+            trace[3],
+            r#"{"action":"PollFree","params":[1],"state":{"slotStatus":"FREE","slotGen":2,"rfdOpen":false,"activeOps":1,"uafFault":true}}"#,
+        ];
+        let bad_path = tmp.path().join("net_poll_bad.jsonl");
+        std::fs::write(&bad_path, bad.join("\n") + "\n").expect("write bad net_poll trace");
+        let bad_out = run_conform(&everystate, &bad_path, "tla/NetPollReactor.tla");
+        assert!(
+            !bad_out.status.success(),
+            "premature NetPollReactor close-while-pinned trace MUST be rejected by everystate conform!"
+        );
+    }
 }
 
 #[test]

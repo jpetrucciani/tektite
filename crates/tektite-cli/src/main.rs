@@ -3143,8 +3143,10 @@ fn embedded_std_module(sub_path: &str) -> Option<&'static str> {
         "bytes" => Some(include_str!("../../../std/bytes.tek")),
         "cbor" => Some(include_str!("../../../std/cbor.tek")),
         "crypto" => Some(include_str!("../../../std/crypto.tek")),
+        "decisions" => Some(include_str!("../../../std/decisions.tek")),
         "dom" => Some(include_str!("../../../std/dom.tek")),
         "dom_charts" => Some(include_str!("../../../std/dom_charts.tek")),
+        "dom_chat" => Some(include_str!("../../../std/dom_chat.tek")),
         "dom_ui" => Some(include_str!("../../../std/dom_ui.tek")),
         "fmt" => Some(include_str!("../../../std/fmt.tek")),
         "fs" => Some(include_str!("../../../std/fs.tek")),
@@ -3157,6 +3159,7 @@ fn embedded_std_module(sub_path: &str) -> Option<&'static str> {
         "md" => Some(include_str!("../../../std/md.tek")),
         "msgpack" => Some(include_str!("../../../std/msgpack.tek")),
         "net" => Some(include_str!("../../../std/net.tek")),
+        "openai" => Some(include_str!("../../../std/openai.tek")),
         "parquet" => Some(include_str!("../../../std/parquet.tek")),
         "sort" => Some(include_str!("../../../std/sort.tek")),
         "svg" => Some(include_str!("../../../std/svg.tek")),
@@ -3970,12 +3973,18 @@ pub(crate) fn compile_unit_instrumented_with_opts(
     compile_unit_inner(path, allow_sys_raw, true, dep_opts)
 }
 
+fn timings_enabled() -> bool {
+    std::env::var_os("TEKTITE_TIMINGS").is_some_and(|v| v != "0" && !v.is_empty())
+}
+
 fn compile_unit_inner(
     path: &Path,
     allow_sys_raw: bool,
     instrumented: bool,
     dep_opts: &ResolveOptions,
 ) -> Result<CompiledUnit, String> {
+    let show_t = timings_enabled();
+    let t0 = Instant::now();
     let (entry, mut policy) = resolve_entry_and_policy(path)?;
     if allow_sys_raw {
         policy.allow_sys_raw = true;
@@ -3985,7 +3994,10 @@ fn compile_unit_inner(
     let mut sources = SourceMap::new();
     let fid = sources.add_path(&entry, src.clone());
     let mut diags = DiagBag::new();
+    let t_parse0 = Instant::now();
     let mut ast = parse(fid, &src, &mut diags);
+    let t_parse = t_parse0.elapsed();
+    let t_imp0 = Instant::now();
     inject_transparent_schemas(
         &entry,
         dep_opts,
@@ -3994,14 +4006,21 @@ fn compile_unit_inner(
         &mut ast,
         &mut diags,
     )?;
+    let t_imp = t_imp0.elapsed();
     let mod_name = module_name_from_path(&entry);
+    let t_hir0 = Instant::now();
     let hir = lower(&mod_name, &ast, &mut diags);
+    let t_hir = t_hir0.elapsed();
+    let t_chk0 = Instant::now();
     let (env, report) = check_module(&hir, &policy, &mut diags);
+    let t_chk = t_chk0.elapsed();
+    let t_mir0 = Instant::now();
     let mut mir = if instrumented {
         lower_to_mir_instrumented(&hir, &env, &report)
     } else {
         lower_to_mir(&hir, &env, &report)
     };
+    let t_mir = t_mir0.elapsed();
     // Attach `.tek` source file & 1-based line numbers for `#line` DWARF debug info!
     for mf in &mut mir.functions {
         if let Some(hi) = hir.lookup(&mf.name) {
@@ -4009,6 +4028,18 @@ fn compile_unit_inner(
             mf.source_file = res.file;
             mf.source_line = res.line_start;
         }
+    }
+    if show_t {
+        eprintln!(
+            "[timings:frontend] total={:.2}ms parse={:.2}ms imports={:.2}ms hir={:.2}ms check={:.2}ms mir={:.2}ms (fns={})",
+            t0.elapsed().as_secs_f64() * 1e3,
+            t_parse.as_secs_f64() * 1e3,
+            t_imp.as_secs_f64() * 1e3,
+            t_hir.as_secs_f64() * 1e3,
+            t_chk.as_secs_f64() * 1e3,
+            t_mir.as_secs_f64() * 1e3,
+            mir.functions.len(),
+        );
     }
     Ok(CompiledUnit {
         sources,

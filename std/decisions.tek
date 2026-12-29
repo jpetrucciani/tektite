@@ -1,0 +1,368 @@
+//! std::decisions — Typed Decision Model client for `/v1/decisions` (OpenAI Decisions API)
+//! and `/v1/systemone` (System One / TypeSafe Jev / LiteLLM Decisions / Strands Decider / Cloudflare Clef).
+//!
+//! Features:
+//! - Arbitrary custom HTTP headers & flexible auth (Bearer token, `x-litellm-api-key`, custom proxy headers)
+//! - Question builders for `predicate` (`noul` alias), `choice`, `score`, and custom/box questions
+//! - Both `POST /v1/decisions` (`input` + `questions`) and `POST /v1/systemone` (`state` + named `questions`)
+//! - Typed answer extractors (`probability`, `prob_pct`, `selected`, `score`, per-choice probabilities, `usage`)
+
+pub struct DecisionsClient {
+    pub base_url: Str,
+    pub api_key: Str,
+    pub headers: Str,
+    pub timeout_ms: i64,
+}
+
+pub struct DecisionResp {
+    pub status: i64,
+    pub id: Str,
+    pub model: Str,
+    pub answers_json: Str,
+    pub prompt_tokens: i64,
+    pub total_tokens: i64,
+    pub raw: Str,
+}
+
+fn trim_trailing_slash(url: Str) -> Str {
+    let n = str_len(url)
+    if n > 0 && str_ends_with(url, "/") == 1 {
+        return str_slice(url, 0, n - 1)
+    }
+    return url
+}
+
+/// Construct a Decisions / System One client pointing at `base_url` (e.g. `http://127.0.0.1:4000/v1`
+/// for LiteLLM proxy or a self-hosted Strands/Jev decider).
+pub fn client(base_url: Str, api_key: Str) -> DecisionsClient {
+    return DecisionsClient {
+        base_url: trim_trailing_slash(base_url),
+        api_key: api_key,
+        headers: "",
+        timeout_ms: 30000,
+    }
+}
+
+/// Construct a client with explicit arbitrary headers (`"Key: Value\r\nKey2: Value2"`) and timeout.
+pub fn client_with_headers(base_url: Str, api_key: Str, headers: Str, timeout_ms: i64) -> DecisionsClient {
+    return DecisionsClient {
+        base_url: trim_trailing_slash(base_url),
+        api_key: api_key,
+        headers: headers,
+        timeout_ms: if timeout_ms > 0 { timeout_ms } else { 30000 },
+    }
+}
+
+/// Return a copy of `c` with an additional arbitrary HTTP header appended (`Name: Value`).
+pub fn with_header(c: DecisionsClient, name: Str, value: Str) -> DecisionsClient {
+    let next_hdrs = if str_len(c.headers) == 0 {
+        f"{name}: {value}"
+    } else {
+        f"{c.headers}\r\n{name}: {value}"
+    }
+    return DecisionsClient {
+        base_url: c.base_url,
+        api_key: c.api_key,
+        headers: next_hdrs,
+        timeout_ms: c.timeout_ms,
+    }
+}
+
+/// Build a client from `DECISION_BASE_URL` / `DECISIONS_BASE_URL` / `LITELLM_BASE_URL` / `OPENAI_BASE_URL` and API key env vars.
+pub fn from_env() -> DecisionsClient {
+    let u0 = env_get("DECISION_BASE_URL")
+    let u1 = env_get("DECISIONS_BASE_URL")
+    let u2 = env_get("LITELLM_BASE_URL")
+    let u3 = env_get("OPENAI_BASE_URL")
+    let base = if str_len(u0) > 0 {
+        u0
+    } else if str_len(u1) > 0 {
+        u1
+    } else if str_len(u2) > 0 {
+        u2
+    } else if str_len(u3) > 0 {
+        u3
+    } else {
+        "http://127.0.0.1:4000/v1"
+    }
+    let k0 = env_get("DECISION_API_KEY")
+    let k1 = env_get("DECISIONS_API_KEY")
+    let k2 = env_get("LITELLM_API_KEY")
+    let k3 = env_get("OPENAI_API_KEY")
+    let key = if str_len(k0) > 0 {
+        k0
+    } else if str_len(k1) > 0 {
+        k1
+    } else if str_len(k2) > 0 {
+        k2
+    } else {
+        k3
+    }
+    return client(base, key)
+}
+
+pub fn build_headers(c: DecisionsClient) -> Str {
+    let _ = sbuf_begin()
+    let _ = sbuf_push_str("Content-Type: application/json")
+    if str_len(c.api_key) > 0 {
+        let _ = sbuf_push_str("\r\nAuthorization: Bearer ")
+        let _ = sbuf_push_str(c.api_key)
+    }
+    if str_len(c.headers) > 0 {
+        let _ = sbuf_push_str("\r\n")
+        let _ = sbuf_push_str(c.headers)
+    }
+    return sbuf_finish()
+}
+
+/// Build a text content part for multimodal `/v1/decisions` or `/v1/systemone` inputs.
+pub fn part_text(text: Str) -> Str {
+    let t = json_escape(text)
+    return f"{{\"type\":\"input_text\",\"text\":\"{t}\"}}"
+}
+
+/// Build an image content part from a URL or `data:image/...;base64,...` URI.
+pub fn part_image_url(url_or_data_uri: Str) -> Str {
+    let u = json_escape(url_or_data_uri)
+    return f"{{\"type\":\"input_image\",\"image_url\":\"{u}\"}}"
+}
+
+/// Build an inline base64 audio content part (`format`: e.g. `"wav"`, `"mp3"`, `"ogg"`).
+pub fn part_audio_b64(b64_data: Str, format: Str) -> Str {
+    let d = json_escape(b64_data)
+    let fmt = if str_len(format) > 0 { json_escape(format) } else { "wav" }
+    return f"{{\"type\":\"input_audio\",\"input_audio\":{{\"data\":\"{d}\",\"format\":\"{fmt}\"}}}}"
+}
+
+/// Build an audio content part from a URL or `data:audio/...;base64,...` URI.
+pub fn part_audio_url(url_or_data_uri: Str) -> Str {
+    let u = json_escape(url_or_data_uri)
+    return f"{{\"type\":\"input_audio\",\"audio_url\":\"{u}\"}}"
+}
+
+/// Build a video content part from a URL or `data:video/...;base64,...` URI.
+pub fn part_video_url(url_or_data_uri: Str) -> Str {
+    let u = json_escape(url_or_data_uri)
+    return f"{{\"type\":\"input_video\",\"video_url\":\"{u}\"}}"
+}
+
+/// Wrap an array of multimodal content parts (`[part_text(...), part_image_url(...), ...]`)
+/// into a user message array `[{"role":"user","content":[...]}]` accepted by `/v1/decisions` and `/v1/systemone`.
+pub fn input_multipart(parts_json_array: Str) -> Str {
+    return f"[{{\"role\":\"user\",\"content\":{parts_json_array}}}]"
+}
+
+/// Build a binary yes/no `predicate` question JSON object.
+pub fn q_predicate(instructions: Str) -> Str {
+    let inst = json_escape(instructions)
+    return f"{{\"type\":\"predicate\",\"instructions\":\"{inst}\"}}"
+}
+
+/// Build a named `predicate` question object (`{"type":"predicate","name":...,"instructions":...}`).
+pub fn q_predicate_named(name: Str, instructions: Str) -> Str {
+    let nm = json_escape(name)
+    let inst = json_escape(instructions)
+    return f"{{\"type\":\"predicate\",\"name\":\"{nm}\",\"instructions\":\"{inst}\"}}"
+}
+
+/// Build a named `choice` question object (`choices_json` e.g. `["allow","review","block"]`).
+pub fn q_choice_named(name: Str, instructions: Str, choices_json: Str) -> Str {
+    let nm = json_escape(name)
+    let inst = json_escape(instructions)
+    return f"{{\"type\":\"choice\",\"name\":\"{nm}\",\"instructions\":\"{inst}\",\"choices\":{choices_json}}}"
+}
+
+/// Build a named `score` question object (`scale_json` e.g. `[1,2,3,4,5]` or `["low","medium","high"]`).
+pub fn q_score_named(name: Str, instructions: Str, scale_json: Str) -> Str {
+    let nm = json_escape(name)
+    let inst = json_escape(instructions)
+    return f"{{\"type\":\"score\",\"name\":\"{nm}\",\"instructions\":\"{inst}\",\"scale\":{scale_json}}}"
+}
+
+/// Call `GET /v1/models` on the decision endpoint to discover available decision models.
+pub fn models_raw(c: DecisionsClient) -> Str {
+    let url = f"{c.base_url}/models"
+    let hdrs = build_headers(c)
+    let resp = http_client_fetch("GET", url, hdrs, "")
+    let raw = http_resp_body(resp)
+    let _ = http_resp_free(resp)
+    return raw
+}
+
+/// Build a System One `noul` (yes/no predicate) question JSON object.
+pub fn q_noul(instructions: Str) -> Str {
+    let inst = json_escape(instructions)
+    return f"{{\"type\":\"noul\",\"instructions\":\"{inst}\"}}"
+}
+
+/// Build a multi-class `choice` question JSON object (`choices_json` e.g. `["billing","support","tech"]`).
+pub fn q_choice(instructions: Str, choices_json: Str) -> Str {
+    let inst = json_escape(instructions)
+    return f"{{\"type\":\"choice\",\"instructions\":\"{inst}\",\"choices\":{choices_json}}}"
+}
+
+/// Build a graded `score` question JSON object (`levels_json` e.g. `["low","medium","high"]`).
+pub fn q_score(instructions: Str, levels_json: Str) -> Str {
+    let inst = json_escape(instructions)
+    return f"{{\"type\":\"score\",\"instructions\":\"{inst}\",\"levels\":{levels_json}}}"
+}
+
+/// Build a `box` / custom typed question JSON object.
+pub fn q_custom(qtype: Str, instructions: Str, extra_fields_json: Str) -> Str {
+    let qt = json_escape(qtype)
+    let inst = json_escape(instructions)
+    if str_len(extra_fields_json) > 0 {
+        return f"{{\"type\":\"{qt}\",\"instructions\":\"{inst}\",{extra_fields_json}}}"
+    }
+    return f"{{\"type\":\"{qt}\",\"instructions\":\"{inst}\"}}"
+}
+
+/// Wrap a question object as a named JSON key/value pair (`"name":{...}`) for a `questions` map.
+pub fn named_q(name: Str, question_json: Str) -> Str {
+    let nm = json_escape(name)
+    return f"\"{nm}\":{question_json}"
+}
+
+fn parse_decision_resp(status: i64, raw: Str) -> DecisionResp {
+    let id = json_get_raw(raw, "id")
+    let model = json_get_raw(raw, "model")
+    let ans1 = json_get_raw(raw, "answers")
+    let answers = if str_len(ans1) > 0 { ans1 } else { json_get_raw(raw, "decisions") }
+    let usage = json_get_raw(raw, "usage")
+    let pt = json_get_i64_or(usage, "prompt_tokens", 0)
+    let tt = json_get_i64_or(usage, "total_tokens", pt)
+    return DecisionResp {
+        status: status,
+        id: id,
+        model: model,
+        answers_json: answers,
+        prompt_tokens: pt,
+        total_tokens: tt,
+        raw: raw,
+    }
+}
+
+/// Send `POST /v1/decisions` (OpenAI Decisions format: `model`, `input`, `questions`).
+pub fn decide(c: DecisionsClient, model: Str, input_json: Str, questions_json: Str) -> DecisionResp {
+    return decide_opts(c, model, input_json, questions_json, "")
+}
+
+/// Send `POST /v1/decisions` with optional extra top-level JSON fields (e.g. metadata, instructions).
+pub fn decide_opts(
+    c: DecisionsClient,
+    model: Str,
+    input_json: Str,
+    questions_json: Str,
+    extra_fields_json: Str,
+) -> DecisionResp {
+    let url = f"{c.base_url}/decisions"
+    let hdrs = build_headers(c)
+    let m = json_escape(model)
+    let body = if str_len(extra_fields_json) > 0 {
+        f"{{\"model\":\"{m}\",\"input\":{input_json},\"questions\":{questions_json},{extra_fields_json}}}"
+    } else {
+        f"{{\"model\":\"{m}\",\"input\":{input_json},\"questions\":{questions_json}}}"
+    }
+    let resp = http_client_fetch("POST", url, hdrs, body)
+    let status = http_resp_status(resp)
+    let raw = http_resp_body(resp)
+    let _ = http_resp_free(resp)
+    return parse_decision_resp(status, raw)
+}
+
+/// Send `POST /v1/systemone` (System One format: `model`, `state`, named `questions` map).
+pub fn systemone(c: DecisionsClient, model: Str, state_json: Str, questions_map_json: Str) -> DecisionResp {
+    return systemone_opts(c, model, state_json, questions_map_json, "")
+}
+
+/// Send `POST /v1/systemone` with optional extra top-level JSON fields.
+pub fn systemone_opts(
+    c: DecisionsClient,
+    model: Str,
+    state_json: Str,
+    questions_map_json: Str,
+    extra_fields_json: Str,
+) -> DecisionResp {
+    let url = f"{c.base_url}/systemone"
+    let hdrs = build_headers(c)
+    let m = json_escape(model)
+    let body = if str_len(extra_fields_json) > 0 {
+        f"{{\"model\":\"{m}\",\"state\":{state_json},\"questions\":{questions_map_json},{extra_fields_json}}}"
+    } else {
+        f"{{\"model\":\"{m}\",\"state\":{state_json},\"questions\":{questions_map_json}}}"
+    }
+    let resp = http_client_fetch("POST", url, hdrs, body)
+    let status = http_resp_status(resp)
+    let raw = http_resp_body(resp)
+    let _ = http_resp_free(resp)
+    return parse_decision_resp(status, raw)
+}
+
+/// Extract a named answer object from a map-shaped `answers` payload (System One / named Decisions).
+pub fn answer_raw(resp: DecisionResp, name: Str) -> Str {
+    return json_get_raw(resp.answers_json, name)
+}
+
+/// Extract the `idx`-th answer object from an array-shaped `answers` payload.
+pub fn answer_at(resp: DecisionResp, idx: i64) -> Str {
+    return json_arr_get(resp.answers_json, idx)
+}
+
+/// Extract scalar probability (`0.0..=1.0`) from a predicate/noul/decision answer JSON object.
+pub fn answer_prob(ans_json: Str) -> f64 {
+    if json_has(ans_json, "probability") == 1 {
+        return json_get_f64(ans_json, "probability", 0.0)
+    }
+    if json_has(ans_json, "noul") == 1 {
+        return json_get_f64(ans_json, "noul", 0.0)
+    }
+    if json_has(ans_json, "confidence") == 1 {
+        return json_get_f64(ans_json, "confidence", 0.0)
+    }
+    return 0.0
+}
+
+/// Extract scalar probability as an integer percentage (`0..=100`).
+pub fn answer_prob_pct(ans_json: Str) -> i64 {
+    let p = answer_prob(ans_json)
+    let scaled = (p * 100.0) + 0.5
+    var pct = 0
+    var pct_f = 0.0
+    while pct_f + 1.0 <= scaled && pct < 100 {
+        pct = pct + 1
+        pct_f = pct_f + 1.0
+    }
+    return pct
+}
+
+/// Extract the winning choice label from a `choice` / `noul` / `score` answer JSON object.
+pub fn answer_selected(ans_json: Str) -> Str {
+    let s1 = json_get_raw(ans_json, "selected")
+    if str_len(s1) > 0 { return s1 }
+    let s2 = json_get_raw(ans_json, "decision")
+    if str_len(s2) > 0 { return s2 }
+    let s3 = json_get_raw(ans_json, "best_option")
+    if str_len(s3) > 0 { return s3 }
+    return json_get_raw(ans_json, "choice")
+}
+
+/// Extract the numeric `score` (or `expected_score`) from a `score` answer JSON object.
+pub fn answer_score(ans_json: Str) -> f64 {
+    if json_has(ans_json, "score") == 1 {
+        return json_get_f64(ans_json, "score", 0.0)
+    }
+    return json_get_f64(ans_json, "expected_score", 0.0)
+}
+
+/// Extract the `probabilities` (or `probs`) map JSON from a `choice` / `noul` / `score` answer object.
+pub fn answer_probs_json(ans_json: Str) -> Str {
+    let p1 = json_get_raw(ans_json, "probabilities")
+    if str_len(p1) > 0 { return p1 }
+    return json_get_raw(ans_json, "probs")
+}
+
+/// Extract the probability (`0.0..=1.0`) for a specific `label` inside a `choice` or `score` answer.
+pub fn answer_prob_for(ans_json: Str, label: Str) -> f64 {
+    let probs = answer_probs_json(ans_json)
+    return json_get_f64(probs, label, 0.0)
+}

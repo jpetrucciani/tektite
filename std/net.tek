@@ -101,6 +101,52 @@ pub fn poll_two(fd1: i64, fd2: i64, timeout_ms: i64) -> i64 {
     return net_poll2(fd1, fd2, timeout_ms)
 }
 
+// O(ready) multiplexed event-loop reactor (`epoll` on Linux, `kqueue` on macOS/BSD, `WSAPoll` on Windows)
+// Event bitmasks: 1 = READABLE, 2 = WRITABLE, 4 = ERR/HUP. Non-blocking I/O returns -2 on EAGAIN.
+pub fn tcp_listen_reuseport_on(host: Str, port: i64, backlog: i64) -> i64 {
+    return net_tcp_listen_reuseport(host, port, backlog)
+}
+
+pub fn tcp_accept_nonblock(listen_fd: i64) -> i64 {
+    return net_tcp_accept_nb(listen_fd)
+}
+
+pub fn sock_set_nonblock(fd: i64, nonblock: i64) -> i64 {
+    return net_set_nonblock(fd, nonblock)
+}
+
+pub fn sock_read_buf_nonblock(fd: i64, buf: i64, max_bytes: i64) -> i64 {
+    return net_read_buf_nb(fd, buf, max_bytes)
+}
+
+pub fn sock_write_buf_nonblock(fd: i64, buf: i64, off: i64, len: i64) -> i64 {
+    return net_write_buf_nb(fd, buf, off, len)
+}
+
+pub fn reactor_new() -> i64 {
+    return net_poll_new()
+}
+
+pub fn reactor_add(poller: i64, fd: i64, token: i64, events: i64) -> i64 {
+    return net_poll_add(poller, fd, token, events)
+}
+
+pub fn reactor_mod(poller: i64, fd: i64, token: i64, events: i64) -> i64 {
+    return net_poll_mod(poller, fd, token, events)
+}
+
+pub fn reactor_del(poller: i64, fd: i64) -> i64 {
+    return net_poll_del(poller, fd)
+}
+
+pub fn reactor_wait(poller: i64, out_tokens: i64, out_events: i64, max_events: i64, timeout_ms: i64) -> i64 {
+    return net_poll_wait(poller, out_tokens, out_events, max_events, timeout_ms)
+}
+
+pub fn reactor_free(poller: i64) -> i64 {
+    return net_poll_free(poller)
+}
+
 // Unix domain socket client (`SSH_AUTH_SOCK`, Docker/containerd CRI sockets; works with sock_read_buf/sock_write_buf/sock_close)
 pub fn unix_connect_ms(path: Str, timeout_ms: i64) -> i64 {
     return net_unix_connect(path, timeout_ms)

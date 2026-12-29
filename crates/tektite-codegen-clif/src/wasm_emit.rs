@@ -53,13 +53,19 @@ fn dom_host_import_arity(name: &str) -> Option<usize> {
         | "dom_now_us"
         | "dom_sse_close"
         | "dom_popover_close"
-        | "dom_webauthn_supported" => Some(0),
+        | "dom_webauthn_supported"
+        | "dom_stream_abort"
+        | "dom_get_theme" => Some(0),
         "dom_log" | "dom_value" | "dom_focus" | "dom_storage_get" | "dom_navigate"
         | "dom_store_len" | "dom_store_clear" | "dom_toast_pos" | "dom_html_push"
-        | "dom_html_push_esc" | "dom_html_commit" | "dom_copy_text" | "dom_clear_timer"
-        | "dom_checked" => Some(1),
+        | "dom_html_push_esc" | "dom_html_commit" | "dom_html_patch" | "dom_copy_text"
+        | "dom_clear_timer" | "dom_checked" | "dom_is_near_bottom" | "dom_request_frame"
+        | "dom_set_theme" => Some(1),
         "dom_set_text"
         | "dom_set_html"
+        | "dom_patch_html"
+        | "dom_append_text"
+        | "dom_scroll_bottom"
         | "dom_set_value"
         | "dom_add_class"
         | "dom_remove_class"
@@ -85,6 +91,7 @@ fn dom_host_import_arity(name: &str) -> Option<usize> {
         | "dom_store_field" | "dom_toast" | "dom_popover_open" | "dom_upload"
         | "dom_download_text" => Some(3),
         "dom_confirm" => Some(4),
+        "dom_post_stream" => Some(5),
         _ => None,
     }
 }
@@ -474,7 +481,7 @@ pub fn emit_wasm_module(mir: &MirModule) -> Result<Vec<u8>, String> {
         push_uleb(&mut mem_sec, 1); // 1 memory
         mem_sec.push(0x01); // limits with min & max
         push_uleb(&mut mem_sec, 4); // initial: 4 pages (256 KiB)
-        push_uleb(&mut mem_sec, 256); // max: 256 pages (16 MiB)
+        push_uleb(&mut mem_sec, 2048); // max: 2048 pages (128 MiB) for large multimodal/data payloads
         push_section(&mut out, 5, &mem_sec);
     }
 
@@ -650,9 +657,9 @@ fn emit_helper_body(
         }
         "sbuf_push_str" => {
             // (param $s i64) -> i64
-            // locals: 1=$ptr (i32), 2=$len (i32), 3=$dst (i32)
+            // locals: 1=$ptr (i32), 2=$len (i32), 3=$dst (i32), 4=$end (i32), 5=$cur (i32)
             push_uleb(&mut b, 1);
-            push_uleb(&mut b, 3);
+            push_uleb(&mut b, 5);
             b.push(WASM_I32);
             // $ptr = i32.wrap_i64($s >> 32)
             b.extend_from_slice(&[0x20, 0x00, 0x42, 0x20, 0x88, 0xA7, 0x21, 0x01]);
@@ -660,12 +667,19 @@ fn emit_helper_body(
             b.extend_from_slice(&[0x20, 0x00, 0xA7, 0x21, 0x02]);
             // $dst = $sbuf_start + $sbuf_len
             b.extend_from_slice(&[0x23, 0x01, 0x23, 0x02, 0x6A, 0x21, 0x03]);
-            // Ensure heap covers $dst + $len (call __tk_alloc via growing if needed)
-            // if (($dst + $len) >_u (memory.size(0) << 16)) { memory.grow(2); }
+            // $end = $dst + $len
+            b.extend_from_slice(&[0x20, 0x03, 0x20, 0x02, 0x6A, 0x21, 0x04]);
+            // Wraparound guard: if ($end <_u $dst) { unreachable }
+            b.extend_from_slice(&[0x20, 0x04, 0x20, 0x03, 0x49, 0x04, 0x40, 0x00, 0x0B]);
+            // $cur = memory.size(0) << 16
+            b.extend_from_slice(&[0x3F, 0x00, 0x41, 0x10, 0x74, 0x21, 0x05]);
+            // if ($end >_u $cur) { if (memory.grow((($end - $cur) >>_u 16) + 2) == -1) unreachable }
+            b.extend_from_slice(&[0x20, 0x04, 0x20, 0x05, 0x4B, 0x04, 0x40]);
             b.extend_from_slice(&[
-                0x20, 0x03, 0x20, 0x02, 0x6A, 0x3F, 0x00, 0x41, 0x10, 0x74, 0x4B, 0x04, 0x40, 0x41,
-                0x02, 0x40, 0x00, 0x1A, 0x0B,
+                0x20, 0x04, 0x20, 0x05, 0x6B, 0x41, 0x10, 0x76, 0x41, 0x02, 0x6A, 0x40, 0x00, 0x41,
+                0x7F, 0x46, 0x04, 0x40, 0x00, 0x0B,
             ]);
+            b.push(0x0B); // end if
             // __tk_str_copy($dst, $ptr, $len)
             b.extend_from_slice(&[0x20, 0x03, 0x20, 0x01, 0x20, 0x02, 0x10]);
             push_uleb(&mut b, fn_index["__tk_str_copy"] as u64);

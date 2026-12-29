@@ -2280,3 +2280,380 @@ fn main() -> i64 {
         "unexpected parity output: {jit_out}"
     );
 }
+
+/// Suite 9: High-concurrency sync primitives (`rwlock_*`, lock-free `sync_chan` slab with
+/// waiters-only signal elision & concurrent `sync_chan_free`) and native `net_poll_*` O(ready)
+/// multiplexed reactor (`epoll`/`kqueue`/`WSAPoll`) across JIT, Release C11, Strict C11, TSan,
+/// and ASan+LSan+UBSan.
+#[test]
+fn suite9_rwlock_sync_chan_and_net_poll_reactor_matrix() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let src = td.path().join("sync_and_reactor.tek");
+    std::fs::write(
+        &src,
+        r#"
+import std::net
+
+fn rw_reader(rw: i64, a1: i64, a2: i64, iters: i64) -> i64 {
+    var ok = 0
+    var i = 0
+    while i < iters {
+        if rwlock_read_lock(rw) != 1 { return -1 }
+        let v1 = atomic_load(a1)
+        let v2 = atomic_load(a2)
+        if rwlock_read_unlock(rw) != 1 { return -2 }
+        if v1 == v2 { ok = ok + 1 }
+        i = i + 1
+    }
+    return ok
+}
+
+fn rw_writer(rw: i64, a1: i64, a2: i64, iters: i64) -> i64 {
+    var i = 0
+    while i < iters {
+        if rwlock_write_lock(rw) != 1 { return -1 }
+        let _ = atomic_add(a1, 1)
+        let _ = atomic_add(a2, 1)
+        if rwlock_write_unlock(rw) != 1 { return -2 }
+        i = i + 1
+    }
+    return iters
+}
+
+fn chan_receiver_until_close(ch: i64, got_cnt: i64) -> i64 {
+    var sum = 0
+    while true {
+        let v = sync_chan_recv(ch)
+        if v == 0 { break }
+        sum = sum + v
+        let _ = atomic_add(got_cnt, 1)
+    }
+    return sum
+}
+
+fn tcp_echo_client(port: i64, cid: i64, rounds: i64) -> i64 {
+    let fd = net_tcp_connect("127.0.0.1", port, 5000)
+    if fd < 0 { return -1 }
+    let wbuf = buf_new(32)
+    let rbuf = buf_new(32)
+    var r = 0
+    while r < rounds {
+        buf_clear(wbuf)
+        buf_push(wbuf, 65 + (cid % 26))
+        buf_push(wbuf, 48 + (r % 10))
+        buf_push(wbuf, 10)
+        if net_write_buf(fd, wbuf, 0, 3) != 3 {
+            buf_free(wbuf)
+            buf_free(rbuf)
+            net_close(fd)
+            return -2
+        }
+        buf_clear(rbuf)
+        while buf_len(rbuf) < 3 {
+            let rn = net_read_buf(fd, rbuf, 3 - buf_len(rbuf))
+            if rn <= 0 {
+                buf_free(wbuf)
+                buf_free(rbuf)
+                net_close(fd)
+                return -3
+            }
+        }
+        if buf_get(rbuf, 0) != 65 + (cid % 26) || buf_get(rbuf, 1) != 48 + (r % 10) || buf_get(rbuf, 2) != 10 {
+            buf_free(wbuf)
+            buf_free(rbuf)
+            net_close(fd)
+            return -4
+        }
+        r = r + 1
+    }
+    buf_free(wbuf)
+    buf_free(rbuf)
+    net_close(fd)
+    return rounds
+}
+
+fn tcp_reactor_server(lfd: i64, total_clients: i64) -> i64 {
+    let p = net::reactor_new()
+    if p <= 0 { return -10 }
+    if net::reactor_add(p, lfd, 0, 1) != 1 { return -11 }
+
+    let conn_fds = arr_new(64)
+    let conn_rbufs = arr_new(64)
+    var i = 0
+    while i < 64 {
+        arr_push(conn_fds, -1)
+        arr_push(conn_rbufs, 0)
+        i = i + 1
+    }
+
+    let out_tok = arr_new(32)
+    let out_ev = arr_new(32)
+    var closed = 0
+    var echoed = 0
+    var next_slot = 1
+
+    while closed < total_clients {
+        let n = net::reactor_wait(p, out_tok, out_ev, 32, 500)
+        if n < 0 { break }
+        var k = 0
+        while k < n {
+            let tok = arr_get(out_tok, k)
+            let ev = arr_get(out_ev, k)
+            if tok == 0 {
+                while true {
+                    let cfd = net::tcp_accept_nonblock(lfd)
+                    if cfd < 0 { break }
+                    let slot = next_slot
+                    next_slot = next_slot + 1
+                    arr_set(conn_fds, slot, cfd)
+                    arr_set(conn_rbufs, slot, buf_new(64))
+                    let _ = net::reactor_add(p, cfd, slot, 1)
+                }
+            } else {
+                let cfd = arr_get(conn_fds, tok)
+                let rbuf = arr_get(conn_rbufs, tok)
+                if cfd >= 0 {
+                    var done = 0
+                    while true {
+                        let rn = net::sock_read_buf_nonblock(cfd, rbuf, 64)
+                        if rn == -2 { break }
+                        if rn <= 0 {
+                            done = 1
+                            break
+                        }
+                        let bl = buf_len(rbuf)
+                        var off = 0
+                        while off < bl {
+                            let wn = net::sock_write_buf_nonblock(cfd, rbuf, off, bl - off)
+                            if wn > 0 {
+                                off = off + wn
+                            } else if wn == -2 {
+                                let _ = net::reactor_mod(p, cfd, tok, 3)
+                                break
+                            } else {
+                                done = 1
+                                break
+                            }
+                        }
+                        if off == bl {
+                            echoed = echoed + (bl / 3)
+                            buf_clear(rbuf)
+                        }
+                    }
+                    if done == 1 || (ev & 4) != 0 {
+                        if done == 1 {
+                            let _ = net::reactor_del(p, cfd)
+                            net_close(cfd)
+                            buf_free(rbuf)
+                            arr_set(conn_fds, tok, -1)
+                            arr_set(conn_rbufs, tok, 0)
+                            closed = closed + 1
+                        }
+                    }
+                }
+            }
+            k = k + 1
+        }
+    }
+
+    arr_free(out_tok)
+    arr_free(out_ev)
+    arr_free(conn_fds)
+    arr_free(conn_rbufs)
+    if net::reactor_free(p) != 1 { return -12 }
+    if net::reactor_free(p) != 0 { return -13 }
+    if net::reactor_add(p, lfd, 0, 1) != 0 { return -14 }
+    if net::reactor_mod(p, lfd, 0, 1) != 0 { return -15 }
+    if net::reactor_del(p, lfd) != 0 { return -16 }
+    let t2 = arr_new(4)
+    let e2 = arr_new(4)
+    let stale_w = net::reactor_wait(p, t2, e2, 4, 1)
+    arr_free(t2)
+    arr_free(e2)
+    if stale_w != -1 { return -17 }
+    return echoed
+}
+
+fn poll_waiter_race(p: i64) -> i64 {
+    let tok = arr_new(8)
+    let ev = arr_new(8)
+    var i = 0
+    while i < 200 {
+        let n = net_poll_wait(p, tok, ev, 8, 2)
+        if n < 0 { break }
+        i = i + 1
+    }
+    arr_free(tok)
+    arr_free(ev)
+    return 1
+}
+
+fn main() -> i64 {
+    // 1. RwLock: 4 readers + 2 writers verifying linearizable pair invariant + stale rejection
+    let rw = rwlock_new()
+    let a1 = atomic_new(0)
+    let a2 = atomic_new(0)
+    let r1 = thread_spawn(|| rw_reader(rw, a1, a2, 400))
+    let r2 = thread_spawn(|| rw_reader(rw, a1, a2, 400))
+    let r3 = thread_spawn(|| rw_reader(rw, a1, a2, 400))
+    let r4 = thread_spawn(|| rw_reader(rw, a1, a2, 400))
+    let w1 = thread_spawn(|| rw_writer(rw, a1, a2, 200))
+    let w2 = thread_spawn(|| rw_writer(rw, a1, a2, 200))
+    let rsum = thread_join(r1) + thread_join(r2) + thread_join(r3) + thread_join(r4)
+    let wsum = thread_join(w1) + thread_join(w2)
+    if rsum != 1600 || wsum != 400 || atomic_load(a1) != 400 || atomic_load(a2) != 400 { return 1 }
+    if rwlock_free(rw) != 1 || rwlock_free(rw) != 0 { return 2 }
+    if rwlock_read_lock(rw) != 0 || rwlock_write_lock(rw) != 0 { return 3 }
+    let _ = atomic_free(a1)
+    let _ = atomic_free(a2)
+
+    // 2. Lock-free SyncChan slab: exact non-pow2 logical cap=3 + concurrent free waking blocked recv
+    let ch = sync_chan_new(3)
+    if sync_chan_send(ch, 10) != 1 || sync_chan_send(ch, 20) != 1 || sync_chan_send(ch, 30) != 1 { return 4 }
+    let got_cnt = atomic_new(0)
+    let cr = thread_spawn(|| chan_receiver_until_close(ch, got_cnt))
+    if sync_chan_send(ch, 40) != 1 { return 5 }
+    // Wait until all 4 items are consumed, then free while receiver is blocked in sync_chan_recv!
+    while atomic_load(got_cnt) < 4 { time_sleep_ms(1) }
+    time_sleep_ms(5)
+    if sync_chan_free(ch) != 1 || sync_chan_free(ch) != 0 { return 7 }
+    if thread_join(cr) != 100 { return 8 }
+    let _ = atomic_free(got_cnt)
+
+    // 3. Native net_poll_* multiplexed TCP server (16 clients x 6 rounds)
+    let lfd = net::tcp_listen_reuseport_on("127.0.0.1", 0, 256)
+    if lfd < 0 { return 9 }
+    let port = net_tcp_port(lfd)
+    let srv = thread_spawn(|| tcp_reactor_server(lfd, 16))
+    let cs = arr_new(16)
+    var c = 0
+    while c < 16 {
+        let cid = c
+        arr_push(cs, thread_spawn(|| tcp_echo_client(port, cid, 6)))
+        c = c + 1
+    }
+    c = 0
+    while c < 16 {
+        if thread_join(arr_get(cs, c)) != 6 { return 10 + c }
+        c = c + 1
+    }
+    arr_free(cs)
+    if thread_join(srv) != 96 { return 30 }
+
+    // 4. Concurrent net_poll_free vs net_poll_wait deferred teardown race
+    var rr = 0
+    while rr < 12 {
+        let rp = net_poll_new()
+        let _ = net_poll_add(rp, lfd, 7, 1)
+        let wt1 = thread_spawn(|| poll_waiter_race(rp))
+        let wt2 = thread_spawn(|| poll_waiter_race(rp))
+        let _ = net_poll_mod(rp, lfd, 8, 1)
+        if net_poll_free(rp) != 1 || net_poll_free(rp) != 0 { return 40 }
+        let _ = thread_join(wt1)
+        let _ = thread_join(wt2)
+        rr = rr + 1
+    }
+    net_close(lfd)
+
+    let _ = stdout_write("SUITE9_SYNC_REACTOR_OK\n")
+    return 0
+}
+"#,
+    )
+    .expect("write sync_and_reactor.tek");
+
+    // 1. Cranelift JIT (`TEKTITE_RUN_JIT=1` forces Rust/JIT runtime path!)
+    let jit = tektite_cmd()
+        .env("TEKTITE_RUN_JIT", "1")
+        .args(["run", src.to_str().unwrap()])
+        .output()
+        .expect("jit run sync_and_reactor");
+    assert!(
+        jit.status.success()
+            && String::from_utf8_lossy(&jit.stdout).trim() == "SUITE9_SYNC_REACTOR_OK",
+        "JIT suite9 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 2. Release C11 + Strict C11 (`-Wall -Wextra -Wshadow -Werror`)
+    let bin_rel = td.path().join("sync_and_reactor_rel");
+    let b_rel = tektite_cmd()
+        .env("TEKTITE_CC_EXTRA", "-Wall -Wextra -Wshadow -Werror")
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin_rel.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build strict release suite9");
+    assert!(
+        b_rel.status.success(),
+        "strict release build suite9 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&b_rel.stdout),
+        String::from_utf8_lossy(&b_rel.stderr)
+    );
+    let (ok_r, out_r, err_r) =
+        run_with_timeout(Command::new(&bin_rel), Duration::from_secs(30)).expect("run rel suite9");
+    assert!(
+        ok_r && out_r.trim() == "SUITE9_SYNC_REACTOR_OK" && err_r.trim().is_empty(),
+        "release suite9 failed:\nstdout={out_r}\nstderr={err_r}"
+    );
+
+    // 3. TSan + ASan/LSan/UBSan on Linux when host cc supports sanitizers
+    #[cfg(target_os = "linux")]
+    {
+        let require_deep = std::env::var("TEKTITE_REQUIRE_DEEP_VERIFY")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let probe_c = td.path().join("probe_san9.c");
+        std::fs::write(&probe_c, "int main(void) { return 0; }\n").expect("write probe_san9.c");
+        for (label, san) in [("tsan", "thread"), ("asan_ubsan", "address,undefined")] {
+            let probe_out = td.path().join(format!("probe9_{label}"));
+            let probe = Command::new("cc")
+                .args([
+                    &format!("-fsanitize={san}"),
+                    "-fno-sanitize-recover=all",
+                    "-pthread",
+                    probe_c.to_str().unwrap(),
+                    "-o",
+                    probe_out.to_str().unwrap(),
+                ])
+                .output();
+            if !probe.as_ref().is_ok_and(|o| o.status.success()) {
+                assert!(
+                    !require_deep,
+                    "TEKTITE_REQUIRE_DEEP_VERIFY=1 requires -fsanitize={san} support"
+                );
+                continue;
+            }
+            let bin_s = td.path().join(format!("sync_and_reactor_{label}"));
+            let b_s = tektite_cmd()
+                .env("TEKTITE_SANITIZE", san)
+                .args([
+                    "build",
+                    "--release",
+                    src.to_str().unwrap(),
+                    "-o",
+                    bin_s.to_str().unwrap(),
+                ])
+                .output()
+                .expect("build sanitized suite9");
+            assert!(
+                b_s.status.success(),
+                "build -fsanitize={san} suite9 failed:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&b_s.stdout),
+                String::from_utf8_lossy(&b_s.stderr)
+            );
+            let (ok_s, out_s, err_s) =
+                run_with_timeout(Command::new(&bin_s), Duration::from_secs(60))
+                    .unwrap_or_else(|e| panic!("-fsanitize={san} suite9 error: {e}"));
+            assert!(
+                ok_s && out_s.trim() == "SUITE9_SYNC_REACTOR_OK" && err_s.trim().is_empty(),
+                "-fsanitize={san} suite9 failed:\nstdout={out_s}\nstderr={err_s}"
+            );
+        }
+    }
+}

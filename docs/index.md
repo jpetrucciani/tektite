@@ -49,7 +49,7 @@ features:
     linkText: Browse stdlib
   - icon: 🧪
     title: Deterministic Simulation & TLA+ Verification
-    details: Built-in multi-node cluster DST (tektite sim at ~852k steps/s), WAL crash fuzzing, static SQL verification, built-in TLA+ export + BFS model checking (tektite verify), 24 everystate-verified TLA+ specs + 40 mutation kills, and default TSan/ASan/LSan/UBSan concurrency gates.
+    details: Built-in multi-node cluster DST (tektite sim at ~852k steps/s), WAL crash fuzzing, static SQL verification, built-in TLA+ export + BFS model checking (tektite verify), 25 everystate-verified TLA+ specs + 43 mutation kills, and default TSan/ASan/LSan/UBSan concurrency gates.
     link: /VERIFICATION
     linkText: Verification ledger
   - icon: 🧩

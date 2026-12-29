@@ -2528,6 +2528,36 @@ mod web_http_abi {
     pub extern "C" fn tk_rt_http_resp_free(resp: i64) -> i64 {
         crate::http_data_core::http_resp_free(resp)
     }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_http_stream_open(
+        method: i64,
+        url: i64,
+        headers: i64,
+        body: i64,
+        timeout_ms: i64,
+    ) -> i64 {
+        let m = get_str(method).unwrap_or_else(|| "POST".to_string());
+        let u = get_str(url).unwrap_or_default();
+        let h = get_str(headers).unwrap_or_default();
+        let b = get_str(body).unwrap_or_default();
+        crate::http_data_core::http_stream_open(&m, &u, &h, &b, timeout_ms)
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_http_stream_status(handle: i64) -> i64 {
+        crate::http_data_core::http_stream_status(handle)
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_http_stream_eof(handle: i64) -> i64 {
+        crate::http_data_core::http_stream_eof(handle)
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_http_stream_read_sse(handle: i64) -> i64 {
+        insert_str(crate::http_data_core::http_stream_read_sse(handle))
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_http_stream_close(handle: i64) -> i64 {
+        crate::http_data_core::http_stream_close(handle)
+    }
 } // mod web_http_abi
 
 #[unsafe(no_mangle)]
@@ -2560,6 +2590,15 @@ pub extern "C" fn tk_rt_json_get_str(json_id: i64, key_id: i64) -> i64 {
 pub extern "C" fn tk_rt_json_get_raw(json_id: i64, key_id: i64) -> i64 {
     let s =
         with_str2(json_id, key_id, crate::http_data_core::json_get_raw_value).unwrap_or_default();
+    insert_str(s)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_arr_len(json_id: i64) -> i64 {
+    with_str(json_id, crate::http_data_core::json_arr_len).unwrap_or(0)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_json_arr_get(json_id: i64, idx: i64) -> i64 {
+    let s = with_str(json_id, |j| crate::http_data_core::json_arr_get(j, idx)).unwrap_or_default();
     insert_str(s)
 }
 #[unsafe(no_mangle)]
@@ -5969,6 +6008,76 @@ pub extern "C" fn tk_rt_dom_webauthn_get(options_json: i64, cb: i64) -> i64 {
     let o = get_str(options_json).unwrap_or_default();
     let c = get_str(cb).unwrap_or_default();
     crate::dom_core::dom_webauthn_get(&o, &c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_patch_html(sel: i64, html: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    let h = get_str(html).unwrap_or_default();
+    crate::dom_core::dom_patch_html(&s, &h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_html_patch(sel: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    crate::dom_core::dom_html_patch(&s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_append_text(sel: i64, text: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    let t = get_str(text).unwrap_or_default();
+    crate::dom_core::dom_append_text(&s, &t)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_scroll_bottom(sel: i64, only_if_near: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    crate::dom_core::dom_scroll_bottom(&s, only_if_near)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_is_near_bottom(sel: i64) -> i64 {
+    let s = get_str(sel).unwrap_or_default();
+    crate::dom_core::dom_is_near_bottom(&s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_post_stream(
+    url: i64,
+    headers_json: i64,
+    body: i64,
+    on_chunk: i64,
+    on_done: i64,
+) -> i64 {
+    let u = get_str(url).unwrap_or_default();
+    let h = get_str(headers_json).unwrap_or_default();
+    let b = get_str(body).unwrap_or_default();
+    let oc = get_str(on_chunk).unwrap_or_default();
+    let od = get_str(on_done).unwrap_or_default();
+    crate::dom_core::dom_post_stream(&u, &h, &b, &oc, &od)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_stream_abort() -> i64 {
+    crate::dom_core::dom_stream_abort()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_request_frame(cb: i64) -> i64 {
+    let c = get_str(cb).unwrap_or_default();
+    crate::dom_core::dom_request_frame(&c)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_set_theme(theme: i64) -> i64 {
+    let t = get_str(theme).unwrap_or_default();
+    crate::dom_core::dom_set_theme(&t)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dom_get_theme() -> i64 {
+    insert_str(crate::dom_core::dom_get_theme())
 }
 
 #[unsafe(no_mangle)]

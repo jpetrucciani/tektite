@@ -1,0 +1,369 @@
+//! std::openai — OpenAI-compatible HTTP & SSE streaming client for LiteLLM proxies,
+//! `llama.cpp` `llama-server`, vLLM, Ollama (`/v1`), OpenRouter, and OpenAI.
+//!
+//! Features:
+//! - Arbitrary custom HTTP headers & flexible auth (Bearer token, `x-litellm-api-key`, custom proxy headers)
+//! - Non-streaming & real-time SSE streaming `/v1/chat/completions` (`content` + `reasoning_content` / `reasoning` + `tool_calls`)
+//! - First-class tool/function-calling builders & response parsers
+//! - Structured outputs (`response_format`), `/v1/embeddings`, `/v1/models`, and `/v1/responses`
+
+pub struct OpenAiClient {
+    pub base_url: Str,
+    pub api_key: Str,
+    pub headers: Str,
+    pub timeout_ms: i64,
+}
+
+pub struct ChatResp {
+    pub status: i64,
+    pub id: Str,
+    pub model: Str,
+    pub content: Str,
+    pub reasoning: Str,
+    pub finish_reason: Str,
+    pub tool_calls_json: Str,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub raw: Str,
+}
+
+pub struct StreamChunk {
+    pub done: i64,
+    pub content: Str,
+    pub reasoning: Str,
+    pub tool_call_id: Str,
+    pub tool_call_name: Str,
+    pub tool_call_args: Str,
+    pub finish_reason: Str,
+    pub raw: Str,
+}
+
+/// Normalize a base URL by trimming any trailing `/`.
+fn trim_trailing_slash(url: Str) -> Str {
+    let n = str_len(url)
+    if n > 0 && str_ends_with(url, "/") == 1 {
+        return str_slice(url, 0, n - 1)
+    }
+    return url
+}
+
+/// Construct an OpenAI-compatible client pointing at `base_url` (e.g. `http://127.0.0.1:4000/v1`
+/// for LiteLLM or `http://127.0.0.1:8080/v1` for `llama-server`).
+pub fn client(base_url: Str, api_key: Str) -> OpenAiClient {
+    return OpenAiClient {
+        base_url: trim_trailing_slash(base_url),
+        api_key: api_key,
+        headers: "",
+        timeout_ms: 120000,
+    }
+}
+
+/// Construct a client with explicit custom headers (`"Key: Value\r\nKey2: Value2"`) and timeout.
+pub fn client_with_headers(base_url: Str, api_key: Str, headers: Str, timeout_ms: i64) -> OpenAiClient {
+    return OpenAiClient {
+        base_url: trim_trailing_slash(base_url),
+        api_key: api_key,
+        headers: headers,
+        timeout_ms: if timeout_ms > 0 { timeout_ms } else { 120000 },
+    }
+}
+
+/// Return a copy of `c` with an additional arbitrary HTTP header appended (`Name: Value`).
+pub fn with_header(c: OpenAiClient, name: Str, value: Str) -> OpenAiClient {
+    let next_hdrs = if str_len(c.headers) == 0 {
+        f"{name}: {value}"
+    } else {
+        f"{c.headers}\r\n{name}: {value}"
+    }
+    return OpenAiClient {
+        base_url: c.base_url,
+        api_key: c.api_key,
+        headers: next_hdrs,
+        timeout_ms: c.timeout_ms,
+    }
+}
+
+/// Build a client from `OPENAI_BASE_URL` / `LITELLM_BASE_URL` and `OPENAI_API_KEY` / `LITELLM_API_KEY`
+/// (falling back to local `llama-server` at `http://127.0.0.1:8080/v1`).
+pub fn from_env() -> OpenAiClient {
+    let env_url = env_get("OPENAI_BASE_URL")
+    let litellm_url = env_get("LITELLM_BASE_URL")
+    let base = if str_len(env_url) > 0 {
+        env_url
+    } else if str_len(litellm_url) > 0 {
+        litellm_url
+    } else {
+        "http://127.0.0.1:8080/v1"
+    }
+    let env_key = env_get("OPENAI_API_KEY")
+    let litellm_key = env_get("LITELLM_API_KEY")
+    let key = if str_len(env_key) > 0 { env_key } else { litellm_key }
+    return client(base, key)
+}
+
+/// Build the full HTTP header block (`Content-Type`, optional `Authorization: Bearer`, + arbitrary custom headers).
+pub fn build_headers(c: OpenAiClient) -> Str {
+    let _ = sbuf_begin()
+    let _ = sbuf_push_str("Content-Type: application/json")
+    if str_len(c.api_key) > 0 {
+        let _ = sbuf_push_str("\r\nAuthorization: Bearer ")
+        let _ = sbuf_push_str(c.api_key)
+    }
+    if str_len(c.headers) > 0 {
+        let _ = sbuf_push_str("\r\n")
+        let _ = sbuf_push_str(c.headers)
+    }
+    return sbuf_finish()
+}
+
+/// JSON-quote an arbitrary string cleanly.
+pub fn jstr(s: Str) -> Str {
+    let esc = json_escape(s)
+    return f"\"{esc}\""
+}
+
+/// Build a chat message JSON object `{"role": ..., "content": ...}`.
+pub fn msg(role: Str, content: Str) -> Str {
+    let r = json_escape(role)
+    let c = json_escape(content)
+    return f"{{\"role\":\"{r}\",\"content\":\"{c}\"}}"
+}
+
+pub fn msg_system(content: Str) -> Str {
+    return msg("system", content)
+}
+
+pub fn msg_user(content: Str) -> Str {
+    return msg("user", content)
+}
+
+pub fn msg_assistant(content: Str) -> Str {
+    return msg("assistant", content)
+}
+
+/// Build an assistant message that requested tool calls.
+pub fn msg_assistant_tool_calls(content: Str, tool_calls_json: Str) -> Str {
+    let c = json_escape(content)
+    let tc = if str_len(tool_calls_json) > 0 { tool_calls_json } else { "[]" }
+    return f"{{\"role\":\"assistant\",\"content\":\"{c}\",\"tool_calls\":{tc}}}"
+}
+
+/// Build a `role: "tool"` result message for multi-turn tool calling.
+pub fn msg_tool_result(tool_call_id: Str, name: Str, content: Str) -> Str {
+    let id = json_escape(tool_call_id)
+    let nm = json_escape(name)
+    let ct = json_escape(content)
+    return f"{{\"role\":\"tool\",\"tool_call_id\":\"{id}\",\"name\":\"{nm}\",\"content\":\"{ct}\"}}"
+}
+
+/// Build an OpenAI function tool definition JSON object for `"tools":[...]`.
+pub fn tool_fn(name: Str, description: Str, parameters_schema_json: Str) -> Str {
+    let nm = json_escape(name)
+    let desc = json_escape(description)
+    let params = if str_len(parameters_schema_json) > 0 {
+        parameters_schema_json
+    } else {
+        "{\"type\":\"object\",\"properties\":{}}"
+    }
+    return f"{{\"type\":\"function\",\"function\":{{\"name\":\"{nm}\",\"description\":\"{desc}\",\"parameters\":{params}}}}}"
+}
+
+/// Build `"response_format":{"type":"json_object"}` fragment for `extra_fields_json`.
+pub fn response_format_json_object() -> Str {
+    return "\"response_format\":{\"type\":\"json_object\"}"
+}
+
+/// Build `"response_format":{"type":"json_schema",...}` fragment for structured outputs.
+pub fn response_format_json_schema(name: Str, schema_json: Str, strict: i64) -> Str {
+    let nm = json_escape(name)
+    let st = if strict != 0 { "true" } else { "false" }
+    return f"\"response_format\":{{\"type\":\"json_schema\",\"json_schema\":{{\"name\":\"{nm}\",\"strict\":{st},\"schema\":{schema_json}}}}}"
+}
+
+/// Build the JSON request body for `/v1/chat/completions`.
+pub fn build_chat_body(model: Str, messages_json: Str, stream: i64, extra_fields_json: Str) -> Str {
+    let m = json_escape(model)
+    let st = if stream != 0 { "true" } else { "false" }
+    if str_len(extra_fields_json) > 0 {
+        return f"{{\"model\":\"{m}\",\"messages\":{messages_json},\"stream\":{st},{extra_fields_json}}}"
+    }
+    return f"{{\"model\":\"{m}\",\"messages\":{messages_json},\"stream\":{st}}}"
+}
+
+/// Parse a non-streaming `/v1/chat/completions` HTTP response body into [`ChatResp`].
+pub fn parse_chat_resp(status: i64, raw: Str) -> ChatResp {
+    let id = json_get_raw(raw, "id")
+    let model = json_get_raw(raw, "model")
+    let choices = json_get_raw(raw, "choices")
+    let c0 = json_arr_get(choices, 0)
+    let finish = json_get_raw(c0, "finish_reason")
+    let message = json_get_raw(c0, "message")
+    let content = json_get_raw(message, "content")
+    let rc1 = json_get_raw(message, "reasoning_content")
+    let reasoning = if str_len(rc1) > 0 { rc1 } else { json_get_raw(message, "reasoning") }
+    let tc = json_get_raw(message, "tool_calls")
+    let usage = json_get_raw(raw, "usage")
+    let pt = json_get_i64_or(usage, "prompt_tokens", 0)
+    let ct = json_get_i64_or(usage, "completion_tokens", 0)
+    let tt = json_get_i64_or(usage, "total_tokens", pt + ct)
+    return ChatResp {
+        status: status,
+        id: id,
+        model: model,
+        content: content,
+        reasoning: reasoning,
+        finish_reason: finish,
+        tool_calls_json: tc,
+        prompt_tokens: pt,
+        completion_tokens: ct,
+        total_tokens: tt,
+        raw: raw,
+    }
+}
+
+/// Send a non-streaming `POST /v1/chat/completions` request.
+pub fn chat(c: OpenAiClient, model: Str, messages_json: Str) -> ChatResp {
+    return chat_opts(c, model, messages_json, "")
+}
+
+/// Send a non-streaming `POST /v1/chat/completions` request with extra top-level JSON fields
+/// (e.g. `"temperature":0.2,"tools":[...],"max_tokens":1024`).
+pub fn chat_opts(c: OpenAiClient, model: Str, messages_json: Str, extra_fields_json: Str) -> ChatResp {
+    let url = f"{c.base_url}/chat/completions"
+    let hdrs = build_headers(c)
+    let body = build_chat_body(model, messages_json, 0, extra_fields_json)
+    let resp = http_client_fetch("POST", url, hdrs, body)
+    let status = http_resp_status(resp)
+    let raw = http_resp_body(resp)
+    let _ = http_resp_free(resp)
+    return parse_chat_resp(status, raw)
+}
+
+/// Open a real-time SSE streaming `POST /v1/chat/completions` request (`"stream":true`).
+/// Returns a stream handle `> 0` (check `stream_status(s)`), or `-1` on transport error.
+pub fn chat_stream(c: OpenAiClient, model: Str, messages_json: Str) -> i64 {
+    return chat_stream_opts(c, model, messages_json, "")
+}
+
+/// Open a real-time SSE streaming `POST /v1/chat/completions` request with extra top-level JSON fields.
+pub fn chat_stream_opts(c: OpenAiClient, model: Str, messages_json: Str, extra_fields_json: Str) -> i64 {
+    let url = f"{c.base_url}/chat/completions"
+    let hdrs = build_headers(c)
+    let body = build_chat_body(model, messages_json, 1, extra_fields_json)
+    return http_stream_open("POST", url, hdrs, body, c.timeout_ms)
+}
+
+pub fn stream_status(stream_h: i64) -> i64 {
+    return http_stream_status(stream_h)
+}
+
+pub fn stream_open(stream_h: i64) -> bool {
+    return stream_h > 0 && http_stream_eof(stream_h) == 0
+}
+
+/// Read and parse the next SSE chunk from an active `/v1/chat/completions` stream.
+/// Extracts `delta.content`, `delta.reasoning_content` (or `delta.reasoning`), `delta.tool_calls[0]`,
+/// and `finish_reason`. Sets `done = 1` when `[DONE]` or EOF is reached.
+pub fn stream_next(stream_h: i64) -> StreamChunk {
+    let raw = http_stream_read_sse(stream_h)
+    if str_len(raw) == 0 || str_eq(raw, "[DONE]") == 1 {
+        return StreamChunk {
+            done: 1,
+            content: "",
+            reasoning: "",
+            tool_call_id: "",
+            tool_call_name: "",
+            tool_call_args: "",
+            finish_reason: "",
+            raw: raw,
+        }
+    }
+    let choices = json_get_raw(raw, "choices")
+    let c0 = json_arr_get(choices, 0)
+    let finish = json_get_raw(c0, "finish_reason")
+    let delta = json_get_raw(c0, "delta")
+    let content = json_get_raw(delta, "content")
+    let r1 = json_get_raw(delta, "reasoning_content")
+    let reasoning = if str_len(r1) > 0 { r1 } else { json_get_raw(delta, "reasoning") }
+    let tcs = json_get_raw(delta, "tool_calls")
+    let tc0 = json_arr_get(tcs, 0)
+    let tc_id = json_get_raw(tc0, "id")
+    let tc_fn = json_get_raw(tc0, "function")
+    let tc_name = json_get_raw(tc_fn, "name")
+    let tc_args = json_get_raw(tc_fn, "arguments")
+    return StreamChunk {
+        done: 0,
+        content: content,
+        reasoning: reasoning,
+        tool_call_id: tc_id,
+        tool_call_name: tc_name,
+        tool_call_args: tc_args,
+        finish_reason: finish,
+        raw: raw,
+    }
+}
+
+pub fn stream_close(stream_h: i64) -> i64 {
+    return http_stream_close(stream_h)
+}
+
+/// Inspect `tool_calls_json` returned by `ChatResp`: count, id, function name, and JSON arguments.
+pub fn tool_calls_count(tool_calls_json: Str) -> i64 {
+    return json_arr_len(tool_calls_json)
+}
+
+pub fn tool_call_id(tool_calls_json: Str, idx: i64) -> Str {
+    let tc = json_arr_get(tool_calls_json, idx)
+    return json_get_raw(tc, "id")
+}
+
+pub fn tool_call_name(tool_calls_json: Str, idx: i64) -> Str {
+    let tc = json_arr_get(tool_calls_json, idx)
+    let fobj = json_get_raw(tc, "function")
+    return json_get_raw(fobj, "name")
+}
+
+pub fn tool_call_args(tool_calls_json: Str, idx: i64) -> Str {
+    let tc = json_arr_get(tool_calls_json, idx)
+    let fobj = json_get_raw(tc, "function")
+    return json_get_raw(fobj, "arguments")
+}
+
+/// Call `POST /v1/embeddings` and return raw JSON response body (use `json_get_raw` + `json_arr_get`).
+pub fn embeddings_raw(c: OpenAiClient, model: Str, input_json: Str) -> Str {
+    let url = f"{c.base_url}/embeddings"
+    let hdrs = build_headers(c)
+    let m = json_escape(model)
+    let body = f"{{\"model\":\"{m}\",\"input\":{input_json}}}"
+    let resp = http_client_fetch("POST", url, hdrs, body)
+    let raw = http_resp_body(resp)
+    let _ = http_resp_free(resp)
+    return raw
+}
+
+/// Call `GET /v1/models` and return raw JSON response body.
+pub fn models_raw(c: OpenAiClient) -> Str {
+    let url = f"{c.base_url}/models"
+    let hdrs = build_headers(c)
+    let resp = http_client_fetch("GET", url, hdrs, "")
+    let raw = http_resp_body(resp)
+    let _ = http_resp_free(resp)
+    return raw
+}
+
+/// Call `POST /v1/responses` (OpenAI Responses API / LiteLLM proxy) and return raw JSON response body.
+pub fn responses_raw(c: OpenAiClient, model: Str, input_json: Str, extra_fields_json: Str) -> Str {
+    let url = f"{c.base_url}/responses"
+    let hdrs = build_headers(c)
+    let m = json_escape(model)
+    let body = if str_len(extra_fields_json) > 0 {
+        f"{{\"model\":\"{m}\",\"input\":{input_json},{extra_fields_json}}}"
+    } else {
+        f"{{\"model\":\"{m}\",\"input\":{input_json}}}"
+    }
+    let resp = http_client_fetch("POST", url, hdrs, body)
+    let raw = http_resp_body(resp)
+    let _ = http_resp_free(resp)
+    return raw
+}
