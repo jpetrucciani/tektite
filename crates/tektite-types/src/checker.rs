@@ -2737,6 +2737,7 @@ impl<'a> FnChecker<'a> {
                         | "task_virtual_now_ms"
                         | "task_set_deterministic"
                         | "rt_live_handles"
+                        | "rt_mem_stats"
                         | "bytes_len"
                         | "bytes_push_u8"
                         | "bytes_push_u16_le"

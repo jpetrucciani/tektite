@@ -114,4 +114,10 @@ run_pass tla/C11RouterMirror.tla tla/C11RouterMirror.cfg
 run_expect_fail 12 tla/C11RouterMirrorBrokenParamBeforeExact.cfg tla/C11RouterMirror.tla
 run_expect_fail 12 tla/C11RouterMirrorBrokenNoCollisionFallback.cfg tla/C11RouterMirror.tla
 
-echo "All 23 TLA+ model checks and 36 mutation-kill checks passed."
+run_pass tla/CrossThreadBufReclaim.tla tla/CrossThreadBufReclaim.cfg
+run_expect_fail 12 tla/CrossThreadBufReclaimBrokenNoMonotonicBump.cfg tla/CrossThreadBufReclaim.tla
+run_expect_fail 12 tla/CrossThreadBufReclaimBrokenNoAliveBit.cfg tla/CrossThreadBufReclaim.tla
+run_expect_fail 12 tla/CrossThreadBufReclaimBrokenNoRemoteFree.cfg tla/CrossThreadBufReclaim.tla
+run_expect_fail 12 tla/CrossThreadBufReclaimBrokenJobCleanup.cfg tla/CrossThreadBufReclaim.tla
+
+echo "All 24 TLA+ model checks and 40 mutation-kill checks passed."

@@ -408,6 +408,77 @@ fn everystate_trace_conformance_real_runtime_behaviors_and_negative_kills() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    // ------------------------------------------------------------------------
+    // 4. CrossThreadBufReclaim: execute real cross-thread ByteBuf handoff,
+    //    unpooled owner exit BEFORE consumer free, retirement, and incarnation 2
+    //    slot reuse, and verify conformance + negative UAF rejection against
+    //    `tla/CrossThreadBufReclaim.tla`!
+    // ------------------------------------------------------------------------
+    {
+        let ch = tektite_runtime::stdlib_abi::tk_rt_sync_chan_new(4);
+        assert!(ch > 0);
+        // Incarnation 1: worker thread allocates a buf, sends it on channel, and exits BEFORE main frees it!
+        let j1 = std::thread::spawn(move || {
+            let b = tektite_runtime::stdlib_abi::tk_rt_buf_new(64);
+            let _ = tektite_runtime::stdlib_abi::tk_rt_buf_push(b, 77);
+            let _ = tektite_runtime::stdlib_abi::tk_rt_sync_chan_send(ch, b);
+        });
+        j1.join().expect("worker 1 join");
+        let b1 = tektite_runtime::stdlib_abi::tk_rt_sync_chan_recv(ch);
+        assert_eq!(tektite_runtime::stdlib_abi::tk_rt_buf_get(b1, 0), 77);
+        assert_eq!(tektite_runtime::stdlib_abi::tk_rt_buf_free(b1), 1);
+        assert_eq!(tektite_runtime::stdlib_abi::tk_rt_buf_get(b1, 0), -1);
+        // Incarnation 2: new thread allocates, sends, main frees cleanly
+        let j2 = std::thread::spawn(move || {
+            let b = tektite_runtime::stdlib_abi::tk_rt_buf_new(64);
+            let _ = tektite_runtime::stdlib_abi::tk_rt_buf_push(b, 88);
+            let _ = tektite_runtime::stdlib_abi::tk_rt_sync_chan_send(ch, b);
+        });
+        let b2 = tektite_runtime::stdlib_abi::tk_rt_sync_chan_recv(ch);
+        assert_eq!(tektite_runtime::stdlib_abi::tk_rt_buf_get(b2, 0), 88);
+        assert_eq!(tektite_runtime::stdlib_abi::tk_rt_buf_free(b2), 1);
+        j2.join().expect("worker 2 join");
+        let _ = tektite_runtime::stdlib_abi::tk_rt_sync_chan_free(ch);
+
+        let trace = [
+            r#"{"state":{"incarnation":1,"poolRetired":false,"ownerState":"active","incAllocs":0,"localAllocs":0,"localFrees":0,"orphanLive":100,"usedSlots":0,"slabsLive":true,"remotePendingDec":0,"pendingRetire":0,"reclaimedThisInc":0,"uafFault":false,"doubleReclaimFault":false,"slotLeakFault":false}}"#,
+            r#"{"action":"OwnerAllocAndSend","state":{"incarnation":1,"ownerState":"active","incAllocs":1,"localAllocs":1,"usedSlots":1,"slabsLive":true,"uafFault":false}}"#,
+            r#"{"action":"OwnerExit","state":{"incarnation":1,"ownerState":"exited","orphanLive":1,"pendingRetire":0,"slabsLive":true,"poolRetired":false}}"#,
+            r#"{"action":"RemoteFreeStep1","state":{"incarnation":1,"ownerState":"exited","remotePendingDec":1,"slabsLive":true,"uafFault":false}}"#,
+            r#"{"action":"RemoteFreeStep2","state":{"incarnation":1,"ownerState":"exited","orphanLive":0,"remotePendingDec":0,"pendingRetire":1}}"#,
+            r#"{"action":"ExecuteRetire","state":{"incarnation":1,"poolRetired":true,"slabsLive":false,"orphanLive":100,"pendingRetire":0,"reclaimedThisInc":1,"uafFault":false,"doubleReclaimFault":false,"slotLeakFault":false}}"#,
+            r#"{"action":"RecycleForNewThread","state":{"incarnation":2,"poolRetired":false,"ownerState":"active","incAllocs":0,"reclaimedThisInc":0,"slabsLive":true}}"#,
+            r#"{"action":"OwnerAllocAndSend","state":{"incarnation":2,"ownerState":"active","incAllocs":1,"localAllocs":1,"usedSlots":1,"slabsLive":true,"uafFault":false}}"#,
+            r#"{"action":"RemoteFreeStep1","state":{"incarnation":2,"ownerState":"active","remotePendingDec":1,"uafFault":false}}"#,
+            r#"{"action":"RemoteFreeStep2","state":{"incarnation":2,"ownerState":"active","orphanLive":99,"remotePendingDec":0,"pendingRetire":0}}"#,
+            r#"{"action":"OwnerExit","state":{"incarnation":2,"ownerState":"exited","orphanLive":0,"pendingRetire":1}}"#,
+            r#"{"action":"ExecuteRetire","state":{"incarnation":2,"poolRetired":true,"slabsLive":false,"orphanLive":100,"pendingRetire":0,"reclaimedThisInc":1,"uafFault":false,"doubleReclaimFault":false,"slotLeakFault":false}}"#,
+        ];
+        let ok_path = tmp.path().join("xthread_reclaim_ok.jsonl");
+        std::fs::write(&ok_path, trace.join("\n") + "\n").expect("write xthread trace");
+        let out = run_conform(&everystate, &ok_path, "tla/CrossThreadBufReclaim.tla");
+        assert!(
+            out.status.success(),
+            "CrossThreadBufReclaim trace failed conform:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Negative kill: premature retire while handle still in-flight MUST be rejected!
+        let bad = [
+            trace[0],
+            trace[1],
+            r#"{"action":"ExecuteRetire","state":{"poolRetired":true,"slabsLive":false,"uafFault":true}}"#,
+        ];
+        let bad_path = tmp.path().join("xthread_reclaim_bad.jsonl");
+        std::fs::write(&bad_path, bad.join("\n") + "\n").expect("write bad xthread trace");
+        let bad_out = run_conform(&everystate, &bad_path, "tla/CrossThreadBufReclaim.tla");
+        assert!(
+            !bad_out.status.success(),
+            "premature CrossThreadBufReclaim UAF trace MUST be rejected by everystate conform!"
+        );
+    }
 }
 
 #[test]

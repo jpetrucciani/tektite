@@ -598,51 +598,136 @@ static TK_NOINLINE int64_t tk_thread_join(int64_t h) {
     return res;
 }
 #else
-typedef struct {
-    pthread_mutex_t mu;
-    _Atomic int64_t refs;
-} TkMutex;
-
-static inline void tk_mutex_release(TkMutex* m) {
-    if (atomic_fetch_sub_explicit(&m->refs, 1, memory_order_acq_rel) == 1) {
-        pthread_mutex_destroy(&m->mu);
-        free(m);
-    }
+static inline void tk_sync_cpu_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
 }
 
-static inline TkMutex* tk_mutex_borrow(int64_t h) {
-    tk_sync_reg_lock();
-    TkMutex* m = (TkMutex*)tk_sync_reg_peek_locked(h, TK_SKIND_MUTEX, NULL);
-    if (m) atomic_fetch_add_explicit(&m->refs, 1, memory_order_relaxed);
-    tk_sync_reg_unlock();
-    return m;
+// --- Lock-Free Cache-Line-Aligned `Mutex` Generational Slab (zero global spinlock on lock/unlock) ---
+#define TK_MUTEX_CHUNK_SHIFT 8U
+#define TK_MUTEX_CHUNK_SIZE (1U << TK_MUTEX_CHUNK_SHIFT)
+#define TK_MUTEX_MAX_CHUNKS 256U
+
+typedef struct {
+    _Alignas(64) _Atomic uint32_t gen; // odd = live, even/0 = freed
+    uint32_t initialized;
+    pthread_mutex_t mu;
+} TkMutexSlot;
+
+TK_GLOBAL_NOINIT(TkMutexSlot* _Atomic tk_mutex_chunks[TK_MUTEX_MAX_CHUNKS]);
+TK_GLOBAL_NOINIT(void* tk_mutex_chunks_raw[TK_MUTEX_MAX_CHUNKS]);
+TK_GLOBAL(uint32_t tk_mutex_used, 1);
+TK_GLOBAL(uint32_t* tk_mutex_free_list, NULL);
+TK_GLOBAL(uint32_t tk_mutex_free_len, 0);
+TK_GLOBAL(uint32_t tk_mutex_free_cap, 0);
+
+static inline TkMutexSlot* tk_mutex_lookup(int64_t h) {
+    uint64_t uh = (uint64_t)h;
+    uint8_t kind = (uint8_t)((uh >> 60) & 0xFU);
+    uint32_t idx = (uint32_t)(uh & 0xFFFFFFFFULL);
+    uint32_t gen = (uint32_t)((uh >> 32) & 0x0FFFFFFFULL);
+    if (__builtin_expect(kind != TK_SKIND_MUTEX || idx == 0U || (gen & 1U) == 0U, 0)) return NULL;
+    uint32_t cidx = idx >> TK_MUTEX_CHUNK_SHIFT;
+    if (__builtin_expect(cidx >= TK_MUTEX_MAX_CHUNKS, 0)) return NULL;
+    TkMutexSlot* chunk = atomic_load_explicit(&tk_mutex_chunks[cidx], memory_order_acquire);
+    if (__builtin_expect(!chunk, 0)) return NULL;
+    TkMutexSlot* slot = &chunk[idx & (TK_MUTEX_CHUNK_SIZE - 1U)];
+    if (__builtin_expect(atomic_load_explicit(&slot->gen, memory_order_acquire) != gen, 0)) return NULL;
+    return slot;
 }
 
 static TK_NOINLINE int64_t tk_mutex_new(void) {
-    TkMutex* m = (TkMutex*)malloc(sizeof(TkMutex));
-    if (!m) { fprintf(stderr, "tektite: out of memory\n"); exit(1); }
-    pthread_mutex_init(&m->mu, NULL);
-    atomic_init(&m->refs, 1);
-    return tk_sync_reg_alloc(TK_SKIND_MUTEX, m);
+    tk_sync_reg_lock();
+    uint32_t idx = 0;
+    if (tk_mutex_free_len > 0U) {
+        idx = tk_mutex_free_list[--tk_mutex_free_len];
+    } else {
+        if (tk_mutex_used >= TK_MUTEX_MAX_CHUNKS * TK_MUTEX_CHUNK_SIZE) {
+            tk_sync_reg_unlock();
+            fprintf(stderr, "tektite: mutex handle table exhausted\n");
+            exit(1);
+        }
+        idx = tk_mutex_used++;
+    }
+    uint32_t cidx = idx >> TK_MUTEX_CHUNK_SHIFT;
+    TkMutexSlot* chunk = atomic_load_explicit(&tk_mutex_chunks[cidx], memory_order_relaxed);
+    if (!chunk) {
+        void* raw_ptr = calloc((size_t)TK_MUTEX_CHUNK_SIZE + 1U, sizeof(TkMutexSlot));
+        if (!raw_ptr) {
+            tk_sync_reg_unlock();
+            fprintf(stderr, "tektite: out of memory\n");
+            exit(1);
+        }
+        tk_mutex_chunks_raw[cidx] = raw_ptr;
+        chunk = (TkMutexSlot*)(((uintptr_t)raw_ptr + 63U) & ~(uintptr_t)63U);
+        atomic_store_explicit(&tk_mutex_chunks[cidx], chunk, memory_order_release);
+    }
+    TkMutexSlot* slot = &chunk[idx & (TK_MUTEX_CHUNK_SIZE - 1U)];
+    if (!slot->initialized) {
+        pthread_mutex_init(&slot->mu, NULL);
+        slot->initialized = 1U;
+    }
+    uint32_t prev = atomic_load_explicit(&slot->gen, memory_order_relaxed);
+    uint32_t gen = (prev == 0U) ? 1U : ((prev + 1U) & 0x0FFFFFFFU);
+    if ((gen & 1U) == 0U) gen = (gen + 1U) & 0x0FFFFFFFU;
+    if (gen == 0U) gen = 1U;
+    atomic_store_explicit(&slot->gen, gen, memory_order_release);
+    tk_sync_reg_unlock();
+    return tk_sync_pack_handle(TK_SKIND_MUTEX, gen, idx);
 }
+
 static inline int64_t tk_mutex_lock(int64_t h) {
-    TkMutex* m = tk_mutex_borrow(h);
-    if (!m) return 0;
-    pthread_mutex_lock(&m->mu);
-    tk_mutex_release(m);
+    TkMutexSlot* s = tk_mutex_lookup(h);
+    if (__builtin_expect(!s, 0)) return 0;
+    if (__builtin_expect(pthread_mutex_trylock(&s->mu) == 0, 1)) return 1;
+    for (int sp = 0; sp < 64; sp++) {
+        for (int p = 0; p < 4; p++) tk_sync_cpu_pause();
+        if (pthread_mutex_trylock(&s->mu) == 0) return 1;
+    }
+    pthread_mutex_lock(&s->mu);
     return 1;
 }
+
 static inline int64_t tk_mutex_unlock(int64_t h) {
-    TkMutex* m = tk_mutex_borrow(h);
-    if (!m) return 0;
-    pthread_mutex_unlock(&m->mu);
-    tk_mutex_release(m);
+    TkMutexSlot* s = tk_mutex_lookup(h);
+    if (__builtin_expect(!s, 0)) return 0;
+    pthread_mutex_unlock(&s->mu);
     return 1;
 }
+
 static TK_NOINLINE int64_t tk_mutex_free(int64_t h) {
-    TkMutex* m = (TkMutex*)tk_sync_reg_take(h, TK_SKIND_MUTEX);
-    if (!m) return 0;
-    tk_mutex_release(m);
+    uint64_t uh = (uint64_t)h;
+    uint8_t kind = (uint8_t)((uh >> 60) & 0xFU);
+    uint32_t idx = (uint32_t)(uh & 0xFFFFFFFFULL);
+    uint32_t gen = (uint32_t)((uh >> 32) & 0x0FFFFFFFULL);
+    if (kind != TK_SKIND_MUTEX || idx == 0U || (gen & 1U) == 0U) return 0;
+    uint32_t cidx = idx >> TK_MUTEX_CHUNK_SHIFT;
+    if (cidx >= TK_MUTEX_MAX_CHUNKS) return 0;
+    tk_sync_reg_lock();
+    TkMutexSlot* chunk = atomic_load_explicit(&tk_mutex_chunks[cidx], memory_order_relaxed);
+    if (!chunk) { tk_sync_reg_unlock(); return 0; }
+    TkMutexSlot* slot = &chunk[idx & (TK_MUTEX_CHUNK_SIZE - 1U)];
+    if (atomic_load_explicit(&slot->gen, memory_order_relaxed) != gen) {
+        tk_sync_reg_unlock();
+        return 0;
+    }
+    uint32_t dead_gen = (gen + 1U) & 0x0FFFFFFFU; // even = dead
+    atomic_store_explicit(&slot->gen, dead_gen, memory_order_release);
+    if (tk_mutex_free_len == tk_mutex_free_cap) {
+        uint32_t ncap = tk_mutex_free_cap ? (tk_mutex_free_cap * 2U) : 256U;
+        uint32_t* nfl = (uint32_t*)realloc(tk_mutex_free_list, (size_t)ncap * sizeof(uint32_t));
+        if (nfl) {
+            tk_mutex_free_list = nfl;
+            tk_mutex_free_cap = ncap;
+        }
+    }
+    if (tk_mutex_free_len < tk_mutex_free_cap) {
+        tk_mutex_free_list[tk_mutex_free_len++] = idx;
+    }
+    tk_sync_reg_unlock();
     return 1;
 }
 
@@ -796,14 +881,6 @@ typedef struct TkPoolWorker {
     struct TkPoolWorker* next_idle;
 } TkPoolWorker;
 
-static inline void tk_sync_cpu_pause(void) {
-#if defined(__x86_64__) || defined(__i386__)
-    __asm__ __volatile__("pause" ::: "memory");
-#elif defined(__aarch64__) || defined(__arm__)
-    __asm__ __volatile__("yield" ::: "memory");
-#endif
-}
-
 #define TK_POOL_MAX 64
 TK_GLOBAL(pthread_mutex_t tk_pool_mu, PTHREAD_MUTEX_INITIALIZER);
 TK_GLOBAL(TkPoolWorker* tk_pool_idle, NULL);
@@ -869,9 +946,6 @@ static void* tk_pool_worker_loop(void* p) {
         pthread_mutex_unlock(&w->mu);
         if (t) {
             tk_run_thread_job(t);
-#ifdef TK_HAS_BUF_ARR
-            tk_buf_arr_job_cleanup(t->result);
-#endif
             // Clear `busy` BEFORE signaling `t->done` so any thread returning from
             // `tk_thread_join` strictly happens-after `w->busy == 0`!
             pthread_mutex_lock(&w->mu);
@@ -912,6 +986,7 @@ static void tk_pool_shutdown(void) {
     int n = tk_pool_count;
     tk_pool_idle = NULL;
     pthread_mutex_unlock(&tk_pool_mu);
+    int any_detached = 0;
     for (int i = 0; i < n; i++) {
         TkPoolWorker* w = tk_pool_all[i];
         if (!w) continue;
@@ -930,11 +1005,17 @@ static void tk_pool_shutdown(void) {
         } else {
             // Unjoined/detached background task (e.g. accept loop or long sleep):
             // detach instead of blocking process exit!
+            any_detached = 1;
             pthread_detach(w->th);
         }
         tk_pool_all[i] = NULL;
     }
     tk_pool_count = 0;
+#ifdef TK_HAS_BUF_ARR
+    if (!any_detached) {
+        tk_buf_arr_shutdown_cleanup();
+    }
+#endif
 }
 
 static int tk_pool_dispatch(TkThread* t) {

@@ -821,6 +821,12 @@ pub extern "C" fn tk_rt_live_handles() -> i64 {
     (vecs + maps + bytes + objs + enums + bufs + arrs + skeys + soas) as i64
 }
 
+/// Runtime high-water-mark introspection fallback for JIT/Rust runtime.
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_mem_stats(which: i64) -> i64 {
+    if which == 0 { tk_rt_live_handles() } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

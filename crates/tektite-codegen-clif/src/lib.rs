@@ -935,6 +935,10 @@ impl ClifJit {
             tektite_runtime::composite::tk_rt_live_handles as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_mem_stats",
+            tektite_runtime::composite::tk_rt_mem_stats as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_obj_free",
             tektite_runtime::composite::tk_rt_obj_free as *const u8,
         );
@@ -4862,6 +4866,7 @@ impl ClifJit {
                 &[types::I64, types::I64],
             ),
             ("rt_live_handles", "tk_rt_live_handles", &[]),
+            ("rt_mem_stats", "tk_rt_mem_stats", &[types::I64]),
             ("__obj_free", "tk_rt_obj_free", &[types::I64]),
             ("__enum_free", "tk_rt_enum_free", &[types::I64]),
             ("soa_new", "tk_rt_soa_new", &[types::I64, types::I64]),

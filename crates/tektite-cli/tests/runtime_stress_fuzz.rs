@@ -620,15 +620,21 @@ fn suite3_steady_state_rss_retention_4x_soak() {
         &src,
         r#"
 fn leave_buf() -> i64 {
-    let b = buf_new(60000)
+    let b = bytebuf_new(60000)
     for i in 0..60000 { let _ = buf_push(b, 65) }
     return buf_len(b)
 }
 
 fn leave_arr() -> i64 {
-    let a = arr_new(8000)
+    let a = intarr_new(8000)
     for i in 0..8000 { let _ = arr_push(a, i) }
     return arr_len(a)
+}
+
+fn make_5kb_buf() -> i64 {
+    let b = buf_new(5000)
+    let _ = buf_push(b, 65)
+    return b
 }
 
 fn leave_vec_map() -> i64 {
@@ -720,6 +726,20 @@ fn work_case(kind: i64, rounds: i64) -> i64 {
         let _ = sqlite_close(db)
         return n
     }
+    if kind == 14 {
+        let s64 = letters(64)
+        let s4095 = letters(4095)
+        let s4096 = letters(4096)
+        let s4097 = letters(4097)
+        let s16k = letters(16384)
+        var n = 0
+        for r in 0..rounds {
+            let m = str_arena_mark()
+            n = n + str_len(f"{s64}!") + str_len(f"{s4095}!") + str_len(f"{s4096}!") + str_len(f"{s4097}!") + str_len(f"{s16k}!")
+            let _ = str_arena_reset(m)
+        }
+        return n
+    }
     return 0
 }
 
@@ -752,6 +772,62 @@ fn main() -> i64 {
             let _ = str_arena_reset(outer)
         }
         return if n > 0 { 0 } else { 1 }
+    }
+    if kind == 9 {
+        // Middle-size 256 B buf churn (freed_buf.md case 1)
+        for i in 0..rounds {
+            let b = buf_new(256)
+            let _ = buf_push(b, 65)
+            let _ = buf_free(b)
+        }
+        return 0
+    }
+    if kind == 10 {
+        // Middle-size 64-item arr churn (freed_buf.md case 4)
+        for i in 0..rounds {
+            let a = arr_new(64)
+            let _ = arr_push(a, 65)
+            let _ = arr_free(a)
+        }
+        return 0
+    }
+    if kind == 11 {
+        // 5,000 live 64 B bufs at once per round (freed_buf.md case 2)
+        let all = arr_new(5000)
+        for i in 0..5000 { let _ = arr_push(all, 0) }
+        for r in 0..rounds {
+            for i in 0..5000 { let _ = arr_set(all, i, buf_new(64)) }
+            for i in 0..5000 { let _ = buf_free(arr_get(all, i)) }
+        }
+        return arr_free(all)
+    }
+    if kind == 12 {
+        // Cross-thread 5 KB buf returned from worker and freed by parent (freed_buf.md case 3)
+        for i in 0..rounds {
+            let b = thread_join(thread_spawn(|| make_5kb_buf()))
+            let _ = buf_free(b)
+        }
+        return 0
+    }
+    if kind == 13 {
+        // ST Str arena boundary sweep across 64/4095/4096/4097/16384 B (0x7E inline + large heap nodes)
+        let s64 = letters(64)
+        let s4095 = letters(4095)
+        let s4096 = letters(4096)
+        let s4097 = letters(4097)
+        let s16k = letters(16384)
+        var n = 0
+        for r in 0..rounds {
+            let m = str_arena_mark()
+            n = n + str_len(f"{s64}!") + str_len(f"{s4095}!") + str_len(f"{s4096}!") + str_len(f"{s4097}!") + str_len(f"{s16k}!")
+            let _ = str_arena_reset(m)
+        }
+        return if n > 0 { 0 } else { 1 }
+    }
+    if kind == 14 {
+        // MT Str arena boundary sweep across 64/4095/4096/4097/16384 B (0x7D inline + large heap nodes)
+        let _ = thread_join(thread_spawn(|| work_case(14, rounds)))
+        return 0
     }
     let _ = thread_join(thread_spawn(|| work_case(kind, rounds)))
     return 0
@@ -788,6 +864,12 @@ fn main() -> i64 {
         (6, "svec_smap_create_free_churn_5kb", "200", "800", 6 * 1024),
         (7, "sqlite_regex_churn", "400", "1600", 6 * 1024),
         (8, "st_120_nested_marks_5kb", "100", "400", 4 * 1024),
+        (9, "small_buf_256b_churn", "50000", "200000", 4 * 1024),
+        (10, "small_arr_64_churn", "50000", "200000", 4 * 1024),
+        (11, "many_64b_bufs_burst", "100", "400", 4 * 1024),
+        (12, "cross_thread_5kb_buf_free", "5000", "20000", 4 * 1024),
+        (13, "st_str_arena_boundary_sweep", "400", "1600", 4 * 1024),
+        (14, "mt_str_arena_boundary_sweep", "400", "1600", 4 * 1024),
     ];
 
     let mut failures = Vec::new();
@@ -898,4 +980,1294 @@ fn main() -> i64 {{
             );
         }
     }
+}
+
+/// Suite 5: Cross-thread `TkBuf`/`TkArr` handoff, concurrent pipe, 1.05M slot reclamation,
+/// cross-thread grow, and unpooled (>64 concurrent) thread-exit liveness.
+#[test]
+fn suite5_cross_thread_buf_handoff_and_slot_reclaim() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let src = td.path().join("cross_thread_bufs.tek");
+    std::fs::write(
+        &src,
+        r#"
+fn handoff_maker(c: i64) -> i64 {
+    for i in 0..10 {
+        let b = buf_new(64)
+        let _ = buf_push(b, 65 + i)
+        let _ = chan_send(c, b)
+    }
+    return 0
+}
+
+fn pipe_maker(c: i64, count: i64) -> i64 {
+    for i in 0..count {
+        let b = buf_new(64)
+        let _ = buf_push(b, 65 + (i & 15))
+        let _ = chan_send(c, b)
+    }
+    return 0
+}
+
+fn grow_maker(c: i64) -> i64 {
+    let b = buf_new(64)
+    let _ = buf_push(b, 42)
+    let a = arr_new(16)
+    let _ = arr_push(a, 99)
+    let _ = chan_send(c, b)
+    let _ = chan_send(c, a)
+    return 0
+}
+
+fn overflow_worker(gate: i64, out_c: i64, id: i64) -> i64 {
+    let b = buf_new(128)
+    let _ = buf_push(b, 65 + (id % 26))
+    let _ = chan_send(out_c, b)
+    let _ = chan_recv(gate)
+    return 0
+}
+
+fn main() -> i64 {
+    // 1. Channel handoff after worker job returns (20 rounds, 10 bufs each)
+    let hc = chan_new(64)
+    for r in 0..20 {
+        let _ = thread_join(thread_spawn(|| handoff_maker(hc)))
+        for i in 0..10 {
+            let b = chan_recv(hc)
+            assert_eq(buf_get(b, 0), 65 + i)
+            let _ = buf_free(b)
+        }
+    }
+
+    // 2. Concurrent pipe while worker finishes and returns (20 rounds x 2,000 bufs)
+    let pc = chan_new(64)
+    for r in 0..20 {
+        let t = thread_spawn(|| pipe_maker(pc, 2000))
+        for i in 0..2000 {
+            let b = chan_recv(pc)
+            assert_eq(buf_get(b, 0), 65 + (i & 15))
+            let _ = buf_free(b)
+        }
+        let _ = thread_join(t)
+    }
+
+    // 3. Cross-thread slot exhaustion regression: 1,050,000 bufs (> 1,048,576 table cap!)
+    let t_big = thread_spawn(|| pipe_maker(pc, 1050000))
+    for i in 0..1050000 {
+        let b = chan_recv(pc)
+        if buf_get(b, 0) != 65 + (i & 15) {
+            return 2
+        }
+        let _ = buf_free(b)
+    }
+    let _ = thread_join(t_big)
+
+    // 4. Cross-thread buf_grow / arr_grow from small slab -> medium pool -> free
+    let gc = chan_new(8)
+    for r in 0..500 {
+        let _ = thread_join(thread_spawn(|| grow_maker(gc)))
+        let b = chan_recv(gc)
+        let a = chan_recv(gc)
+        for k in 0..600 { let _ = buf_push(b, k & 255) }
+        for k in 0..100 { let _ = arr_push(a, k) }
+        assert_eq(buf_get(b, 0), 42)
+        assert_eq(buf_len(b), 601)
+        assert_eq(arr_get(a, 0), 99)
+        assert_eq(arr_len(a), 101)
+        let _ = buf_free(b)
+        let _ = arr_free(a)
+    }
+
+    // 5. Unpooled (>64 concurrent) thread exit: handles must stay alive past OS thread exit
+    //    and reclaim cleanly when freed by main!
+    let gate = chan_new(128)
+    let out_c = chan_new(128)
+    let ths = arr_new(80)
+    for i in 0..80 {
+        let _ = arr_push(ths, thread_spawn(|| overflow_worker(gate, out_c, i)))
+    }
+    for i in 0..80 { let _ = chan_send(gate, 1) }
+    for i in 0..80 { let _ = thread_join(arr_get(ths, i)) }
+    for i in 0..80 {
+        let b = chan_recv(out_c)
+        let v = buf_get(b, 0)
+        if v < 65 || v > 90 {
+            return 3
+        }
+        let _ = buf_free(b)
+    }
+    let _ = arr_free(ths)
+
+    let _ = stdout_write("CROSS_THREAD_BUF_OK\n")
+    return 0
+}
+"#,
+    )
+    .expect("write cross_thread_bufs.tek");
+
+    let bin = td.path().join("cross_thread_bufs_bin");
+    let b = tektite_cmd()
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build cross_thread_bufs");
+    assert!(
+        b.status.success(),
+        "build cross_thread_bufs failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&b.stdout),
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let (ok, out, err) = run_with_timeout(Command::new(&bin), Duration::from_secs(30))
+        .expect("run cross_thread_bufs");
+    assert!(
+        ok && out.trim() == "CROSS_THREAD_BUF_OK",
+        "cross_thread_bufs failed:\nstdout={out}\nstderr={err}"
+    );
+}
+
+/// Suite 6: Exhaustive allocator boundary sweep, live-burst cap stress, cross-thread
+/// ownership matrix (`Buf`/`Arr`/`Obj`/`Enum`/`Sync`), and exact internal high-water-mark
+/// assertions (`rt_mem_stats`) across ST and MT.
+#[test]
+fn suite6_allocator_boundary_burst_and_hwm_matrix() {
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 6A: Single-threaded exact HWM check across every buf/arr size-class boundary,
+    // multi-tier grow ladder, and 5,000-live burst for Buf/Arr/Obj/Enum/Map/SkeyMap.
+    let st_src = td.path().join("hwm_st.tek");
+    std::fs::write(
+        &st_src,
+        r#"
+struct SmallObj {
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+}
+
+struct BigObj {
+    pub f0: i64, pub f1: i64, pub f2: i64, pub f3: i64, pub f4: i64,
+    pub f5: i64, pub f6: i64, pub f7: i64, pub f8: i64, pub f9: i64,
+}
+
+enum Msg {
+    Empty,
+    Pair(i64, i64),
+}
+
+fn churn_buf_boundaries(rounds: i64) -> i64 {
+    let sizes = arr_new(32)
+    let _ = arr_push(sizes, 0)
+    let _ = arr_push(sizes, 1)
+    let _ = arr_push(sizes, 15)
+    let _ = arr_push(sizes, 16)
+    let _ = arr_push(sizes, 63)
+    let _ = arr_push(sizes, 64)
+    let _ = arr_push(sizes, 65)
+    let _ = arr_push(sizes, 127)
+    let _ = arr_push(sizes, 128)
+    let _ = arr_push(sizes, 129)
+    let _ = arr_push(sizes, 255)
+    let _ = arr_push(sizes, 256)
+    let _ = arr_push(sizes, 257)
+    let _ = arr_push(sizes, 511)
+    let _ = arr_push(sizes, 512)
+    let _ = arr_push(sizes, 513)
+    let _ = arr_push(sizes, 1024)
+    let _ = arr_push(sizes, 4095)
+    let _ = arr_push(sizes, 4096)
+    let _ = arr_push(sizes, 4097)
+    let _ = arr_push(sizes, 65535)
+    let _ = arr_push(sizes, 65536)
+    let _ = arr_push(sizes, 131072)
+    let _ = arr_push(sizes, 262144)
+    let _ = arr_push(sizes, 262145)
+    let _ = arr_push(sizes, 524288)
+    let _ = arr_push(sizes, 1048576)
+    let _ = arr_push(sizes, 2097152)
+    let _ = arr_push(sizes, 2097153)
+    let n = arr_len(sizes)
+    var acc = 0
+    for r in 0..rounds {
+        for i in 0..n {
+            let b = buf_new(arr_get(sizes, i))
+            let _ = buf_push(b, 65 + (i & 15))
+            acc = acc + buf_get(b, 0)
+            let _ = buf_free(b)
+        }
+    }
+    let _ = arr_free(sizes)
+    return acc
+}
+
+fn churn_arr_boundaries(rounds: i64) -> i64 {
+    let sizes = arr_new(32)
+    let _ = arr_push(sizes, 0)
+    let _ = arr_push(sizes, 1)
+    let _ = arr_push(sizes, 15)
+    let _ = arr_push(sizes, 16)
+    let _ = arr_push(sizes, 17)
+    let _ = arr_push(sizes, 31)
+    let _ = arr_push(sizes, 32)
+    let _ = arr_push(sizes, 33)
+    let _ = arr_push(sizes, 63)
+    let _ = arr_push(sizes, 64)
+    let _ = arr_push(sizes, 65)
+    let _ = arr_push(sizes, 128)
+    let _ = arr_push(sizes, 512)
+    let _ = arr_push(sizes, 4096)
+    let _ = arr_push(sizes, 32768)
+    let _ = arr_push(sizes, 32769)
+    let _ = arr_push(sizes, 65536)
+    let _ = arr_push(sizes, 262144)
+    let _ = arr_push(sizes, 262145)
+    let n = arr_len(sizes)
+    var acc = 0
+    for r in 0..rounds {
+        for i in 0..n {
+            let a = arr_new(arr_get(sizes, i))
+            let _ = arr_push(a, i + 1)
+            acc = acc + arr_get(a, 0)
+            let _ = arr_free(a)
+        }
+    }
+    let _ = arr_free(sizes)
+    return acc
+}
+
+fn churn_grow_ladders(rounds: i64) -> i64 {
+    var acc = 0
+    for r in 0..rounds {
+        // Step a small 64 B buf across 64 -> 128 -> 256 -> 512 -> 4096 -> 65536 -> 300000 -> 2200000
+        let b = buf_new(64)
+        let _ = buf_resize(b, 100)
+        let _ = buf_resize(b, 200)
+        let _ = buf_resize(b, 400)
+        let _ = buf_resize(b, 4096)
+        let _ = buf_resize(b, 65536)
+        let _ = buf_resize(b, 300000)
+        let _ = buf_resize(b, 2200000)
+        acc = acc + buf_len(b)
+        let _ = buf_free(b)
+
+        // Step a small 16-item arr across 16 -> 32 -> 64 -> 256 -> 4096 -> 40000
+        let a = arr_new(16)
+        let _ = arr_resize(a, 24)
+        let _ = arr_resize(a, 48)
+        let _ = arr_resize(a, 200)
+        let _ = arr_resize(a, 4096)
+        let _ = arr_resize(a, 40000)
+        acc = acc + arr_len(a)
+        let _ = arr_free(a)
+    }
+    return acc
+}
+
+fn burst_buf_size(sz: i64, rounds: i64) -> i64 {
+    let all = arr_new(5000)
+    for i in 0..5000 { let _ = arr_push(all, 0) }
+    var acc = 0
+    for r in 0..rounds {
+        for i in 0..5000 {
+            let b = buf_new(sz)
+            let _ = buf_push(b, 65 + (i & 7))
+            let _ = arr_set(all, i, b)
+        }
+        for i in 0..5000 {
+            let b = arr_get(all, i)
+            acc = acc + buf_get(b, 0)
+            let _ = buf_free(b)
+        }
+    }
+    let _ = arr_free(all)
+    return acc
+}
+
+fn burst_arr_size(sz: i64, rounds: i64) -> i64 {
+    let all = arr_new(5000)
+    for i in 0..5000 { let _ = arr_push(all, 0) }
+    var acc = 0
+    for r in 0..rounds {
+        for i in 0..5000 {
+            let a = arr_new(sz)
+            let _ = arr_push(a, i)
+            let _ = arr_set(all, i, a)
+        }
+        for i in 0..5000 {
+            let a = arr_get(all, i)
+            acc = acc + arr_get(a, 0)
+            let _ = arr_free(a)
+        }
+    }
+    let _ = arr_free(all)
+    return acc
+}
+
+fn churn_composites(rounds: i64) -> i64 {
+    var acc = 0
+    for r in 0..rounds {
+        let s = SmallObj { a: r, b: r + 1, c: r + 2 }
+        let big = BigObj {
+            f0: r, f1: 1, f2: 2, f3: 3, f4: 4,
+            f5: 5, f6: 6, f7: 7, f8: 8, f9: r + 9
+        }
+        let m = Msg.Pair(s.a, big.f9)
+        var mp: Map<i64, i64> = Map.new()
+        mp.set(1, s.b)
+        var smp: Map<Str, i64> = Map.new()
+        smp.set("k", big.f9)
+        match m {
+            Msg.Pair(x, y) => { acc = acc + x + y + mp.get(1, 0) + smp.get("k") }
+            Msg.Empty => {}
+        }
+    }
+    return acc
+}
+
+fn main() -> i64 {
+    // Warm up every size class and composite table
+    let _ = churn_buf_boundaries(2)
+    let _ = churn_arr_boundaries(2)
+    let _ = churn_grow_ladders(2)
+    let _ = churn_composites(10)
+
+    let buf_hwm0 = rt_mem_stats(1)
+    let arr_hwm0 = rt_mem_stats(2)
+    let slab0 = rt_mem_stats(3)
+    let med0 = rt_mem_stats(4)
+    let obj_hwm0 = rt_mem_stats(6)
+    let enum_hwm0 = rt_mem_stats(7)
+    let map_hwm0 = rt_mem_stats(8)
+    let smap_hwm0 = rt_mem_stats(9)
+
+    let _ = churn_buf_boundaries(200)
+    let _ = churn_arr_boundaries(200)
+    let _ = churn_grow_ladders(20)
+    let _ = churn_composites(2000)
+
+    assert_eq(rt_mem_stats(1), buf_hwm0)
+    assert_eq(rt_mem_stats(2), arr_hwm0)
+    assert_eq(rt_mem_stats(3), slab0)
+    assert_eq(rt_mem_stats(4), med0)
+    assert_eq(rt_mem_stats(6), obj_hwm0)
+    assert_eq(rt_mem_stats(7), enum_hwm0)
+    assert_eq(rt_mem_stats(8), map_hwm0)
+    assert_eq(rt_mem_stats(9), smap_hwm0)
+
+    // Simultaneous 5,000-live burst across 64/128/256/512 B bufs & 16/32/64-item arrs:
+    // After round 1 fills the peak working set, rounds 2..5 MUST add 0 slots, 0 slabs, 0 med chunks!
+    let _ = burst_buf_size(64, 1)
+    let _ = burst_buf_size(128, 1)
+    let _ = burst_buf_size(256, 1)
+    let _ = burst_buf_size(512, 1)
+    let _ = burst_arr_size(16, 1)
+    let _ = burst_arr_size(32, 1)
+    let _ = burst_arr_size(64, 1)
+
+    let b_hwm1 = rt_mem_stats(1)
+    let a_hwm1 = rt_mem_stats(2)
+    let slab1 = rt_mem_stats(3)
+    let med1 = rt_mem_stats(4)
+
+    let _ = burst_buf_size(64, 4)
+    let _ = burst_buf_size(128, 4)
+    let _ = burst_buf_size(256, 4)
+    let _ = burst_buf_size(512, 4)
+    let _ = burst_arr_size(16, 4)
+    let _ = burst_arr_size(32, 4)
+    let _ = burst_arr_size(64, 4)
+
+    assert_eq(rt_mem_stats(1), b_hwm1)
+    assert_eq(rt_mem_stats(2), a_hwm1)
+    assert_eq(rt_mem_stats(3), slab1)
+    assert_eq(rt_mem_stats(4), med1)
+
+    let _ = stdout_write("HWM_ST_OK\n")
+    return 0
+}
+"#,
+    )
+    .expect("write hwm_st.tek");
+
+    // 6B: Multi-threaded cross-thread ownership & exhaustion matrix
+    // (`Buf`/`Arr`/`Obj`/`Enum`/`Map`/`SKeyMap`/`SoA`/`Sync`), 20-bit generation wraparound,
+    // reverse main->workers reclamation, and 2 waves of 80 unpooled overflow threads
+    // verifying exact TkMtThreadState recycling!
+    let mt_src = td.path().join("hwm_mt.tek");
+    std::fs::write(
+        &mt_src,
+        r#"
+struct SmallObj {
+    pub a: i64,
+    pub b: i64,
+}
+
+struct BigObj {
+    pub f0: i64, pub f1: i64, pub f2: i64, pub f3: i64, pub f4: i64,
+    pub f5: i64, pub f6: i64, pub f7: i64, pub f8: i64, pub f9: i64,
+}
+
+enum Msg {
+    None,
+    Data(i64, i64),
+}
+
+fn mt_producer(c_buf: i64, c_arr: i64, c_obj: i64, c_enum: i64, rounds: i64) -> i64 {
+    for i in 0..rounds {
+        let sz = if (i & 3) == 0 { 64 } else if (i & 3) == 1 { 128 } else if (i & 3) == 2 { 256 } else { 5000 }
+        let b = buf_new(sz)
+        let _ = buf_push(b, 65 + (i & 15))
+        let _ = sync_chan_send(c_buf, b)
+
+        let asz = if (i & 1) == 0 { 16 } else { 64 }
+        let a = arr_new(asz)
+        let _ = arr_push(a, i)
+        let _ = sync_chan_send(c_arr, a)
+
+        let obj = __obj_new(if (i & 1) == 0 { 4 } else { 12 })
+        let _ = __obj_set(obj, 0, i + 7)
+        let _ = sync_chan_send(c_obj, obj)
+
+        let en = __enum_make(1, i + 11, 0, 0)
+        let _ = sync_chan_send(c_enum, en)
+    }
+    return 0
+}
+
+fn mt_comp_producer(c_map: i64, c_skey: i64, c_soa: i64, rounds: i64) -> i64 {
+    for i in 0..rounds {
+        let m: Map<i64, i64> = map_new()
+        let _ = m.insert(i, i + 1)
+        let _ = m.insert(i + 100000, i + 2)
+        let _ = sync_chan_send(c_map, m)
+
+        let sm: Map<Str, i64> = Map.new()
+        let _ = sm.insert("short_k", i + 3)
+        let _ = sm.insert("heap_key_exceeding_24_byte_inline_limit_alpha", i + 4)
+        let _ = sm.insert("heap_key_to_delete_exceeding_24_byte_limit_beta", i + 5)
+        let _ = sm.del("heap_key_to_delete_exceeding_24_byte_limit_beta")
+        let _ = sync_chan_send(c_skey, sm)
+
+        let s = soa_new(2, 4)
+        let _ = soa_push2(s, i, i * 3)
+        let _ = sync_chan_send(c_soa, s)
+    }
+    return 0
+}
+
+fn reverse_free_worker(ch: i64, count: i64) -> i64 {
+    for i in 0..count {
+        let b = sync_chan_recv(ch)
+        if buf_get(b, 0) != 88 { return 1 }
+        let _ = buf_free(b)
+    }
+    return 0
+}
+
+fn gen_wrap_worker() -> i64 {
+    // 1,060,000 > 2^20 (1,048,576) forces full 20-bit MT generation wraparound on slot 1!
+    for i in 0..1060000 {
+        let b = buf_new(64)
+        let _ = buf_push(b, i & 127)
+        let _ = buf_free(b)
+    }
+    return 0
+}
+
+fn overflow_all_types(gate: i64, chs: i64, id: i64) -> i64 {
+    let b = buf_new(192)
+    let _ = buf_push(b, 65 + (id % 26))
+    let a = arr_new(48)
+    let _ = arr_push(a, id + 100)
+    let o = __obj_new(12)
+    let _ = __obj_set(o, 11, id + 200)
+    let e = __enum_make(2, id + 300, 0, 0)
+    let m: Map<i64, i64> = map_new()
+    let _ = m.insert(7, id + 400)
+    let sm: Map<Str, i64> = Map.new()
+    let _ = sm.insert("overflow_long_heap_key_0123456789_abcdef", id + 500)
+    let s = soa_new(2, 4)
+    let _ = soa_push2(s, id, id + 600)
+    let _ = sync_chan_send(arr_get(chs, 0), b)
+    let _ = sync_chan_send(arr_get(chs, 1), a)
+    let _ = sync_chan_send(arr_get(chs, 2), o)
+    let _ = sync_chan_send(arr_get(chs, 3), e)
+    let _ = sync_chan_send(arr_get(chs, 4), m)
+    let _ = sync_chan_send(arr_get(chs, 5), sm)
+    let _ = sync_chan_send(arr_get(chs, 6), s)
+    let _ = sync_chan_recv(gate)
+    return 0
+}
+
+fn run_mt_pipe(c_buf: i64, c_arr: i64, c_obj: i64, c_enum: i64, rounds: i64) -> i64 {
+    let t = thread_spawn(|| mt_producer(c_buf, c_arr, c_obj, c_enum, rounds))
+    for i in 0..rounds {
+        let b = sync_chan_recv(c_buf)
+        assert_eq(buf_get(b, 0), 65 + (i & 15))
+        // Grow cross-thread on every 8th buffer to exercise remote_fl on grow too!
+        if (i & 7) == 0 {
+            let _ = buf_resize(b, 600)
+            assert_eq(buf_len(b), 600)
+        }
+        let _ = buf_free(b)
+
+        let a = sync_chan_recv(c_arr)
+        assert_eq(arr_get(a, 0), i)
+        if (i & 7) == 0 {
+            let _ = arr_resize(a, 100)
+            assert_eq(arr_len(a), 100)
+        }
+        let _ = arr_free(a)
+
+        let o = sync_chan_recv(c_obj)
+        assert_eq(__obj_get(o, 0), i + 7)
+        let _ = __obj_free(o)
+
+        let e = sync_chan_recv(c_enum)
+        assert_eq(__enum_tag(e), 1)
+        assert_eq(__enum_field(e, 0), i + 11)
+        let _ = __enum_free(e)
+    }
+    let _ = thread_join(t)
+    return 0
+}
+
+fn run_mt_comp_pipe(c_map: i64, c_skey: i64, c_soa: i64, rounds: i64) -> i64 {
+    let t = thread_spawn(|| mt_comp_producer(c_map, c_skey, c_soa, rounds))
+    for i in 0..rounds {
+        let m: Map<i64, i64> = sync_chan_recv(c_map)
+        assert_eq(m.get(i), i + 1)
+        if (i & 15) == 0 {
+            for k in 0..20 { let _ = m.insert(i + 200000 + k, k) }
+        }
+        let _ = map_free(m)
+
+        let sm: Map<Str, i64> = sync_chan_recv(c_skey)
+        assert_eq(sm.get("short_k"), i + 3)
+        assert_eq(sm.get("heap_key_exceeding_24_byte_inline_limit_alpha"), i + 4)
+        assert_eq(sm.has("heap_key_to_delete_exceeding_24_byte_limit_beta"), 0)
+        if (i & 15) == 0 {
+            let _ = sm.insert("consumer_added_long_heap_key_exceeding_24_bytes", i)
+        }
+        let _ = skeymap_free(sm)
+
+        let s = sync_chan_recv(c_soa)
+        assert_eq(soa_get(s, 1, 0), i * 3)
+        if (i & 15) == 0 {
+            for k in 0..10 { let _ = soa_push2(s, k, k * 2) }
+        }
+        let _ = soa_free(s)
+    }
+    let _ = thread_join(t)
+    return 0
+}
+
+fn run_overflow_wave(gate: i64, chs: i64) -> i64 {
+    let ths = arr_new(80)
+    for i in 0..80 {
+        let _ = arr_push(ths, thread_spawn(|| overflow_all_types(gate, chs, i)))
+    }
+    for i in 0..80 { let _ = sync_chan_send(gate, 1) }
+    for i in 0..80 { let _ = thread_join(arr_get(ths, i)) }
+    // All 80 threads (including 16+ unpooled OS threads!) have now exited BEFORE main reads/frees!
+    for i in 0..80 {
+        let b = sync_chan_recv(arr_get(chs, 0))
+        let bv = buf_get(b, 0)
+        if bv < 65 || bv > 90 { return 11 }
+        let _ = buf_free(b)
+
+        let a = sync_chan_recv(arr_get(chs, 1))
+        let av = arr_get(a, 0)
+        if av < 100 || av >= 180 { return 12 }
+        let _ = arr_free(a)
+
+        let o = sync_chan_recv(arr_get(chs, 2))
+        let ov = __obj_get(o, 11)
+        if ov < 200 || ov >= 280 { return 13 }
+        let _ = __obj_free(o)
+
+        let e = sync_chan_recv(arr_get(chs, 3))
+        if __enum_tag(e) != 2 { return 14 }
+        let ev = __enum_field(e, 0)
+        if ev < 300 || ev >= 380 { return 15 }
+        let _ = __enum_free(e)
+
+        let m: Map<i64, i64> = sync_chan_recv(arr_get(chs, 4))
+        let mv = m.get(7)
+        if mv < 400 || mv >= 480 { return 16 }
+        let _ = map_free(m)
+
+        let sm: Map<Str, i64> = sync_chan_recv(arr_get(chs, 5))
+        let smv = sm.get("overflow_long_heap_key_0123456789_abcdef")
+        if smv < 500 || smv >= 580 { return 17 }
+        let _ = skeymap_free(sm)
+
+        let s = sync_chan_recv(arr_get(chs, 6))
+        let sv = soa_get(s, 1, 0)
+        if sv < 600 || sv >= 680 { return 18 }
+        let _ = soa_free(s)
+    }
+    let _ = arr_free(ths)
+    return 0
+}
+
+fn main() -> i64 {
+    // 1. Sync primitive slot reuse past TK_SYNC_MAX_SLOTS (16,384): 20,000 sequential creates/frees!
+    for i in 0..20000 {
+        let m = mutex_new()
+        let _ = mutex_free(m)
+        let c = sync_chan_new(4)
+        let _ = sync_chan_free(c)
+        let at = atomic_new(i)
+        assert_eq(atomic_load(at), i)
+        let _ = atomic_free(at)
+    }
+
+    // 2. Cross-thread ownership & reclamation HWM check across Buf, Arr, Obj, Enum
+    let c_buf = sync_chan_new(32)
+    let c_arr = sync_chan_new(32)
+    let c_obj = sync_chan_new(32)
+    let c_enum = sync_chan_new(32)
+
+    let _ = run_mt_pipe(c_buf, c_arr, c_obj, c_enum, 128)
+    let slab0 = rt_mem_stats(3)
+    let med0 = rt_mem_stats(4)
+
+    let _ = run_mt_pipe(c_buf, c_arr, c_obj, c_enum, 10000)
+
+    // Across 10,000 concurrent cross-thread allocations over a 32-slot channel,
+    // handle-table HWMs must stay O(channel_cap) (<= 40), NEVER O(rounds)!
+    assert(rt_mem_stats(1) <= 40)
+    assert(rt_mem_stats(2) <= 40)
+    assert(rt_mem_stats(6) <= 40)
+    assert(rt_mem_stats(7) <= 40)
+    assert_eq(rt_mem_stats(3), slab0)
+    assert_eq(rt_mem_stats(4), med0)
+
+    // Also verify 1,000 sequential spawn/join waves (4,000 handles of each type) stay strictly bounded
+    for r in 0..1000 {
+        let _ = run_mt_pipe(c_buf, c_arr, c_obj, c_enum, 4)
+    }
+    assert(rt_mem_stats(1) <= 80)
+    assert(rt_mem_stats(2) <= 80)
+    assert(rt_mem_stats(6) <= 80)
+    assert(rt_mem_stats(7) <= 80)
+    assert(rt_mem_stats(3) <= slab0 + 131072)
+    assert(rt_mem_stats(4) <= med0 + 4194304)
+
+    let _ = sync_chan_free(c_buf)
+    let _ = sync_chan_free(c_arr)
+    let _ = sync_chan_free(c_obj)
+    let _ = sync_chan_free(c_enum)
+
+    // 3. Cross-thread ownership & reclamation HWM check across Map<i64,i64>, Map<Str,i64>, SoA
+    let c_map = sync_chan_new(32)
+    let c_skey = sync_chan_new(32)
+    let c_soa = sync_chan_new(32)
+    let _ = run_mt_comp_pipe(c_map, c_skey, c_soa, 4000)
+    assert(rt_mem_stats(8) <= 80)
+    assert(rt_mem_stats(9) <= 80)
+    assert(rt_mem_stats(10) <= 80)
+    let _ = sync_chan_free(c_map)
+    let _ = sync_chan_free(c_skey)
+    let _ = sync_chan_free(c_soa)
+
+    // 4. Reverse direction: main allocates 20,000 bufs freed by 4 concurrent workers
+    let rch = sync_chan_new(64)
+    let rw = arr_new(4)
+    for w in 0..4 {
+        let _ = arr_push(rw, thread_spawn(|| reverse_free_worker(rch, 5000)))
+    }
+    for i in 0..20000 {
+        let b = buf_new(64)
+        let _ = buf_push(b, 88)
+        let _ = sync_chan_send(rch, b)
+    }
+    for w in 0..4 { assert_eq(thread_join(arr_get(rw, w)), 0) }
+    let _ = arr_free(rw)
+    let _ = sync_chan_free(rch)
+    assert(rt_mem_stats(1) <= 300)
+
+    // 5. 20-bit generation wraparound (>1,048,576 cycles on 1 slot)
+    let gw = thread_spawn(|| gen_wrap_worker())
+    let _ = thread_join(gw)
+    assert(rt_mem_stats(1) <= 305)
+
+    // 6. Two consecutive 80-thread unpooled overflow waves (>64 pool cap) across ALL 7 handle types:
+    //    Wave 2 MUST reuse Wave 1's retired TkMtThreadStates (zero thread-state leak)!
+    let gate = sync_chan_new(128)
+    let chs = arr_new(7)
+    for k in 0..7 { let _ = arr_push(chs, sync_chan_new(128)) }
+
+    assert_eq(run_overflow_wave(gate, chs), 0)
+    let states_after_w1 = rt_mem_stats(5)
+    assert_eq(run_overflow_wave(gate, chs), 0)
+    let states_after_w2 = rt_mem_stats(5)
+    assert_eq(states_after_w2, states_after_w1)
+
+    for k in 0..7 { let _ = sync_chan_free(arr_get(chs, k)) }
+    let _ = arr_free(chs)
+    let _ = sync_chan_free(gate)
+
+    let _ = stdout_write("HWM_MT_OK\n")
+    return 0
+}
+"#,
+    )
+    .expect("write hwm_mt.tek");
+
+    for (label, src_path, expected) in [
+        ("hwm_st", &st_src, "HWM_ST_OK"),
+        ("hwm_mt", &mt_src, "HWM_MT_OK"),
+    ] {
+        let bin = td.path().join(format!("{label}_bin"));
+        let b = tektite_cmd()
+            .args([
+                "build",
+                "--release",
+                src_path.to_str().unwrap(),
+                "-o",
+                bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build hwm test");
+        assert!(
+            b.status.success(),
+            "build {label} failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&b.stdout),
+            String::from_utf8_lossy(&b.stderr)
+        );
+        let (ok, out, err) = run_with_timeout(Command::new(&bin), Duration::from_secs(30))
+            .unwrap_or_else(|e| panic!("{label} error: {e}"));
+        assert!(
+            ok && out.trim() == expected,
+            "{label} failed:\nstdout={out}\nstderr={err}"
+        );
+    }
+}
+
+/// Suite 7: Default ThreadSanitizer (`-fsanitize=thread`) and AddressSanitizer + LeakSanitizer
+/// (`-fsanitize=address`) concurrency & lifetime gate covering cross-thread
+/// `Buf`/`Arr`/`Obj`/`Enum`/`Map`/`SKeyMap`/`SoA` handoff, MPMC contention, concurrent
+/// double-free races, cross-thread grow/rehash, and multi-wave unpooled (>64) thread exit.
+#[test]
+fn suite7_tsan_and_asan_lsan_concurrency_gate() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let require_deep = std::env::var("TEKTITE_REQUIRE_DEEP_VERIFY")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let td = tempfile::tempdir().expect("tempdir");
+
+    let probe_c = td.path().join("san_probe.c");
+    std::fs::write(&probe_c, "int main(void) { return 0; }\n").unwrap();
+
+    let src = td.path().join("san_concurrency.tek");
+    std::fs::write(
+        &src,
+        r#"
+fn pipe_worker(chs: i64, count: i64) -> i64 {
+    let c_buf = arr_get(chs, 0)
+    let c_arr = arr_get(chs, 1)
+    let c_obj = arr_get(chs, 2)
+    let c_enum = arr_get(chs, 3)
+    let c_map = arr_get(chs, 4)
+    let c_skey = arr_get(chs, 5)
+    let c_soa = arr_get(chs, 6)
+    for i in 0..count {
+        let b = buf_new(if (i & 1) == 0 { 64 } else { 256 })
+        let _ = buf_push(b, 65 + (i & 15))
+        let _ = sync_chan_send(c_buf, b)
+
+        let a = arr_new(if (i & 1) == 0 { 16 } else { 64 })
+        let _ = arr_push(a, i)
+        let _ = sync_chan_send(c_arr, a)
+
+        let o = __obj_new(if (i & 1) == 0 { 4 } else { 12 })
+        let _ = __obj_set(o, 0, i)
+        let _ = sync_chan_send(c_obj, o)
+
+        let e = __enum_make(1, i, 0, 0)
+        let _ = sync_chan_send(c_enum, e)
+
+        let m: Map<i64, i64> = map_new()
+        let _ = m.insert(i, i + 1)
+        let _ = sync_chan_send(c_map, m)
+
+        let sm: Map<Str, i64> = Map.new()
+        let _ = sm.insert("tsan_long_heap_key_exceeding_24_bytes_01234", i + 2)
+        let _ = sm.insert("tsan_del_heap_key_exceeding_24_bytes_56789", i + 3)
+        let _ = sm.del("tsan_del_heap_key_exceeding_24_bytes_56789")
+        let _ = sync_chan_send(c_skey, sm)
+
+        let s = soa_new(2, 4)
+        let _ = soa_push2(s, i, i * 2)
+        let _ = sync_chan_send(c_soa, s)
+    }
+    return 0
+}
+
+fn mpmc_producer(ch: i64, count: i64) -> i64 {
+    for i in 0..count {
+        let b = buf_new(if (i & 1) == 0 { 64 } else { 512 })
+        let _ = buf_push(b, 65 + (i & 15))
+        let _ = sync_chan_send(ch, b)
+    }
+    return 0
+}
+
+fn mpmc_consumer(ch: i64, count: i64) -> i64 {
+    for i in 0..count {
+        let b = sync_chan_recv(ch)
+        let v = buf_get(b, 0)
+        if v < 65 || v > 80 { return 1 }
+        let _ = buf_free(b)
+    }
+    return 0
+}
+
+fn df_racer_all(hs: i64) -> i64 {
+    let _ = buf_free(arr_get(hs, 0))
+    let _ = arr_free(arr_get(hs, 1))
+    let _ = map_free(arr_get(hs, 2))
+    let _ = skeymap_free(arr_get(hs, 3))
+    let _ = soa_free(arr_get(hs, 4))
+    return 0
+}
+
+fn overflow_worker(gate: i64, chs: i64, id: i64) -> i64 {
+    let b = buf_new(128)
+    let _ = buf_push(b, 65 + (id % 26))
+    let o = __obj_new(12)
+    let _ = __obj_set(o, 11, id + 100)
+    let e = __enum_make(2, id + 200, 0, 0)
+    let m: Map<i64, i64> = map_new()
+    let _ = m.insert(1, id + 300)
+    let sm: Map<Str, i64> = Map.new()
+    let _ = sm.insert("overflow_tsan_long_heap_key_0123456789_xyz", id + 400)
+    let s = soa_new(2, 4)
+    let _ = soa_push2(s, id, id + 500)
+    let _ = sync_chan_send(arr_get(chs, 0), b)
+    let _ = sync_chan_send(arr_get(chs, 1), o)
+    let _ = sync_chan_send(arr_get(chs, 2), e)
+    let _ = sync_chan_send(arr_get(chs, 3), m)
+    let _ = sync_chan_send(arr_get(chs, 4), sm)
+    let _ = sync_chan_send(arr_get(chs, 5), s)
+    let _ = sync_chan_recv(gate)
+    return 0
+}
+
+fn main() -> i64 {
+    // 1. Single-producer / consumer pipe across all 7 handle types + cross-thread grow/rehash
+    let chs = arr_new(7)
+    for k in 0..7 { let _ = arr_push(chs, sync_chan_new(32)) }
+
+    let t = thread_spawn(|| pipe_worker(chs, 1000))
+    for i in 0..1000 {
+        let b = sync_chan_recv(arr_get(chs, 0))
+        if buf_get(b, 0) != 65 + (i & 15) { return 2 }
+        if (i & 15) == 0 { let _ = buf_resize(b, 600) }
+        let _ = buf_free(b)
+
+        let a = sync_chan_recv(arr_get(chs, 1))
+        if arr_get(a, 0) != i { return 3 }
+        if (i & 15) == 0 { let _ = arr_resize(a, 100) }
+        let _ = arr_free(a)
+
+        let o = sync_chan_recv(arr_get(chs, 2))
+        if __obj_get(o, 0) != i { return 4 }
+        let _ = __obj_free(o)
+
+        let e = sync_chan_recv(arr_get(chs, 3))
+        if __enum_tag(e) != 1 || __enum_field(e, 0) != i { return 5 }
+        let _ = __enum_free(e)
+
+        let m: Map<i64, i64> = sync_chan_recv(arr_get(chs, 4))
+        if m.get(i) != i + 1 { return 11 }
+        if (i & 15) == 0 {
+            for j in 0..20 { let _ = m.insert(i + 10000 + j, j) }
+        }
+        let _ = map_free(m)
+
+        let sm: Map<Str, i64> = sync_chan_recv(arr_get(chs, 5))
+        if sm.get("tsan_long_heap_key_exceeding_24_bytes_01234") != i + 2 { return 12 }
+        if sm.has("tsan_del_heap_key_exceeding_24_bytes_56789") != 0 { return 13 }
+        if (i & 15) == 0 {
+            let _ = sm.insert("consumer_rehash_long_heap_key_0123456789", i)
+        }
+        let _ = skeymap_free(sm)
+
+        let s = sync_chan_recv(arr_get(chs, 6))
+        if soa_get(s, 1, 0) != i * 2 { return 14 }
+        if (i & 15) == 0 {
+            for j in 0..8 { let _ = soa_push2(s, j, j) }
+        }
+        let _ = soa_free(s)
+    }
+    let _ = thread_join(t)
+    for k in 0..7 { let _ = sync_chan_free(arr_get(chs, k)) }
+    let _ = arr_free(chs)
+
+    // 2. 4-producer x 4-consumer MPMC contention
+    let mch = sync_chan_new(64)
+    let mps = arr_new(4)
+    let mcs = arr_new(4)
+    for k in 0..4 {
+        let _ = arr_push(mps, thread_spawn(|| mpmc_producer(mch, 250)))
+        let _ = arr_push(mcs, thread_spawn(|| mpmc_consumer(mch, 250)))
+    }
+    for k in 0..4 {
+        let _ = thread_join(arr_get(mps, k))
+        if thread_join(arr_get(mcs, k)) != 0 { return 15 }
+    }
+    let _ = arr_free(mps)
+    let _ = arr_free(mcs)
+    let _ = sync_chan_free(mch)
+
+    // 3. Concurrent double-free races across Buf, Arr, Map, SKeyMap, SoA
+    for d in 0..100 {
+        let hs = arr_new(5)
+        let b = buf_new(64)
+        let a = arr_new(16)
+        let m: Map<i64, i64> = map_new()
+        let _ = m.insert(1, 2)
+        let sm: Map<Str, i64> = Map.new()
+        let _ = sm.insert("df_race_long_heap_key_0123456789_abcdef", 3)
+        let s = soa_new(2, 4)
+        let _ = soa_push2(s, 4, 5)
+        let _ = arr_push(hs, b)
+        let _ = arr_push(hs, a)
+        let _ = arr_push(hs, m)
+        let _ = arr_push(hs, sm)
+        let _ = arr_push(hs, s)
+        let rt = thread_spawn(|| df_racer_all(hs))
+        let _ = buf_free(b)
+        let _ = arr_free(a)
+        let _ = map_free(m)
+        let _ = skeymap_free(sm)
+        let _ = soa_free(s)
+        let _ = thread_join(rt)
+        let _ = arr_free(hs)
+    }
+
+    // 4. 2 waves of 80 concurrent threads exercising unpooled (>64) thread exit + state recycling
+    //    AND saving stale handles from Wave 1 to verify cross-incarnation rejection in Wave 2!
+    let gate = sync_chan_new(128)
+    let ochs = arr_new(6)
+    for k in 0..6 { let _ = arr_push(ochs, sync_chan_new(128)) }
+    let stale_w1 = arr_new(6)
+    for w in 0..2 {
+        let ths = arr_new(80)
+        for i in 0..80 {
+            let _ = arr_push(ths, thread_spawn(|| overflow_worker(gate, ochs, i)))
+        }
+        for i in 0..80 { let _ = sync_chan_send(gate, 1) }
+        for i in 0..80 { let _ = thread_join(arr_get(ths, i)) }
+        for i in 0..80 {
+            let b = sync_chan_recv(arr_get(ochs, 0))
+            let bv = buf_get(b, 0)
+            if bv < 65 || bv > 90 { return 6 }
+            let _ = buf_free(b)
+            let o = sync_chan_recv(arr_get(ochs, 1))
+            let ov = __obj_get(o, 11)
+            if ov < 100 || ov >= 180 { return 7 }
+            let _ = __obj_free(o)
+            let e = sync_chan_recv(arr_get(ochs, 2))
+            if __enum_tag(e) != 2 { return 8 }
+            let _ = __enum_free(e)
+            let m: Map<i64, i64> = sync_chan_recv(arr_get(ochs, 3))
+            let mv = m.get(1)
+            if mv < 300 || mv >= 380 { return 9 }
+            let _ = map_free(m)
+            let sm: Map<Str, i64> = sync_chan_recv(arr_get(ochs, 4))
+            let smv = sm.get("overflow_tsan_long_heap_key_0123456789_xyz")
+            if smv < 400 || smv >= 480 { return 10 }
+            let _ = skeymap_free(sm)
+            let s = sync_chan_recv(arr_get(ochs, 5))
+            let sv = soa_get(s, 1, 0)
+            if sv < 500 || sv >= 580 { return 16 }
+            let _ = soa_free(s)
+            if w == 0 && i == 79 {
+                let _ = arr_push(stale_w1, b)
+                let _ = arr_push(stale_w1, o)
+                let _ = arr_push(stale_w1, e)
+                let _ = arr_push(stale_w1, m)
+                let _ = arr_push(stale_w1, sm)
+                let _ = arr_push(stale_w1, s)
+            }
+        }
+        let _ = arr_free(ths)
+    }
+    for k in 0..6 { let _ = sync_chan_free(arr_get(ochs, k)) }
+    let _ = arr_free(ochs)
+    let _ = sync_chan_free(gate)
+
+    // 5. Adversarial forged / boundary / cross-incarnation stale handle torture across all 7 types
+    let bad = arr_new(16)
+    let _ = arr_push(bad, 0)
+    let _ = arr_push(bad, -1)
+    let _ = arr_push(bad, 9223372036854775807)
+    let _ = arr_push(bad, -9223372036854775807)
+    // Forged TID=1 with huge OOB slot index, boundary TID=4095, OOB TID=4096
+    let _ = arr_push(bad, (1 << 52) | (1 << 32) | 999999)
+    let _ = arr_push(bad, (4095 << 52) | (1 << 32) | 1)
+    let _ = arr_push(bad, (4096 << 52) | (1 << 32) | 1)
+    for k in 0..6 { let _ = arr_push(bad, arr_get(stale_w1, k)) }
+    let nbad = arr_len(bad)
+    for bi in 0..nbad {
+        let h = arr_get(bad, bi)
+        if buf_len(h) != 0 { return 21 }
+        if buf_get(h, 0) != -1 { return 22 }
+        let _ = buf_push(h, 1)
+        let _ = buf_resize(h, 16)
+        if buf_free(h) != 0 { return 23 }
+
+        if arr_len(h) != 0 { return 24 }
+        if arr_get(h, 0) != 0 { return 25 }
+        let _ = arr_push(h, 1)
+        if arr_free(h) != 0 { return 26 }
+
+        if __obj_get(h, 0) != 0 { return 27 }
+        let _ = __obj_set(h, 0, 9)
+        if __obj_free(h) != 0 { return 28 }
+
+        if __enum_tag(h) != -1 { return 29 }
+        if __enum_free(h) != 0 { return 30 }
+
+        if map_len(h) != 0 { return 31 }
+        if map_get(h, 1, -7) != -7 { return 32 }
+        if map_free(h) != 0 { return 33 }
+
+        if skeymap_len(h) != 0 { return 34 }
+        if skeymap_get(h, "k") != 0 { return 35 }
+        if skeymap_free(h) != 0 { return 36 }
+
+        if soa_len(h) != 0 { return 37 }
+        if soa_get(h, 0, 0) != 0 { return 38 }
+        if soa_free(h) != 0 { return 39 }
+    }
+    let _ = arr_free(bad)
+    let _ = arr_free(stale_w1)
+
+    // 6. Zero-capacity boundary handles created on a worker, grown/shrunk/freed on main (UBSan memcpy(NULL,0) check!)
+    let zch = sync_chan_new(8)
+    let zt = thread_spawn(|| {
+        let zb = buf_new(0)
+        let za = arr_new(0)
+        let zm: Map<i64, i64> = map_with_capacity(0)
+        let zsm: Map<Str, i64> = skeymap_with_capacity(0)
+        let zs = soa_new(2, 0)
+        let _ = sync_chan_send(zch, zb)
+        let _ = sync_chan_send(zch, za)
+        let _ = sync_chan_send(zch, zm)
+        let _ = sync_chan_send(zch, zsm)
+        let _ = sync_chan_send(zch, zs)
+        return 0
+    })
+    let zb = sync_chan_recv(zch)
+    let _ = buf_resize(zb, 0)
+    let _ = buf_push(zb, 42)
+    if buf_get(zb, 0) != 42 { return 41 }
+    let _ = buf_resize(zb, 0)
+    let _ = buf_free(zb)
+
+    let za = sync_chan_recv(zch)
+    let _ = arr_resize(za, 0)
+    let _ = arr_push(za, 99)
+    if arr_get(za, 0) != 99 { return 42 }
+    let _ = arr_free(za)
+
+    let zm: Map<i64, i64> = sync_chan_recv(zch)
+    let _ = zm.insert(5, 55)
+    if zm.get(5) != 55 { return 43 }
+    let _ = map_free(zm)
+
+    let zsm: Map<Str, i64> = sync_chan_recv(zch)
+    let _ = zsm.insert("zero_cap_key", 66)
+    if zsm.get("zero_cap_key") != 66 { return 44 }
+    let _ = skeymap_free(zsm)
+
+    let zs = sync_chan_recv(zch)
+    let _ = soa_push2(zs, 7, 77)
+    if soa_get(zs, 1, 0) != 77 { return 45 }
+    let _ = soa_free(zs)
+
+    let _ = thread_join(zt)
+    let _ = sync_chan_free(zch)
+    return 0
+}
+"#,
+    )
+    .expect("write san_concurrency.tek");
+
+    for san in ["thread", "address,undefined"] {
+        let probe_out = td.path().join(format!("probe_{}", san.replace(',', "_")));
+        let probe = Command::new("cc")
+            .args([
+                &format!("-fsanitize={san}"),
+                "-fno-sanitize-recover=all",
+                "-pthread",
+                probe_c.to_str().unwrap(),
+                "-o",
+                probe_out.to_str().unwrap(),
+            ])
+            .output();
+        let supported = probe.as_ref().is_ok_and(|o| o.status.success());
+        if !supported {
+            if require_deep {
+                panic!(
+                    "TEKTITE_REQUIRE_DEEP_VERIFY=1 requires -fsanitize={san} support, probe failed: {:?}",
+                    probe.map(|o| String::from_utf8_lossy(&o.stderr).to_string())
+                );
+            }
+            eprintln!("[san gate] skipping -fsanitize={san}: host cc lacks sanitizer runtime");
+            continue;
+        }
+        let bin = td.path().join(format!("san_{}_bin", san.replace(',', "_")));
+        let mut build_cmd = tektite_cmd();
+        build_cmd.env("TEKTITE_SANITIZE", san).args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ]);
+        let b = build_cmd.output().expect("build sanitizer test");
+        assert!(
+            b.status.success(),
+            "build -fsanitize={san} failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&b.stdout),
+            String::from_utf8_lossy(&b.stderr)
+        );
+        let (ok, out, err) = run_with_timeout(Command::new(&bin), Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("-fsanitize={san} execution error: {e}"));
+        assert!(
+            ok && err.trim().is_empty(),
+            "-fsanitize={san} FAILED!\nstdout={out}\nstderr={err}"
+        );
+    }
+}
+
+/// Suite 8: Cranelift JIT (`tektite run`) vs Release C11 (`tektite build --release`) differential
+/// parity on cross-thread `Buf`/`Arr`/`Map`/`SKeyMap`/`SoA` handoff, grow/rehash, and stale/forged
+/// handle rejection.
+#[test]
+fn suite8_jit_vs_release_mt_composite_and_stale_handle_parity() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let src = td.path().join("mt_parity.tek");
+    std::fs::write(
+        &src,
+        r#"
+fn worker(chs: i64) -> i64 {
+    let b = buf_new(64)
+    let _ = buf_push(b, 72)
+    let _ = buf_push(b, 105)
+    let a = arr_new(16)
+    let _ = arr_push(a, 12345)
+    let m: Map<i64, i64> = map_new()
+    let _ = m.insert(42, 9001)
+    let sm: Map<Str, i64> = Map.new()
+    let _ = sm.insert("parity_long_heap_key_0123456789_abcdef", 777)
+    let s = soa_new(2, 4)
+    let _ = soa_push2(s, 11, 22)
+    let _ = sync_chan_send(arr_get(chs, 0), b)
+    let _ = sync_chan_send(arr_get(chs, 1), a)
+    let _ = sync_chan_send(arr_get(chs, 2), m)
+    let _ = sync_chan_send(arr_get(chs, 3), sm)
+    let _ = sync_chan_send(arr_get(chs, 4), s)
+    return 0
+}
+
+fn main() -> i64 {
+    let chs = arr_new(5)
+    for k in 0..5 { let _ = arr_push(chs, sync_chan_new(8)) }
+    let t = thread_spawn(|| worker(chs))
+    let b = sync_chan_recv(arr_get(chs, 0))
+    let a = sync_chan_recv(arr_get(chs, 1))
+    let m: Map<i64, i64> = sync_chan_recv(arr_get(chs, 2))
+    let sm: Map<Str, i64> = sync_chan_recv(arr_get(chs, 3))
+    let s = sync_chan_recv(arr_get(chs, 4))
+    let _ = thread_join(t)
+
+    let _ = buf_resize(b, 1024)
+    let _ = arr_resize(a, 128)
+    for k in 0..32 { let _ = m.insert(100 + k, k) }
+    let _ = sm.insert("extra_long_heap_key_0123456789_abcdef", 888)
+    for k in 0..16 { let _ = soa_push2(s, k, k * 5) }
+
+    let acc = buf_get(b, 0) + buf_get(b, 1) + buf_len(b)
+        + arr_get(a, 0) + arr_len(a)
+        + m.get(42) + m.get(131) + map_len(m)
+        + sm.get("parity_long_heap_key_0123456789_abcdef")
+        + sm.get("extra_long_heap_key_0123456789_abcdef")
+        + soa_get(s, 1, 0) + soa_get(s, 1, 16) + soa_len(s)
+
+    let f1 = buf_free(b) + buf_free(b)
+    let f2 = arr_free(a) + arr_free(a)
+    let f3 = map_free(m) + map_free(m)
+    let f4 = skeymap_free(sm) + skeymap_free(sm)
+    let f5 = soa_free(s) + soa_free(s)
+    // Stale reads after free MUST return safe sentinel defaults identically across JIT and C11!
+    let stale_ok = if buf_len(b) == 0 && arr_len(a) == 0 && map_len(m) == 0 && skeymap_len(sm) == 0 && soa_len(s) == 0 { 1 } else { 0 }
+
+    for k in 0..5 { let _ = sync_chan_free(arr_get(chs, k)) }
+    let _ = arr_free(chs)
+    let _ = stdout_write(f"PARITY:{acc}:{f1}:{f2}:{f3}:{f4}:{f5}:{stale_ok}\n")
+    return 0
+}
+"#,
+    )
+    .expect("write mt_parity.tek");
+
+    // 1. Cranelift JIT run
+    let jit = tektite_cmd()
+        .args(["run", src.to_str().unwrap()])
+        .output()
+        .expect("jit run mt_parity");
+    assert!(
+        jit.status.success(),
+        "JIT mt_parity failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+    let jit_out = String::from_utf8_lossy(&jit.stdout).trim().to_string();
+
+    // 2. Release C11 AOT run
+    let bin = td.path().join("mt_parity_bin");
+    let b = tektite_cmd()
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build mt_parity");
+    assert!(
+        b.status.success(),
+        "build mt_parity failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&b.stdout),
+        String::from_utf8_lossy(&b.stderr)
+    );
+    let (ok, rel_out, rel_err) =
+        run_with_timeout(Command::new(&bin), Duration::from_secs(30)).expect("run mt_parity");
+    assert!(
+        ok && rel_err.trim().is_empty(),
+        "release mt_parity failed:\nstdout={rel_out}\nstderr={rel_err}"
+    );
+    assert_eq!(
+        jit_out,
+        rel_out.trim(),
+        "JIT vs Release C11 MT parity mismatch!"
+    );
+    assert!(
+        jit_out.ends_with(":0:0:1:1:1:1"),
+        "unexpected parity output: {jit_out}"
+    );
 }

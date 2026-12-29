@@ -458,6 +458,7 @@ pub(crate) fn is_str_arena_safe_fn(name: &str) -> bool {
                 | "assert_str_eq"
                 | "assert_contains"
                 | "rt_live_handles"
+                | "rt_mem_stats"
                 | "f64"
                 | "i64"
                 | "u64"

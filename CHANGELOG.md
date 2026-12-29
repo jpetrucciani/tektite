@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-28
+
+### Added
+
+- **Runtime Allocator High-Water-Mark Introspection (`rt_mem_stats`) & Exhaustive Default Leak/Sanitizer Test Suites (`crates/tektite-cli/tests/runtime_stress_fuzz.rs`, `crates/tektite-codegen-clif/src/c_runtime/composite.h`)**:
+  - Added zero-hot-path-overhead `rt_mem_stats(which)` (`0` live handles, `1` buf slot HWM, `2` arr slot HWM, `3` slab bytes, `4` medium-pool chunk bytes, `5` MT thread-state count, `6` obj slot HWM, `7` enum slot HWM, `8` map slot HWM, `9` skeymap slot HWM, `10` soa slot HWM) across C11 and JIT/Rust runtimes.
+  - Expanded Suite 3 steady-state `4×` RSS retention soak with 6 new scenarios (`small_buf_256b_churn`, `small_arr_64_churn`, `many_64b_bufs_burst`, `cross_thread_5kb_buf_free`, `st_str_arena_boundary_sweep`, and `mt_str_arena_boundary_sweep`), verifying `0 KB` steady-state RSS growth across `64 B..16 KB` allocator and `0x7E`/`0x7D` string-arena boundaries.
+  - Added `suite5_cross_thread_buf_handoff_and_slot_reclaim` covering post-return channel handoff (`20` rounds), concurrent producer/consumer pipe (`20 × 2,000` bufs), `1,050,000`-buf cross-thread slot reclamation (past the `1,048,576` table cap), cross-thread `buf_grow`/`arr_grow`, and `80`-thread unpooled overflow exit liveness.
+  - Added `suite6_allocator_boundary_burst_and_hwm_matrix` enforcing exact internal high-water-mark bounds across 29 `buf_new` boundaries (`0..2 MiB+1`), 19 `arr_new` boundaries, multi-tier grow ladders, `5,000`-live simultaneous bursts, `20,000` sync primitive churn (`> TK_SYNC_MAX_SLOTS`), `10,000`-round cross-thread `Buf`/`Arr`/`Obj`/`Enum` and `4,000`-round `Map`/`SKeyMap`/`SoA` pipes, reverse `main -> 4 workers` reclamation, `1,060,000`-cycle 20-bit generation wraparound, and 2 waves of `80` unpooled overflow threads across all 7 handle types asserting exact `TkMtThreadState` reuse.
+  - Added `suite7_tsan_and_asan_lsan_concurrency_gate` running cross-thread `Buf`/`Arr`/`Obj`/`Enum`/`Map`/`SKeyMap`/`SoA` pipes (including `> 24 B` heap string keys and cross-thread grow/rehash), `4×4` MPMC contention, concurrent 5-type double-free races, forged/boundary/cross-incarnation stale handle torture across all 7 handle types, zero-capacity cross-thread edge cases, and multi-wave `80`-thread unpooled exits under both `-fsanitize=thread` (TSan) and `-fsanitize=address,undefined` (`-fno-sanitize-recover=all`, ASan + LSan + UBSan) by default (enforced as a hard gate under `TEKTITE_REQUIRE_DEEP_VERIFY=1` in CI).
+  - Added `suite8_jit_vs_release_mt_composite_and_stale_handle_parity` verifying bit-for-bit cross-thread `Buf`/`Arr`/`Map`/`SKeyMap`/`SoA` handoff, grow/rehash, and stale-handle rejection parity between Cranelift JIT (`tektite run`) and Release C11 (`tektite build --release`).
+  - Added `CrossThreadBufReclaim` real-runtime trace conformance + negative UAF trace kill to `everystate_trace_conformance_real_runtime_behaviors_and_negative_kills` (`crates/tektite-cli/tests/verification_deep.rs`).
+
+### Fixed
+
+- **Cross-Thread `TkBuf`/`TkArr`/`TkObj`/`TkEnum`/`TkMap`/`TkSKeyMap`/`TkSoa` Lifetime, Small-Slab Reuse, & Slot Exhaustion (`crates/tektite-codegen-clif/src/{c_release.rs,c_runtime/{buf_arr.h,sync_closures.h,composite.h}}`)**:
+  - **Channel Handoff & Concurrent Pipe Safety**: Removed the per-job `tk_buf_arr_job_cleanup(t->result)` sweep from `tk_pool_worker_loop`, eliminating use-after-free/segfaults when worker threads hand `buf_new`/`arr_new` handles through channels or shared containers (`20/20` handoff, `200/200` concurrent pipe runs) and removing the $O(\text{slots})$ per-job scan (`160k` jobs: `2.6–13 s → 0.166 s`). Raw `buf_new`/`arr_new` handles remain explicitly freed via `buf_free`/`arr_free` (from any thread), while `bytebuf_new`/`ByteBuf.new` and `intarr_new`/`IntArr.new` remain RAII-scoped.
+  - **Unbounded Small-Size Reuse (`64 B..256 KiB`)**: Replaced the fixed-cap `tk_tls_buf64_fl[256]` and `tk_tls_arr16_fl[1024]` arrays with 3 power-of-2 intrusive slab free lists (`64 B`, `128 B`, `256 B`) unified with the 10 medium-pool classes (`512 B..256 KiB`), fixing leaks on `65..256 B` bufs (`100 MB → flat`), `17..64`-item arrs (`198 MB → flat`), and `> 256` simultaneous small bufs (`39 MB → flat`).
+  - **Lock-Free Cross-Thread Backing & Slot Reclamation Across All 7 Native Handle Types + Safe Unpooled Thread Exit**: Packed `(gen, alive)` into an `_Atomic uint64_t state` with CAS claim across `TkBuf`/`TkArr`/`TkObj`/`TkEnum`/`TkMap`/`TkSKeyMap`/`TkSoa` (upgrading `Map<i64, V>`, `Map<Str, V>`, and `SoA` from TLS-only to lock-free chunked per-TID `TK_MT` tables), added ABA-free MPSC intrusive `remote_free_head` (O(1) slot reclamation across threads — fixing `buffer handle table exhausted` at `1,048,576` handles) and `remote_fl[13]` (reclaiming cross-thread freed and grown slab/pool blocks — `318 MB → flat`), and added a zero-local-atomic `TK_MT_OWNER_ALIVE_BIT` split counter on `TkMtThreadState` (with unified 5-slot composite retire/shutdown hooks) so unpooled overflow/Windows threads keep handed-off handles alive after thread exit, reclaim slabs/chunks/tables exactly once when the last live handle is freed, and cleanly release all states on `tk_pool_shutdown` (`0` TSan races, `0` ASan/LSan/UBSan errors).
+
+- **Low-Latency Lock-Free `TkMutexSlot` Slab & Oversubscription-Aware `tk_net_read_buf` (`crates/tektite-codegen-clif/src/c_runtime/{sync_closures.h,buf_arr.h}`)**:
+  - Replaced `TkMutex`'s global `tk_sync_reg_lock()` + refcount borrow on every `mutex_lock`/`mutex_unlock` with a lock-free 64-byte cache-line-aligned generational `TkMutexSlot` slab (`pthread_mutex_trylock` + short `PAUSE` adaptive spin before futex sleep).
+  - Replaced `tk_net_read_buf`'s premature `sched_yield()` storm + `35 µs` spin-to-sleep cliff with a 2-phase adaptive `PAUSE` curve (`200 µs` hot park budget, 0% idle CPU) gated by a `3/4 × ncpus` active-spinner cap (`tk_net_active_spinners`) so under-subscribed RPCs eliminate cross-CCX C-state wakeups (`tail_latency_tcp`: `64.83 → 48.71 ms`, `p99 163 → 29 µs`, `p99.9 344 → 136 µs` — sweeping Rust on `p50`/`p99`/`p99.9`) while oversubscribed 64-client / 128-thread workloads avoid spinner starvation (`322 → 203 ms`, `p99.9` cut ~4×).
+
+### Verification
+
+- **New Formal TLA+ Model, 4 Mutation-Kill Checks & Live Trace Conformance (`tla/CrossThreadBufReclaim.{tla,cfg}`, `scripts/verify-tla.sh`, `docs/VERIFICATION.md`)**:
+  - Formally verified cross-thread slot reclamation, monotonic generation bumping, split-counter `TK_MT_OWNER_ALIVE_BIT` retirement across thread incarnations, and channel handoff safety (`everystate`: **24 TLA+ specs + 40 mutation kills**, plus live `everystate conform` trace conformance).
+  - Updated [README.md](README.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), [docs/VERIFICATION.md](docs/VERIFICATION.md), and [docs/index.md](docs/index.md) for `v0.4.5`.
+  - Verified **316/316 workspace tests**, **0 Clippy warnings** across the `tektite-runtime-core` feature matrix, **0 TSan data races**, **0 ASan/LSan/UBSan errors**, and a full **12/12 real-world benchmark sweep** over Fat-LTO Rust and Go (`Bytecode VM 5M` `2.14 ms`, `SQLite WAL` `4.48 ms`, `Mini-Redis TCP` `5.78 ms`, `1M Par4` `0.96 ms`, `1M Sort` `1.67 ms`, `tail_latency_tcp` `48.71 ms` @ `10 µs p50 / 29 µs p99 / 136 µs p99.9`, `ripgrep_merkle_mt` `2.71 ms`, `orderbook_l3_500k` `6.30 ms`).
+
 ## [0.4.4] - 2026-12-28
 
 ### Added

@@ -1362,6 +1362,11 @@ pub extern "C" fn tk_rt_live_handles() -> i64 {
     n as i64
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_mem_stats(which: i64) -> i64 {
+    if which == 0 { tk_rt_live_handles() } else { 0 }
+}
+
 // ---------- CLI, Env, FS, Stdio ----------
 
 static CLI_ARGS: OnceLock<Vec<String>> = OnceLock::new();

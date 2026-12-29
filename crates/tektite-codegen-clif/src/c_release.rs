@@ -361,6 +361,7 @@ fn inline_c_intrinsic_name(name: &str) -> Option<&'static str> {
         "soa_free" => Some("tk_soa_free"),
         "__drop_handle" => Some("tk_drop_handle"),
         "rt_live_handles" => Some("tk_live_handles"),
+        "rt_mem_stats" => Some("tk_mem_stats"),
         "buf_as_slice" => Some("tk_buf_as_slice"),
         "arr_as_slice" => Some("tk_arr_as_slice"),
         "str_as_bytes" => Some("tk_str_as_slice"),
@@ -1657,7 +1658,10 @@ fn emit_c11_unit(
                         ) {
                             uses_native_composite = true;
                             uses_comp_soa = true;
-                        } else if matches!(callee.as_str(), "__drop_handle" | "rt_live_handles") {
+                        } else if matches!(
+                            callee.as_str(),
+                            "__drop_handle" | "rt_live_handles" | "rt_mem_stats"
+                        ) {
                             uses_native_composite = true;
                         }
                         if matches!(
@@ -2805,7 +2809,7 @@ static inline int64_t tk_c11_web_ws_recv_buf(int64_t conn, int64_t out_buf_h) {\
                 memcpy(b->ptr, ptr, (size_t)n);\n\
                 b->len = n;\n\
             }\n\
-            b->alive = 1;\n\
+            tk_buf_set_alive(b, 1U);\n\
         }\n\
     }\n\
     return op;\n\
@@ -2917,7 +2921,7 @@ static inline int64_t tk_c11_base64_decode_to_buf(int64_t s_id, int64_t out_buf_
         }\n\
     }\n\
     out->len += written;\n\
-    out->alive = 1;\n\
+    tk_buf_set_alive(out, 1U);\n\
     if (heap_s) free(heap_s);\n\
     return written;\n\
 }\n\
@@ -10146,6 +10150,7 @@ fn emit_fn_impl(
                                         | "ctz64"
                                         | "clz64"
                                         | "rt_live_handles"
+                                        | "rt_mem_stats"
                                 ));
                         if !is_pure_or_elem_op {
                             let arg0_lid = args.first().and_then(|a| vreg_to_local.get(a)).copied();

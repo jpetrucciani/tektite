@@ -25,6 +25,11 @@ Tektite formally verifies its highest-risk stateful and concurrent runtime proto
 | 17  | Ephemeral (`_`-Prefixed) vs Persistent WASM Store Reload/Logout    | `crates/tektite-runtime-core/src/dom_core.rs`, `examples/57`–`58`                                            | High     | Verified `_`-prefixed ephemeral stores (`_sel`, `_svcs`) never persist to `localStorage` or resurrect across page reloads, while persistent user stores never leak across logout (`tla/WasmEphemeralReload.tla`)                                 |
 | 18  | Lazy POSIX Thread Pool `atexit` Shutdown & Join/Detach Protocol    | `crates/tektite-codegen-clif/src/c_runtime/sync_closures.h`                                                  | Critical | Verified `tk_pool_shutdown` never blocks on unjoined/detached running workers (no exit deadlock), cleanly joins every idle worker with zero leaks, and clears `busy` before signaling `done_cv` (`tla/WorkerPoolShutdown.tla`, 2 mutation kills) |
 | 19  | Generational `StrSlab` Slot Reuse & `O(1)` Direct-Mapped TLS Cache | `crates/tektite-runtime/src/stdlib_abi.rs`, `crates/tektite-codegen-clif/src/c_runtime/full_str_fast.h`      | Critical | Verified strict `O(1)` lookup/eviction after `str_arena_reset` (zero `O(N)` full-table cache copy), zero stale ABA reads across slot reuse, and exact handle-epoch coherence (`tla/StrSlabTlsCache.tla`, 2 mutation kills)                       |
+| 20  | Local S3 Sharded CAS Blob GC, Versioning & Multipart Atomic Commit | `examples/66_local_s3_service.tek`                                                                           | Critical | Verified zero dangling CAS blobs across live objects/versions/open multipart parts, atomic commit visibility, and strong read-after-write (`tla/S3CasMultipart.tla`, 2 mutation kills)                                                           |
+| 21  | Lock-Free 64-Byte Padded `TkAtomicSlot` Generational Slab          | `crates/tektite-codegen-clif/src/c_runtime/sync_closures.h`                                                  | Critical | Verified odd/even live/dead generation parity and zero stale-handle ABA hits after `tk_atomic_free` + slot reuse (`tla/LockFreeAtomicSlab.tla`, 2 mutation kills)                                                                                |
+| 22  | C11 `0x7E`/`0x7D` Fast String Arena Large-Node Reclaim & Exit      | `crates/tektite-codegen-clif/src/c_runtime/full_str_fast.h`                                                  | Critical | Verified zero double-free on `> 4 KB` heap-backed large nodes, immediate reclaim on nested `str_arena_reset`, and exact `atexit` cleanup (`tla/MtFastStrArena.tla`, 2 mutation kills)                                                            |
+| 23  | Lock-Free C11 `TkC11Router` Mirror Precedence & Collision Fallback | `crates/tektite-codegen-clif/src/c_release.rs`, `crates/tektite-runtime-core/src/app_platform_core.rs`       | High     | Verified exact-before-param precedence matches Rust `RouterTable` regardless of add order and 64-slot bucket collisions always fall back safely (`tla/C11RouterMirror.tla`, 2 mutation kills)                                                    |
+| 24  | Cross-Thread Handle Reclamation & Split-Counter Unpooled Exit      | `crates/tektite-codegen-clif/src/c_runtime/{buf_arr.h,composite.h,sync_closures.h}`                          | Critical | Verified zero UAF on channel handoff, zero double-reclaim, zero slot leaks across threads, exact `TK_MT_OWNER_ALIVE_BIT` retirement across thread incarnations, and monotonic gen-bump ABA safety (`tla/CrossThreadBufReclaim.tla`, 4 mutation kills) |
 
 ---
 
@@ -104,7 +109,7 @@ Tektite formally verifies its highest-risk stateful and concurrent runtime proto
 
 ---
 
-## Models 4–19: Web Framework, Full-Stack WASM, Multi-Replica SSE, Concurrency, Memory Safety & Security (`everystate 0.4.13`)
+## Models 4–24: Web Framework, Full-Stack WASM, Multi-Replica SSE, Concurrency, Memory Safety & Security (`everystate 0.4.14`)
 
 | #   | Passing Spec                                | Mutation-Kill Config                                                                                  | Invariants Proved                                                                                                                                                                              |
 | :-- | :------------------------------------------ | :---------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -124,28 +129,35 @@ Tektite formally verifies its highest-risk stateful and concurrent runtime proto
 | 17  | `tla/WasmEphemeralReload.tla` / `.cfg`      | `tla/WasmEphemeralReloadBrokenPersistEph.cfg`, `tla/WasmEphemeralReloadBrokenLogoutLeak.cfg`          | `NoStaleEphemeralAfterReload`, `NoCrossUserPersistLeak`, `PersistentCoherentWhenAuthed` (`Rows={r1,r2}`, `Docs={d1,d2}`: 155 states / 33 distinct, depth 6)                                    |
 | 18  | `tla/WorkerPoolShutdown.tla` / `.cfg`       | `tla/WorkerPoolShutdownBrokenJoinBusy.cfg`, `tla/WorkerPoolShutdownBrokenBusyOrder.cfg`               | `NoHangOnDetachedExit`, `NoCleanExitLeak`, `NoPrematureFree` (`Workers={1,2}`: 266 states / 150 distinct, depth 13)                                                                            |
 | 19  | `tla/StrSlabTlsCache.tla` / `.cfg`          | `tla/StrSlabTlsCacheBrokenFullCopy.cfg`, `tla/StrSlabTlsCacheBrokenNoEpoch.cfg`                       | `NoStaleRead`, `BoundedLookupWork` (`Slots={1,2}`, `Threads={1,2}`, `MaxEpoch=2`: 1,207,145 states / 102,366 distinct, depth 18)                                                               |
+| 20  | `tla/S3CasMultipart.tla` / `.cfg`           | `tla/S3CasMultipartBrokenNoGcGuard.cfg`, `tla/S3CasMultipartBrokenPartialVisible.cfg`                 | `NoDanglingBlob`, `AtomicVisibility`, `StrongReadAfterWrite` (`Keys={"k1","k2"}`, `Blobs={"b1","b2","b3"}`, `Uploads={"u1"}`: 25,107 states / 2,167 distinct, depth 12)                        |
+| 21  | `tla/LockFreeAtomicSlab.tla` / `.cfg`       | `tla/LockFreeAtomicSlabBrokenNoGenBump.cfg`, `tla/LockFreeAtomicSlabBrokenEvenLiveGen.cfg`            | `GenParityInvariant`, `NoStaleHandleLookup` (`Slots={1,2}`, `MaxGen=7`: 369 states / 64 distinct, depth 15)                                                                                    |
+| 22  | `tla/MtFastStrArena.tla` / `.cfg`           | `tla/MtFastStrArenaBrokenLeakOnReset.cfg`, `tla/MtFastStrArenaBrokenDoubleFree.cfg`                   | `NoDoubleFree`, `NoLeakOnReset`, `ExactCleanupAtExit` (`MaxNodes=3`: 329 states / 130 distinct, depth 9)                                                                                       |
+| 23  | `tla/C11RouterMirror.tla` / `.cfg`          | `tla/C11RouterMirrorBrokenParamBeforeExact.cfg`, `tla/C11RouterMirrorBrokenNoCollisionFallback.cfg`   | `ExactPrecedenceMatchesRust`, `CollisionAlwaysSafe` (`Routers={1,65}`: 151 states / 45 distinct, depth 5)                                                                                      |
+| 24  | `tla/CrossThreadBufReclaim.tla` / `.cfg`    | `tla/CrossThreadBufReclaimBrokenNoMonotonicBump.cfg`, `tla/CrossThreadBufReclaimBrokenNoAliveBit.cfg`, `tla/CrossThreadBufReclaimBrokenNoRemoteFree.cfg`, `tla/CrossThreadBufReclaimBrokenJobCleanup.cfg` | `NoUseAfterFree`, `NoDoubleReclaim`, `NoSlotLeak`, `NoLostReclaim`, `NoStaleHandleAccept` (`MaxSlots=2`, `MaxAllocsPerInc=2`, `MaxIncarnations=2`: 818 states / 465 distinct, depth 16)         |
 
 ---
 
 ## Assumptions, Bounds & Scope
 
-- Models 1–14 check finite state bounds (`Tasks={1,2}`, `MaxOps=3`, `Streams={1,2}`, `MaxWindow=2`, `Slots={1,2}`, `MaxGen=3`, `Producers={p1,p2}`, `Consumers={c1,c2}`, `Cap=2`, `MaxDepth=2`, `MaxMutations=2`, `MaxGets=2`, `Conns={c1,c2}`, `Keys={k1,k2}`, `Users={"alice","bob","admin"}`) sufficient to cover all concurrent interleavings, capability escalation paths, framing conflicts, ABA handle reuse, WASM arena resets, offline-sync retries/out-of-order reads, keyed CRUD store deletes & logout isolation, multi-tenant per-user RBAC isolation, Keep-Alive connection leaks, and crash-recovery cycles.
+- Models 1–24 (**24 passing specs + 40 mutation-kill configs**) check finite state bounds sufficient to cover all concurrent interleavings, capability escalation paths, framing conflicts, ABA handle reuse, cross-thread slot/slab reclamation & unpooled thread-exit retirement, WASM arena resets, offline-sync retries/out-of-order reads, keyed CRUD store deletes & logout isolation, multi-tenant per-user RBAC isolation, Keep-Alive connection leaks, S3 CAS GC/multipart atomicity, and crash-recovery cycles.
 - Cryptographic collision resistance of BLAKE3-64 and OS kernel `fsync` durability guarantees are treated as axioms outside the TLA+ model.
 
-## Deep Verification, Trace Conformance & Cross-Arch Differential Tests
+## Deep Verification, Trace Conformance, Sanitizer Gates & Cross-Arch Differential Tests
 
-In addition to exhaustive TLA+ model checking, `crates/tektite-cli/tests/verification_deep.rs` validates real runtime & compiler outputs directly against the formal specs and cross-architecture execution:
+In addition to exhaustive TLA+ model checking, `crates/tektite-cli/tests/verification_deep.rs` and `crates/tektite-cli/tests/runtime_stress_fuzz.rs` validate real runtime & compiler outputs directly against the formal specs, sanitizers, and cross-architecture execution:
 
 - **Live `qemu-aarch64` & Wine cross-target execution:** Compiles pure-Rust `--standalone --target linux-arm64` static ELFs and `--standalone --target windows-x86_64` PE32+ `.exe` binaries with `PATH=""`, verifying bit-for-bit stdout/exit parity under `qemu-aarch64` and headless Wine (or natively on Windows) against native `x86_64` and Cranelift JIT.
-- **`everystate conform` trace conformance:** Drives real runtime state machines (`WalCrashRecovery`, `GenerationalHandleRaii`, `SyncMpmcChannel`, `Http11Parser`) and verifies both valid execution traces (PASS) and negative injected violation traces (REJECT).
+- **`everystate conform` trace conformance:** Drives real runtime state machines (`WalCrashRecovery`, `GenerationalHandleRaii`, `SyncMpmcChannel`, `CrossThreadBufReclaim`) and verifies both valid execution traces (PASS) and negative injected violation traces (REJECT).
+- **Default TSan + ASan/LSan + UBSan concurrency & allocator-HWM gates (`runtime_stress_fuzz.rs` Suites 1–8):**
+  - 5-way tier + ST/MT differential string/buffer fuzzer, cross-lifetime container arena poisoning matrix, 14-scenario `4×` RSS retention soak (`0 KB` steady-state growth), live-pipe `stdout_flush()` latency matrix, cross-thread handoff & `1,050,000`-buf slot reclamation, exact `rt_mem_stats` HWM assertions across 29 `buf_new`/19 `arr_new` boundaries + 5,000-live bursts + 20-bit gen wraparound + 2-wave 80-thread unpooled state recycling, Cranelift JIT vs Release C11 MT parity, and `-fsanitize=thread` + `-fsanitize=address,undefined` (`-fno-sanitize-recover=all`) across all 7 native handle types (`Buf`/`Arr`/`Obj`/`Enum`/`Map`/`SKeyMap`/`SoA`), MPMC contention, concurrent double-free races, forged/stale/cross-incarnation handles, and zero-capacity boundaries.
 - **Strict C11 `-Werror` sweep & evolutionary fuzzing:** Compiles emitted `.rel.c` under `-std=c11 -O3 -Wall -Wextra -Wshadow -Wformat=2 -Werror` and runs branch-guided fuzzing.
 
-Set `TEKTITE_REQUIRE_DEEP_VERIFY=1` (enabled in Linux CI) to fail closed if `qemu-aarch64` or `everystate` is unavailable instead of skipping.
+Set `TEKTITE_REQUIRE_DEEP_VERIFY=1` (enabled in Linux CI) to fail closed if `qemu-aarch64`, `everystate`, or sanitizer runtimes are unavailable instead of skipping.
 
 ## Rerun Verification
 
 ```bash
 ./scripts/verify-tla.sh
 node scripts/test-wasm-runtime.mjs docs/public/studio
-TEKTITE_REQUIRE_DEEP_VERIFY=1 cargo test -p tektite-cli --test verification_deep --locked
+TEKTITE_REQUIRE_DEEP_VERIFY=1 cargo test -p tektite-cli --test verification_deep --test runtime_stress_fuzz --locked
 ```
