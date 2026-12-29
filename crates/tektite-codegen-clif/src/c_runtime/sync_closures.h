@@ -679,14 +679,24 @@ static TK_NOINLINE int64_t tk_mutex_new(void) {
     return tk_sync_pack_handle(TK_SKIND_MUTEX, gen, idx);
 }
 
+#if defined(__SANITIZE_THREAD__)
+#define TK_TSAN_ACTIVE 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define TK_TSAN_ACTIVE 1
+#endif
+#endif
+
 static inline int64_t tk_mutex_lock(int64_t h) {
     TkMutexSlot* s = tk_mutex_lookup(h);
     if (__builtin_expect(!s, 0)) return 0;
+#ifndef TK_TSAN_ACTIVE
     if (__builtin_expect(pthread_mutex_trylock(&s->mu) == 0, 1)) return 1;
     for (int sp = 0; sp < 64; sp++) {
         for (int p = 0; p < 4; p++) tk_sync_cpu_pause();
         if (pthread_mutex_trylock(&s->mu) == 0) return 1;
     }
+#endif
     pthread_mutex_lock(&s->mu);
     return 1;
 }
@@ -888,6 +898,20 @@ TK_GLOBAL_NOINIT(TkPoolWorker* tk_pool_all[TK_POOL_MAX]);
 TK_GLOBAL(int tk_pool_count, 0);
 TK_GLOBAL(int tk_pool_shutting_down, 0);
 TK_GLOBAL(int tk_pool_atexit_reg, 0);
+#ifndef TK_TSAN_ACTIVE
+TK_GLOBAL(_Atomic int32_t tk_pool_active_spinners, 0);
+TK_GLOBAL(_Atomic int32_t tk_pool_max_spinners, 0);
+
+static inline int32_t tk_pool_get_max_spinners(void) {
+    int32_t m = atomic_load_explicit(&tk_pool_max_spinners, memory_order_relaxed);
+    if (__builtin_expect(m > 0, 1)) return m;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    int32_t half = (n > 2L) ? (int32_t)(n / 2L) : 1;
+    if (half > 32) half = 32;
+    atomic_store_explicit(&tk_pool_max_spinners, half, memory_order_relaxed);
+    return half;
+}
+#endif
 
 static void tk_run_thread_job(TkThread* t) {
     if (t->is_closure) {
@@ -919,18 +943,32 @@ static inline uint64_t tk_sync_mono_ns(void) {
 static void* tk_pool_worker_loop(void* p) {
     TkPoolWorker* w = (TkPoolWorker*)p;
     for (;;) {
+#ifndef TK_TSAN_ACTIVE
         // Adaptive user-space spin (up to ~5ms, matching rayon/Go runtime worker spin) so
         // back-to-back parallel waves wake in ~1us instead of suffering 400-1000us futex/C-state
-        // wakeup latency; parks on pthread_cond_wait after 5ms (0% idle CPU) and exits immediately
-        // when `w->wake_flag` is set by `tk_pool_shutdown`.
+        // wakeup latency; capped at `ncpus / 2` concurrent spinners so >64-worker bursts never
+        // starve runnable threads on small-core VMs, and parks on pthread_cond_wait after 5ms.
         if (!atomic_load_explicit(&w->wake_flag, memory_order_acquire)) {
-            uint64_t t0 = tk_sync_mono_ns();
-            for (int spin = 0; spin < 100000; spin++) {
-                if (atomic_load_explicit(&w->wake_flag, memory_order_acquire)) break;
-                for (int k = 0; k < 32; k++) tk_sync_cpu_pause();
-                if ((spin & 63) == 63 && (tk_sync_mono_ns() - t0) >= 5000000ULL) break;
+            int32_t max_sp = tk_pool_get_max_spinners();
+            int can_spin = 0;
+            if (atomic_load_explicit(&tk_pool_active_spinners, memory_order_relaxed) < max_sp) {
+                if (atomic_fetch_add_explicit(&tk_pool_active_spinners, 1, memory_order_relaxed) < max_sp) {
+                    can_spin = 1;
+                } else {
+                    atomic_fetch_sub_explicit(&tk_pool_active_spinners, 1, memory_order_relaxed);
+                }
+            }
+            if (can_spin) {
+                uint64_t t0 = tk_sync_mono_ns();
+                for (int spin = 0; spin < 100000; spin++) {
+                    if (atomic_load_explicit(&w->wake_flag, memory_order_acquire)) break;
+                    for (int k = 0; k < 32; k++) tk_sync_cpu_pause();
+                    if ((spin & 63) == 63 && (tk_sync_mono_ns() - t0) >= 5000000ULL) break;
+                }
+                atomic_fetch_sub_explicit(&tk_pool_active_spinners, 1, memory_order_relaxed);
             }
         }
+#endif
         pthread_mutex_lock(&w->mu);
         if (!w->job && !w->shutdown) {
             w->sleeping = 1;
@@ -1112,6 +1150,7 @@ static TK_NOINLINE int64_t tk_thread_join(int64_t h) {
     if (!t) return 0;
     if (t->pooled) {
         int done = atomic_load_explicit(&t->done, memory_order_acquire);
+#ifndef TK_TSAN_ACTIVE
         if (done != 2) {
             for (int spin = 0; spin < 512; spin++) {
                 done = atomic_load_explicit(&t->done, memory_order_acquire);
@@ -1119,6 +1158,7 @@ static TK_NOINLINE int64_t tk_thread_join(int64_t h) {
                 for (int k = 0; k < 16; k++) tk_sync_cpu_pause();
             }
         }
+#endif
         if (done != 2) {
             pthread_mutex_init(&t->done_mu, NULL);
             pthread_cond_init(&t->done_cv, NULL);

@@ -41,6 +41,7 @@ static void tk_wsa_init(void) {
 #endif
 #include <sys/mman.h>
 #include <sys/types.h>
+#include <sched.h>
 #ifdef TK_NEED_NET
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -49,7 +50,6 @@ static void tk_wsa_init(void) {
 #include <netinet/tcp.h>
 #include <netdb.h>
 #include <poll.h>
-#include <sched.h>
 static inline int tk_socket_cloexec(int domain, int type, int proto) {
 #ifdef SOCK_CLOEXEC
     int s = socket(domain, type | SOCK_CLOEXEC, proto);
@@ -259,12 +259,21 @@ TK_GLOBAL(TK_TLS TkMtBufTable* tk_tls_buf_tbl, NULL);
 TK_GLOBAL(TK_TLS TkMtArrTable* tk_tls_arr_tbl, NULL);
 
 static inline void tk_mt_retire_spin_lock(void) {
+    unsigned int sp = 0U;
     while (atomic_exchange_explicit(&tk_mt_retire_lock, 1U, memory_order_acquire) != 0U) {
+        if (++sp < 16U) {
 #if defined(__x86_64__) || defined(__i386__)
-        __asm__ __volatile__("pause" ::: "memory");
+            __asm__ __volatile__("pause" ::: "memory");
 #elif defined(__aarch64__) || defined(__arm__)
-        __asm__ __volatile__("yield" ::: "memory");
+            __asm__ __volatile__("yield" ::: "memory");
 #endif
+        } else {
+#ifndef _WIN32
+            sched_yield();
+#else
+            Sleep(0);
+#endif
+        }
     }
 }
 
