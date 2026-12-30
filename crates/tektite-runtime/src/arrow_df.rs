@@ -1,12 +1,19 @@
 //! Hybrid Arrow-compatible columnar storage (`Utf8View`, non-null specialization),
 //! 2,048-row cache-blocked morsel / `u16` selection-vector execution, and native Parquet I/O.
 
-use arrow_array::builder::StringBuilder;
-use arrow_array::{
-    Array, ArrayRef, Float64Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
-    StringViewArray, UInt32Array, UInt64Array,
+use arrow_array::builder::{
+    BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder, Float64Builder, Int32Builder,
+    Int64Builder, StringBuilder, TimestampMicrosecondBuilder, TimestampMillisecondBuilder,
+    TimestampNanosecondBuilder, TimestampSecondBuilder, UInt32Builder, UInt64Builder,
 };
-use arrow_schema::{DataType, Field, Schema};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Decimal128Array, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, RecordBatch,
+    StringArray, StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
+};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, ZstdLevel};
@@ -17,6 +24,10 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use thiserror::Error;
+
+#[path = "arrow_df_ops.rs"]
+mod ops;
+pub use ops::{format_date32, format_decimal128, parquet_metadata_json};
 
 pub const MORSEL_SIZE: usize = 2048;
 
@@ -216,6 +227,55 @@ impl Utf8ViewColumn {
             .and_then(|b| b.get(offset..end))
             .is_some_and(|slice| slice == tb)
     }
+
+    #[must_use]
+    pub fn take_indices(&self, indices: &[usize]) -> Self {
+        let mut out = Self::new(self.validity.is_some());
+        let mut ibuf = [0u8; 12];
+        for &i in indices {
+            if let Some(s) = self.as_str(i, &mut ibuf) {
+                out.push(s);
+            } else {
+                out.push_null();
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn take_opt_indices(&self, indices: &[Option<usize>]) -> Self {
+        let mut out = Self::new(true);
+        let mut ibuf = [0u8; 12];
+        for &oi in indices {
+            match oi {
+                Some(i) => {
+                    if let Some(s) = self.as_str(i, &mut ibuf) {
+                        out.push(s);
+                    } else {
+                        out.push_null();
+                    }
+                }
+                None => out.push_null(),
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn slice(&self, offset: usize, len: usize) -> Self {
+        let end = offset.saturating_add(len).min(self.len());
+        let start = offset.min(end);
+        let mut out = Self::new(self.validity.is_some());
+        let mut ibuf = [0u8; 12];
+        for i in start..end {
+            if let Some(s) = self.as_str(i, &mut ibuf) {
+                out.push(s);
+            } else {
+                out.push_null();
+            }
+        }
+        out
+    }
 }
 
 fn set_valid_bit(bm: &mut Vec<u8>, idx: usize, valid: bool) {
@@ -246,11 +306,109 @@ pub struct NumericColumn<T> {
 
 impl<T: Copy + Default> NumericColumn<T> {
     #[must_use]
+    pub fn new(nullable: bool) -> Self {
+        Self {
+            values: Vec::new(),
+            validity: if nullable { Some(Vec::new()) } else { None },
+        }
+    }
+
+    #[must_use]
     pub fn from_non_null(values: Vec<T>) -> Self {
         Self {
             values,
             validity: None,
         }
+    }
+
+    pub fn push(&mut self, val: T) {
+        let idx = self.values.len();
+        self.values.push(val);
+        if let Some(bm) = &mut self.validity {
+            set_valid_bit(bm, idx, true);
+        }
+    }
+
+    pub fn push_null(&mut self) {
+        let idx = self.values.len();
+        self.values.push(T::default());
+        let bm = self.validity.get_or_insert_with(|| {
+            let mut v = Vec::new();
+            for prev in 0..idx {
+                set_valid_bit(&mut v, prev, true);
+            }
+            v
+        });
+        set_valid_bit(bm, idx, false);
+    }
+
+    #[must_use]
+    pub fn is_valid(&self, idx: usize) -> bool {
+        if idx >= self.values.len() {
+            return false;
+        }
+        match &self.validity {
+            None => true,
+            Some(bm) => get_valid_bit(bm, idx),
+        }
+    }
+
+    #[must_use]
+    pub fn get(&self, idx: usize) -> Option<T> {
+        if self.is_valid(idx) {
+            self.values.get(idx).copied()
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn take_indices(&self, indices: &[usize]) -> Self {
+        if self.validity.is_none() {
+            return Self::from_non_null(indices.iter().map(|&i| self.values[i]).collect());
+        }
+        let mut out = Self::new(true);
+        out.values.reserve(indices.len());
+        for &i in indices {
+            if self.is_valid(i) {
+                out.push(self.values[i]);
+            } else {
+                out.push_null();
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn take_opt_indices(&self, indices: &[Option<usize>]) -> Self {
+        let mut out = Self::new(true);
+        out.values.reserve(indices.len());
+        for &oi in indices {
+            match oi {
+                Some(i) if self.is_valid(i) => out.push(self.values[i]),
+                _ => out.push_null(),
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn slice(&self, offset: usize, len: usize) -> Self {
+        let end = offset.saturating_add(len).min(self.values.len());
+        let start = offset.min(end);
+        if self.validity.is_none() {
+            return Self::from_non_null(self.values[start..end].to_vec());
+        }
+        let mut out = Self::new(true);
+        out.values.reserve(end - start);
+        for i in start..end {
+            if self.is_valid(i) {
+                out.push(self.values[i]);
+            } else {
+                out.push_null();
+            }
+        }
+        out
     }
 
     #[must_use]
@@ -278,10 +436,16 @@ pub struct SelectionVector {
 /// Runtime columnar value column.
 #[derive(Debug, Clone)]
 pub enum Column {
+    Bool(NumericColumn<bool>),
+    I32(NumericColumn<i32>),
     I64(NumericColumn<i64>),
     U32(NumericColumn<u32>),
     U64(NumericColumn<u64>),
+    F32(NumericColumn<f32>),
     F64(NumericColumn<f64>),
+    Date32(NumericColumn<i32>),
+    Timestamp(TimeUnit, NumericColumn<i64>),
+    Decimal128(u8, i8, NumericColumn<i128>),
     Str(Utf8ViewColumn),
 }
 
@@ -289,10 +453,14 @@ impl Column {
     #[must_use]
     pub fn len(&self) -> usize {
         match self {
-            Self::I64(c) => c.len(),
+            Self::Bool(c) => c.len(),
+            Self::I32(c) | Self::Date32(c) => c.len(),
+            Self::I64(c) | Self::Timestamp(_, c) => c.len(),
             Self::U32(c) => c.len(),
             Self::U64(c) => c.len(),
+            Self::F32(c) => c.len(),
             Self::F64(c) => c.len(),
+            Self::Decimal128(_, _, c) => c.len(),
             Self::Str(c) => c.len(),
         }
     }
@@ -305,10 +473,14 @@ impl Column {
     #[must_use]
     pub fn has_validity_bitmap(&self) -> bool {
         match self {
-            Self::I64(c) => c.has_validity_bitmap(),
+            Self::Bool(c) => c.has_validity_bitmap(),
+            Self::I32(c) | Self::Date32(c) => c.has_validity_bitmap(),
+            Self::I64(c) | Self::Timestamp(_, c) => c.has_validity_bitmap(),
             Self::U32(c) => c.has_validity_bitmap(),
             Self::U64(c) => c.has_validity_bitmap(),
+            Self::F32(c) => c.has_validity_bitmap(),
             Self::F64(c) => c.has_validity_bitmap(),
+            Self::Decimal128(_, _, c) => c.has_validity_bitmap(),
             Self::Str(c) => c.validity.is_some(),
         }
     }
@@ -316,11 +488,311 @@ impl Column {
     #[must_use]
     pub fn dtype_name(&self) -> &'static str {
         match self {
+            Self::Bool(_) => "bool",
+            Self::I32(_) => "i32",
             Self::I64(_) => "i64",
             Self::U32(_) => "u32",
             Self::U64(_) => "u64",
+            Self::F32(_) => "f32",
             Self::F64(_) => "f64",
+            Self::Date32(_) => "date32",
+            Self::Timestamp(TimeUnit::Second, _) => "timestamp_s",
+            Self::Timestamp(TimeUnit::Millisecond, _) => "timestamp_ms",
+            Self::Timestamp(TimeUnit::Microsecond, _) => "timestamp_us",
+            Self::Timestamp(TimeUnit::Nanosecond, _) => "timestamp_ns",
+            Self::Decimal128(_, _, _) => "decimal128",
             Self::Str(_) => "Str",
+        }
+    }
+
+    #[must_use]
+    pub fn arrow_data_type(&self) -> DataType {
+        match self {
+            Self::Bool(_) => DataType::Boolean,
+            Self::I32(_) => DataType::Int32,
+            Self::I64(_) => DataType::Int64,
+            Self::U32(_) => DataType::UInt32,
+            Self::U64(_) => DataType::UInt64,
+            Self::F32(_) => DataType::Float32,
+            Self::F64(_) => DataType::Float64,
+            Self::Date32(_) => DataType::Date32,
+            Self::Timestamp(u, _) => DataType::Timestamp(*u, None),
+            Self::Decimal128(p, s, _) => DataType::Decimal128(*p, *s),
+            Self::Str(_) => DataType::Utf8,
+        }
+    }
+
+    #[must_use]
+    pub fn is_valid(&self, row: usize) -> bool {
+        match self {
+            Self::Bool(c) => c.is_valid(row),
+            Self::I32(c) | Self::Date32(c) => c.is_valid(row),
+            Self::I64(c) | Self::Timestamp(_, c) => c.is_valid(row),
+            Self::U32(c) => c.is_valid(row),
+            Self::U64(c) => c.is_valid(row),
+            Self::F32(c) => c.is_valid(row),
+            Self::F64(c) => c.is_valid(row),
+            Self::Decimal128(_, _, c) => c.is_valid(row),
+            Self::Str(c) => c.is_valid(row),
+        }
+    }
+
+    #[must_use]
+    pub fn get_i64(&self, row: usize) -> Option<i64> {
+        match self {
+            Self::Bool(c) => c.get(row).map(i64::from),
+            Self::I32(c) | Self::Date32(c) => c.get(row).map(i64::from),
+            Self::I64(c) | Self::Timestamp(_, c) => c.get(row),
+            Self::U32(c) => c.get(row).map(i64::from),
+            Self::U64(c) => c.get(row).map(|v| v as i64),
+            Self::F32(c) => c.get(row).map(|v| v as i64),
+            Self::F64(c) => c.get(row).map(|v| v as i64),
+            Self::Decimal128(_, s, c) => c.get(row).map(|v| {
+                if *s > 0 {
+                    (v / 10_i128.pow(*s as u32)) as i64
+                } else {
+                    v as i64
+                }
+            }),
+            Self::Str(c) => c.get_str(row).and_then(|s| s.trim().parse::<i64>().ok()),
+        }
+    }
+
+    #[must_use]
+    pub fn get_f64(&self, row: usize) -> Option<f64> {
+        match self {
+            Self::Bool(c) => c.get(row).map(|b| if b { 1.0 } else { 0.0 }),
+            Self::I32(c) | Self::Date32(c) => c.get(row).map(f64::from),
+            Self::I64(c) | Self::Timestamp(_, c) => c.get(row).map(|v| v as f64),
+            Self::U32(c) => c.get(row).map(f64::from),
+            Self::U64(c) => c.get(row).map(|v| v as f64),
+            Self::F32(c) => c.get(row).map(f64::from),
+            Self::F64(c) => c.get(row),
+            Self::Decimal128(_, s, c) => {
+                c.get(row).map(|v| (v as f64) / 10_f64.powi(i32::from(*s)))
+            }
+            Self::Str(c) => c.get_str(row).and_then(|s| s.trim().parse::<f64>().ok()),
+        }
+    }
+
+    #[must_use]
+    pub fn get_str(&self, row: usize) -> Option<String> {
+        match self {
+            Self::Bool(c) => c.get(row).map(|b| if b { "true" } else { "false" }.into()),
+            Self::I32(c) => c.get(row).map(|v| v.to_string()),
+            Self::I64(c) | Self::Timestamp(_, c) => c.get(row).map(|v| v.to_string()),
+            Self::U32(c) => c.get(row).map(|v| v.to_string()),
+            Self::U64(c) => c.get(row).map(|v| v.to_string()),
+            Self::F32(c) => c.get(row).map(|v| format!("{v}")),
+            Self::F64(c) => c.get(row).map(|v| format!("{v}")),
+            Self::Date32(c) => c.get(row).map(format_date32),
+            Self::Decimal128(_, s, c) => c.get(row).map(|v| format_decimal128(v, *s)),
+            Self::Str(c) => c.get_str(row),
+        }
+    }
+
+    #[must_use]
+    pub fn take_indices(&self, indices: &[usize]) -> Self {
+        match self {
+            Self::Bool(c) => Self::Bool(c.take_indices(indices)),
+            Self::I32(c) => Self::I32(c.take_indices(indices)),
+            Self::I64(c) => Self::I64(c.take_indices(indices)),
+            Self::U32(c) => Self::U32(c.take_indices(indices)),
+            Self::U64(c) => Self::U64(c.take_indices(indices)),
+            Self::F32(c) => Self::F32(c.take_indices(indices)),
+            Self::F64(c) => Self::F64(c.take_indices(indices)),
+            Self::Date32(c) => Self::Date32(c.take_indices(indices)),
+            Self::Timestamp(u, c) => Self::Timestamp(*u, c.take_indices(indices)),
+            Self::Decimal128(p, s, c) => Self::Decimal128(*p, *s, c.take_indices(indices)),
+            Self::Str(c) => Self::Str(c.take_indices(indices)),
+        }
+    }
+
+    #[must_use]
+    pub fn take_opt_indices(&self, indices: &[Option<usize>]) -> Self {
+        match self {
+            Self::Bool(c) => Self::Bool(c.take_opt_indices(indices)),
+            Self::I32(c) => Self::I32(c.take_opt_indices(indices)),
+            Self::I64(c) => Self::I64(c.take_opt_indices(indices)),
+            Self::U32(c) => Self::U32(c.take_opt_indices(indices)),
+            Self::U64(c) => Self::U64(c.take_opt_indices(indices)),
+            Self::F32(c) => Self::F32(c.take_opt_indices(indices)),
+            Self::F64(c) => Self::F64(c.take_opt_indices(indices)),
+            Self::Date32(c) => Self::Date32(c.take_opt_indices(indices)),
+            Self::Timestamp(u, c) => Self::Timestamp(*u, c.take_opt_indices(indices)),
+            Self::Decimal128(p, s, c) => Self::Decimal128(*p, *s, c.take_opt_indices(indices)),
+            Self::Str(c) => Self::Str(c.take_opt_indices(indices)),
+        }
+    }
+
+    #[must_use]
+    pub fn slice(&self, offset: usize, len: usize) -> Self {
+        match self {
+            Self::Bool(c) => Self::Bool(c.slice(offset, len)),
+            Self::I32(c) => Self::I32(c.slice(offset, len)),
+            Self::I64(c) => Self::I64(c.slice(offset, len)),
+            Self::U32(c) => Self::U32(c.slice(offset, len)),
+            Self::U64(c) => Self::U64(c.slice(offset, len)),
+            Self::F32(c) => Self::F32(c.slice(offset, len)),
+            Self::F64(c) => Self::F64(c.slice(offset, len)),
+            Self::Date32(c) => Self::Date32(c.slice(offset, len)),
+            Self::Timestamp(u, c) => Self::Timestamp(*u, c.slice(offset, len)),
+            Self::Decimal128(p, s, c) => Self::Decimal128(*p, *s, c.slice(offset, len)),
+            Self::Str(c) => Self::Str(c.slice(offset, len)),
+        }
+    }
+
+    pub fn to_arrow_array(&self) -> Result<(DataType, ArrayRef), DataFrameError> {
+        let n = self.len();
+        match self {
+            Self::Bool(c) => {
+                let mut b = BooleanBuilder::with_capacity(n);
+                for i in 0..n {
+                    b.append_option(c.get(i));
+                }
+                Ok((DataType::Boolean, Arc::new(b.finish())))
+            }
+            Self::I32(c) => {
+                if c.validity.is_none() {
+                    Ok((
+                        DataType::Int32,
+                        Arc::new(Int32Array::from(c.values.clone())),
+                    ))
+                } else {
+                    let mut b = Int32Builder::with_capacity(n);
+                    for i in 0..n {
+                        b.append_option(c.get(i));
+                    }
+                    Ok((DataType::Int32, Arc::new(b.finish())))
+                }
+            }
+            Self::I64(c) => {
+                if c.validity.is_none() {
+                    Ok((
+                        DataType::Int64,
+                        Arc::new(Int64Array::from(c.values.clone())),
+                    ))
+                } else {
+                    let mut b = Int64Builder::with_capacity(n);
+                    for i in 0..n {
+                        b.append_option(c.get(i));
+                    }
+                    Ok((DataType::Int64, Arc::new(b.finish())))
+                }
+            }
+            Self::U32(c) => {
+                if c.validity.is_none() {
+                    Ok((
+                        DataType::UInt32,
+                        Arc::new(UInt32Array::from(c.values.clone())),
+                    ))
+                } else {
+                    let mut b = UInt32Builder::with_capacity(n);
+                    for i in 0..n {
+                        b.append_option(c.get(i));
+                    }
+                    Ok((DataType::UInt32, Arc::new(b.finish())))
+                }
+            }
+            Self::U64(c) => {
+                if c.validity.is_none() {
+                    Ok((
+                        DataType::UInt64,
+                        Arc::new(UInt64Array::from(c.values.clone())),
+                    ))
+                } else {
+                    let mut b = UInt64Builder::with_capacity(n);
+                    for i in 0..n {
+                        b.append_option(c.get(i));
+                    }
+                    Ok((DataType::UInt64, Arc::new(b.finish())))
+                }
+            }
+            Self::F32(c) => {
+                if c.validity.is_none() {
+                    Ok((
+                        DataType::Float32,
+                        Arc::new(Float32Array::from(c.values.clone())),
+                    ))
+                } else {
+                    let mut b = Float32Builder::with_capacity(n);
+                    for i in 0..n {
+                        b.append_option(c.get(i));
+                    }
+                    Ok((DataType::Float32, Arc::new(b.finish())))
+                }
+            }
+            Self::F64(c) => {
+                if c.validity.is_none() {
+                    Ok((
+                        DataType::Float64,
+                        Arc::new(Float64Array::from(c.values.clone())),
+                    ))
+                } else {
+                    let mut b = Float64Builder::with_capacity(n);
+                    for i in 0..n {
+                        b.append_option(c.get(i));
+                    }
+                    Ok((DataType::Float64, Arc::new(b.finish())))
+                }
+            }
+            Self::Date32(c) => {
+                let mut b = Date32Builder::with_capacity(n);
+                for i in 0..n {
+                    b.append_option(c.get(i));
+                }
+                Ok((DataType::Date32, Arc::new(b.finish())))
+            }
+            Self::Timestamp(u, c) => {
+                let dt = DataType::Timestamp(*u, None);
+                let arr: ArrayRef = match u {
+                    TimeUnit::Second => {
+                        let mut b = TimestampSecondBuilder::with_capacity(n);
+                        for i in 0..n {
+                            b.append_option(c.get(i));
+                        }
+                        Arc::new(b.finish())
+                    }
+                    TimeUnit::Millisecond => {
+                        let mut b = TimestampMillisecondBuilder::with_capacity(n);
+                        for i in 0..n {
+                            b.append_option(c.get(i));
+                        }
+                        Arc::new(b.finish())
+                    }
+                    TimeUnit::Microsecond => {
+                        let mut b = TimestampMicrosecondBuilder::with_capacity(n);
+                        for i in 0..n {
+                            b.append_option(c.get(i));
+                        }
+                        Arc::new(b.finish())
+                    }
+                    TimeUnit::Nanosecond => {
+                        let mut b = TimestampNanosecondBuilder::with_capacity(n);
+                        for i in 0..n {
+                            b.append_option(c.get(i));
+                        }
+                        Arc::new(b.finish())
+                    }
+                };
+                Ok((dt, arr))
+            }
+            Self::Decimal128(p, s, c) => {
+                let mut b = Decimal128Builder::with_capacity(n);
+                for i in 0..n {
+                    b.append_option(c.get(i));
+                }
+                let arr = b.finish().with_precision_and_scale(*p, *s)?;
+                Ok((DataType::Decimal128(*p, *s), Arc::new(arr)))
+            }
+            Self::Str(c) => {
+                let mut b = StringBuilder::with_capacity(n, n * 12);
+                let mut ibuf = [0u8; 12];
+                for i in 0..n {
+                    b.append_option(c.as_str(i, &mut ibuf));
+                }
+                Ok((DataType::Utf8, Arc::new(b.finish())))
+            }
         }
     }
 }
@@ -556,28 +1028,17 @@ impl ColumnarTable {
     pub fn take_rows(&self, indices: &[usize]) -> Self {
         let mut columns = Vec::with_capacity(self.columns.len());
         for (name, col) in &self.columns {
-            let taken = match col {
-                Column::I64(c) => Column::I64(NumericColumn::from_non_null(
-                    indices.iter().map(|&i| c.values[i]).collect(),
-                )),
-                Column::U32(c) => Column::U32(NumericColumn::from_non_null(
-                    indices.iter().map(|&i| c.values[i]).collect(),
-                )),
-                Column::U64(c) => Column::U64(NumericColumn::from_non_null(
-                    indices.iter().map(|&i| c.values[i]).collect(),
-                )),
-                Column::F64(c) => Column::F64(NumericColumn::from_non_null(
-                    indices.iter().map(|&i| c.values[i]).collect(),
-                )),
-                Column::Str(c) => {
-                    let mut out = Utf8ViewColumn::new(false);
-                    for &i in indices {
-                        out.push(&c.get_str(i).unwrap_or_default());
-                    }
-                    Column::Str(out)
-                }
-            };
-            columns.push((name.clone(), taken));
+            columns.push((name.clone(), col.take_indices(indices)));
+        }
+        Self { columns }
+    }
+
+    /// Materialize rows by optional index vector (emitting nulls for `None`, used in outer joins).
+    #[must_use]
+    pub fn take_opt_rows(&self, indices: &[Option<usize>]) -> Self {
+        let mut columns = Vec::with_capacity(self.columns.len());
+        for (name, col) in &self.columns {
+            columns.push((name.clone(), col.take_opt_indices(indices)));
         }
         Self { columns }
     }
@@ -632,17 +1093,24 @@ impl ColumnarTable {
             let vals: Vec<String> = self
                 .columns
                 .iter()
-                .map(|(_, c)| match c {
-                    Column::I64(v) => v.values[r].to_string(),
-                    Column::U32(v) => v.values[r].to_string(),
-                    Column::U64(v) => v.values[r].to_string(),
-                    Column::F64(v) => format!("{}", v.values[r]),
-                    Column::Str(v) => v.get_str(r).unwrap_or_default(),
-                })
+                .map(|(_, c)| c.get_str(r).unwrap_or_default())
                 .collect();
             writeln!(f, "{}", vals.join(","))?;
         }
         Ok(())
+    }
+
+    /// Build an Arrow `RecordBatch` from this table (preserving all types and null bitmaps).
+    pub fn to_record_batch(&self) -> Result<RecordBatch, DataFrameError> {
+        let mut fields = Vec::with_capacity(self.columns.len());
+        let mut arrays = Vec::with_capacity(self.columns.len());
+        for (name, col) in &self.columns {
+            let (dt, arr) = col.to_arrow_array()?;
+            fields.push(Field::new(name, dt, col.has_validity_bitmap()));
+            arrays.push(arr);
+        }
+        let schema = Arc::new(Schema::new(fields));
+        Ok(RecordBatch::try_new(schema, arrays)?)
     }
 
     /// Write Parquet with explicit `max_row_group_size` (enables row-group min/max pruning).
@@ -652,37 +1120,8 @@ impl ColumnarTable {
         compression: &str,
         max_row_group_size: usize,
     ) -> Result<(), DataFrameError> {
-        let mut fields = Vec::with_capacity(self.columns.len());
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.columns.len());
-        for (name, col) in &self.columns {
-            match col {
-                Column::I64(c) => {
-                    fields.push(Field::new(name, DataType::Int64, c.has_validity_bitmap()));
-                    arrays.push(Arc::new(Int64Array::from(c.values.clone())));
-                }
-                Column::U32(c) => {
-                    fields.push(Field::new(name, DataType::UInt32, c.has_validity_bitmap()));
-                    arrays.push(Arc::new(UInt32Array::from(c.values.clone())));
-                }
-                Column::U64(c) => {
-                    fields.push(Field::new(name, DataType::UInt64, c.has_validity_bitmap()));
-                    arrays.push(Arc::new(UInt64Array::from(c.values.clone())));
-                }
-                Column::F64(c) => {
-                    fields.push(Field::new(name, DataType::Float64, c.has_validity_bitmap()));
-                    arrays.push(Arc::new(Float64Array::from(c.values.clone())));
-                }
-                Column::Str(c) => {
-                    fields.push(Field::new(name, DataType::Utf8, c.validity.is_some()));
-                    let strings: Vec<String> = (0..c.len())
-                        .map(|i| c.get_str(i).unwrap_or_default())
-                        .collect();
-                    arrays.push(Arc::new(StringArray::from(strings)));
-                }
-            }
-        }
-        let schema = Arc::new(Schema::new(fields));
-        let batch = RecordBatch::try_new(schema.clone(), arrays)?;
+        let batch = self.to_record_batch()?;
+        let schema = batch.schema();
         let comp = match compression {
             "zstd" => Compression::ZSTD(ZstdLevel::default()),
             "snappy" => Compression::SNAPPY,
@@ -752,42 +1191,10 @@ impl ColumnarTable {
         Ok((table, stats))
     }
 
-    /// Write table to a real Apache Parquet file (supports `"zstd"`, `"snappy"`, `"none"`).
+    /// Write table to a real Apache Parquet file (supports `"zstd"`, `"snappy"`, `"lz4"`, `"gzip"`, `"none"`).
     pub fn write_parquet(&self, path: &Path, compression: &str) -> Result<(), DataFrameError> {
-        let mut fields = Vec::with_capacity(self.columns.len());
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.columns.len());
-
-        for (name, col) in &self.columns {
-            match col {
-                Column::I64(c) => {
-                    fields.push(Field::new(name, DataType::Int64, c.has_validity_bitmap()));
-                    arrays.push(Arc::new(Int64Array::from(c.values.clone())));
-                }
-                Column::U32(c) => {
-                    fields.push(Field::new(name, DataType::UInt32, c.has_validity_bitmap()));
-                    arrays.push(Arc::new(UInt32Array::from(c.values.clone())));
-                }
-                Column::U64(c) => {
-                    fields.push(Field::new(name, DataType::UInt64, c.has_validity_bitmap()));
-                    arrays.push(Arc::new(UInt64Array::from(c.values.clone())));
-                }
-                Column::F64(c) => {
-                    fields.push(Field::new(name, DataType::Float64, c.has_validity_bitmap()));
-                    arrays.push(Arc::new(Float64Array::from(c.values.clone())));
-                }
-                Column::Str(c) => {
-                    fields.push(Field::new(name, DataType::Utf8, c.validity.is_some()));
-                    let strings: Vec<String> = (0..c.len())
-                        .map(|i| c.get_str(i).unwrap_or_default())
-                        .collect();
-                    arrays.push(Arc::new(StringArray::from(strings)));
-                }
-            }
-        }
-
-        let schema = Arc::new(Schema::new(fields));
-        let batch = RecordBatch::try_new(schema.clone(), arrays)?;
-
+        let batch = self.to_record_batch()?;
+        let schema = batch.schema();
         let comp = match compression {
             "zstd" => Compression::ZSTD(ZstdLevel::default()),
             "snappy" => Compression::SNAPPY,
@@ -1035,130 +1442,329 @@ pub fn edit_parquet_file(
 fn collect_batches(
     reader: parquet::arrow::arrow_reader::ParquetRecordBatchReader,
 ) -> Result<ColumnarTable, DataFrameError> {
+    collect_batches_limited(reader, None)
+}
+
+pub(super) fn collect_batches_limited(
+    reader: parquet::arrow::arrow_reader::ParquetRecordBatchReader,
+    max_rows: Option<usize>,
+) -> Result<ColumnarTable, DataFrameError> {
     let mut col_names: Vec<String> = Vec::new();
-    let mut acc_i64: BTreeMap<usize, Vec<i64>> = BTreeMap::new();
-    let mut acc_u32: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-    let mut acc_u64: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
-    let mut acc_f64: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-    let mut acc_str: BTreeMap<usize, Utf8ViewColumn> = BTreeMap::new();
+    let mut cols: Vec<Column> = Vec::new();
     let mut kinds: Vec<DataType> = Vec::new();
+    let mut total_rows = 0usize;
 
     for batch_res in reader {
         let batch = batch_res?;
         if col_names.is_empty() {
             for f in batch.schema().fields() {
                 col_names.push(f.name().clone());
-                kinds.push(f.data_type().clone());
+                let dt = f.data_type().clone();
+                let nullable = f.is_nullable();
+                let col = match &dt {
+                    DataType::Boolean => Column::Bool(NumericColumn::new(nullable)),
+                    DataType::Int8 | DataType::Int16 | DataType::Int32 => {
+                        Column::I32(NumericColumn::new(nullable))
+                    }
+                    DataType::Int64 | DataType::Date64 => Column::I64(NumericColumn::new(nullable)),
+                    DataType::UInt8 | DataType::UInt16 | DataType::UInt32 => {
+                        Column::U32(NumericColumn::new(nullable))
+                    }
+                    DataType::UInt64 => Column::U64(NumericColumn::new(nullable)),
+                    DataType::Float32 => Column::F32(NumericColumn::new(nullable)),
+                    DataType::Float64 => Column::F64(NumericColumn::new(nullable)),
+                    DataType::Date32 => Column::Date32(NumericColumn::new(nullable)),
+                    DataType::Timestamp(u, _) => {
+                        Column::Timestamp(*u, NumericColumn::new(nullable))
+                    }
+                    DataType::Decimal128(p, s) => {
+                        Column::Decimal128(*p, *s, NumericColumn::new(nullable))
+                    }
+                    _ => Column::Str(Utf8ViewColumn::new(nullable)),
+                };
+                kinds.push(dt);
+                cols.push(col);
             }
         }
+        let take_n = match max_rows {
+            Some(lim) if lim > 0 => {
+                if total_rows >= lim {
+                    break;
+                }
+                batch.num_rows().min(lim - total_rows)
+            }
+            _ => batch.num_rows(),
+        };
+        if take_n == 0 {
+            continue;
+        }
         for (idx, arr) in batch.columns().iter().enumerate() {
-            match kinds[idx] {
-                DataType::Int64 => {
+            let has_nulls = arr.null_count() > 0;
+            match (&kinds[idx], &mut cols[idx]) {
+                (DataType::Boolean, Column::Bool(dst)) => {
                     let a = arr
                         .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .ok_or_else(|| DataFrameError::Schema("expected Int64".into()))?;
-                    acc_i64
-                        .entry(idx)
-                        .or_default()
-                        .extend(a.values().iter().copied());
-                }
-                DataType::UInt32 => {
-                    let a = arr
-                        .as_any()
-                        .downcast_ref::<UInt32Array>()
-                        .ok_or_else(|| DataFrameError::Schema("expected UInt32".into()))?;
-                    acc_u32
-                        .entry(idx)
-                        .or_default()
-                        .extend(a.values().iter().copied());
-                }
-                DataType::UInt64 => {
-                    let a = arr
-                        .as_any()
-                        .downcast_ref::<UInt64Array>()
-                        .ok_or_else(|| DataFrameError::Schema("expected UInt64".into()))?;
-                    acc_u64
-                        .entry(idx)
-                        .or_default()
-                        .extend(a.values().iter().copied());
-                }
-                DataType::Float64 => {
-                    let a = arr
-                        .as_any()
-                        .downcast_ref::<Float64Array>()
-                        .ok_or_else(|| DataFrameError::Schema("expected Float64".into()))?;
-                    acc_f64
-                        .entry(idx)
-                        .or_default()
-                        .extend(a.values().iter().copied());
-                }
-                DataType::Utf8 => {
-                    let a = arr
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .ok_or_else(|| DataFrameError::Schema("expected Utf8".into()))?;
-                    let vc = acc_str
-                        .entry(idx)
-                        .or_insert_with(|| Utf8ViewColumn::new(false));
-                    for i in 0..a.len() {
-                        vc.push(a.value(i));
+                        .downcast_ref::<BooleanArray>()
+                        .ok_or_else(|| DataFrameError::Schema("expected Boolean".into()))?;
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(a.value(i));
+                        }
                     }
                 }
-                DataType::LargeUtf8 => {
-                    let a = arr
-                        .as_any()
-                        .downcast_ref::<LargeStringArray>()
-                        .ok_or_else(|| DataFrameError::Schema("expected LargeUtf8".into()))?;
-                    let vc = acc_str
-                        .entry(idx)
-                        .or_insert_with(|| Utf8ViewColumn::new(false));
-                    for i in 0..a.len() {
-                        vc.push(a.value(i));
+                (DataType::Int8, Column::I32(dst)) => {
+                    let a = arr.as_any().downcast_ref::<Int8Array>().unwrap();
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(i32::from(a.value(i)));
+                        }
                     }
                 }
-                DataType::Utf8View => {
+                (DataType::Int16, Column::I32(dst)) => {
+                    let a = arr.as_any().downcast_ref::<Int16Array>().unwrap();
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(i32::from(a.value(i)));
+                        }
+                    }
+                }
+                (DataType::Int32, Column::I32(dst)) => {
+                    let a = arr.as_any().downcast_ref::<Int32Array>().unwrap();
+                    if !has_nulls && dst.validity.is_none() {
+                        dst.values.extend_from_slice(&a.values()[..take_n]);
+                    } else {
+                        for i in 0..take_n {
+                            if has_nulls && a.is_null(i) {
+                                dst.push_null();
+                            } else {
+                                dst.push(a.value(i));
+                            }
+                        }
+                    }
+                }
+                (DataType::Int64, Column::I64(dst)) => {
+                    let a = arr.as_any().downcast_ref::<Int64Array>().unwrap();
+                    if !has_nulls && dst.validity.is_none() {
+                        dst.values.extend_from_slice(&a.values()[..take_n]);
+                    } else {
+                        for i in 0..take_n {
+                            if has_nulls && a.is_null(i) {
+                                dst.push_null();
+                            } else {
+                                dst.push(a.value(i));
+                            }
+                        }
+                    }
+                }
+                (DataType::Date64, Column::I64(dst)) => {
+                    let a = arr.as_any().downcast_ref::<Date64Array>().unwrap();
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(a.value(i));
+                        }
+                    }
+                }
+                (DataType::UInt8, Column::U32(dst)) => {
+                    let a = arr.as_any().downcast_ref::<UInt8Array>().unwrap();
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(u32::from(a.value(i)));
+                        }
+                    }
+                }
+                (DataType::UInt16, Column::U32(dst)) => {
+                    let a = arr.as_any().downcast_ref::<UInt16Array>().unwrap();
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(u32::from(a.value(i)));
+                        }
+                    }
+                }
+                (DataType::UInt32, Column::U32(dst)) => {
+                    let a = arr.as_any().downcast_ref::<UInt32Array>().unwrap();
+                    if !has_nulls && dst.validity.is_none() {
+                        dst.values.extend_from_slice(&a.values()[..take_n]);
+                    } else {
+                        for i in 0..take_n {
+                            if has_nulls && a.is_null(i) {
+                                dst.push_null();
+                            } else {
+                                dst.push(a.value(i));
+                            }
+                        }
+                    }
+                }
+                (DataType::UInt64, Column::U64(dst)) => {
+                    let a = arr.as_any().downcast_ref::<UInt64Array>().unwrap();
+                    if !has_nulls && dst.validity.is_none() {
+                        dst.values.extend_from_slice(&a.values()[..take_n]);
+                    } else {
+                        for i in 0..take_n {
+                            if has_nulls && a.is_null(i) {
+                                dst.push_null();
+                            } else {
+                                dst.push(a.value(i));
+                            }
+                        }
+                    }
+                }
+                (DataType::Float32, Column::F32(dst)) => {
+                    let a = arr.as_any().downcast_ref::<Float32Array>().unwrap();
+                    if !has_nulls && dst.validity.is_none() {
+                        dst.values.extend_from_slice(&a.values()[..take_n]);
+                    } else {
+                        for i in 0..take_n {
+                            if has_nulls && a.is_null(i) {
+                                dst.push_null();
+                            } else {
+                                dst.push(a.value(i));
+                            }
+                        }
+                    }
+                }
+                (DataType::Float64, Column::F64(dst)) => {
+                    let a = arr.as_any().downcast_ref::<Float64Array>().unwrap();
+                    if !has_nulls && dst.validity.is_none() {
+                        dst.values.extend_from_slice(&a.values()[..take_n]);
+                    } else {
+                        for i in 0..take_n {
+                            if has_nulls && a.is_null(i) {
+                                dst.push_null();
+                            } else {
+                                dst.push(a.value(i));
+                            }
+                        }
+                    }
+                }
+                (DataType::Date32, Column::Date32(dst)) => {
+                    let a = arr.as_any().downcast_ref::<Date32Array>().unwrap();
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(a.value(i));
+                        }
+                    }
+                }
+                (DataType::Timestamp(TimeUnit::Second, _), Column::Timestamp(_, dst)) => {
+                    let a = arr.as_any().downcast_ref::<TimestampSecondArray>().unwrap();
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(a.value(i));
+                        }
+                    }
+                }
+                (DataType::Timestamp(TimeUnit::Millisecond, _), Column::Timestamp(_, dst)) => {
                     let a = arr
                         .as_any()
-                        .downcast_ref::<StringViewArray>()
-                        .ok_or_else(|| DataFrameError::Schema("expected Utf8View".into()))?;
-                    let vc = acc_str
-                        .entry(idx)
-                        .or_insert_with(|| Utf8ViewColumn::new(false));
-                    for i in 0..a.len() {
-                        vc.push(a.value(i));
+                        .downcast_ref::<TimestampMillisecondArray>()
+                        .unwrap();
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(a.value(i));
+                        }
+                    }
+                }
+                (DataType::Timestamp(TimeUnit::Microsecond, _), Column::Timestamp(_, dst)) => {
+                    let a = arr
+                        .as_any()
+                        .downcast_ref::<TimestampMicrosecondArray>()
+                        .unwrap();
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(a.value(i));
+                        }
+                    }
+                }
+                (DataType::Timestamp(TimeUnit::Nanosecond, _), Column::Timestamp(_, dst)) => {
+                    let a = arr
+                        .as_any()
+                        .downcast_ref::<TimestampNanosecondArray>()
+                        .unwrap();
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(a.value(i));
+                        }
+                    }
+                }
+                (DataType::Decimal128(_, _), Column::Decimal128(_, _, dst)) => {
+                    let a = arr.as_any().downcast_ref::<Decimal128Array>().unwrap();
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(a.value(i));
+                        }
+                    }
+                }
+                (DataType::Utf8, Column::Str(dst)) => {
+                    let a = arr.as_any().downcast_ref::<StringArray>().unwrap();
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(a.value(i));
+                        }
+                    }
+                }
+                (DataType::LargeUtf8, Column::Str(dst)) => {
+                    let a = arr.as_any().downcast_ref::<LargeStringArray>().unwrap();
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(a.value(i));
+                        }
+                    }
+                }
+                (DataType::Utf8View, Column::Str(dst)) => {
+                    let a = arr.as_any().downcast_ref::<StringViewArray>().unwrap();
+                    for i in 0..take_n {
+                        if has_nulls && a.is_null(i) {
+                            dst.push_null();
+                        } else {
+                            dst.push(a.value(i));
+                        }
+                    }
+                }
+                (_, Column::Str(dst)) => {
+                    for _ in 0..take_n {
+                        dst.push_null();
                     }
                 }
                 _ => {}
             }
         }
+        total_rows += take_n;
+        if let Some(lim) = max_rows
+            && lim > 0
+            && total_rows >= lim
+        {
+            break;
+        }
     }
 
-    let mut columns = Vec::with_capacity(col_names.len());
-    for (idx, name) in col_names.into_iter().enumerate() {
-        let col = match kinds[idx] {
-            DataType::Int64 => Column::I64(NumericColumn::from_non_null(
-                acc_i64.remove(&idx).unwrap_or_default(),
-            )),
-            DataType::UInt32 => Column::U32(NumericColumn::from_non_null(
-                acc_u32.remove(&idx).unwrap_or_default(),
-            )),
-            DataType::UInt64 => Column::U64(NumericColumn::from_non_null(
-                acc_u64.remove(&idx).unwrap_or_default(),
-            )),
-            DataType::Float64 => Column::F64(NumericColumn::from_non_null(
-                acc_f64.remove(&idx).unwrap_or_default(),
-            )),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Column::Str(
-                acc_str
-                    .remove(&idx)
-                    .unwrap_or_else(|| Utf8ViewColumn::new(false)),
-            ),
-            _ => continue,
-        };
-        columns.push((name, col));
-    }
-
+    let columns = col_names.into_iter().zip(cols).collect();
     Ok(ColumnarTable { columns })
 }
 
@@ -1199,23 +1805,43 @@ pub enum GenericParquetColKind {
 }
 
 enum GenericColBuf {
-    I64(Vec<i64>),
-    F64(Vec<f64>),
-    Str(Vec<String>),
+    Bool(Vec<Option<bool>>),
+    I32(Vec<Option<i32>>),
+    I64(Vec<Option<i64>>),
+    U32(Vec<Option<u32>>),
+    U64(Vec<Option<u64>>),
+    F32(Vec<Option<f32>>),
+    F64(Vec<Option<f64>>),
+    Date32(Vec<Option<i32>>),
+    Timestamp(TimeUnit, Vec<Option<i64>>),
+    Decimal128(u8, i8, Vec<Option<i128>>),
+    Str(Vec<Option<String>>),
 }
 
 impl GenericColBuf {
     fn len(&self) -> usize {
         match self {
-            Self::I64(v) => v.len(),
+            Self::Bool(v) => v.len(),
+            Self::I32(v) | Self::Date32(v) => v.len(),
+            Self::I64(v) | Self::Timestamp(_, v) => v.len(),
+            Self::U32(v) => v.len(),
+            Self::U64(v) => v.len(),
+            Self::F32(v) => v.len(),
             Self::F64(v) => v.len(),
+            Self::Decimal128(_, _, v) => v.len(),
             Self::Str(v) => v.len(),
         }
     }
     fn clear(&mut self) {
         match self {
-            Self::I64(v) => v.clear(),
+            Self::Bool(v) => v.clear(),
+            Self::I32(v) | Self::Date32(v) => v.clear(),
+            Self::I64(v) | Self::Timestamp(_, v) => v.clear(),
+            Self::U32(v) => v.clear(),
+            Self::U64(v) => v.clear(),
+            Self::F32(v) => v.clear(),
             Self::F64(v) => v.clear(),
+            Self::Decimal128(_, _, v) => v.clear(),
             Self::Str(v) => v.clear(),
         }
     }
@@ -1228,13 +1854,44 @@ pub struct GenericParquetWriter {
     total_rows: usize,
 }
 
+fn parse_decimal_spec(ty: &str) -> Option<(u8, i8)> {
+    if ty == "decimal" || ty == "decimal128" {
+        return Some((18, 2));
+    }
+    let rest = ty
+        .strip_prefix("decimal128(")
+        .or_else(|| ty.strip_prefix("decimal("))?
+        .strip_suffix(')')?;
+    let (p_s, s_s) = rest.split_once(',')?;
+    let p = p_s.trim().parse::<u8>().ok()?.clamp(1, 38);
+    let s = s_s.trim().parse::<i8>().ok()?;
+    Some((p, s))
+}
+
 impl GenericParquetWriter {
-    /// Create a generic ZSTD-compressed Parquet writer from a comma-separated schema spec
-    /// such as `"ts:i64,cpu:f64,host:str"`.
+    /// Create a generic ZSTD-compressed nullable Parquet writer from a comma-separated schema spec
+    /// such as `"ts:timestamp_us,ok:bool,cnt:i32,cpu:f32,px:f64,dt:date32,amt:decimal128(18,2),host:str"`.
     pub fn open(path: &Path, schema_spec: &str) -> Result<Self, DataFrameError> {
         let mut fields = Vec::new();
         let mut cols = Vec::new();
-        for part in schema_spec.split(',') {
+        // Split top-level commas (respecting parentheses like `decimal128(18,2)`).
+        let mut parts = Vec::new();
+        let mut start = 0usize;
+        let mut depth = 0usize;
+        for (i, ch) in schema_spec.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    parts.push(&schema_spec[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(&schema_spec[start..]);
+
+        for part in parts {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;
@@ -1246,23 +1903,85 @@ impl GenericParquetWriter {
             if cname.is_empty() {
                 return Err(DataFrameError::Schema("empty column name".into()));
             }
-            match ty_str.trim().to_ascii_lowercase().as_str() {
-                "i64" | "int" | "int64" | "bool" => {
-                    fields.push(Field::new(cname, DataType::Int64, false));
+            let ty_norm = ty_str.trim().to_ascii_lowercase();
+            match ty_norm.as_str() {
+                "bool" | "boolean" => {
+                    fields.push(Field::new(cname, DataType::Boolean, true));
+                    cols.push(GenericColBuf::Bool(Vec::new()));
+                }
+                "i32" | "int32" => {
+                    fields.push(Field::new(cname, DataType::Int32, true));
+                    cols.push(GenericColBuf::I32(Vec::new()));
+                }
+                "i64" | "int" | "int64" => {
+                    fields.push(Field::new(cname, DataType::Int64, true));
                     cols.push(GenericColBuf::I64(Vec::new()));
                 }
+                "u32" | "uint32" => {
+                    fields.push(Field::new(cname, DataType::UInt32, true));
+                    cols.push(GenericColBuf::U32(Vec::new()));
+                }
+                "u64" | "uint64" => {
+                    fields.push(Field::new(cname, DataType::UInt64, true));
+                    cols.push(GenericColBuf::U64(Vec::new()));
+                }
+                "f32" | "float32" => {
+                    fields.push(Field::new(cname, DataType::Float32, true));
+                    cols.push(GenericColBuf::F32(Vec::new()));
+                }
                 "f64" | "float" | "float64" | "double" => {
-                    fields.push(Field::new(cname, DataType::Float64, false));
+                    fields.push(Field::new(cname, DataType::Float64, true));
                     cols.push(GenericColBuf::F64(Vec::new()));
                 }
+                "date" | "date32" => {
+                    fields.push(Field::new(cname, DataType::Date32, true));
+                    cols.push(GenericColBuf::Date32(Vec::new()));
+                }
+                "timestamp_s" => {
+                    fields.push(Field::new(
+                        cname,
+                        DataType::Timestamp(TimeUnit::Second, None),
+                        true,
+                    ));
+                    cols.push(GenericColBuf::Timestamp(TimeUnit::Second, Vec::new()));
+                }
+                "timestamp_ms" => {
+                    fields.push(Field::new(
+                        cname,
+                        DataType::Timestamp(TimeUnit::Millisecond, None),
+                        true,
+                    ));
+                    cols.push(GenericColBuf::Timestamp(TimeUnit::Millisecond, Vec::new()));
+                }
+                "timestamp_us" | "timestamp" => {
+                    fields.push(Field::new(
+                        cname,
+                        DataType::Timestamp(TimeUnit::Microsecond, None),
+                        true,
+                    ));
+                    cols.push(GenericColBuf::Timestamp(TimeUnit::Microsecond, Vec::new()));
+                }
+                "timestamp_ns" => {
+                    fields.push(Field::new(
+                        cname,
+                        DataType::Timestamp(TimeUnit::Nanosecond, None),
+                        true,
+                    ));
+                    cols.push(GenericColBuf::Timestamp(TimeUnit::Nanosecond, Vec::new()));
+                }
                 "str" | "string" | "utf8" => {
-                    fields.push(Field::new(cname, DataType::Utf8, false));
+                    fields.push(Field::new(cname, DataType::Utf8, true));
                     cols.push(GenericColBuf::Str(Vec::new()));
                 }
                 other => {
-                    return Err(DataFrameError::Schema(format!(
-                        "unsupported Parquet column type `{other}`"
-                    )));
+                    if let Some((p, s)) = parse_decimal_spec(other) {
+                        fields.push(Field::new(cname, DataType::Decimal128(p, s), true));
+                        cols.push(GenericColBuf::Decimal128(p, s, Vec::new()));
+                    } else {
+                        return Err(DataFrameError::Schema(format!(
+                            "unsupported Parquet column type `{other}`"
+                        )));
+                    }
                 }
             }
         }
@@ -1283,42 +2002,95 @@ impl GenericParquetWriter {
         })
     }
 
-    pub fn push_i64(&mut self, col_idx: usize, val: i64) -> Result<(), DataFrameError> {
+    pub fn push_bool(&mut self, col_idx: usize, val: bool) -> Result<(), DataFrameError> {
         match self.cols.get_mut(col_idx) {
-            Some(GenericColBuf::I64(v)) => {
-                v.push(val);
+            Some(GenericColBuf::Bool(v)) => {
+                v.push(Some(val));
                 Ok(())
             }
-            Some(GenericColBuf::F64(v)) => {
-                v.push(val as f64);
+            Some(GenericColBuf::I64(v)) => {
+                v.push(Some(i64::from(val)));
+                Ok(())
+            }
+            Some(GenericColBuf::I32(v)) => {
+                v.push(Some(i32::from(val)));
                 Ok(())
             }
             _ => Err(DataFrameError::Schema(format!(
-                "column {col_idx} is not i64/f64"
+                "column {col_idx} is not bool"
             ))),
         }
     }
 
+    pub fn push_null(&mut self, col_idx: usize) -> Result<(), DataFrameError> {
+        match self.cols.get_mut(col_idx) {
+            Some(GenericColBuf::Bool(v)) => v.push(None),
+            Some(GenericColBuf::I32(v) | GenericColBuf::Date32(v)) => v.push(None),
+            Some(GenericColBuf::I64(v) | GenericColBuf::Timestamp(_, v)) => v.push(None),
+            Some(GenericColBuf::U32(v)) => v.push(None),
+            Some(GenericColBuf::U64(v)) => v.push(None),
+            Some(GenericColBuf::F32(v)) => v.push(None),
+            Some(GenericColBuf::F64(v)) => v.push(None),
+            Some(GenericColBuf::Decimal128(_, _, v)) => v.push(None),
+            Some(GenericColBuf::Str(v)) => v.push(None),
+            None => {
+                return Err(DataFrameError::Schema(format!(
+                    "column {col_idx} out of bounds"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn push_i64(&mut self, col_idx: usize, val: i64) -> Result<(), DataFrameError> {
+        match self.cols.get_mut(col_idx) {
+            Some(GenericColBuf::Bool(v)) => v.push(Some(val != 0)),
+            Some(GenericColBuf::I32(v) | GenericColBuf::Date32(v)) => v.push(Some(val as i32)),
+            Some(GenericColBuf::I64(v) | GenericColBuf::Timestamp(_, v)) => v.push(Some(val)),
+            Some(GenericColBuf::U32(v)) => v.push(Some(val as u32)),
+            Some(GenericColBuf::U64(v)) => v.push(Some(val as u64)),
+            Some(GenericColBuf::F32(v)) => v.push(Some(val as f32)),
+            Some(GenericColBuf::F64(v)) => v.push(Some(val as f64)),
+            Some(GenericColBuf::Decimal128(_, _, v)) => v.push(Some(i128::from(val))),
+            _ => {
+                return Err(DataFrameError::Schema(format!(
+                    "column {col_idx} does not accept i64"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn push_f64(&mut self, col_idx: usize, val: f64) -> Result<(), DataFrameError> {
         match self.cols.get_mut(col_idx) {
-            Some(GenericColBuf::F64(v)) => {
-                v.push(val);
-                Ok(())
+            Some(GenericColBuf::F64(v)) => v.push(Some(val)),
+            Some(GenericColBuf::F32(v)) => v.push(Some(val as f32)),
+            Some(GenericColBuf::I64(v)) => v.push(Some(val as i64)),
+            Some(GenericColBuf::I32(v)) => v.push(Some(val as i32)),
+            Some(GenericColBuf::Decimal128(_, s, v)) => {
+                let scaled = (val * 10_f64.powi(i32::from(*s))).round() as i128;
+                v.push(Some(scaled));
             }
-            Some(GenericColBuf::I64(v)) => {
-                v.push(val as i64);
-                Ok(())
+            _ => {
+                return Err(DataFrameError::Schema(format!(
+                    "column {col_idx} does not accept f64"
+                )));
             }
-            _ => Err(DataFrameError::Schema(format!(
-                "column {col_idx} is not f64/i64"
-            ))),
         }
+        Ok(())
     }
 
     pub fn push_str(&mut self, col_idx: usize, val: &str) -> Result<(), DataFrameError> {
         match self.cols.get_mut(col_idx) {
             Some(GenericColBuf::Str(v)) => {
-                v.push(val.to_string());
+                v.push(Some(val.to_string()));
+                Ok(())
+            }
+            Some(GenericColBuf::Decimal128(_, s, v)) => {
+                let parsed = ops::parse_decimal128(val, *s).ok_or_else(|| {
+                    DataFrameError::Schema(format!("invalid decimal `{val}` for col {col_idx}"))
+                })?;
+                v.push(Some(parsed));
                 Ok(())
             }
             _ => Err(DataFrameError::Schema(format!(
@@ -1346,12 +2118,106 @@ impl GenericParquetWriter {
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.cols.len());
         for c in &self.cols {
             match c {
-                GenericColBuf::I64(v) => arrays.push(Arc::new(Int64Array::from(v.clone()))),
-                GenericColBuf::F64(v) => arrays.push(Arc::new(Float64Array::from(v.clone()))),
+                GenericColBuf::Bool(v) => {
+                    let mut b = BooleanBuilder::with_capacity(n);
+                    for &x in v {
+                        b.append_option(x);
+                    }
+                    arrays.push(Arc::new(b.finish()));
+                }
+                GenericColBuf::I32(v) => {
+                    let mut b = Int32Builder::with_capacity(n);
+                    for &x in v {
+                        b.append_option(x);
+                    }
+                    arrays.push(Arc::new(b.finish()));
+                }
+                GenericColBuf::I64(v) => {
+                    let mut b = Int64Builder::with_capacity(n);
+                    for &x in v {
+                        b.append_option(x);
+                    }
+                    arrays.push(Arc::new(b.finish()));
+                }
+                GenericColBuf::U32(v) => {
+                    let mut b = UInt32Builder::with_capacity(n);
+                    for &x in v {
+                        b.append_option(x);
+                    }
+                    arrays.push(Arc::new(b.finish()));
+                }
+                GenericColBuf::U64(v) => {
+                    let mut b = UInt64Builder::with_capacity(n);
+                    for &x in v {
+                        b.append_option(x);
+                    }
+                    arrays.push(Arc::new(b.finish()));
+                }
+                GenericColBuf::F32(v) => {
+                    let mut b = Float32Builder::with_capacity(n);
+                    for &x in v {
+                        b.append_option(x);
+                    }
+                    arrays.push(Arc::new(b.finish()));
+                }
+                GenericColBuf::F64(v) => {
+                    let mut b = Float64Builder::with_capacity(n);
+                    for &x in v {
+                        b.append_option(x);
+                    }
+                    arrays.push(Arc::new(b.finish()));
+                }
+                GenericColBuf::Date32(v) => {
+                    let mut b = Date32Builder::with_capacity(n);
+                    for &x in v {
+                        b.append_option(x);
+                    }
+                    arrays.push(Arc::new(b.finish()));
+                }
+                GenericColBuf::Timestamp(u, v) => {
+                    let arr: ArrayRef = match u {
+                        TimeUnit::Second => {
+                            let mut b = TimestampSecondBuilder::with_capacity(n);
+                            for &x in v {
+                                b.append_option(x);
+                            }
+                            Arc::new(b.finish())
+                        }
+                        TimeUnit::Millisecond => {
+                            let mut b = TimestampMillisecondBuilder::with_capacity(n);
+                            for &x in v {
+                                b.append_option(x);
+                            }
+                            Arc::new(b.finish())
+                        }
+                        TimeUnit::Microsecond => {
+                            let mut b = TimestampMicrosecondBuilder::with_capacity(n);
+                            for &x in v {
+                                b.append_option(x);
+                            }
+                            Arc::new(b.finish())
+                        }
+                        TimeUnit::Nanosecond => {
+                            let mut b = TimestampNanosecondBuilder::with_capacity(n);
+                            for &x in v {
+                                b.append_option(x);
+                            }
+                            Arc::new(b.finish())
+                        }
+                    };
+                    arrays.push(arr);
+                }
+                GenericColBuf::Decimal128(p, s, v) => {
+                    let mut b = Decimal128Builder::with_capacity(n);
+                    for &x in v {
+                        b.append_option(x);
+                    }
+                    arrays.push(Arc::new(b.finish().with_precision_and_scale(*p, *s)?));
+                }
                 GenericColBuf::Str(v) => {
-                    let mut b = StringBuilder::with_capacity(v.len(), v.len() * 16);
+                    let mut b = StringBuilder::with_capacity(n, n * 16);
                     for s in v {
-                        b.append_value(s);
+                        b.append_option(s.as_deref());
                     }
                     arrays.push(Arc::new(b.finish()));
                 }
@@ -1362,6 +2228,7 @@ impl GenericParquetWriter {
             return Err(DataFrameError::Schema("writer already closed".into()));
         };
         w.write(&batch)?;
+        w.flush()?;
         for c in &mut self.cols {
             c.clear();
         }
@@ -1400,9 +2267,33 @@ pub fn read_parquet_to_json(path: &Path, max_rows: usize) -> Result<String, Data
                     serde_json::Value::Null
                 } else {
                     match field.data_type() {
+                        DataType::Boolean => col
+                            .as_any()
+                            .downcast_ref::<BooleanArray>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::Int8 => col
+                            .as_any()
+                            .downcast_ref::<Int8Array>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::Int16 => col
+                            .as_any()
+                            .downcast_ref::<Int16Array>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::Int32 => col
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
                         DataType::Int64 => col
                             .as_any()
                             .downcast_ref::<Int64Array>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::UInt8 => col
+                            .as_any()
+                            .downcast_ref::<UInt8Array>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::UInt16 => col
+                            .as_any()
+                            .downcast_ref::<UInt16Array>()
                             .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
                         DataType::UInt32 => col
                             .as_any()
@@ -1412,10 +2303,46 @@ pub fn read_parquet_to_json(path: &Path, max_rows: usize) -> Result<String, Data
                             .as_any()
                             .downcast_ref::<UInt64Array>()
                             .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::Float32 => col
+                            .as_any()
+                            .downcast_ref::<Float32Array>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
                         DataType::Float64 => col
                             .as_any()
                             .downcast_ref::<Float64Array>()
                             .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::Date32 => col
+                            .as_any()
+                            .downcast_ref::<Date32Array>()
+                            .map_or(serde_json::Value::Null, |a| {
+                                serde_json::Value::String(format_date32(a.value(r)))
+                            }),
+                        DataType::Date64 => col
+                            .as_any()
+                            .downcast_ref::<Date64Array>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::Timestamp(TimeUnit::Second, _) => col
+                            .as_any()
+                            .downcast_ref::<TimestampSecondArray>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::Timestamp(TimeUnit::Millisecond, _) => col
+                            .as_any()
+                            .downcast_ref::<TimestampMillisecondArray>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::Timestamp(TimeUnit::Microsecond, _) => col
+                            .as_any()
+                            .downcast_ref::<TimestampMicrosecondArray>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::Timestamp(TimeUnit::Nanosecond, _) => col
+                            .as_any()
+                            .downcast_ref::<TimestampNanosecondArray>()
+                            .map_or(serde_json::Value::Null, |a| serde_json::json!(a.value(r))),
+                        DataType::Decimal128(_, scale) => col
+                            .as_any()
+                            .downcast_ref::<Decimal128Array>()
+                            .map_or(serde_json::Value::Null, |a| {
+                                serde_json::Value::String(format_decimal128(a.value(r), *scale))
+                            }),
                         DataType::Utf8 => col
                             .as_any()
                             .downcast_ref::<StringArray>()

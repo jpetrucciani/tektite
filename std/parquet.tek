@@ -30,6 +30,14 @@ pub fn push_str(writer: i64, col_idx: i64, val: Str) -> i64 {
     return parquet_writer_push_str(writer, col_idx, val)
 }
 
+pub fn push_bool(writer: i64, col_idx: i64, val: i64) -> i64 {
+    return parquet_writer_push_bool(writer, col_idx, val)
+}
+
+pub fn push_null(writer: i64, col_idx: i64) -> i64 {
+    return parquet_writer_push_null(writer, col_idx)
+}
+
 pub fn flush(writer: i64) -> i64 {
     return parquet_writer_flush(writer)
 }
@@ -41,4 +49,15 @@ pub fn close(writer: i64) -> i64 {
 /// Read up to `max_rows` (`0` = all) from a Parquet file as a JSON array of row objects.
 pub fn read_json(path: Str, max_rows: i64) -> Str {
     return parquet_read_json(path, max_rows)
+}
+
+/// Read specific row groups (`rg_indices_csv`, e.g. `"0,2"` or `"1-3"`) and projected columns
+/// (`cols_csv`, or `""` for all) into a `ColumnarTable` handle (`std::df`).
+pub fn read_row_groups(path: Str, cols_csv: Str, rg_indices_csv: Str) -> i64 {
+    return parquet_read_row_groups(path, cols_csv, rg_indices_csv)
+}
+
+/// Read Parquet file schema & per-row-group row counts + min/max statistics as JSON.
+pub fn metadata_json(path: Str) -> Str {
+    return parquet_metadata_json(path)
 }

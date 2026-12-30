@@ -6,6 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-30
+
+### Added
+
+- **Handle-Based `ColumnarTable` / Arrow DataFrame Vectorized ABI (`std/df.tek`, `crates/tektite-runtime/src/{arrow_df.rs,arrow_df_ops.rs,stdlib_abi.rs}`, `crates/tektite-types/src/checker.rs`, `crates/tektite-mir/src/{lib.rs,analysis.rs}`, `crates/tektite-codegen-clif/src/{lib.rs,c_release.rs}`)**:
+  - Exposed opaque `i64` DataFrame handles backed directly by `arrow_df::ColumnarTable` + Rayon parallel morsel execution (`df_read_parquet`, `df_read_parquet_bytes` for zero-temp-file S3/HTTP range reads, `df_read_parquet_row_groups`, `df_read_csv`, `df_read_jsonl`, `df_free`, `df_row_count`, `df_col_count`, `df_schema_json`, `df_filter_cmp`, `df_hash_join` supporting `inner`/`left`/`right`/`full`/`semi`/`anti`, `df_group_agg` supporting `sum`/`avg`/`min`/`max`/`count`/`count_distinct`/`first`/`last`, multi-key parallel `df_sort`, `df_slice`, `df_col_stats` with min/max/nulls/distinct/quantiles/16-bin histogram, zero-JSON Apache Arrow IPC Stream export `df_to_arrow_ipc_buf`, and direct typed column getters `df_col_is_null`/`df_col_i64`/`df_col_f64`/`df_col_str`).
+- **Expanded Parquet Types, Nullability & Row-Group Pruning (`std/parquet.tek`, `crates/tektite-runtime/src/{arrow_df.rs,arrow_df_ops.rs,stdlib_abi.rs}`)**:
+  - Expanded `Column`, `GenericParquetWriter`, `collect_batches_limited`, and `read_parquet_to_json` to support `Boolean`, `Int8/16/32/64`, `UInt8/16/32/64`, `Float32/64`, `Date32`, `Date64`, `Timestamp(s/ms/us/ns)`, `Decimal128(p,s)`, and nullable values (`parquet_writer_push_null`, `parquet_writer_push_bool`), with explicit row-group flushing (`w.flush()`), `parquet_read_row_groups(path, cols_csv, rg_indices_csv)`, and `parquet_metadata_json(path)`.
+- **Binary-Safe `ByteBuf` LZ4 Compression & `Bytes` Bridges (`std/lz4.tek`, `crates/tektite-runtime-core/src/core_abi.rs`, `crates/tektite-runtime/src/stdlib_abi.rs`, `crates/tektite-codegen-clif/src/{lib.rs,c_release.rs}`)**:
+  - Added lossless binary-safe `lz4_compress_buf(src, off, len, dst)`, `lz4_decompress_buf(src, off, len, dst)`, `buf_from_bytes(b)`, and `bytes_from_buf(buf, off, len)` across JIT and C11 `--release` (via `*_raw` zero-UTF-8-loss bridges).
+- **WASM Linear-Memory Load/Store Helpers (`crates/tektite-codegen-clif/src/wasm_emit.rs`, `crates/tektite-types/src/checker.rs`, `crates/tektite-mir/src/analysis.rs`)**:
+  - Added single-instruction inline WASM linear-memory intrinsics (`mem_load_u8`, `mem_load_u16`, `mem_load_u32`, `mem_load_i32`, `mem_load_i64`, `mem_load_f32`, `mem_load_f64`, `mem_store_u8`, `mem_store_u32`, `mem_store_i64`, `mem_store_f64`, `mem_str_slice`, `mem_alloc`) for zero-copy `ArrayBuffer` / Arrow / FAC1 frame decoding directly inside `--target=wasm32`.
+- **Safe Non-`SysRaw` Browser URL Opener (`std/sys.tek`, `crates/tektite-runtime-core/src/{posix_sys.rs,core_abi.rs}`, `crates/tektite-runtime/src/stdlib_abi.rs`)**:
+  - Added `sys_open_url(url)` (`std::sys::open_url`) strictly validating `http://`/`https://` URLs with no control/quote characters and spawning `xdg-open` / `open` / `cmd /C start` without requiring `SysRaw` capability grants.
+- **Full-Language Browser WASM Target (`--target=wasm32-c11` / `--target=wasm32-browser`) (`crates/tektite-codegen-clif/src/{c_release.rs,linker.rs,c_runtime/wasm32_rt.c,c_runtime/buf_arr.h,c_runtime/sync_closures.h}`, `crates/tektite-cli/src/main.rs`, `crates/tektite-cli/tests/testing_framework.rs`)**:
+  - Added `--target=wasm32-c11` (alias `--target=wasm32-browser`) lowering full Tektite applications—including `Struct`, `Enum`, `IntArr`, `ByteBuf`, `svec`/`smap`, closures, `f"..."` strings, `main()`, and `export(c)` entry points—through the sharded C11 emitter + `zig cc -target wasm32-wasi -mexec-model=reactor` (with `emcc` fallback, BLAKE3 shard object caching, 4 MiB stack, and 512 MiB max linear memory) to a stripped `<out>.wasm` reactor module plus a zero-dependency ES Module loader (`<out>.js`).
+  - Added self-contained `crates/tektite-codegen-clif/src/c_runtime/wasm32_rt.c` providing UTF-8 string pool (`tk_rt_str_*` + `tk_fstr_*`), `sbuf`/`svec`/`smap`, stdout/stderr capture & live JS streaming (`onStdout`/`onStderr`), in-memory virtual filesystem (`MemFS` with JS `writeFile`/`readFile`/`readFileText`/`clearFiles` + Tektite `fs_*`), CLI `argv`/`env`, pure-C11 Base64 / FIPS SHA-256 / HMAC-SHA256 / CSPRNG, browser-sandbox stubs for POSIX/net/SQLite/PG/Redis/proc, and a zero-bloat native V8/browser `RegExp` bridge (`tk_js_regex_*` with UTF-8 ↔ UTF-16 byte-span mapping and Python `(?P<name>...)` / `\A` / `\Z` / `\z` translation).
+  - Verified end-to-end on the entire unmodified `snek` Python 3.13 VM + Compiler + GC + `CapabilitySet` + stdlib (1,013 functions → **`1.5 MiB` gzipped** / `6.4 MiB` raw, `0` WASM signature mismatches, **`28 ms`** V8 cold boot, `re` lookaround/backref, `json`/`hashlib`, MemFS `import`, `snek sandbox --sim-seed --json`, and `--fuel` termination) plus automated test `v047_wasm32_c11_structs_containers_memfs_and_v8_regex`.
+- **Lazy Lookaround & Backreference Support in `regex_compile` via `fancy-regex` Fallback (`Cargo.toml`, `crates/tektite-runtime/{Cargo.toml,src/stdlib_abi.rs}`, `crates/tektite-cli/tests/testing_framework.rs`)**:
+  - Upgraded `tektite-runtime`'s `CompiledRegex` to keep linear-time `regex::Regex` + `FastLinearRegex` as the zero-overhead primary engine and transparently fall back to `fancy-regex` whenever a pattern uses lookaheads (`(?=...)`, `(?!...)`), lookbehinds (`(?<=...)`, `(?<!...)`), or backreferences (`\1`) across all 13 `tk_rt_regex_*` builtins, with anchored lookbehind `\G(?:...)` prefix inspection.
+  - Syntax-validates lookaround/backref patterns immediately at `regex_compile` time via `fancy_regex::Expr::parse_tree` and compiles the full `fancy_regex::Regex` lazily on first match (`OnceLock`), eliminating cold-import latency for unused module-level lookaround patterns (e.g. `jinja2` + `bs4`).
+
+### Fixed
+
+- **WebSocket Idle Read-Timeout Inheritance (`crates/tektite-runtime-core/src/{app_platform_core.rs,core_abi.rs}`, `crates/tektite-runtime/src/stdlib_abi.rs`, `crates/tektite-codegen-clif/src/{lib.rs,c_release.rs}`)**:
+  - Cleared the inherited 5-second HTTP request socket read timeout (`c.stream.set_read_timeout(None)`) in `web_ws_accept` upon completing the `101 Switching Protocols` handshake so idle WebSockets stay open indefinitely, and added configurable `web_ws_set_timeout(conn_id, ms)` (`ms <= 0` disables timeout).
+
 ## [0.4.7] - 2026-12-30
 
 ### Fixed

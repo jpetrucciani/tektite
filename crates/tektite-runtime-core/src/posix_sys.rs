@@ -2181,6 +2181,51 @@ pub fn sha1_digest_20(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Safe, scoped non-`SysRaw` browser launcher restricted strictly to `http://` and `https://` URLs.
+/// Rejects any other scheme, control characters (NUL/CR/LF), or URLs > 4096 bytes.
+/// Returns `1` if the OS opener was spawned successfully, `0` otherwise.
+pub fn sys_open_url(url: &str) -> i64 {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return 0;
+    }
+    let lower_prefix = trimmed.get(..8).unwrap_or(trimmed).to_ascii_lowercase();
+    if !(lower_prefix.starts_with("http://") || lower_prefix.starts_with("https://")) {
+        return 0;
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b' ' || b == b'"' || b == b'\'' || b == b'`')
+    {
+        return 0;
+    }
+    if std::env::var_os("TEKTITE_OPEN_URL_DRY_RUN").is_some_and(|v| v != "0" && !v.is_empty()) {
+        return 1;
+    }
+    #[cfg(target_os = "macos")]
+    let spawn_res = std::process::Command::new("open")
+        .arg(trimmed)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    #[cfg(target_os = "windows")]
+    let spawn_res = std::process::Command::new("cmd")
+        .args(["/C", "start", "", trimmed])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let spawn_res = std::process::Command::new("xdg-open")
+        .arg(trimmed)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    i64::from(spawn_res.is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

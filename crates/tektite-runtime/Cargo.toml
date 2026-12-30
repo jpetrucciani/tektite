@@ -11,7 +11,9 @@ crate-type = ["rlib", "staticlib"]
 aho-corasick = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
+arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
+bytes = { workspace = true }
 blake3 = { workspace = true }
 flate2 = { workspace = true }
 lz4_flex = { workspace = true }
@@ -19,6 +21,7 @@ memchr = { workspace = true }
 memmap2 = { workspace = true }
 parquet = { workspace = true }
 rayon = { workspace = true }
+fancy-regex = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }

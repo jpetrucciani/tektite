@@ -15,3 +15,13 @@ pub fn lz4_pack(data: Bytes) -> Bytes {
 pub fn lz4_unpack(data: Bytes) -> Bytes {
     return lz4_decompress(data)
 }
+
+/// Binary-safe LZ4 compression directly between `ByteBuf` handles (`src[off..off+len]` -> appended to `dst`).
+pub fn compress_buf(src: i64, off: i64, len: i64, dst: i64) -> i64 {
+    return lz4_compress_buf(src, off, len, dst)
+}
+
+/// Binary-safe LZ4 decompression directly between `ByteBuf` handles (`src[off..off+len]` -> appended to `dst`).
+pub fn decompress_buf(src: i64, off: i64, len: i64, dst: i64) -> i64 {
+    return lz4_decompress_buf(src, off, len, dst)
+}

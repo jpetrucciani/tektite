@@ -3499,6 +3499,10 @@ mod web_platform_abi {
         crate::app_platform_core::web_ws_accept(conn)
     }
     #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_web_ws_set_timeout(conn: i64, ms: i64) -> i64 {
+        crate::app_platform_core::web_ws_set_timeout(conn, ms)
+    }
+    #[unsafe(no_mangle)]
     pub extern "C" fn tk_rt_web_ws_recv(conn: i64) -> i64 {
         insert_str(crate::app_platform_core::web_ws_recv(conn))
     }
@@ -6588,6 +6592,97 @@ pub extern "C" fn tk_rt_lz4_compress(b: i64) -> i64 {
 pub extern "C" fn tk_rt_lz4_decompress(b: i64) -> i64 {
     let bytes = get_bytes(b).unwrap_or_default();
     insert_bytes(crate::media_formats::lz4_decompress(&bytes))
+}
+
+/// # Safety
+/// `src_ptr` must be valid for `src_len` readable bytes; `dst_ptr` valid for `dst_cap` writable bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_lz4_compress_raw(
+    src_ptr: *const u8,
+    src_len: i64,
+    dst_ptr: *mut u8,
+    dst_cap: i64,
+) -> i64 {
+    if src_len < 0 || (src_len > 0 && src_ptr.is_null()) || dst_cap < 0 {
+        return -1;
+    }
+    let slice = if src_len == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller verified `src_ptr` and `src_len`.
+        unsafe { std::slice::from_raw_parts(src_ptr, src_len as usize) }
+    };
+    let out = crate::media_formats::lz4_compress(slice);
+    let need = out.len() as i64;
+    if !dst_ptr.is_null() && dst_cap >= need && need > 0 {
+        // SAFETY: Caller provided writable `dst_ptr` with capacity >= `need`.
+        unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), dst_ptr, out.len()) };
+    }
+    need
+}
+
+/// # Safety
+/// `src_ptr` must be valid for `src_len` readable bytes; `dst_ptr` valid for `dst_cap` writable bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_lz4_decompress_raw(
+    src_ptr: *const u8,
+    src_len: i64,
+    dst_ptr: *mut u8,
+    dst_cap: i64,
+) -> i64 {
+    if src_len < 4 || src_ptr.is_null() || dst_cap < 0 {
+        return -1;
+    }
+    // SAFETY: Caller verified `src_ptr` and `src_len >= 4`.
+    let slice = unsafe { std::slice::from_raw_parts(src_ptr, src_len as usize) };
+    let expected = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+    let out = crate::media_formats::lz4_decompress(slice);
+    if expected > 0 && out.len() != expected {
+        return -1;
+    }
+    let need = out.len() as i64;
+    if !dst_ptr.is_null() && dst_cap >= need && need > 0 {
+        // SAFETY: Caller provided writable `dst_ptr` with capacity >= `need`.
+        unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), dst_ptr, out.len()) };
+    }
+    need
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` readable bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_bytes_from_raw(ptr: *const u8, len: i64) -> i64 {
+    if len < 0 || (len > 0 && ptr.is_null()) {
+        return insert_bytes(Vec::new());
+    }
+    let slice = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller verified `ptr` and `len`.
+        unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+    };
+    insert_bytes(slice.to_vec())
+}
+
+/// # Safety
+/// `dst_ptr` must be valid for `dst_cap` writable bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_bytes_copy_raw(b: i64, dst_ptr: *mut u8, dst_cap: i64) -> i64 {
+    let Some(bytes) = get_bytes(b) else {
+        return -1;
+    };
+    let need = bytes.len() as i64;
+    if !dst_ptr.is_null() && dst_cap >= need && need > 0 {
+        // SAFETY: Caller provided writable `dst_ptr` with capacity >= `need`.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, bytes.len()) };
+    }
+    need
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_open_url(url: i64) -> i64 {
+    let u = get_str(url).unwrap_or_default();
+    crate::posix_sys::sys_open_url(&u)
 }
 
 #[unsafe(no_mangle)]

@@ -23,7 +23,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.7"
+version = "0.4.8"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -62,9 +62,12 @@ memmap2 = "0.9"
 object = { version = "0.37", features = ["write", "elf", "macho", "coff", "read"] }
 arrow-array = "60.2"
 arrow-buffer = "60.2"
+arrow-ipc = "60.2"
 arrow-schema = "60.2"
+bytes = "1"
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd", "flate2-zlib-rs", "lz4"] }
 rayon = "1.11"
+fancy-regex = "0.19"
 regex = "1.12"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "json"] }
 ring = "0.17"

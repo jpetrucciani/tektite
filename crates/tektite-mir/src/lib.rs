@@ -4307,6 +4307,20 @@ impl<'a> MirBuilder<'a> {
                         });
                         return (r, MirType::Str);
                     }
+                    if fname == "df_col_f64" && args.len() == 3 {
+                        let (a0, _) = self.lower_expr(&args[0].value);
+                        let (a1, _) = self.lower_expr(&args[1].value);
+                        let (a2, _) = self.lower_expr(&args[2].value);
+                        let raw = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::Call {
+                            dst: Some(raw),
+                            callee: "df_col_f64_bits".to_string(),
+                            args: vec![a0, a1, a2],
+                        });
+                        let r = self.new_vreg(MirType::F64);
+                        self.push_inst(MirInst::I64ToF64Bits(r, raw));
+                        return (r, MirType::F64);
+                    }
                     if fname == "str_to_f64"
                         && let Some(arg0) = args.first()
                     {

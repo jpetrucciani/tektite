@@ -1,0 +1,84 @@
+//! std::df — Handle-based ColumnarTable / Arrow DataFrame vectorized analytics ABI.
+//!
+//! All tables are opaque `i64` handles backed by `arrow_df::ColumnarTable` + Rayon
+//! parallel morsel execution. Free tables with `df::free(tbl)` when no longer needed.
+
+pub fn read_parquet(path: Str, cols_csv: Str, max_rows: i64) -> i64 {
+    return df_read_parquet(path, cols_csv, max_rows)
+}
+
+pub fn read_parquet_bytes(buf: i64, cols_csv: Str, max_rows: i64) -> i64 {
+    return df_read_parquet_bytes(buf, cols_csv, max_rows)
+}
+
+pub fn read_parquet_row_groups(path: Str, cols_csv: Str, rg_indices_csv: Str) -> i64 {
+    return df_read_parquet_row_groups(path, cols_csv, rg_indices_csv)
+}
+
+pub fn read_csv(path: Str, max_rows: i64) -> i64 {
+    return df_read_csv(path, max_rows)
+}
+
+pub fn read_jsonl(path: Str, max_rows: i64) -> i64 {
+    return df_read_jsonl(path, max_rows)
+}
+
+pub fn free(tbl: i64) -> i64 {
+    return df_free(tbl)
+}
+
+pub fn row_count(tbl: i64) -> i64 {
+    return df_row_count(tbl)
+}
+
+pub fn col_count(tbl: i64) -> i64 {
+    return df_col_count(tbl)
+}
+
+pub fn schema_json(tbl: i64) -> Str {
+    return df_schema_json(tbl)
+}
+
+pub fn filter_cmp(tbl: i64, col: Str, op: Str, val: Str) -> i64 {
+    return df_filter_cmp(tbl, col, op, val)
+}
+
+pub fn hash_join(left: i64, right: i64, left_col: Str, right_col: Str, join_type: Str) -> i64 {
+    return df_hash_join(left, right, left_col, right_col, join_type)
+}
+
+pub fn group_agg(tbl: i64, group_cols: Str, aggs_spec: Str) -> i64 {
+    return df_group_agg(tbl, group_cols, aggs_spec)
+}
+
+pub fn sort(tbl: i64, order_spec: Str) -> i64 {
+    return df_sort(tbl, order_spec)
+}
+
+pub fn slice(tbl: i64, offset: i64, limit: i64) -> i64 {
+    return df_slice(tbl, offset, limit)
+}
+
+pub fn col_stats(tbl: i64, col: Str) -> Str {
+    return df_col_stats(tbl, col)
+}
+
+pub fn to_arrow_ipc_buf(tbl: i64, offset: i64, limit: i64, out_buf: i64) -> i64 {
+    return df_to_arrow_ipc_buf(tbl, offset, limit, out_buf)
+}
+
+pub fn col_is_null(tbl: i64, col: Str, row: i64) -> i64 {
+    return df_col_is_null(tbl, col, row)
+}
+
+pub fn col_i64(tbl: i64, col: Str, row: i64) -> i64 {
+    return df_col_i64(tbl, col, row)
+}
+
+pub fn col_f64(tbl: i64, col: Str, row: i64) -> f64 {
+    return df_col_f64(tbl, col, row)
+}
+
+pub fn col_str(tbl: i64, col: Str, row: i64) -> Str {
+    return df_col_str(tbl, col, row)
+}

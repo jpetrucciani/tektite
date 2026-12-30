@@ -2345,6 +2345,40 @@ pub extern "C" fn tk_rt_parquet_writer_close(w_id: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_parquet_writer_push_bool(w_id: i64, col_idx: i64, val: i64) -> i64 {
+    if col_idx < 0 {
+        return -1;
+    }
+    if let Ok(mut tbl) = parquet_writers().lock()
+        && let Some(w) = tbl.get_mut(&w_id)
+    {
+        return if w.push_bool(col_idx as usize, val != 0).is_ok() {
+            1
+        } else {
+            -1
+        };
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_parquet_writer_push_null(w_id: i64, col_idx: i64) -> i64 {
+    if col_idx < 0 {
+        return -1;
+    }
+    if let Ok(mut tbl) = parquet_writers().lock()
+        && let Some(w) = tbl.get_mut(&w_id)
+    {
+        return if w.push_null(col_idx as usize).is_ok() {
+            1
+        } else {
+            -1
+        };
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_parquet_read_json(path_id: i64, max_rows: i64) -> i64 {
     let Some(path) = get_str_cloned(path_id) else {
         return insert_str("[]".to_string());
@@ -2353,6 +2387,367 @@ pub extern "C" fn tk_rt_parquet_read_json(path_id: i64, max_rows: i64) -> i64 {
     let json = crate::arrow_df::read_parquet_to_json(std::path::Path::new(&path), limit)
         .unwrap_or_else(|_| "[]".to_string());
     insert_str(json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_parquet_metadata_json(path_id: i64) -> i64 {
+    let Some(path) = get_str_cloned(path_id) else {
+        return insert_str("{}".to_string());
+    };
+    let json = crate::arrow_df::parquet_metadata_json(std::path::Path::new(&path))
+        .unwrap_or_else(|_| "{}".to_string());
+    insert_str(json)
+}
+
+// ---------- Handle-Based ColumnarTable / DataFrame Vectorized ABI ----------
+
+static DF_TABLES: OnceLock<RwLock<HashMap<i64, std::sync::Arc<crate::arrow_df::ColumnarTable>>>> =
+    OnceLock::new();
+static NEXT_DF_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
+fn df_tables() -> &'static RwLock<HashMap<i64, std::sync::Arc<crate::arrow_df::ColumnarTable>>> {
+    DF_TABLES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn insert_df(tbl: crate::arrow_df::ColumnarTable) -> i64 {
+    let id = NEXT_DF_ID.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut map) = df_tables().write() {
+        map.insert(id, std::sync::Arc::new(tbl));
+        id
+    } else {
+        0
+    }
+}
+
+fn get_df(id: i64) -> Option<std::sync::Arc<crate::arrow_df::ColumnarTable>> {
+    if id <= 0 {
+        return None;
+    }
+    df_tables().read().ok()?.get(&id).cloned()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_read_parquet(path_id: i64, cols_id: i64, max_rows: i64) -> i64 {
+    let Some(path) = get_str_cloned(path_id) else {
+        return 0;
+    };
+    let cols = get_str_cloned(cols_id).unwrap_or_default();
+    let lim = if max_rows > 0 { max_rows as usize } else { 0 };
+    match crate::arrow_df::ColumnarTable::read_parquet_opts(
+        std::path::Path::new(&path),
+        &cols,
+        None,
+        lim,
+    ) {
+        Ok(tbl) => insert_df(tbl),
+        Err(_) => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_read_parquet_row_groups(path_id: i64, cols_id: i64, rg_id: i64) -> i64 {
+    let Some(path) = get_str_cloned(path_id) else {
+        return 0;
+    };
+    let cols = get_str_cloned(cols_id).unwrap_or_default();
+    let rgs = get_str_cloned(rg_id).unwrap_or_default();
+    match crate::arrow_df::ColumnarTable::read_parquet_opts(
+        std::path::Path::new(&path),
+        &cols,
+        Some(&rgs),
+        0,
+    ) {
+        Ok(tbl) => insert_df(tbl),
+        Err(_) => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_parquet_read_row_groups(path_id: i64, cols_id: i64, rg_id: i64) -> i64 {
+    tk_rt_df_read_parquet_row_groups(path_id, cols_id, rg_id)
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` readable bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_df_read_parquet_raw(
+    ptr: *const u8,
+    len: i64,
+    cols_id: i64,
+    max_rows: i64,
+) -> i64 {
+    if len <= 0 || ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller verified `ptr` and `len`.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    let cols = get_str_cloned(cols_id).unwrap_or_default();
+    let lim = if max_rows > 0 { max_rows as usize } else { 0 };
+    match crate::arrow_df::ColumnarTable::read_parquet_bytes(bytes, &cols, lim) {
+        Ok(tbl) => insert_df(tbl),
+        Err(_) => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_read_parquet_bytes(buf_h: i64, cols_id: i64, max_rows: i64) -> i64 {
+    let raw = buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&buf_h).cloned())
+        .or_else(|| crate::composite::get_bytes_cloned(buf_h));
+    let Some(bytes) = raw else {
+        return 0;
+    };
+    let cols = get_str_cloned(cols_id).unwrap_or_default();
+    let lim = if max_rows > 0 { max_rows as usize } else { 0 };
+    match crate::arrow_df::ColumnarTable::read_parquet_bytes(&bytes, &cols, lim) {
+        Ok(tbl) => insert_df(tbl),
+        Err(_) => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_read_csv(path_id: i64, max_rows: i64) -> i64 {
+    let Some(path) = get_str_cloned(path_id) else {
+        return 0;
+    };
+    let lim = if max_rows > 0 { max_rows as usize } else { 0 };
+    match crate::arrow_df::ColumnarTable::read_csv(std::path::Path::new(&path), lim) {
+        Ok(tbl) => insert_df(tbl),
+        Err(_) => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_read_jsonl(path_id: i64, max_rows: i64) -> i64 {
+    let Some(path) = get_str_cloned(path_id) else {
+        return 0;
+    };
+    let lim = if max_rows > 0 { max_rows as usize } else { 0 };
+    match crate::arrow_df::ColumnarTable::read_jsonl(std::path::Path::new(&path), lim) {
+        Ok(tbl) => insert_df(tbl),
+        Err(_) => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_free(tbl_id: i64) -> i64 {
+    df_tables()
+        .write()
+        .map(|mut m| i64::from(m.remove(&tbl_id).is_some()))
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_row_count(tbl_id: i64) -> i64 {
+    get_df(tbl_id).map_or(-1, |t| t.row_count() as i64)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_col_count(tbl_id: i64) -> i64 {
+    get_df(tbl_id).map_or(-1, |t| t.columns.len() as i64)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_schema_json(tbl_id: i64) -> i64 {
+    let json = get_df(tbl_id).map_or_else(|| "[]".to_string(), |t| t.schema_json());
+    insert_str(json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_filter_cmp(tbl_id: i64, col_id: i64, op_id: i64, val_id: i64) -> i64 {
+    let Some(tbl) = get_df(tbl_id) else {
+        return 0;
+    };
+    let col = get_str_cloned(col_id).unwrap_or_default();
+    let op = get_str_cloned(op_id).unwrap_or_default();
+    let val = get_str_cloned(val_id).unwrap_or_default();
+    match tbl.filter_cmp(&col, &op, &val) {
+        Ok(out) => insert_df(out),
+        Err(_) => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_hash_join(
+    left_id: i64,
+    right_id: i64,
+    left_col_id: i64,
+    right_col_id: i64,
+    join_type_id: i64,
+) -> i64 {
+    let (Some(left), Some(right)) = (get_df(left_id), get_df(right_id)) else {
+        return 0;
+    };
+    let lc = get_str_cloned(left_col_id).unwrap_or_default();
+    let rc = get_str_cloned(right_col_id).unwrap_or_default();
+    let jt = get_str_cloned(join_type_id).unwrap_or_else(|| "inner".to_string());
+    match left.hash_join(&right, &lc, &rc, &jt) {
+        Ok(out) => insert_df(out),
+        Err(_) => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_group_agg(tbl_id: i64, group_cols_id: i64, aggs_spec_id: i64) -> i64 {
+    let Some(tbl) = get_df(tbl_id) else {
+        return 0;
+    };
+    let gc = get_str_cloned(group_cols_id).unwrap_or_default();
+    let ag = get_str_cloned(aggs_spec_id).unwrap_or_default();
+    match tbl.group_agg(&gc, &ag) {
+        Ok(out) => insert_df(out),
+        Err(_) => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_sort(tbl_id: i64, order_spec_id: i64) -> i64 {
+    let Some(tbl) = get_df(tbl_id) else {
+        return 0;
+    };
+    let spec = get_str_cloned(order_spec_id).unwrap_or_default();
+    match tbl.sort_by_spec(&spec) {
+        Ok(out) => insert_df(out),
+        Err(_) => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_slice(tbl_id: i64, offset: i64, limit: i64) -> i64 {
+    let Some(tbl) = get_df(tbl_id) else {
+        return 0;
+    };
+    let off = if offset > 0 { offset as usize } else { 0 };
+    let lim = if limit > 0 { limit as usize } else { 0 };
+    insert_df(tbl.slice(off, lim))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_col_stats(tbl_id: i64, col_id: i64) -> i64 {
+    let Some(tbl) = get_df(tbl_id) else {
+        return insert_str("{}".to_string());
+    };
+    let col = get_str_cloned(col_id).unwrap_or_default();
+    let json = tbl
+        .col_stats_json(&col)
+        .unwrap_or_else(|_| "{}".to_string());
+    insert_str(json)
+}
+
+/// # Safety
+/// `dst_ptr` must be valid for `dst_cap` writable bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_df_to_arrow_ipc_raw(
+    tbl_id: i64,
+    offset: i64,
+    limit: i64,
+    dst_ptr: *mut u8,
+    dst_cap: i64,
+) -> i64 {
+    let Some(tbl) = get_df(tbl_id) else {
+        return -1;
+    };
+    if dst_cap < 0 {
+        return -1;
+    }
+    let off = if offset > 0 { offset as usize } else { 0 };
+    let lim = if limit > 0 { limit as usize } else { 0 };
+    let Ok(bytes) = tbl.to_arrow_ipc_bytes(off, lim) else {
+        return -1;
+    };
+    let need = bytes.len() as i64;
+    if !dst_ptr.is_null() && dst_cap >= need && need > 0 {
+        // SAFETY: Caller verified writable `dst_ptr` with capacity >= `need`.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, bytes.len()) };
+    }
+    need
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_to_arrow_ipc_buf(
+    tbl_id: i64,
+    offset: i64,
+    limit: i64,
+    out_buf_h: i64,
+) -> i64 {
+    let Some(tbl) = get_df(tbl_id) else {
+        return -1;
+    };
+    let off = if offset > 0 { offset as usize } else { 0 };
+    let lim = if limit > 0 { limit as usize } else { 0 };
+    let Ok(bytes) = tbl.to_arrow_ipc_bytes(off, lim) else {
+        return -1;
+    };
+    let Ok(mut btbl) = buf_table().lock() else {
+        return -1;
+    };
+    let Some(dst) = btbl.get_mut(&out_buf_h) else {
+        return -1;
+    };
+    dst.extend_from_slice(&bytes);
+    bytes.len() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_col_is_null(tbl_id: i64, col_id: i64, row: i64) -> i64 {
+    if row < 0 {
+        return 1;
+    }
+    let Some(tbl) = get_df(tbl_id) else {
+        return 1;
+    };
+    let col = get_str_cloned(col_id).unwrap_or_default();
+    match tbl.column(&col) {
+        Some(c) => i64::from(!c.is_valid(row as usize)),
+        None => 1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_col_i64(tbl_id: i64, col_id: i64, row: i64) -> i64 {
+    if row < 0 {
+        return 0;
+    }
+    let Some(tbl) = get_df(tbl_id) else {
+        return 0;
+    };
+    let col = get_str_cloned(col_id).unwrap_or_default();
+    tbl.column(&col)
+        .and_then(|c| c.get_i64(row as usize))
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_col_f64_bits(tbl_id: i64, col_id: i64, row: i64) -> i64 {
+    if row < 0 {
+        return 0.0_f64.to_bits() as i64;
+    }
+    let Some(tbl) = get_df(tbl_id) else {
+        return 0.0_f64.to_bits() as i64;
+    };
+    let col = get_str_cloned(col_id).unwrap_or_default();
+    tbl.column(&col)
+        .and_then(|c| c.get_f64(row as usize))
+        .unwrap_or(0.0)
+        .to_bits() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_col_str(tbl_id: i64, col_id: i64, row: i64) -> i64 {
+    if row < 0 {
+        return insert_str_slice("");
+    }
+    let Some(tbl) = get_df(tbl_id) else {
+        return insert_str_slice("");
+    };
+    let col = get_str_cloned(col_id).unwrap_or_default();
+    let s = tbl
+        .column(&col)
+        .and_then(|c| c.get_str(row as usize))
+        .unwrap_or_default();
+    insert_str(s)
 }
 
 /// Serialize a key-value integer pair into compact JSON `{"<key>":<val>}` (`derive(Json)` helper).
@@ -5624,23 +6019,65 @@ impl FastLinearRegex {
     }
 }
 
+enum RegexEngine {
+    Linear(regex::Regex),
+    /// Syntax-validated via `fancy_regex::Expr::parse_tree` at `regex_compile` time and
+    /// compiled lazily on first match so unused module-level lookaround patterns cost ~0ms at import.
+    FancyLazy(OnceLock<Option<Box<fancy_regex::Regex>>>),
+}
+
+enum AnchoredEngine {
+    Linear(regex::Regex),
+    /// `\G(?:...)` evaluated via `find_from_pos(s, sp)` / `captures_from_pos(s, sp)` so
+    /// lookbehinds (`(?<=...)` / `(?<!...)`) see the full prefix `s[..sp]`.
+    FancyAtPos(Box<fancy_regex::Regex>),
+}
+
 struct CompiledRegex {
-    re: regex::Regex,
+    engine: RegexEngine,
     fast: Option<FastLinearRegex>,
     pattern: String,
-    anchored: OnceLock<Option<regex::Regex>>,
+    anchored: OnceLock<Option<AnchoredEngine>>,
 }
 
 impl CompiledRegex {
     #[inline]
-    fn anchored_re(&self) -> Option<&regex::Regex> {
+    fn fancy_engine(&self) -> Option<&fancy_regex::Regex> {
+        let RegexEngine::FancyLazy(cell) = &self.engine else {
+            return None;
+        };
+        cell.get_or_init(|| {
+            fancy_regex::RegexBuilder::new(&self.pattern)
+                .delegate_size_limit(4 * 1024 * 1024)
+                .backtrack_limit(1_000_000)
+                .build()
+                .ok()
+                .map(Box::new)
+        })
+        .as_deref()
+    }
+
+    #[inline]
+    fn anchored_engine(&self) -> Option<&AnchoredEngine> {
         self.anchored
-            .get_or_init(|| {
-                let pat = format!("\\A(?:{})", self.pattern);
-                regex::RegexBuilder::new(&pat)
-                    .size_limit(4 * 1024 * 1024)
-                    .build()
-                    .ok()
+            .get_or_init(|| match &self.engine {
+                RegexEngine::Linear(_) => {
+                    let pat = format!("\\A(?:{})", self.pattern);
+                    regex::RegexBuilder::new(&pat)
+                        .size_limit(4 * 1024 * 1024)
+                        .build()
+                        .ok()
+                        .map(AnchoredEngine::Linear)
+                }
+                RegexEngine::FancyLazy(_) => {
+                    let pat = format!("\\G(?:{})", self.pattern);
+                    fancy_regex::RegexBuilder::new(&pat)
+                        .delegate_size_limit(4 * 1024 * 1024)
+                        .backtrack_limit(1_000_000)
+                        .build()
+                        .ok()
+                        .map(|r| AnchoredEngine::FancyAtPos(Box::new(r)))
+                }
             })
             .as_ref()
     }
@@ -5687,14 +6124,27 @@ fn with_regex<R>(re_id: i64, f: impl FnOnce(&CompiledRegex) -> R) -> Option<R> {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_regex_compile(pat: i64) -> i64 {
     let compiled = with_str(pat, |p| {
-        let re = regex::RegexBuilder::new(p)
+        if let Ok(re) = regex::RegexBuilder::new(p)
             .size_limit(4 * 1024 * 1024)
             .build()
-            .ok()?;
-        let fast = FastLinearRegex::try_compile(p);
+        {
+            let fast = FastLinearRegex::try_compile(p);
+            return Some(CompiledRegex {
+                engine: RegexEngine::Linear(re),
+                fast,
+                pattern: p.to_string(),
+                anchored: OnceLock::new(),
+            });
+        }
+        // Fallback to `fancy-regex` for lookaheads/lookbehinds (`(?=...)`, `(?!...)`,
+        // `(?<=...)`, `(?<!...)`) and backreferences (`\1`) while keeping linear-time
+        // `regex::Regex` as the primary zero-overhead engine.
+        // Validate syntax immediately via `Expr::parse_tree` and compile lazily on first match
+        // so unused module-level lookaround patterns (e.g. jinja2/bs4 imports) add ~0ms overhead.
+        fancy_regex::Expr::parse_tree(p).ok()?;
         Some(CompiledRegex {
-            re,
-            fast,
+            engine: RegexEngine::FancyLazy(OnceLock::new()),
+            fast: None,
             pattern: p.to_string(),
             anchored: OnceLock::new(),
         })
@@ -5722,7 +6172,13 @@ pub extern "C" fn tk_rt_regex_is_match(re_id: i64, text: i64) -> i64 {
             {
                 return i64::from(res.is_some());
             }
-            i64::from(cre.re.is_match(s))
+            match &cre.engine {
+                RegexEngine::Linear(re) => i64::from(re.is_match(s)),
+                RegexEngine::FancyLazy(_) => i64::from(
+                    cre.fancy_engine()
+                        .is_some_and(|fre| fre.is_match(s).unwrap_or(false)),
+                ),
+            }
         })
         .unwrap_or(0)
     })
@@ -5746,7 +6202,13 @@ pub unsafe extern "C" fn tk_rt_regex_is_match_raw(re_id: i64, ptr: *const u8, le
         let Ok(s) = std::str::from_utf8(bytes) else {
             return 0;
         };
-        i64::from(cre.re.is_match(s))
+        match &cre.engine {
+            RegexEngine::Linear(re) => i64::from(re.is_match(s)),
+            RegexEngine::FancyLazy(_) => i64::from(
+                cre.fancy_engine()
+                    .is_some_and(|fre| fre.is_match(s).unwrap_or(false)),
+            ),
+        }
     })
     .unwrap_or(0)
 }
@@ -5754,7 +6216,14 @@ pub unsafe extern "C" fn tk_rt_regex_is_match_raw(re_id: i64, ptr: *const u8, le
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_regex_find(re_id: i64, text: i64) -> i64 {
     let found = with_regex(re_id, |cre| {
-        with_str(text, |s| cre.re.find(s).map(|m| m.as_str().to_string())).flatten()
+        with_str(text, |s| match &cre.engine {
+            RegexEngine::Linear(re) => re.find(s).map(|m| m.as_str().to_string()),
+            RegexEngine::FancyLazy(_) => cre
+                .fancy_engine()
+                .and_then(|fre| fre.find(s).ok().flatten())
+                .map(|m| m.as_str().to_string()),
+        })
+        .flatten()
     })
     .flatten();
     match found {
@@ -5776,9 +6245,17 @@ pub extern "C" fn tk_rt_regex_find_bounds(re_id: i64, text: i64, start: i64) -> 
             {
                 return res.map_or(-1, |(a, b)| ((a as i64) << 32) | ((b as i64) & 0xFFFF_FFFF));
             }
-            cre.re.find_at(s, off).map_or(-1, |m| {
-                ((m.start() as i64) << 32) | ((m.end() as i64) & 0xFFFF_FFFF)
-            })
+            match &cre.engine {
+                RegexEngine::Linear(re) => re.find_at(s, off).map_or(-1, |m| {
+                    ((m.start() as i64) << 32) | ((m.end() as i64) & 0xFFFF_FFFF)
+                }),
+                RegexEngine::FancyLazy(_) => cre
+                    .fancy_engine()
+                    .and_then(|fre| fre.find_from_pos(s, off).ok().flatten())
+                    .map_or(-1, |m| {
+                        ((m.start() as i64) << 32) | ((m.end() as i64) & 0xFFFF_FFFF)
+                    }),
+            }
         })
         .unwrap_or(-1)
     })
@@ -5852,9 +6329,17 @@ pub unsafe extern "C" fn tk_rt_regex_find_bounds_raw(
         while off2 < s.len() && !s.is_char_boundary(off2) {
             off2 += 1;
         }
-        cre.re.find_at(s, off2).map_or(-1, |m| {
-            ((m.start() as i64) << 32) | ((m.end() as i64) & 0xFFFF_FFFF)
-        })
+        match &cre.engine {
+            RegexEngine::Linear(re) => re.find_at(s, off2).map_or(-1, |m| {
+                ((m.start() as i64) << 32) | ((m.end() as i64) & 0xFFFF_FFFF)
+            }),
+            RegexEngine::FancyLazy(_) => cre
+                .fancy_engine()
+                .and_then(|fre| fre.find_from_pos(s, off2).ok().flatten())
+                .map_or(-1, |m| {
+                    ((m.start() as i64) << 32) | ((m.end() as i64) & 0xFFFF_FFFF)
+                }),
+        }
     })
     .unwrap_or(-1)
 }
@@ -5906,13 +6391,29 @@ pub unsafe extern "C" fn tk_rt_regex_find_all_bounds_raw(
         let Ok(s) = std::str::from_utf8(bytes) else {
             return 0;
         };
-        for m in cre.re.find_iter(s) {
-            if count >= max_matches {
-                break;
+        match &cre.engine {
+            RegexEngine::Linear(re) => {
+                for m in re.find_iter(s) {
+                    if count >= max_matches {
+                        break;
+                    }
+                    out[count * 2] = m.start() as i64;
+                    out[count * 2 + 1] = m.end() as i64;
+                    count += 1;
+                }
             }
-            out[count * 2] = m.start() as i64;
-            out[count * 2 + 1] = m.end() as i64;
-            count += 1;
+            RegexEngine::FancyLazy(_) => {
+                if let Some(fre) = cre.fancy_engine() {
+                    for m in fre.find_iter(s).flatten() {
+                        if count >= max_matches {
+                            break;
+                        }
+                        out[count * 2] = m.start() as i64;
+                        out[count * 2 + 1] = m.end() as i64;
+                        count += 1;
+                    }
+                }
+            }
         }
         count as i64
     })
@@ -5985,7 +6486,13 @@ pub unsafe extern "C" fn tk_rt_regex_replace_all_raw(
                 return n as i64;
             }
         }
-        let replaced = cre.re.replace_all(s, r);
+        let replaced = match &cre.engine {
+            RegexEngine::Linear(re) => re.replace_all(s, r),
+            RegexEngine::FancyLazy(_) => match cre.fancy_engine() {
+                Some(fre) => fre.replace_all(s, r),
+                None => std::borrow::Cow::Borrowed(s),
+            },
+        };
         let rb = replaced.as_bytes();
         let n = rb.len();
         if n <= dst_cap as usize && !dst_ptr.is_null() && n > 0 {
@@ -6031,7 +6538,13 @@ pub extern "C" fn tk_rt_regex_replace_all_buf(
     let Ok(r) = std::str::from_utf8(&repl_bytes) else {
         return -1;
     };
-    let out = with_regex(re_id, |cre| cre.re.replace_all(s, r).into_owned());
+    let out = with_regex(re_id, |cre| match &cre.engine {
+        RegexEngine::Linear(re) => re.replace_all(s, r).into_owned(),
+        RegexEngine::FancyLazy(_) => match cre.fancy_engine() {
+            Some(fre) => fre.replace_all(s, r).into_owned(),
+            None => s.to_string(),
+        },
+    });
     let Some(out) = out else {
         return -1;
     };
@@ -6092,9 +6605,21 @@ pub extern "C" fn tk_rt_regex_find_all_bounds_buf(
         let Ok(s) = std::str::from_utf8(&bytes) else {
             return 0;
         };
-        for m in cre.re.find_iter(s) {
-            pairs.push(m.start() as i64);
-            pairs.push(m.end() as i64);
+        match &cre.engine {
+            RegexEngine::Linear(re) => {
+                for m in re.find_iter(s) {
+                    pairs.push(m.start() as i64);
+                    pairs.push(m.end() as i64);
+                }
+            }
+            RegexEngine::FancyLazy(_) => {
+                if let Some(fre) = cre.fancy_engine() {
+                    for m in fre.find_iter(s).flatten() {
+                        pairs.push(m.start() as i64);
+                        pairs.push(m.end() as i64);
+                    }
+                }
+            }
         }
         (pairs.len() / 2) as i64
     })
@@ -6135,12 +6660,22 @@ pub unsafe extern "C" fn tk_rt_regex_find_bounds_anchored_raw(
     if !s.is_char_boundary(sp) {
         return -1;
     }
-    with_regex(re_id, |cre| {
-        let are = cre.anchored_re()?;
-        let m = are.find(&s[sp..])?;
-        let ms = (sp + m.start()) as i64;
-        let me = (sp + m.end()) as i64;
-        Some((ms << 32) | (me & 0xFFFF_FFFF))
+    with_regex(re_id, |cre| match cre.anchored_engine()? {
+        AnchoredEngine::Linear(are) => {
+            let m = are.find(&s[sp..])?;
+            let ms = (sp + m.start()) as i64;
+            let me = (sp + m.end()) as i64;
+            Some((ms << 32) | (me & 0xFFFF_FFFF))
+        }
+        AnchoredEngine::FancyAtPos(fre) => {
+            let m = fre.find_from_pos(s, sp).ok().flatten()?;
+            if m.start() != sp {
+                return None;
+            }
+            let ms = m.start() as i64;
+            let me = m.end() as i64;
+            Some((ms << 32) | (me & 0xFFFF_FFFF))
+        }
     })
     .flatten()
     .unwrap_or(-1)
@@ -6206,36 +6741,72 @@ pub unsafe extern "C" fn tk_rt_regex_captures_bounds_raw(
         return 0;
     }
     with_regex(re_id, |cre| {
-        let mut locs = if anchored != 0 {
-            let are = cre.anchored_re()?;
-            let mut l = are.capture_locations();
-            are.captures_read(&mut l, &s[sp..])?;
-            l
-        } else {
-            let mut l = cre.re.capture_locations();
-            cre.re.captures_read_at(&mut l, s, sp)?;
-            l
-        };
-        let ngroups = locs.len();
         let cap_pairs = if out_pairs.is_null() || out_cap <= 0 {
             0usize
         } else {
             (out_cap as usize) / 2
         };
-        let write_n = ngroups.min(cap_pairs);
-        let bias = if anchored != 0 { sp } else { 0 };
-        for i in 0..write_n {
-            let (gs, ge) = match locs.get(i) {
-                Some((a, b)) => ((a + bias) as i64, (b + bias) as i64),
-                None => (-1i64, -1i64),
-            };
-            unsafe {
-                *out_pairs.add(i * 2) = gs;
-                *out_pairs.add(i * 2 + 1) = ge;
+        match &cre.engine {
+            RegexEngine::Linear(re) => {
+                let mut locs = if anchored != 0 {
+                    let Some(AnchoredEngine::Linear(are)) = cre.anchored_engine() else {
+                        return None;
+                    };
+                    let mut l = are.capture_locations();
+                    are.captures_read(&mut l, &s[sp..])?;
+                    l
+                } else {
+                    let mut l = re.capture_locations();
+                    re.captures_read_at(&mut l, s, sp)?;
+                    l
+                };
+                let ngroups = locs.len();
+                let write_n = ngroups.min(cap_pairs);
+                let bias = if anchored != 0 { sp } else { 0 };
+                for i in 0..write_n {
+                    let (gs, ge) = match locs.get(i) {
+                        Some((a, b)) => ((a + bias) as i64, (b + bias) as i64),
+                        None => (-1i64, -1i64),
+                    };
+                    unsafe {
+                        *out_pairs.add(i * 2) = gs;
+                        *out_pairs.add(i * 2 + 1) = ge;
+                    }
+                }
+                let _ = &mut locs;
+                Some(ngroups as i64)
+            }
+            RegexEngine::FancyLazy(_) => {
+                let caps = if anchored != 0 {
+                    let Some(AnchoredEngine::FancyAtPos(afre)) = cre.anchored_engine() else {
+                        return None;
+                    };
+                    let c = afre.captures_from_pos(s, sp).ok().flatten()?;
+                    if c.get(0).is_none_or(|m| m.start() != sp) {
+                        return None;
+                    }
+                    c
+                } else {
+                    cre.fancy_engine()?
+                        .captures_from_pos(s, sp)
+                        .ok()
+                        .flatten()?
+                };
+                let ngroups = caps.len();
+                let write_n = ngroups.min(cap_pairs);
+                for i in 0..write_n {
+                    let (gs, ge) = match caps.get(i) {
+                        Some(m) => (m.start() as i64, m.end() as i64),
+                        None => (-1i64, -1i64),
+                    };
+                    unsafe {
+                        *out_pairs.add(i * 2) = gs;
+                        *out_pairs.add(i * 2 + 1) = ge;
+                    }
+                }
+                Some(ngroups as i64)
             }
         }
-        let _ = &mut locs;
-        Some(ngroups as i64)
     })
     .flatten()
     .unwrap_or(0)
@@ -6337,18 +6908,43 @@ pub extern "C" fn tk_rt_regex_captures_bounds_anchored_buf(
 pub extern "C" fn tk_rt_regex_captures_json(re_id: i64, text: i64) -> i64 {
     let json = with_regex(re_id, |cre| {
         with_str(text, |s| {
-            let caps = cre.re.captures(s)?;
             let mut out = String::from("[");
-            for i in 0..caps.len() {
-                if i > 0 {
-                    out.push(',');
+            match &cre.engine {
+                RegexEngine::Linear(re) => {
+                    let caps = re.captures(s)?;
+                    for i in 0..caps.len() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        if let Some(m) = caps.get(i) {
+                            out.push('"');
+                            tektite_runtime_core::http_data_core::json_escape_append(
+                                m.as_str(),
+                                &mut out,
+                            );
+                            out.push('"');
+                        } else {
+                            out.push_str("null");
+                        }
+                    }
                 }
-                if let Some(m) = caps.get(i) {
-                    out.push('"');
-                    tektite_runtime_core::http_data_core::json_escape_append(m.as_str(), &mut out);
-                    out.push('"');
-                } else {
-                    out.push_str("null");
+                RegexEngine::FancyLazy(_) => {
+                    let caps = cre.fancy_engine()?.captures(s).ok().flatten()?;
+                    for i in 0..caps.len() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        if let Some(m) = caps.get(i) {
+                            out.push('"');
+                            tektite_runtime_core::http_data_core::json_escape_append(
+                                m.as_str(),
+                                &mut out,
+                            );
+                            out.push('"');
+                        } else {
+                            out.push_str("null");
+                        }
+                    }
                 }
             }
             out.push(']');
@@ -6368,13 +6964,35 @@ pub extern "C" fn tk_rt_regex_find_all_json(re_id: i64, text: i64) -> i64 {
     let json = with_regex(re_id, |cre| {
         with_str(text, |s| {
             let mut out = String::from("[");
-            for (i, m) in cre.re.find_iter(s).enumerate() {
-                if i > 0 {
-                    out.push(',');
+            match &cre.engine {
+                RegexEngine::Linear(re) => {
+                    for (i, m) in re.find_iter(s).enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        out.push('"');
+                        tektite_runtime_core::http_data_core::json_escape_append(
+                            m.as_str(),
+                            &mut out,
+                        );
+                        out.push('"');
+                    }
                 }
-                out.push('"');
-                tektite_runtime_core::http_data_core::json_escape_append(m.as_str(), &mut out);
-                out.push('"');
+                RegexEngine::FancyLazy(_) => {
+                    if let Some(fre) = cre.fancy_engine() {
+                        for (i, m) in fre.find_iter(s).flatten().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            out.push('"');
+                            tektite_runtime_core::http_data_core::json_escape_append(
+                                m.as_str(),
+                                &mut out,
+                            );
+                            out.push('"');
+                        }
+                    }
+                }
             }
             out.push(']');
             out
@@ -6388,9 +7006,18 @@ pub extern "C" fn tk_rt_regex_find_all_json(re_id: i64, text: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_regex_replace(re_id: i64, text: i64, rep: i64) -> i64 {
     let res = with_regex(re_id, |cre| {
-        with_str2(text, rep, |s, r| match cre.re.replace(s, r) {
-            std::borrow::Cow::Borrowed(_) => None,
-            std::borrow::Cow::Owned(o) => Some(o),
+        with_str2(text, rep, |s, r| {
+            let cow = match &cre.engine {
+                RegexEngine::Linear(re) => re.replace(s, r),
+                RegexEngine::FancyLazy(_) => match cre.fancy_engine() {
+                    Some(fre) => fre.replace(s, r),
+                    None => std::borrow::Cow::Borrowed(s),
+                },
+            };
+            match cow {
+                std::borrow::Cow::Borrowed(_) => None,
+                std::borrow::Cow::Owned(o) => Some(o),
+            }
         })
         .flatten()
     })
@@ -6404,9 +7031,18 @@ pub extern "C" fn tk_rt_regex_replace(re_id: i64, text: i64, rep: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_regex_replace_all(re_id: i64, text: i64, rep: i64) -> i64 {
     let res = with_regex(re_id, |cre| {
-        with_str2(text, rep, |s, r| match cre.re.replace_all(s, r) {
-            std::borrow::Cow::Borrowed(_) => None,
-            std::borrow::Cow::Owned(o) => Some(o),
+        with_str2(text, rep, |s, r| {
+            let cow = match &cre.engine {
+                RegexEngine::Linear(re) => re.replace_all(s, r),
+                RegexEngine::FancyLazy(_) => match cre.fancy_engine() {
+                    Some(fre) => fre.replace_all(s, r),
+                    None => std::borrow::Cow::Borrowed(s),
+                },
+            };
+            match cow {
+                std::borrow::Cow::Borrowed(_) => None,
+                std::borrow::Cow::Owned(o) => Some(o),
+            }
         })
         .flatten()
     })
@@ -6568,6 +7204,10 @@ pub extern "C" fn tk_rt_web_hub_bridge_pg(
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_web_ws_accept(conn: i64) -> i64 {
     tektite_runtime_core::app_platform_core::web_ws_accept(conn)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_ws_set_timeout(conn: i64, ms: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_ws_set_timeout(conn, ms)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_web_ws_recv(conn: i64) -> i64 {
@@ -12676,6 +13316,183 @@ pub extern "C" fn tk_rt_lz4_compress(b: i64) -> i64 {
 pub extern "C" fn tk_rt_lz4_decompress(b: i64) -> i64 {
     let bytes = crate::composite::get_bytes_cloned(b).unwrap_or_default();
     crate::composite::insert_bytes(tektite_runtime_core::media_formats::lz4_decompress(&bytes))
+}
+
+/// # Safety
+/// `src_ptr` must be valid for `src_len` readable bytes; `dst_ptr` valid for `dst_cap` writable bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_lz4_compress_raw(
+    src_ptr: *const u8,
+    src_len: i64,
+    dst_ptr: *mut u8,
+    dst_cap: i64,
+) -> i64 {
+    if src_len < 0 || (src_len > 0 && src_ptr.is_null()) || dst_cap < 0 {
+        return -1;
+    }
+    let slice = if src_len == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller verified `src_ptr` and `src_len`.
+        unsafe { std::slice::from_raw_parts(src_ptr, src_len as usize) }
+    };
+    let out = tektite_runtime_core::media_formats::lz4_compress(slice);
+    let need = out.len() as i64;
+    if !dst_ptr.is_null() && dst_cap >= need && need > 0 {
+        // SAFETY: Caller provided writable `dst_ptr` with capacity >= `need`.
+        unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), dst_ptr, out.len()) };
+    }
+    need
+}
+
+/// # Safety
+/// `src_ptr` must be valid for `src_len` readable bytes; `dst_ptr` valid for `dst_cap` writable bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_lz4_decompress_raw(
+    src_ptr: *const u8,
+    src_len: i64,
+    dst_ptr: *mut u8,
+    dst_cap: i64,
+) -> i64 {
+    if src_len < 4 || src_ptr.is_null() || dst_cap < 0 {
+        return -1;
+    }
+    // SAFETY: Caller verified `src_ptr` and `src_len >= 4`.
+    let slice = unsafe { std::slice::from_raw_parts(src_ptr, src_len as usize) };
+    let expected = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+    let out = tektite_runtime_core::media_formats::lz4_decompress(slice);
+    if expected > 0 && out.len() != expected {
+        return -1;
+    }
+    let need = out.len() as i64;
+    if !dst_ptr.is_null() && dst_cap >= need && need > 0 {
+        // SAFETY: Caller provided writable `dst_ptr` with capacity >= `need`.
+        unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), dst_ptr, out.len()) };
+    }
+    need
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_lz4_compress_buf(src_h: i64, off: i64, len: i64, dst_h: i64) -> i64 {
+    if off < 0 || len < 0 {
+        return -1;
+    }
+    let slice = {
+        let Ok(tbl) = buf_table().lock() else {
+            return -1;
+        };
+        let Some(sb) = tbl.get(&src_h) else {
+            return -1;
+        };
+        let st = (off as usize).min(sb.len());
+        let en = st.saturating_add(len as usize).min(sb.len());
+        sb[st..en].to_vec()
+    };
+    let compressed = tektite_runtime_core::media_formats::lz4_compress(&slice);
+    let Ok(mut tbl) = buf_table().lock() else {
+        return -1;
+    };
+    let Some(db) = tbl.get_mut(&dst_h) else {
+        return -1;
+    };
+    db.extend_from_slice(&compressed);
+    compressed.len() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_lz4_decompress_buf(src_h: i64, off: i64, len: i64, dst_h: i64) -> i64 {
+    if off < 0 || len < 4 {
+        return -1;
+    }
+    let slice = {
+        let Ok(tbl) = buf_table().lock() else {
+            return -1;
+        };
+        let Some(sb) = tbl.get(&src_h) else {
+            return -1;
+        };
+        let st = (off as usize).min(sb.len());
+        let en = st.saturating_add(len as usize).min(sb.len());
+        sb[st..en].to_vec()
+    };
+    if slice.len() < 4 {
+        return -1;
+    }
+    let expected = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+    let decompressed = tektite_runtime_core::media_formats::lz4_decompress(&slice);
+    if expected > 0 && decompressed.len() != expected {
+        return -1;
+    }
+    let Ok(mut tbl) = buf_table().lock() else {
+        return -1;
+    };
+    let Some(db) = tbl.get_mut(&dst_h) else {
+        return -1;
+    };
+    db.extend_from_slice(&decompressed);
+    decompressed.len() as i64
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` readable bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_bytes_from_raw(ptr: *const u8, len: i64) -> i64 {
+    if len < 0 || (len > 0 && ptr.is_null()) {
+        return crate::composite::insert_bytes(Vec::new());
+    }
+    let slice = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller verified `ptr` and `len`.
+        unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+    };
+    crate::composite::insert_bytes(slice.to_vec())
+}
+
+/// # Safety
+/// `dst_ptr` must be valid for `dst_cap` writable bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_bytes_copy_raw(b: i64, dst_ptr: *mut u8, dst_cap: i64) -> i64 {
+    let Some(bytes) = crate::composite::get_bytes_cloned(b) else {
+        return -1;
+    };
+    let need = bytes.len() as i64;
+    if !dst_ptr.is_null() && dst_cap >= need && need > 0 {
+        // SAFETY: Caller provided writable `dst_ptr` with capacity >= `need`.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, bytes.len()) };
+    }
+    need
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_from_bytes(b: i64) -> i64 {
+    let bytes = crate::composite::get_bytes_cloned(b).unwrap_or_default();
+    buf_table().lock().map_or(0, |mut t| t.alloc(bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_bytes_from_buf(buf_h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len < 0 {
+        return crate::composite::insert_bytes(Vec::new());
+    }
+    let bytes = buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            t.get(&buf_h).map(|b| {
+                let st = (off as usize).min(b.len());
+                let en = st.saturating_add(len as usize).min(b.len());
+                b[st..en].to_vec()
+            })
+        })
+        .unwrap_or_default();
+    crate::composite::insert_bytes(bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_sys_open_url(url_id: i64) -> i64 {
+    let u = get_str_cloned(url_id).unwrap_or_default();
+    tektite_runtime_core::posix_sys::sys_open_url(&u)
 }
 
 #[unsafe(no_mangle)]

@@ -520,8 +520,128 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_parquet_writer_close as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_parquet_writer_push_bool",
+            tektite_runtime::stdlib_abi::tk_rt_parquet_writer_push_bool as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_parquet_writer_push_null",
+            tektite_runtime::stdlib_abi::tk_rt_parquet_writer_push_null as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_parquet_read_json",
             tektite_runtime::stdlib_abi::tk_rt_parquet_read_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_parquet_read_row_groups",
+            tektite_runtime::stdlib_abi::tk_rt_parquet_read_row_groups as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_parquet_metadata_json",
+            tektite_runtime::stdlib_abi::tk_rt_parquet_metadata_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_read_parquet",
+            tektite_runtime::stdlib_abi::tk_rt_df_read_parquet as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_read_parquet_bytes",
+            tektite_runtime::stdlib_abi::tk_rt_df_read_parquet_bytes as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_read_parquet_row_groups",
+            tektite_runtime::stdlib_abi::tk_rt_df_read_parquet_row_groups as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_read_csv",
+            tektite_runtime::stdlib_abi::tk_rt_df_read_csv as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_read_jsonl",
+            tektite_runtime::stdlib_abi::tk_rt_df_read_jsonl as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_free",
+            tektite_runtime::stdlib_abi::tk_rt_df_free as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_row_count",
+            tektite_runtime::stdlib_abi::tk_rt_df_row_count as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_col_count",
+            tektite_runtime::stdlib_abi::tk_rt_df_col_count as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_schema_json",
+            tektite_runtime::stdlib_abi::tk_rt_df_schema_json as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_filter_cmp",
+            tektite_runtime::stdlib_abi::tk_rt_df_filter_cmp as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_hash_join",
+            tektite_runtime::stdlib_abi::tk_rt_df_hash_join as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_group_agg",
+            tektite_runtime::stdlib_abi::tk_rt_df_group_agg as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_sort",
+            tektite_runtime::stdlib_abi::tk_rt_df_sort as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_slice",
+            tektite_runtime::stdlib_abi::tk_rt_df_slice as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_col_stats",
+            tektite_runtime::stdlib_abi::tk_rt_df_col_stats as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_to_arrow_ipc_buf",
+            tektite_runtime::stdlib_abi::tk_rt_df_to_arrow_ipc_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_col_is_null",
+            tektite_runtime::stdlib_abi::tk_rt_df_col_is_null as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_col_i64",
+            tektite_runtime::stdlib_abi::tk_rt_df_col_i64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_col_f64_bits",
+            tektite_runtime::stdlib_abi::tk_rt_df_col_f64_bits as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_col_str",
+            tektite_runtime::stdlib_abi::tk_rt_df_col_str as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_web_ws_set_timeout",
+            tektite_runtime::stdlib_abi::tk_rt_web_ws_set_timeout as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_lz4_compress_buf",
+            tektite_runtime::stdlib_abi::tk_rt_lz4_compress_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_lz4_decompress_buf",
+            tektite_runtime::stdlib_abi::tk_rt_lz4_decompress_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_buf_from_bytes",
+            tektite_runtime::stdlib_abi::tk_rt_buf_from_bytes as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_bytes_from_buf",
+            tektite_runtime::stdlib_abi::tk_rt_bytes_from_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_sys_open_url",
+            tektite_runtime::stdlib_abi::tk_rt_sys_open_url as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_web_ws_send_bin",
@@ -4669,10 +4789,132 @@ impl ClifJit {
                 &[types::I64],
             ),
             (
+                "parquet_writer_push_bool",
+                "tk_rt_parquet_writer_push_bool",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "parquet_writer_push_null",
+                "tk_rt_parquet_writer_push_null",
+                &[types::I64, types::I64],
+            ),
+            (
                 "parquet_read_json",
                 "tk_rt_parquet_read_json",
                 &[types::I64, types::I64],
             ),
+            (
+                "parquet_read_row_groups",
+                "tk_rt_parquet_read_row_groups",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "parquet_metadata_json",
+                "tk_rt_parquet_metadata_json",
+                &[types::I64],
+            ),
+            (
+                "df_read_parquet",
+                "tk_rt_df_read_parquet",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "df_read_parquet_bytes",
+                "tk_rt_df_read_parquet_bytes",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "df_read_parquet_row_groups",
+                "tk_rt_df_read_parquet_row_groups",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "df_read_csv",
+                "tk_rt_df_read_csv",
+                &[types::I64, types::I64],
+            ),
+            (
+                "df_read_jsonl",
+                "tk_rt_df_read_jsonl",
+                &[types::I64, types::I64],
+            ),
+            ("df_free", "tk_rt_df_free", &[types::I64]),
+            ("df_row_count", "tk_rt_df_row_count", &[types::I64]),
+            ("df_col_count", "tk_rt_df_col_count", &[types::I64]),
+            ("df_schema_json", "tk_rt_df_schema_json", &[types::I64]),
+            (
+                "df_filter_cmp",
+                "tk_rt_df_filter_cmp",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "df_hash_join",
+                "tk_rt_df_hash_join",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "df_group_agg",
+                "tk_rt_df_group_agg",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("df_sort", "tk_rt_df_sort", &[types::I64, types::I64]),
+            (
+                "df_slice",
+                "tk_rt_df_slice",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "df_col_stats",
+                "tk_rt_df_col_stats",
+                &[types::I64, types::I64],
+            ),
+            (
+                "df_to_arrow_ipc_buf",
+                "tk_rt_df_to_arrow_ipc_buf",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "df_col_is_null",
+                "tk_rt_df_col_is_null",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "df_col_i64",
+                "tk_rt_df_col_i64",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "df_col_f64_bits",
+                "tk_rt_df_col_f64_bits",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "df_col_str",
+                "tk_rt_df_col_str",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "web_ws_set_timeout",
+                "tk_rt_web_ws_set_timeout",
+                &[types::I64, types::I64],
+            ),
+            (
+                "lz4_compress_buf",
+                "tk_rt_lz4_compress_buf",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "lz4_decompress_buf",
+                "tk_rt_lz4_decompress_buf",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("buf_from_bytes", "tk_rt_buf_from_bytes", &[types::I64]),
+            (
+                "bytes_from_buf",
+                "tk_rt_bytes_from_buf",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("sys_open_url", "tk_rt_sys_open_url", &[types::I64]),
             (
                 "web_ws_send_bin",
                 "tk_rt_web_ws_send_bin",

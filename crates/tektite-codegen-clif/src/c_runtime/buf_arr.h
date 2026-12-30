@@ -33,6 +33,21 @@ static void tk_wsa_init(void) {
     }
 }
 #endif
+#elif defined(__wasm__)
+#include <unistd.h>
+#include <time.h>
+#include <sys/types.h>
+static inline int tk_wasm_munmap_noop(void* p, size_t l) { (void)p; (void)l; return 0; }
+#ifndef munmap
+#define munmap(p, l) tk_wasm_munmap_noop((p), (l))
+#endif
+extern void tk_wasm_io_write(int fd, const uint8_t* ptr, size_t len);
+extern int64_t tk_wasm_vfs_read_buf(const char* path, uint8_t** out_ptr, int64_t* out_len);
+extern int64_t tk_wasm_vfs_write_buf(const char* path, const uint8_t* ptr, int64_t len);
+extern int64_t tk_wasm_vfs_mkdir(const char* path);
+extern int64_t tk_wasm_vfs_rmdir(const char* path);
+extern int64_t tk_wasm_vfs_create_excl(const char* path);
+extern int64_t tk_wasm_vfs_readdir_typed(const char* path, uint8_t** out_ptr, int64_t* out_len, int64_t* out_cap);
 #else
 #include <unistd.h>
 #include <time.h>
@@ -476,7 +491,7 @@ static TK_NOINLINE uint8_t* tk_tls_med_chunk_alloc(TkMtThreadState* st, size_t b
         st->med_rem -= bytes;
         return p;
     }
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasm__)
     uint8_t* chunk = (uint8_t*)mmap(NULL, TK_POOL_MED_CHUNK_BYTES, PROT_READ | PROT_WRITE,
                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (chunk == MAP_FAILED) chunk = NULL;
@@ -556,7 +571,7 @@ static inline void* tk_tls_pool_alloc(size_t nbytes, size_t* out_tag, size_t* ou
             if (st->big_fl_len[bcls] > 0U) {
                 p = st->big_fl[bcls][--st->big_fl_len[bcls]];
             } else {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasm__)
                 void* m = mmap(NULL, bsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
                 p = (m == MAP_FAILED) ? NULL : m;
 #else
@@ -603,7 +618,7 @@ static inline void tk_buf_arr_release_backing(void* ptr, size_t mlen, uint32_t o
         if (same_owner && tk_tls_state && tk_tls_state->big_fl_len[bcls] < 4U) {
             tk_tls_state->big_fl[bcls][tk_tls_state->big_fl_len[bcls]++] = ptr;
         } else {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasm__)
             munmap(ptr, 524288ULL << bcls);
 #else
             free(ptr);
@@ -611,7 +626,7 @@ static inline void tk_buf_arr_release_backing(void* ptr, size_t mlen, uint32_t o
         }
         return;
     }
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasm__)
     if (mlen > TK_POOL_MAX_TAG) {
         munmap(ptr, mlen);
     } else {
@@ -881,7 +896,7 @@ static TK_NOINLINE uint8_t* tk_tls_med_chunk_alloc(size_t bytes) {
         tk_tls_med_rem -= bytes;
         return p;
     }
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasm__)
     uint8_t* chunk = (uint8_t*)mmap(NULL, TK_POOL_MED_CHUNK_BYTES, PROT_READ | PROT_WRITE,
                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (chunk == MAP_FAILED) chunk = NULL;
@@ -951,7 +966,7 @@ static inline void* tk_tls_pool_alloc(size_t nbytes, size_t* out_tag, size_t* ou
             if (tk_tls_big_fl_len[bcls] > 0U) {
                 p = tk_tls_big_fl[bcls][--tk_tls_big_fl_len[bcls]];
             } else {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasm__)
                 void* m = mmap(NULL, bsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
                 p = (m == MAP_FAILED) ? NULL : m;
 #else
@@ -988,7 +1003,7 @@ static inline void tk_buf_arr_release_backing(void* ptr, size_t mlen, uint32_t o
         if (same_owner && tk_tls_big_fl_len[bcls] < 4U) {
             tk_tls_big_fl[bcls][tk_tls_big_fl_len[bcls]++] = ptr;
         } else {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasm__)
             munmap(ptr, 524288ULL << bcls);
 #else
             free(ptr);
@@ -996,7 +1011,7 @@ static inline void tk_buf_arr_release_backing(void* ptr, size_t mlen, uint32_t o
         }
         return;
     }
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasm__)
     if (mlen > TK_POOL_MAX_TAG) {
         munmap(ptr, mlen);
     } else {
@@ -1195,6 +1210,8 @@ static TK_NOINLINE int64_t tk_fs_rmdir(int64_t path_id) {
     pbuf[n] = '\0';
 #ifdef _WIN32
     return _rmdir(pbuf) == 0 ? 1 : 0;
+#elif defined(__wasm__)
+    return tk_wasm_vfs_rmdir(pbuf);
 #else
     return rmdir(pbuf) == 0 ? 1 : 0;
 #endif
@@ -2680,6 +2697,9 @@ static TK_NOINLINE int64_t tk_buf_readdir_typed(int64_t path_buf_h, int64_t out_
     } while (FindNextFileA(hf, &fd));
     FindClose(hf);
     return count;
+#elif defined(__wasm__)
+    (void)count;
+    return tk_wasm_vfs_readdir_typed(pbuf, &ob->ptr, &ob->len, &ob->cap);
 #else
     DIR* dir = opendir(pbuf);
     if (!dir) return -1;
@@ -2763,6 +2783,19 @@ static TK_NOINLINE int64_t tk_buf_read_file(int64_t path_id) {
     if (!is_stdin) _close(fd);
     if (read_err) { tk_buf_free(h); return 0; }
     return h;
+#elif defined(__wasm__)
+    if (is_stdin) return tk_buf_new(64);
+    uint8_t* data = NULL;
+    int64_t dlen = 0;
+    if (!tk_wasm_vfs_read_buf(pbuf, &data, &dlen)) return 0;
+    int64_t h = tk_buf_new(dlen > 0 ? dlen : 16);
+    TkBuf* b = tk_buf_lookup(h);
+    if (b && dlen > 0 && data) {
+        if (dlen > b->cap) tk_buf_grow(b, dlen);
+        memcpy(b->ptr, data, (size_t)dlen);
+        b->len = dlen;
+    }
+    return h;
 #else
     int fd = is_stdin ? 0 : open(pbuf, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
@@ -2830,6 +2863,8 @@ static TK_NOINLINE int64_t tk_buf_write_file(int64_t path_id, int64_t h) {
         off += (int64_t)n;
     }
     return _close(fd) == 0 ? 1 : 0;
+#elif defined(__wasm__)
+    return tk_wasm_vfs_write_buf(pbuf, b->ptr, b->len);
 #else
     int fd = open(pbuf, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return 0;
@@ -2858,6 +2893,9 @@ static TK_NOINLINE int64_t tk_buf_write_stdout(int64_t h) {
         int n = _write(1, b->ptr + off, (unsigned int)chunk);
         if (n <= 0) return 0;
         off += (int64_t)n;
+#elif defined(__wasm__)
+        tk_wasm_io_write(1, b->ptr + off, (size_t)chunk);
+        off += chunk;
 #else
         ssize_t n = write(1, b->ptr + off, (size_t)chunk);
         if (n < 0 && errno == EINTR) continue;
@@ -3222,6 +3260,9 @@ static TK_NOINLINE int64_t tk_fs_create_excl(int64_t path_id, int64_t mode) {
     if (fd < 0) return 0;
     _close(fd);
     return 1;
+#elif defined(__wasm__)
+    (void)mode;
+    return tk_wasm_vfs_create_excl(pbuf);
 #else
     int fd = open(pbuf, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, (mode_t)(mode & 07777));
     if (fd < 0) return 0;
@@ -3239,6 +3280,9 @@ static TK_NOINLINE int64_t tk_fs_mkdir_mode(int64_t path_id, int64_t mode) {
 #ifdef _WIN32
     (void)mode;
     return _mkdir(pbuf) == 0 ? 1 : 0;
+#elif defined(__wasm__)
+    (void)mode;
+    return tk_wasm_vfs_mkdir(pbuf);
 #else
     return mkdir(pbuf, (mode_t)(mode & 07777)) == 0 ? 1 : 0;
 #endif
@@ -3249,6 +3293,8 @@ static inline int64_t tk_fs_is_tty_fd(int64_t fd) {
     if (fd < 0 || fd > 2147483647LL) return 0;
 #ifdef _WIN32
     return _isatty((int)fd) ? 1 : 0;
+#elif defined(__wasm__)
+    return 0;
 #else
     return isatty((int)fd) ? 1 : 0;
 #endif
@@ -3791,6 +3837,35 @@ static TK_NOINLINE int64_t tk_net_poll_free(int64_t poller) {
     ReleaseSRWLockExclusive(&tk_win_poll_mu);
     return 1;
 }
+#elif defined(__wasm__)
+static inline int64_t tk_net_tcp_set_timeout(int64_t fd, int64_t ms) { (void)fd; (void)ms; return 0; }
+static inline int64_t tk_net_unix_connect(int64_t p, int64_t ms) { (void)p; (void)ms; return -1; }
+static inline int64_t tk_net_tcp_connect(int64_t h, int64_t p, int64_t ms) { (void)h; (void)p; (void)ms; return -1; }
+static inline int64_t tk_net_tcp_listen(int64_t h, int64_t p, int64_t bl) { (void)h; (void)p; (void)bl; return -1; }
+static inline int64_t tk_net_tcp_accept(int64_t fd, int64_t ms) { (void)fd; (void)ms; return -1; }
+static inline int64_t tk_net_read_buf(int64_t fd, int64_t bh, int64_t mx) { (void)fd; (void)bh; (void)mx; return -1; }
+static inline int64_t tk_net_write_buf(int64_t fd, int64_t bh, int64_t off, int64_t len) { (void)fd; (void)bh; (void)off; (void)len; return -1; }
+static inline int64_t tk_net_close(int64_t fd) { (void)fd; return 0; }
+static inline int64_t tk_net_shutdown_write(int64_t fd) { (void)fd; return 0; }
+static inline int64_t tk_net_udp_socket(int64_t ipv6) { (void)ipv6; return -1; }
+static inline int64_t tk_net_udp_bind(int64_t h, int64_t p) { (void)h; (void)p; return -1; }
+static inline int64_t tk_net_udp_send_to(int64_t fd, int64_t h, int64_t p, int64_t bh, int64_t off, int64_t len) { (void)fd; (void)h; (void)p; (void)bh; (void)off; (void)len; return -1; }
+static inline int64_t tk_net_udp_recv(int64_t fd, int64_t bh, int64_t mx, int64_t ms) { (void)fd; (void)bh; (void)mx; (void)ms; return -1; }
+static inline int64_t tk_net_poll2(int64_t f1, int64_t f2, int64_t ms) { (void)f1; (void)f2; (void)ms; return -1; }
+static inline int64_t tk_net_peer_ip(int64_t fd) { (void)fd; return 0; }
+static inline int64_t tk_net_socket_fd(int64_t fd) { return fd; }
+static inline int64_t tk_net_tcp_port(int64_t fd) { (void)fd; return 0; }
+static inline int64_t tk_net_tcp_listen_reuseport(int64_t h, int64_t p, int64_t bl) { (void)h; (void)p; (void)bl; return -1; }
+static inline int64_t tk_net_set_nonblock(int64_t fd, int64_t nb) { (void)fd; (void)nb; return 0; }
+static inline int64_t tk_net_tcp_accept_nb(int64_t fd) { (void)fd; return -1; }
+static inline int64_t tk_net_read_buf_nb(int64_t fd, int64_t bh, int64_t mx) { (void)fd; (void)bh; (void)mx; return -1; }
+static inline int64_t tk_net_write_buf_nb(int64_t fd, int64_t bh, int64_t off, int64_t len) { (void)fd; (void)bh; (void)off; (void)len; return -1; }
+static inline int64_t tk_net_poll_new(void) { return -1; }
+static inline int64_t tk_net_poll_add(int64_t p, int64_t fd, int64_t tok, int64_t ev) { (void)p; (void)fd; (void)tok; (void)ev; return -1; }
+static inline int64_t tk_net_poll_mod(int64_t p, int64_t fd, int64_t tok, int64_t ev) { (void)p; (void)fd; (void)tok; (void)ev; return -1; }
+static inline int64_t tk_net_poll_del(int64_t p, int64_t fd) { (void)p; (void)fd; return -1; }
+static inline int64_t tk_net_poll_wait(int64_t p, int64_t ot, int64_t oe, int64_t mx, int64_t ms) { (void)p; (void)ot; (void)oe; (void)mx; (void)ms; return -1; }
+static inline int64_t tk_net_poll_free(int64_t p) { (void)p; return 0; }
 #else
 static TK_NOINLINE int64_t tk_net_tcp_set_timeout(int64_t fd, int64_t timeout_ms) {
     if (fd < 0 || fd > 2147483647LL) return 0;

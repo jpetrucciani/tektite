@@ -5070,3 +5070,670 @@ pub fn main() -> i64 {
         String::from_utf8_lossy(&node.stderr)
     );
 }
+
+#[test]
+fn v047_fancy_regex_lookaround_and_backref_jit_and_release() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let src = td.path().join("fancy_re.tek");
+    std::fs::write(
+        &src,
+        r##"fn main() -> i64 {
+    // 1. Positive lookbehind + positive lookahead (lazy fancy-regex; invalid syntax rejected eagerly)
+    if regex_compile("(?<=foo[") != 0 {
+        return 9
+    }
+    let re_la = regex_compile("(?<=foo)(bar)(?=baz)")
+    if re_la <= 0 {
+        return 10
+    }
+    let b = buf_from_str("xbarbaz foobarx foobarbaz foobarbaz")
+    let n = buf_len(b)
+    if regex_is_match(re_la, "foobarbaz") != 1 {
+        return 11
+    }
+    if regex_is_match(re_la, "foobarx") != 0 {
+        return 12
+    }
+    // Unanchored find at pos 0 -> matches "bar" at [19, 22)
+    let p1 = regex_find_bounds_buf(re_la, b, 0, n, 0)
+    let s1 = p1 >> 32
+    let e1 = p1 & 4294967295
+    if s1 != 19 || e1 != 22 {
+        return 13
+    }
+    // Anchored find at pos 19: lookbehind `(?<=foo)` MUST inspect prefix `s[..19]`!
+    let p2 = regex_find_bounds_anchored_buf(re_la, b, 0, n, 19)
+    if (p2 >> 32) != 19 || (p2 & 4294967295) != 22 {
+        return 14
+    }
+    // Anchored find at pos 18 must NOT match (fails anchor)
+    if regex_find_bounds_anchored_buf(re_la, b, 0, n, 18) != -1 {
+        return 15
+    }
+    // Find all -> two matches: [19,22) and [29,32)
+    let all_arr = arr_new(8)
+    let cnt = regex_find_all_bounds_buf(re_la, b, 0, n, all_arr)
+    if cnt != 2 || arr_len(all_arr) != 4 || arr_get(all_arr, 0) != 19 || arr_get(all_arr, 1) != 22 || arr_get(all_arr, 2) != 29 || arr_get(all_arr, 3) != 32 {
+        return 16
+    }
+
+    // 2. Backreference + optional capture group + anchored captures
+    let re_br = regex_compile("(\\w+)\\s+\\1(z)?")
+    if re_br <= 0 {
+        return 20
+    }
+    let b2 = buf_from_str("hi world world! bye")
+    let n2 = buf_len(b2)
+    let caps = arr_new(8)
+    let ng = regex_captures_bounds_buf(re_br, b2, 0, n2, 0, caps)
+    // Group 0: [3,14) "world world", Group 1: [3,8) "world", Group 2: unmatched (-1,-1)
+    if ng != 3 || arr_len(caps) != 6 || arr_get(caps, 0) != 3 || arr_get(caps, 1) != 14 || arr_get(caps, 2) != 3 || arr_get(caps, 3) != 8 || arr_get(caps, 4) != -1 || arr_get(caps, 5) != -1 {
+        return 21
+    }
+    let ng_anc = regex_captures_bounds_anchored_buf(re_br, b2, 0, n2, 3, caps)
+    if ng_anc != 3 || arr_get(caps, 0) != 3 || arr_get(caps, 1) != 14 {
+        return 22
+    }
+    if regex_captures_bounds_anchored_buf(re_br, b2, 0, n2, 0, caps) != 0 {
+        return 23
+    }
+
+    // 3. Negative lookbehind + negative lookahead + replace_all_buf
+    let re_neg = regex_compile("(?<!\\$)\\b(100)(?!%)")
+    if re_neg <= 0 {
+        return 30
+    }
+    let b3 = buf_from_str("$100 100% 100 ok")
+    let repl = buf_from_str("200")
+    let dst = buf_new(32)
+    let out_n = regex_replace_all_buf(re_neg, b3, 0, buf_len(b3), repl, 0, buf_len(repl), dst)
+    let out_s = buf_to_str(dst, 0, out_n)
+    if out_s != "$100 100% 200 ok" {
+        return 31
+    }
+    let cj = regex_captures_json(re_br, "alpha beta beta!")
+    if cj != "[\"beta beta\",\"beta\",null]" {
+        return 32
+    }
+
+    let _ = regex_free(re_la)
+    let _ = regex_free(re_br)
+    let _ = regex_free(re_neg)
+    let _ = buf_free(b)
+    let _ = buf_free(b2)
+    let _ = buf_free(b3)
+    let _ = buf_free(repl)
+    let _ = buf_free(dst)
+    let _ = arr_free(all_arr)
+    let _ = arr_free(caps)
+    let _ = stdout_write("FANCY_REGEX_OK\n")
+    return 0
+}
+"##,
+    )
+    .expect("write fancy_re.tek");
+
+    // 1. Cranelift JIT
+    let jit = Command::new(tektite_bin())
+        .args(["run", src.to_str().unwrap()])
+        .output()
+        .expect("run fancy_re.tek JIT");
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "FANCY_REGEX_OK",
+        "fancy-regex JIT test failed (code={:?}):\nstdout={}\nstderr={}",
+        jit.status.code(),
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 2. C11 --release native binary
+    let bin = td.path().join("fancy_re_rel");
+    let bld = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build fancy_re.tek --release");
+    assert!(
+        bld.status.success(),
+        "fancy-regex --release build failed:\nstderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let rel = Command::new(&bin).output().expect("exec fancy_re_rel");
+    assert!(
+        rel.status.success() && String::from_utf8_lossy(&rel.stdout).trim() == "FANCY_REGEX_OK",
+        "fancy-regex --release run failed (code={:?}):\nstdout={}\nstderr={}",
+        rel.status.code(),
+        String::from_utf8_lossy(&rel.stdout),
+        String::from_utf8_lossy(&rel.stderr)
+    );
+}
+
+#[test]
+fn v047_wasm32_c11_structs_containers_memfs_and_v8_regex() {
+    // Requires `zig` (or `emcc`) and `node`. Skip cleanly if toolchain is absent.
+    let has_zig = Command::new("zig")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_zig || !has_node {
+        return;
+    }
+
+    let td = tempfile::tempdir().expect("tempdir");
+    let src = td.path().join("full_wasm32_c11.tek");
+    std::fs::write(
+        &src,
+        r##"struct Pair {
+    pub a: i64,
+    pub b: Str,
+}
+
+export(c)
+fn greet_wasm(name: Str) -> Str {
+    return f"hello {name} from wasm32-c11"
+}
+
+fn main() -> i64 {
+    // 1. Struct + IntArr + ByteBuf + Map
+    let p = Pair { a: 42, b: "tektite" }
+    let arr = arr_new(4)
+    let _ = arr_push(arr, p.a)
+    let _ = arr_push(arr, 100)
+    let m = smap_new()
+    let _ = smap_set(m, "lang", p.b)
+    let got_lang = smap_get(m, "lang")
+    if arr_get(arr, 0) != 42 || arr_get(arr, 1) != 100 || got_lang != "tektite" {
+        return 10
+    }
+
+    // 2. MemFS read/write + host-prepopulated file
+    let host_in = fs_read_str("/virtual/in.txt")
+    if host_in != "from-js-host" {
+        return 20
+    }
+    let _ = fs_write_str("/virtual/out.txt", f"{host_in}:{cli_arg(0)}")
+    if fs_stat_is_file("/virtual/out.txt") != 1 {
+        return 21
+    }
+
+    // 3. Pure-C11 SHA-256
+    let h = sha256_str("tektite")
+    if str_len(h) != 64 {
+        return 30
+    }
+
+    // 4. Native V8 RegExp bridge (lookaround + backreference!)
+    let re = regex_compile("(?<=foo)(bar)(?=baz)")
+    let b = buf_from_str("foobarx foobarbaz")
+    let span = regex_find_bounds_buf(re, b, 0, buf_len(b), 0)
+    if (span >> 32) != 11 || (span & 4294967295) != 14 {
+        return 40
+    }
+    let re_br = regex_compile("(\\w+)\\s+\\1")
+    let b2 = buf_from_str("go rust rust ok")
+    let caps = arr_new(6)
+    let ng = regex_captures_bounds_buf(re_br, b2, 0, buf_len(b2), 0, caps)
+    if ng != 2 || arr_get(caps, 0) != 3 || arr_get(caps, 1) != 12 {
+        return 41
+    }
+    // Verify Python/PCRE \z end-of-string translation in V8 RegExp loader
+    let re_z = regex_compile("world\\z")
+    if regex_is_match(re_z, "hello world") != 1 || regex_is_match(re_z, "world hello") != 0 {
+        return 42
+    }
+    let _ = regex_free(re_z)
+
+    let _ = stdout_write(f"WASM32_C11_OK:{cli_arg(0)}:{str_slice(h, 0, 8)}\n")
+    let _ = regex_free(re)
+    let _ = regex_free(re_br)
+    let _ = arr_free(arr)
+    let _ = arr_free(caps)
+    let _ = buf_free(b)
+    let _ = buf_free(b2)
+    return 0
+}
+"##,
+    )
+    .expect("write full_wasm32_c11.tek");
+
+    let out_wasm = td.path().join("full_app.wasm");
+    let bld = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--target=wasm32-c11",
+            src.to_str().unwrap(),
+            "-o",
+            out_wasm.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build --target=wasm32-c11");
+    assert!(
+        bld.status.success(),
+        "wasm32-c11 build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&bld.stdout),
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let out_js = out_wasm.with_extension("js");
+    assert!(
+        out_wasm.is_file() && out_js.is_file(),
+        "expected .wasm and .js"
+    );
+
+    let runner = td.path().join("run.mjs");
+    std::fs::write(
+        &runner,
+        format!(
+            r#"import {{ loadTektiteWasm }} from {js};
+const app = await loadTektiteWasm({wasm});
+app.writeFile('/virtual/in.txt', 'from-js-host');
+const r = app.runMain(['browser-arg']);
+const outFile = app.readFileText('/virtual/out.txt');
+const greeted = app.callStr('greet_wasm', 'world');
+console.log(JSON.stringify({{ exitCode: r.exitCode, stdout: r.stdout.trim(), outFile, greeted }}));
+if (r.exitCode !== 0) process.exit(1);
+if (!r.stdout.trim().startsWith('WASM32_C11_OK:browser-arg:')) process.exit(2);
+if (outFile !== 'from-js-host:browser-arg') process.exit(3);
+if (greeted !== 'hello world from wasm32-c11') process.exit(4);
+"#,
+            js = serde_json::to_string(out_js.to_str().unwrap()).unwrap(),
+            wasm = serde_json::to_string(out_wasm.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .expect("write run.mjs");
+
+    let node = Command::new("node")
+        .arg(&runner)
+        .output()
+        .expect("run full_app.wasm in Node");
+    assert!(
+        node.status.success(),
+        "wasm32-c11 V8 execution failed (code={:?}):\nstdout={}\nstderr={}",
+        node.status.code(),
+        String::from_utf8_lossy(&node.stdout),
+        String::from_utf8_lossy(&node.stderr)
+    );
+}
+
+#[test]
+fn v048_facet_df_parquet_types_and_vectorized_ops_jit_and_release() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let pq_path = td.path().join("rich.parquet");
+    let csv_path = td.path().join("sample.csv");
+    let jsonl_path = td.path().join("sample.jsonl");
+    let src = td.path().join("facet_df.tek");
+
+    std::fs::write(
+        &csv_path,
+        "id,sym,px,ok\n1,AAPL,150.5,true\n2,NVDA,900.25,false\n3,AAPL,,true\n",
+    )
+    .expect("write csv");
+    std::fs::write(
+        &jsonl_path,
+        "{\"sym\":\"AAPL\",\"sector\":\"Tech\",\"tier\":1}\n{\"sym\":\"NVDA\",\"sector\":\"Semis\",\"tier\":2}\n",
+    )
+    .expect("write jsonl");
+
+    std::fs::write(
+        &src,
+        format!(
+            r##"fn main() -> i64 {{
+    let pq = {pq}
+    let csv_p = {csv}
+    let jl_p = {jl}
+
+    // 1. Expanded Parquet types + nullability + 2 row groups
+    let w = parquet_writer_new(pq, "id:i32,ok:bool,u32v:u32,u64v:u64,f32v:f32,px:f64,dt:date32,ts:timestamp_us,amt:decimal128(18,2),sym:str")
+    if w <= 0 {{ return 10 }}
+    // Row group 0: 2 rows (row 1 has nulls in ok, f32v, amt, sym)
+    let _ = parquet_writer_push_i64(w, 0, 1)
+    let _ = parquet_writer_push_bool(w, 1, 1)
+    let _ = parquet_writer_push_i64(w, 2, 10)
+    let _ = parquet_writer_push_i64(w, 3, 100)
+    let _ = parquet_writer_push_f64(w, 4, 1.5)
+    let _ = parquet_writer_push_f64(w, 5, 100.0)
+    let _ = parquet_writer_push_i64(w, 6, 19723) // 2024-01-01
+    let _ = parquet_writer_push_i64(w, 7, 1704067200000000)
+    let _ = parquet_writer_push_str(w, 8, "123.45")
+    let _ = parquet_writer_push_str(w, 9, "AAPL")
+
+    let _ = parquet_writer_push_i64(w, 0, 2)
+    let _ = parquet_writer_push_null(w, 1)
+    let _ = parquet_writer_push_i64(w, 2, 20)
+    let _ = parquet_writer_push_i64(w, 3, 200)
+    let _ = parquet_writer_push_null(w, 4)
+    let _ = parquet_writer_push_f64(w, 5, 200.0)
+    let _ = parquet_writer_push_i64(w, 6, 19724) // 2024-01-02
+    let _ = parquet_writer_push_i64(w, 7, 1704153600000000)
+    let _ = parquet_writer_push_null(w, 8)
+    let _ = parquet_writer_push_null(w, 9)
+    let _ = parquet_writer_flush(w)
+
+    // Row group 1: 2 rows
+    let _ = parquet_writer_push_i64(w, 0, 3)
+    let _ = parquet_writer_push_bool(w, 1, 0)
+    let _ = parquet_writer_push_i64(w, 2, 30)
+    let _ = parquet_writer_push_i64(w, 3, 300)
+    let _ = parquet_writer_push_f64(w, 4, 3.5)
+    let _ = parquet_writer_push_f64(w, 5, 300.0)
+    let _ = parquet_writer_push_i64(w, 6, 19725)
+    let _ = parquet_writer_push_i64(w, 7, 1704240000000000)
+    let _ = parquet_writer_push_str(w, 8, "99.99")
+    let _ = parquet_writer_push_str(w, 9, "NVDA")
+
+    let _ = parquet_writer_push_i64(w, 0, 4)
+    let _ = parquet_writer_push_bool(w, 1, 1)
+    let _ = parquet_writer_push_i64(w, 2, 40)
+    let _ = parquet_writer_push_i64(w, 3, 400)
+    let _ = parquet_writer_push_f64(w, 4, 4.5)
+    let _ = parquet_writer_push_f64(w, 5, 400.0)
+    let _ = parquet_writer_push_i64(w, 6, 19726)
+    let _ = parquet_writer_push_i64(w, 7, 1704326400000000)
+    let _ = parquet_writer_push_str(w, 8, "50.00")
+    let _ = parquet_writer_push_str(w, 9, "AAPL")
+    let wrote = parquet_writer_close(w)
+    if wrote != 4 {{ return 11 }}
+
+    // Verify read_parquet_to_json decodes bool, i32, f32, date32, timestamp, decimal128, and nulls
+    let rj = parquet_read_json(pq, 0)
+    if str_contains(rj, "\"ok\":true") != 1 || str_contains(rj, "\"dt\":\"2024-01-01\"") != 1 || str_contains(rj, "\"amt\":\"123.45\"") != 1 || str_contains(rj, "\"sym\":null") != 1 {{
+        return 12
+    }}
+    let meta = parquet_metadata_json(pq)
+    if str_contains(meta, "\"num_row_groups\":2") != 1 {{ return 13 }}
+
+    // 2. Row-group pruning read
+    let rg1 = parquet_read_row_groups(pq, "id,px,sym", "1")
+    if df_row_count(rg1) != 2 || df_col_count(rg1) != 3 || df_col_i64(rg1, "id", 0) != 3 {{ return 14 }}
+    let _ = df_free(rg1)
+
+    // 3. In-memory df_read_parquet_bytes (zero-temp-file S3/HTTP read path!)
+    let fbuf = buf_read_file(pq)
+    if fbuf <= 0 || buf_len(fbuf) <= 0 {{ return 15 }}
+    let tbl = df_read_parquet_bytes(fbuf, "", 0)
+    let _ = buf_free(fbuf)
+    if tbl <= 0 || df_row_count(tbl) != 4 || df_col_count(tbl) != 10 {{ return 16 }}
+    if df_col_is_null(tbl, "sym", 1) != 1 || df_col_is_null(tbl, "sym", 0) != 0 {{ return 17 }}
+    if df_col_str(tbl, "dt", 0) != "2024-01-01" || df_col_str(tbl, "amt", 0) != "123.45" {{ return 18 }}
+    let px0 = df_col_f64(tbl, "px", 0)
+    if px0 < 99.9 || px0 > 100.1 {{ return 19 }}
+    let sch = df_schema_json(tbl)
+    if str_contains(sch, "\"dtype\":\"bool\"") != 1 || str_contains(sch, "\"dtype\":\"decimal128\"") != 1 {{ return 20 }}
+
+    // 4. Vectorized filter, group_agg, sort, slice, stats
+    let filt = df_filter_cmp(tbl, "px", ">=", "200")
+    if df_row_count(filt) != 3 {{ return 21 }}
+    let agg = df_group_agg(tbl, "sym", "sum:px:sum_px,avg:px:avg_px,count:*:cnt")
+    let sorted = df_sort(agg, "sum_px:desc")
+    // AAPL sum_px = 100 + 400 = 500, NVDA = 300, null = 200
+    if df_col_str(sorted, "sym", 0) != "AAPL" || df_col_i64(sorted, "cnt", 0) != 2 {{ return 22 }}
+    let sum0 = df_col_f64(sorted, "sum_px", 0)
+    if sum0 < 499.9 || sum0 > 500.1 {{ return 23 }}
+
+    let sl = df_slice(sorted, 0, 2)
+    if df_row_count(sl) != 2 {{ return 24 }}
+    let stats = df_col_stats(tbl, "px")
+    if str_contains(stats, "\"distinct_count\":4") != 1 || str_contains(stats, "\"p50\":") != 1 || str_contains(stats, "\"histogram\":") != 1 {{ return 25 }}
+
+    // 5. CSV + JSONL readers + Hash Join (inner & left)
+    let csv_t = df_read_csv(csv_p, 0)
+    let jl_t = df_read_jsonl(jl_p, 0)
+    if df_row_count(csv_t) != 3 || df_col_is_null(csv_t, "px", 2) != 1 {{ return 26 }}
+    if df_row_count(jl_t) != 2 {{ return 27 }}
+    let joined = df_hash_join(csv_t, jl_t, "sym", "sym", "inner")
+    if df_row_count(joined) != 3 || df_col_str(joined, "sector", 0) != "Tech" {{ return 28 }}
+
+    // 6. Zero-JSON Apache Arrow IPC Stream export into ByteBuf
+    let ipc = buf_new(1024)
+    let ipc_n = df_to_arrow_ipc_buf(joined, 0, 2, ipc)
+    if ipc_n <= 32 || buf_len(ipc) != ipc_n {{ return 29 }}
+    // Arrow IPC stream begins with 4-byte continuation marker 0xFFFFFFFF
+    if buf_read_u32_le(ipc, 0) != 4294967295 {{ return 30 }}
+
+    let _ = buf_free(ipc)
+    let _ = df_free(tbl)
+    let _ = df_free(filt)
+    let _ = df_free(agg)
+    let _ = df_free(sorted)
+    let _ = df_free(sl)
+    let _ = df_free(csv_t)
+    let _ = df_free(jl_t)
+    let _ = df_free(joined)
+    let _ = stdout_write("FACET_DF_OK\n")
+    return 0
+}}
+"##,
+            pq = serde_json::to_string(pq_path.to_str().unwrap()).unwrap(),
+            csv = serde_json::to_string(csv_path.to_str().unwrap()).unwrap(),
+            jl = serde_json::to_string(jsonl_path.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .expect("write facet_df.tek");
+
+    // 1. Cranelift JIT
+    let jit = Command::new(tektite_bin())
+        .args(["run", src.to_str().unwrap()])
+        .output()
+        .expect("run facet_df.tek JIT");
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "FACET_DF_OK",
+        "facet_df JIT failed (code={:?}):\nstdout={}\nstderr={}",
+        jit.status.code(),
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // 2. C11 --release native binary
+    let bin = td.path().join("facet_df_rel");
+    let bld = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build facet_df --release");
+    assert!(
+        bld.status.success(),
+        "facet_df --release build failed:\nstderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let rel = Command::new(&bin).output().expect("exec facet_df_rel");
+    assert!(
+        rel.status.success() && String::from_utf8_lossy(&rel.stdout).trim() == "FACET_DF_OK",
+        "facet_df --release failed (code={:?}):\nstdout={}\nstderr={}",
+        rel.status.code(),
+        String::from_utf8_lossy(&rel.stdout),
+        String::from_utf8_lossy(&rel.stderr)
+    );
+}
+
+#[test]
+fn v048_facet_lz4_buf_ws_timeout_open_url_and_wasm_mem() {
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1. Binary-safe LZ4 ByteBuf + Bytes bridge + sys_open_url (JIT + C11 --release)
+    let src = td.path().join("facet_io.tek");
+    std::fs::write(
+        &src,
+        r##"fn main() -> i64 {
+    // Non-UTF-8 binary payload (contains 0x00, 0x80, 0xFE, 0xFF + repeated pattern for LZ4)
+    let raw = buf_new(1024)
+    var i = 0
+    while i < 256 {
+        let _ = buf_push(raw, 0)
+        let _ = buf_push(raw, 255)
+        let _ = buf_push(raw, 254)
+        let _ = buf_push(raw, 128)
+        let _ = buf_push(raw, i & 255)
+        i = i + 1
+    }
+    let n = buf_len(raw)
+    let comp = buf_new(256)
+    let cn = lz4_compress_buf(raw, 0, n, comp)
+    if cn <= 0 || cn >= n { return 10 }
+    let dec = buf_new(1024)
+    let dn = lz4_decompress_buf(comp, 0, cn, dec)
+    if dn != n || buf_len(dec) != n { return 11 }
+    if buf_cmp(raw, 0, dec, 0, n) != 0 { return 12 }
+
+    // Lossless ByteBuf <-> Bytes round-trip with invalid UTF-8 bytes
+    let bs = bytes_from_buf(raw, 0, n)
+    if bytes_len(bs) != n { return 13 }
+    let raw2 = buf_from_bytes(bs)
+    if buf_len(raw2) != n || buf_cmp(raw, 0, raw2, 0, n) != 0 { return 14 }
+
+    // Corrupt LZ4 input returns -1
+    let bad = buf_from_str("x")
+    let bad_out = buf_new(16)
+    if lz4_decompress_buf(bad, 0, 1, bad_out) != -1 { return 15 }
+
+    // Safe sys_open_url validation (no SysRaw required!)
+    if sys_open_url("file:///etc/passwd") != 0 { return 20 }
+    if sys_open_url("javascript:alert(1)") != 0 { return 21 }
+    if sys_open_url("https://example.com/bad\nline") != 0 { return 22 }
+    if sys_open_url("https://example.com/facet?tab=1") != 1 { return 23 }
+
+    // web_ws_set_timeout returns 0 on invalid handle without crashing
+    if web_ws_set_timeout(999999, 1000) != 0 { return 30 }
+
+    let _ = buf_free(raw)
+    let _ = buf_free(comp)
+    let _ = buf_free(dec)
+    let _ = buf_free(raw2)
+    let _ = buf_free(bad)
+    let _ = buf_free(bad_out)
+    let _ = stdout_write("FACET_IO_OK\n")
+    return 0
+}
+"##,
+    )
+    .expect("write facet_io.tek");
+
+    let jit = Command::new(tektite_bin())
+        .env("TEKTITE_OPEN_URL_DRY_RUN", "1")
+        .args(["run", src.to_str().unwrap()])
+        .output()
+        .expect("run facet_io JIT");
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "FACET_IO_OK",
+        "facet_io JIT failed (code={:?}):\nstdout={}\nstderr={}",
+        jit.status.code(),
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    let bin = td.path().join("facet_io_rel");
+    let bld = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build facet_io --release");
+    assert!(
+        bld.status.success(),
+        "facet_io --release build failed:\nstderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let rel = Command::new(&bin)
+        .env("TEKTITE_OPEN_URL_DRY_RUN", "1")
+        .output()
+        .expect("exec facet_io_rel");
+    assert!(
+        rel.status.success() && String::from_utf8_lossy(&rel.stdout).trim() == "FACET_IO_OK",
+        "facet_io --release failed (code={:?}):\nstdout={}\nstderr={}",
+        rel.status.code(),
+        String::from_utf8_lossy(&rel.stdout),
+        String::from_utf8_lossy(&rel.stderr)
+    );
+
+    // 2. Pure-WASM (`--target=wasm32`) linear-memory zero-copy ArrayBuffer load/store + mem_str_slice
+    let wasm_src = td.path().join("arrow_decode.tek");
+    std::fs::write(
+        &wasm_src,
+        r##"pub fn decode_frame(ptr: i64) -> f64 {
+    let magic = mem_load_u32(ptr)
+    let rows = mem_load_i64(ptr + 4)
+    let val = mem_load_f64(ptr + 12)
+    let b0 = mem_load_u8(ptr + 20)
+    let s = mem_str_slice(ptr + 24, 4)
+    let slen = str_len(s)
+    if magic != 826491206 { return -1.0 }
+    if b0 != 255 { return -2.0 }
+    if slen != 4 { return -3.0 }
+    return f64(rows) + val
+}
+
+pub fn roundtrip_store() -> f64 {
+    let p = mem_alloc(32)
+    let _ = mem_store_u32(p, 42)
+    let _ = mem_store_i64(p + 8, 1000)
+    let _ = mem_store_f64(p + 16, 3.25)
+    return f64(mem_load_u32(p) + mem_load_i64(p + 8)) + mem_load_f64(p + 16)
+}
+"##,
+    )
+    .expect("write arrow_decode.tek");
+
+    let wasm_out = td.path().join("arrow_decode.wasm");
+    let wb = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--target=wasm32",
+            wasm_src.to_str().unwrap(),
+            "-o",
+            wasm_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build arrow_decode.wasm");
+    assert!(
+        wb.status.success(),
+        "wasm32 build failed:\nstderr={}",
+        String::from_utf8_lossy(&wb.stderr)
+    );
+
+    let node = Command::new("node")
+        .args([
+            "-e",
+            &format!(
+                r#"const fs = require('fs');
+WebAssembly.instantiate(fs.readFileSync({})).then(({{ instance }}) => {{
+  const ex = instance.exports;
+  const ptr = ex.__tk_alloc(64);
+  const dv = new DataView(ex.memory.buffer);
+  dv.setUint32(ptr, 0x31434146, true); // "FAC1" = 826491206
+  dv.setBigInt64(ptr + 4, 100n, true);
+  dv.setFloat64(ptr + 12, 23.5, true);
+  dv.setUint8(ptr + 20, 255);
+  new Uint8Array(ex.memory.buffer, ptr + 24, 4).set([65, 65, 80, 76]); // "AAPL"
+  const r1 = ex.decode_frame(BigInt(ptr));
+  const r2 = ex.roundtrip_store();
+  console.log(r1, r2);
+  process.exit(r1 === 123.5 && r2 === 1045.25 ? 0 : 1);
+}});"#,
+                serde_json::to_string(wasm_out.to_str().unwrap()).unwrap()
+            ),
+        ])
+        .output()
+        .expect("run arrow_decode.wasm in Node");
+    assert!(
+        node.status.success(),
+        "WASM linear-memory test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&node.stdout),
+        String::from_utf8_lossy(&node.stderr)
+    );
+}

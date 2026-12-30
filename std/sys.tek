@@ -7,3 +7,8 @@ pub struct OsError {
 pub linear struct NamespaceHandle {
     fd: i32,
 }
+
+/// Open an `http://` or `https://` URL in the default browser (non-`SysRaw`, rejects other schemes).
+pub fn open_url(url: Str) -> i64 {
+    return sys_open_url(url)
+}

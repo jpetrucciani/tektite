@@ -42,8 +42,10 @@ pub(crate) fn builtin_return_mir_type(fname: &str) -> MirType {
         | "msgpack_encode_json"
         | "lz4_compress"
         | "lz4_decompress"
+        | "bytes_from_buf"
         | "zip_finish"
         | "zip_read_bytes" => MirType::Bytes,
+        "mem_load_f32" | "mem_load_f64" => MirType::F64,
         "str_from_i64"
         | "str_from_f64"
         | "str_from_bool"
@@ -58,6 +60,11 @@ pub(crate) fn builtin_return_mir_type(fname: &str) -> MirType {
         | "json_get_raw"
         | "json_kv_i64"
         | "parquet_read_json"
+        | "parquet_metadata_json"
+        | "df_schema_json"
+        | "df_col_stats"
+        | "df_col_str"
+        | "mem_str_slice"
         | "http_get_body"
         | "cli_arg"
         | "cli_subcommand"

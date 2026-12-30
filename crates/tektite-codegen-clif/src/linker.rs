@@ -2996,6 +2996,575 @@ impl ShebangCache {
     }
 }
 
+/// Zero-dependency ES Module loader for `--target=wasm32-c11` / `--target=wasm32-browser` modules.
+/// Works identically in browsers and Node.js with built-in WASI-lite, MemFS helpers,
+/// stdout/stderr streaming, and a native V8 `RegExp` bridge (full Python `re` + lookaround/backrefs).
+#[must_use]
+pub fn wasm32_c11_loader_js() -> &'static str {
+    r##"// Tektite WASM32-C11 Browser & Node.js ES Module Loader (auto-generated)
+const TD = new TextDecoder();
+const TE = new TextEncoder();
+
+class WasiExit extends Error {
+  constructor(code) { super(`WASI exit ${code}`); this.code = code; }
+}
+
+function translatePyRegex(raw) {
+  let flags = '';
+  let pat = raw;
+  // Extract leading inline flags (?imsau...)
+  const m = pat.match(/^\(\?([imsauL]+)\)/);
+  if (m) {
+    const f = m[1];
+    if (f.includes('i')) flags += 'i';
+    if (f.includes('m')) flags += 'm';
+    if (f.includes('s')) flags += 's';
+    pat = pat.slice(m[0].length);
+  }
+  // Translate Python named groups (?P<name>...) -> (?<name>...) and (?P=name) -> \k<name>
+  pat = pat.replace(/\(\?P<([A-Za-z_][A-Za-z0-9_]*)>/g, '(?<$1>');
+  pat = pat.replace(/\(\?P=([A-Za-z_][A-Za-z0-9_]*)\)/g, '\\k<$1>');
+  // Strip remaining simple inline flag switches like (?i) or (?s)
+  pat = pat.replace(/\(\?([imsauL]+)\)/g, (_, f) => {
+    if (f.includes('i') && !flags.includes('i')) flags += 'i';
+    if (f.includes('m') && !flags.includes('m')) flags += 'm';
+    if (f.includes('s') && !flags.includes('s')) flags += 's';
+    return '';
+  });
+  pat = pat.replace(/\\A/g, '^').replace(/\\[Zz]/g, '$');
+  return { pat, flags };
+}
+
+function buildByteMaps(bytes, str) {
+  if (bytes.length === str.length) return null; // Fast ASCII path (1:1)
+  const b2u = new Int32Array(bytes.length + 1);
+  const u2b = new Int32Array(str.length + 1);
+  let bi = 0, ui = 0;
+  while (ui < str.length) {
+    const cp = str.codePointAt(ui);
+    const ulen = cp > 0xFFFF ? 2 : 1;
+    const blen = cp < 0x80 ? 1 : (cp < 0x800 ? 2 : (cp < 0x10000 ? 3 : 4));
+    for (let k = 0; k < blen && bi + k <= bytes.length; k++) b2u[bi + k] = ui;
+    for (let k = 0; k < ulen && ui + k <= str.length; k++) u2b[ui + k] = bi;
+    bi += blen;
+    ui += ulen;
+  }
+  b2u[bytes.length] = str.length;
+  u2b[str.length] = bytes.length;
+  return { b2u, u2b };
+}
+
+export async function loadTektiteWasm(source, opts = {}) {
+  let wasmBytes;
+  if (source instanceof Uint8Array) {
+    wasmBytes = source;
+  } else if (source instanceof ArrayBuffer) {
+    wasmBytes = new Uint8Array(source);
+  } else if (typeof Response !== 'undefined' && source instanceof Response) {
+    wasmBytes = new Uint8Array(await source.arrayBuffer());
+  } else if (typeof source === 'string' || source instanceof URL) {
+    const s = String(source);
+    const isHttp = s.startsWith('http://') || s.startsWith('https://');
+    if (typeof fetch === 'function' && (isHttp || typeof window !== 'undefined')) {
+      const resp = await fetch(s);
+      if (!resp.ok) throw new Error(`Failed to fetch ${s}: HTTP ${resp.status}`);
+      wasmBytes = new Uint8Array(await resp.arrayBuffer());
+    } else {
+      const fs = await import('node:fs/promises');
+      wasmBytes = new Uint8Array(await fs.readFile(s));
+    }
+  } else {
+    throw new TypeError('loadTektiteWasm expects a URL/path, Response, Uint8Array, or ArrayBuffer');
+  }
+
+  let mem = null;
+  let wasiStdout = '';
+  let wasiStderr = '';
+  const u8 = () => new Uint8Array(mem.buffer);
+  const dv = () => new DataView(mem.buffer);
+  const readUtf8 = (ptr, len) => (len > 0 ? TD.decode(u8().subarray(ptr, ptr + len)) : '');
+
+  // Native V8 RegExp table
+  const regexes = new Map();
+  let nextReId = 1;
+
+  const env = {
+    tk_host_write(fd, ptr, len) {
+      if (len <= 0) return;
+      const chunk = readUtf8(ptr, len);
+      if (fd === 2) {
+        if (opts.onStderr) opts.onStderr(chunk);
+      } else {
+        if (opts.onStdout) opts.onStdout(chunk);
+      }
+    },
+    tk_host_clock_ns() {
+      const ms = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      return BigInt(Math.round(ms * 1e6));
+    },
+    tk_host_random_u64() {
+      const buf = new BigUint64Array(1);
+      if (globalThis.crypto && globalThis.crypto.getRandomValues) {
+        globalThis.crypto.getRandomValues(buf);
+        return BigInt.asIntN(64, buf[0]);
+      }
+      const hi = BigInt(Math.floor(Math.random() * 0x100000000));
+      const lo = BigInt(Math.floor(Math.random() * 0x100000000));
+      return BigInt.asIntN(64, (hi << 32n) | lo);
+    },
+    tk_js_regex_compile(patPtr, patLen) {
+      try {
+        const raw = readUtf8(patPtr, patLen);
+        const { pat, flags } = translatePyRegex(raw);
+        const baseFlags = flags.replace(/[gy]/g, '');
+        const reG = new RegExp(pat, baseFlags + 'gd');
+        const reY = new RegExp(pat, baseFlags + 'yd');
+        const reS = new RegExp(pat, baseFlags + 'd');
+        const id = nextReId++;
+        regexes.set(id, { pat, baseFlags, reG, reY, reS });
+        return BigInt(id);
+      } catch {
+        return 0n;
+      }
+    },
+    tk_js_regex_free(reId) {
+      return regexes.delete(Number(reId)) ? 1n : 0n;
+    },
+    tk_js_regex_find(reId, ptr, len, startPos, anchored) {
+      const entry = regexes.get(Number(reId));
+      if (!entry || startPos < 0 || startPos > len) return -1n;
+      const bytes = u8().subarray(ptr, ptr + len);
+      const str = TD.decode(bytes);
+      const maps = buildByteMaps(bytes, str);
+      const uStart = maps ? maps.b2u[startPos] : startPos;
+      const re = anchored ? entry.reY : entry.reG;
+      re.lastIndex = uStart;
+      const m = re.exec(str);
+      if (!m) return -1n;
+      const bSt = maps ? maps.u2b[m.index] : m.index;
+      const bEn = maps ? maps.u2b[m.index + m[0].length] : (m.index + m[0].length);
+      return (BigInt(bSt) << 32n) | BigInt(bEn >>> 0);
+    },
+    tk_js_regex_find_all(reId, ptr, len, outPairsPtr, outCap) {
+      const entry = regexes.get(Number(reId));
+      if (!entry) return 0n;
+      const bytes = u8().subarray(ptr, ptr + len);
+      const str = TD.decode(bytes);
+      const maps = buildByteMaps(bytes, str);
+      const re = entry.reG;
+      re.lastIndex = 0;
+      const out = new BigInt64Array(mem.buffer, outPairsPtr, outCap);
+      let count = 0;
+      let m;
+      while ((m = re.exec(str)) !== null) {
+        if (count + 2 <= outCap) {
+          const bSt = maps ? maps.u2b[m.index] : m.index;
+          const bEn = maps ? maps.u2b[m.index + m[0].length] : (m.index + m[0].length);
+          out[count] = BigInt(bSt);
+          out[count + 1] = BigInt(bEn);
+        }
+        count += 2;
+        if (m[0].length === 0) re.lastIndex++;
+      }
+      return BigInt(count);
+    },
+    tk_js_regex_captures(reId, ptr, len, startPos, anchored, outPairsPtr, outCap) {
+      const entry = regexes.get(Number(reId));
+      if (!entry || startPos < 0 || startPos > len) return 0n;
+      const bytes = u8().subarray(ptr, ptr + len);
+      const str = TD.decode(bytes);
+      const maps = buildByteMaps(bytes, str);
+      const uStart = maps ? maps.b2u[startPos] : startPos;
+      const re = anchored ? entry.reY : entry.reG;
+      re.lastIndex = uStart;
+      const m = re.exec(str);
+      if (!m) return 0n;
+      const indices = m.indices || [];
+      const need = indices.length * 2;
+      const out = new BigInt64Array(mem.buffer, outPairsPtr, outCap);
+      for (let g = 0; g < indices.length && g * 2 + 1 < outCap; g++) {
+        const pair = indices[g];
+        if (!pair) {
+          out[g * 2] = -1n;
+          out[g * 2 + 1] = -1n;
+        } else {
+          out[g * 2] = BigInt(maps ? maps.u2b[pair[0]] : pair[0]);
+          out[g * 2 + 1] = BigInt(maps ? maps.u2b[pair[1]] : pair[1]);
+        }
+      }
+      return BigInt(need);
+    },
+    tk_js_regex_replace(reId, srcPtr, srcLen, replPtr, replLen, replaceAll, dstPtr, dstCap) {
+      const entry = regexes.get(Number(reId));
+      if (!entry) return -1n;
+      const src = readUtf8(srcPtr, srcLen);
+      const repl = readUtf8(replPtr, replLen);
+      const re = replaceAll ? entry.reG : entry.reS;
+      re.lastIndex = 0;
+      const res = src.replace(re, repl);
+      const enc = TE.encode(res);
+      if (enc.length > dstCap) return -BigInt(enc.length);
+      u8().set(enc, dstPtr);
+      return BigInt(enc.length);
+    },
+  };
+
+  const wasi = {
+    fd_write(fd, iovsPtr, iovsLen, nwrittenPtr) {
+      const view = dv();
+      const bytes = u8();
+      let total = 0;
+      for (let i = 0; i < iovsLen; i++) {
+        const ptr = view.getUint32(iovsPtr + i * 8, true);
+        const len = view.getUint32(iovsPtr + i * 8 + 4, true);
+        const txt = len > 0 ? TD.decode(bytes.subarray(ptr, ptr + len)) : '';
+        if (fd === 1) {
+          wasiStdout += txt;
+          if (opts.onStdout) opts.onStdout(txt);
+        } else if (fd === 2) {
+          wasiStderr += txt;
+          if (opts.onStderr) opts.onStderr(txt);
+        }
+        total += len;
+      }
+      view.setUint32(nwrittenPtr, total, true);
+      return 0;
+    },
+    fd_read(_fd, _iovs, _len, nreadPtr) { dv().setUint32(nreadPtr, 0, true); return 0; },
+    fd_close() { return 0; },
+    fd_seek(_fd, _off, _wh, newoffPtr) { dv().setBigUint64(newoffPtr, 0n, true); return 0; },
+    fd_fdstat_get(_fd, bufPtr) {
+      const view = dv();
+      view.setUint8(bufPtr, 4);
+      view.setUint16(bufPtr + 2, 0, true);
+      view.setBigUint64(bufPtr + 8, 0n, true);
+      view.setBigUint64(bufPtr + 16, 0n, true);
+      return 0;
+    },
+    fd_prestat_get() { return 8; },
+    fd_prestat_dir_name() { return 8; },
+    environ_sizes_get(cntPtr, sizePtr) { dv().setUint32(cntPtr, 0, true); dv().setUint32(sizePtr, 0, true); return 0; },
+    environ_get() { return 0; },
+    args_sizes_get(cntPtr, sizePtr) { dv().setUint32(cntPtr, 0, true); dv().setUint32(sizePtr, 0, true); return 0; },
+    args_get() { return 0; },
+    clock_res_get(_id, outPtr) { dv().setBigUint64(outPtr, 1000n, true); return 0; },
+    clock_time_get(_id, _prec, outPtr) { dv().setBigUint64(outPtr, BigInt(Date.now()) * 1000000n, true); return 0; },
+    fd_tell(_fd, outPtr) { dv().setBigUint64(outPtr, 0n, true); return 0; },
+    fd_sync() { return 0; },
+    fd_datasync() { return 0; },
+    fd_filestat_get() { return 52; },
+    path_open() { return 44; },
+    path_filestat_get() { return 44; },
+    path_unlink_file() { return 44; },
+    path_remove_directory() { return 44; },
+    path_create_directory() { return 52; },
+    random_get(bufPtr, bufLen) {
+      const dst = u8().subarray(bufPtr, bufPtr + bufLen);
+      if (globalThis.crypto && globalThis.crypto.getRandomValues) {
+        globalThis.crypto.getRandomValues(dst);
+      } else {
+        for (let i = 0; i < bufLen; i++) dst[i] = Math.floor(Math.random() * 256);
+      }
+      return 0;
+    },
+    proc_exit(code) { throw new WasiExit(code); },
+    poll_oneoff() { return 0; },
+    sched_yield() { return 0; },
+  };
+
+  const wasiProxy = new Proxy(wasi, {
+    get(target, prop) {
+      if (prop in target) return target[prop];
+      return () => 52;
+    },
+  });
+
+  const { instance } = await WebAssembly.instantiate(wasmBytes, { env, wasi_snapshot_preview1: wasiProxy });
+  const ex = instance.exports;
+  mem = ex.memory;
+  if (typeof ex._initialize === 'function') ex._initialize();
+
+  const allocBytes = (data) => {
+    const bytes = typeof data === 'string' ? TE.encode(data) : (data instanceof Uint8Array ? data : new Uint8Array(data));
+    const ptr = ex.tk_wasm_alloc(bytes.length || 1);
+    if (bytes.length > 0) u8().set(bytes, ptr);
+    return { ptr, len: bytes.length };
+  };
+
+  const api = {
+    exports: ex,
+    memory: mem,
+    writeFile(path, data) {
+      const p = allocBytes(path);
+      const d = allocBytes(data);
+      try {
+        return ex.tk_wasm_vfs_write(p.ptr, p.len, d.ptr, d.len) !== 0;
+      } finally {
+        ex.tk_wasm_free(p.ptr);
+        ex.tk_wasm_free(d.ptr);
+      }
+    },
+    readFile(path) {
+      const p = allocBytes(path);
+      try {
+        const rptr = ex.tk_wasm_vfs_read_ptr(p.ptr, p.len);
+        const rlen = ex.tk_wasm_vfs_read_len();
+        if (!rptr && rlen === 0) return null;
+        return u8().slice(rptr, rptr + rlen);
+      } finally {
+        ex.tk_wasm_free(p.ptr);
+      }
+    },
+    readFileText(path) {
+      const b = api.readFile(path);
+      return b ? TD.decode(b) : null;
+    },
+    clearFiles() { ex.tk_wasm_vfs_clear(); },
+    setEnv(key, val) {
+      const k = allocBytes(key);
+      const v = allocBytes(val);
+      try { ex.tk_wasm_set_env(k.ptr, k.len, v.ptr, v.len); }
+      finally { ex.tk_wasm_free(k.ptr); ex.tk_wasm_free(v.ptr); }
+    },
+    strNew(s) {
+      const b = allocBytes(s);
+      try { return ex.tk_wasm_str_new(b.ptr, b.len); }
+      finally { ex.tk_wasm_free(b.ptr); }
+    },
+    strRead(id) {
+      const ptr = ex.tk_wasm_str_ptr(id);
+      const len = ex.tk_wasm_str_len(id);
+      return readUtf8(ptr, len);
+    },
+    runMain(argv = []) {
+      ex.tk_wasm_reset_io();
+      wasiStdout = '';
+      wasiStderr = '';
+      ex.tk_wasm_clear_argv();
+      const fullArgv = ['app.wasm', ...argv.map(String)];
+      for (const a of fullArgv) {
+        const b = allocBytes(a);
+        try { ex.tk_wasm_push_arg(b.ptr, b.len); }
+        finally { ex.tk_wasm_free(b.ptr); }
+      }
+      let exitCode = 0;
+      try {
+        exitCode = Number(ex.tk_wasm_run_main());
+      } catch (err) {
+        if (err instanceof WasiExit) exitCode = err.code;
+        else throw err;
+      }
+      const stdout = readUtf8(ex.tk_wasm_stdout_ptr(), ex.tk_wasm_stdout_len()) + wasiStdout;
+      const stderr = readUtf8(ex.tk_wasm_stderr_ptr(), ex.tk_wasm_stderr_len()) + wasiStderr;
+      return { exitCode, stdout, stderr };
+    },
+    callStr(fnName, ...args) {
+      const fn = ex[fnName];
+      if (typeof fn !== 'function') throw new Error(`Exported function '${fnName}' not found`);
+      const encoded = args.map(a => (typeof a === 'string' ? api.strNew(a) : BigInt(a)));
+      const res = fn(...encoded);
+      return typeof res === 'bigint' ? api.strRead(res) : res;
+    },
+  };
+  return api;
+}
+"##
+}
+
+/// Compile a full Tektite program (including `Struct`, `Enum`, `Vec`, `Map`, `ByteBuf`, `IntArr`,
+/// `Str`, closures, MemFS, and V8 `RegExp` bridge) to a browser/Node-ready `wasm32` reactor module
+/// (`<out>.wasm`) plus zero-dependency ES Module loader (`<out>.js`) via `zig cc -target wasm32-wasi`.
+pub fn build_wasm32_c11_executable(
+    mir: &MirModule,
+    output_wasm: &Path,
+    opt_speed: bool,
+) -> Result<(PathBuf, PathBuf), CodegenError> {
+    use rayon::prelude::*;
+
+    let has_zig = Command::new("zig")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let has_emcc = !has_zig
+        && Command::new("emcc")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if !has_zig && !has_emcc {
+        return Err(CodegenError::Linker(
+            "building `--target=wasm32-c11` requires `zig` (for `zig cc -target wasm32-wasi`) or `emcc` on PATH".to_string(),
+        ));
+    }
+
+    let max_shards = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(2, 32);
+    let show_t = std::env::var_os("TEKTITE_TIMINGS").is_some_and(|v| v != "0" && !v.is_empty());
+    let t0 = std::time::Instant::now();
+    let c_unit = c_release::try_emit_c11_wasm_sharded(mir, max_shards).ok_or_else(|| {
+        CodegenError::Linker("C11 codegen could not lower this module for wasm32-c11".to_string())
+    })?;
+    let t_emit = t0.elapsed();
+
+    let opt_flag = if opt_speed { "-O2" } else { "-O0" };
+    let cache_dir = std::env::temp_dir().join("tektite-wasm32-obj-cache");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let build_nonce = format!(
+        "tk_wasm32_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let build_dir = std::env::temp_dir().join(&build_nonce);
+    std::fs::create_dir_all(&build_dir)?;
+
+    let (common_hdr, shards): (String, Vec<String>) = if let Some(sh) = c_unit.sharded {
+        (sh.common_header, sh.shards)
+    } else {
+        (String::new(), vec![c_unit.c_source])
+    };
+    if !common_hdr.is_empty() {
+        std::fs::write(build_dir.join("tk_common.h"), &common_hdr)?;
+    }
+    let rt_c_path = build_dir.join("tk_wasm32_rt.c");
+    std::fs::write(&rt_c_path, c_release::WASM32_RT_C_SRC)?;
+
+    let mut tu_list: Vec<(PathBuf, String)> = Vec::with_capacity(shards.len() + 1);
+    for (i, body) in shards.iter().enumerate() {
+        let p = build_dir.join(format!("shard_{i}.c"));
+        std::fs::write(&p, body)?;
+        tu_list.push((p, body.clone()));
+    }
+    tu_list.push((rt_c_path, c_release::WASM32_RT_C_SRC.to_string()));
+
+    let hdr_hash = blake3::hash(common_hdr.as_bytes());
+    let compiler_tag = if has_zig { "zig-wasm32-wasi" } else { "emcc" };
+    let t_cc0 = std::time::Instant::now();
+    let cache_hits = std::sync::atomic::AtomicUsize::new(0);
+    let compile_results: Result<Vec<PathBuf>, String> = tu_list
+        .par_iter()
+        .enumerate()
+        .map(|(idx, (src_path, body))| {
+            // Giant VM dispatch shards (>500 KB C) spend minutes in LLVM wasm32 -O2
+            // GVN/register-coloring passes; -O1 compiles ~15x faster with near-identical V8 speed.
+            let shard_opt = if opt_speed && body.len() > 500_000 {
+                "-O1"
+            } else {
+                opt_flag
+            };
+            let mut kh = blake3::Hasher::new();
+            kh.update(b"tk-wasm32-v1\0");
+            kh.update(compiler_tag.as_bytes());
+            kh.update(shard_opt.as_bytes());
+            kh.update(hdr_hash.as_bytes());
+            kh.update(body.as_bytes());
+            let key = kh.finalize().to_hex();
+            let cached_obj = cache_dir.join(format!("{key}.o"));
+            if cached_obj.is_file() {
+                cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(cached_obj);
+            }
+            let tmp_obj = build_dir.join(format!("tu_{idx}.o"));
+            let mut cmd = if has_zig {
+                let mut c = Command::new("zig");
+                c.args(["cc", "-target", "wasm32-wasi"]);
+                c
+            } else {
+                Command::new("emcc")
+            };
+            cmd.args([
+                "-std=c11",
+                shard_opt,
+                "-g0",
+                "-c",
+                "-Wno-everything",
+                "-fno-exceptions",
+                "-I",
+                build_dir.to_str().unwrap_or("."),
+                src_path.to_str().unwrap_or(""),
+                "-o",
+                tmp_obj.to_str().unwrap_or(""),
+            ]);
+            let out = cmd
+                .output()
+                .map_err(|e| format!("failed to invoke {compiler_tag}: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "{compiler_tag} compile failed on {}:\n{}",
+                    src_path.display(),
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            let _ = std::fs::copy(&tmp_obj, &cached_obj);
+            Ok(tmp_obj)
+        })
+        .collect();
+    let obj_files = match compile_results {
+        Ok(objs) => objs,
+        Err(msg) => {
+            let _ = std::fs::remove_dir_all(&build_dir);
+            return Err(CodegenError::Linker(msg));
+        }
+    };
+    let t_cc = t_cc0.elapsed();
+
+    if let Some(parent) = output_wasm.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let t_link0 = std::time::Instant::now();
+    let mut link_cmd = if has_zig {
+        let mut c = Command::new("zig");
+        c.args(["cc", "-target", "wasm32-wasi", "-mexec-model=reactor"]);
+        c
+    } else {
+        Command::new("emcc")
+    };
+    for obj in &obj_files {
+        link_cmd.arg(obj);
+    }
+    let no_strip =
+        std::env::var_os("TEKTITE_WASM_NO_STRIP").is_some_and(|v| v != "0" && !v.is_empty());
+    if !no_strip {
+        link_cmd.arg("-Wl,--strip-all");
+    }
+    link_cmd.args([
+        "-Wl,-z,stack-size=4194304",
+        "-Wl,--max-memory=536870912",
+        "-lm",
+        "-o",
+        output_wasm.to_str().unwrap_or("out.wasm"),
+    ]);
+    let lout = link_cmd
+        .output()
+        .map_err(|e| CodegenError::Linker(format!("wasm32 link failed: {e}")))?;
+    let _ = std::fs::remove_dir_all(&build_dir);
+    if !lout.status.success() {
+        return Err(CodegenError::Linker(format!(
+            "wasm32 link failed:\n{}",
+            String::from_utf8_lossy(&lout.stderr)
+        )));
+    }
+    let t_link = t_link0.elapsed();
+
+    let js_path = output_wasm.with_extension("js");
+    std::fs::write(&js_path, wasm32_c11_loader_js())?;
+
+    if show_t {
+        eprintln!(
+            "[timings:wasm32-c11] emit={:.2}ms shards={:.2}ms (n={}, hits={}) link={:.2}ms",
+            t_emit.as_secs_f64() * 1000.0,
+            t_cc.as_secs_f64() * 1000.0,
+            tu_list.len(),
+            cache_hits.load(std::sync::atomic::Ordering::Relaxed),
+            t_link.as_secs_f64() * 1000.0,
+        );
+    }
+    Ok((output_wasm.to_path_buf(), js_path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_c11_opt_level;

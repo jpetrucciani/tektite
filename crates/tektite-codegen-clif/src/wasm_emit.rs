@@ -127,6 +127,26 @@ const WASM_BUILTIN_HELPERS: &[&str] = &[
     "dom_str_set",
 ];
 
+/// Inline single-instruction WASM linear-memory intrinsics for zero-copy `ArrayBuffer` / Arrow / FAC1 decoding.
+fn is_wasm_mem_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "mem_load_u8"
+            | "mem_load_u16"
+            | "mem_load_u32"
+            | "mem_load_i32"
+            | "mem_load_i64"
+            | "mem_load_f32"
+            | "mem_load_f64"
+            | "mem_store_u8"
+            | "mem_store_u32"
+            | "mem_store_i64"
+            | "mem_store_f64"
+            | "mem_str_slice"
+            | "mem_alloc"
+    )
+}
+
 fn is_wasm_supported_ty(ty: &MirType) -> bool {
     matches!(
         ty,
@@ -291,6 +311,11 @@ pub fn emit_wasm_module(mir: &MirModule) -> Result<Vec<u8>, String> {
                         } else if callee == "str_print" {
                             needs_mem_runtime = true;
                             used_imports.insert("dom_log".to_string());
+                        } else if is_wasm_mem_intrinsic(callee) {
+                            needs_mem_runtime = true;
+                            if callee == "mem_alloc" {
+                                used_helpers.insert("__tk_alloc");
+                            }
                         } else if let Some(&h) =
                             WASM_BUILTIN_HELPERS.iter().find(|&&h| h == callee.as_str())
                         {
@@ -1186,8 +1211,17 @@ fn emit_wasm_fn_body(
                     };
                     vreg_types.insert(*d, ty);
                 }
-                MirInst::Call { dst: Some(d), .. } => {
-                    vreg_types.insert(*d, WASM_I64);
+                MirInst::Call {
+                    dst: Some(d),
+                    callee,
+                    ..
+                } => {
+                    let ty = if matches!(callee.as_str(), "mem_load_f32" | "mem_load_f64") {
+                        WASM_F64
+                    } else {
+                        WASM_I64
+                    };
+                    vreg_types.insert(*d, ty);
                 }
                 _ => {}
             }
@@ -1563,6 +1597,103 @@ fn emit_inst(
             }
         }
         MirInst::Call { dst, callee, args } => {
+            if is_wasm_mem_intrinsic(callee) {
+                match callee.as_str() {
+                    "mem_load_u8" | "mem_load_u16" | "mem_load_u32" | "mem_load_i32"
+                    | "mem_load_i64" | "mem_load_f32" | "mem_load_f64" => {
+                        if let (Some(a0), Some(d)) = (args.first(), dst)
+                            && let (Some(&s0), Some(&sd)) = (vreg_map.get(a0), vreg_map.get(d))
+                        {
+                            body.push(0x20); // local.get ptr
+                            push_uleb(body, s0 as u64);
+                            body.push(0xA7); // i32.wrap_i64
+                            match callee.as_str() {
+                                "mem_load_u8" => body.extend_from_slice(&[0x31, 0x00, 0x00]),
+                                "mem_load_u16" => body.extend_from_slice(&[0x33, 0x00, 0x00]),
+                                "mem_load_u32" => body.extend_from_slice(&[0x35, 0x00, 0x00]),
+                                "mem_load_i32" => body.extend_from_slice(&[0x34, 0x00, 0x00]),
+                                "mem_load_i64" => body.extend_from_slice(&[0x29, 0x00, 0x00]),
+                                "mem_load_f32" => {
+                                    body.extend_from_slice(&[0x2A, 0x00, 0x00, 0xBB]);
+                                }
+                                "mem_load_f64" => body.extend_from_slice(&[0x2B, 0x00, 0x00]),
+                                _ => {}
+                            }
+                            body.push(0x21); // local.set dst
+                            push_uleb(body, sd as u64);
+                        }
+                    }
+                    "mem_store_u8" | "mem_store_u32" | "mem_store_i64" | "mem_store_f64" => {
+                        if let (Some(a0), Some(a1)) = (args.first(), args.get(1))
+                            && let (Some(&s0), Some(&s1)) = (vreg_map.get(a0), vreg_map.get(a1))
+                        {
+                            body.push(0x20); // local.get ptr
+                            push_uleb(body, s0 as u64);
+                            body.push(0xA7); // i32.wrap_i64
+                            body.push(0x20); // local.get val
+                            push_uleb(body, s1 as u64);
+                            match callee.as_str() {
+                                "mem_store_u8" => body.extend_from_slice(&[0x3C, 0x00, 0x00]),
+                                "mem_store_u32" => body.extend_from_slice(&[0x3E, 0x00, 0x00]),
+                                "mem_store_i64" => body.extend_from_slice(&[0x37, 0x00, 0x00]),
+                                "mem_store_f64" => body.extend_from_slice(&[0x39, 0x00, 0x00]),
+                                _ => {}
+                            }
+                            if let Some(d) = dst
+                                && let Some(&sd) = vreg_map.get(d)
+                            {
+                                body.push(0x42);
+                                push_sleb(body, 0);
+                                body.push(0x21);
+                                push_uleb(body, sd as u64);
+                            }
+                        }
+                    }
+                    "mem_str_slice" => {
+                        if let (Some(a0), Some(a1), Some(d)) = (args.first(), args.get(1), dst)
+                            && let (Some(&s0), Some(&s1), Some(&sd)) =
+                                (vreg_map.get(a0), vreg_map.get(a1), vreg_map.get(d))
+                        {
+                            // Pack `(ptr << 32) | (len & 0xFFFF_FFFF)` as zero-copy WASM Str handle
+                            body.push(0x20);
+                            push_uleb(body, s0 as u64);
+                            body.push(0x42);
+                            push_sleb(body, 32);
+                            body.push(0x86); // i64.shl
+                            body.push(0x20);
+                            push_uleb(body, s1 as u64);
+                            body.push(0x42);
+                            push_sleb(body, 0xFFFF_FFFF_i64);
+                            body.push(0x83); // i64.and
+                            body.push(0x84); // i64.or
+                            body.push(0x21);
+                            push_uleb(body, sd as u64);
+                        }
+                    }
+                    "mem_alloc" => {
+                        if let (Some(a0), Some(&fidx)) = (args.first(), fn_index.get("__tk_alloc"))
+                            && let Some(&s0) = vreg_map.get(a0)
+                        {
+                            body.push(0x20);
+                            push_uleb(body, s0 as u64);
+                            body.push(0xA7); // i32.wrap_i64
+                            body.push(0x10); // call $__tk_alloc
+                            push_uleb(body, fidx as u64);
+                            body.push(0xAD); // i64.extend_i32_u
+                            if let Some(d) = dst
+                                && let Some(&sd) = vreg_map.get(d)
+                            {
+                                body.push(0x21);
+                                push_uleb(body, sd as u64);
+                            } else {
+                                body.push(0x1A); // drop
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
             let eff_callee = if callee == "str_print" {
                 "dom_log"
             } else {

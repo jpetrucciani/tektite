@@ -5,9 +5,11 @@
 // All handles are backed by a lock-protected generational kind-tagged handle table
 // (no raw pointer casts, no double-free/UAF, refcounted SyncChan/Mutex/Atomic).
 // ============================================================================
+#ifndef __wasm__
 #define TK_USES_THREADS 1
+#endif
 #include <stdatomic.h>
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasm__)
 #include <pthread.h>
 #endif
 
@@ -41,6 +43,9 @@ TK_GLOBAL(uint32_t tk_sync_free_len, 0);
 TK_GLOBAL(SRWLOCK tk_sync_reg_mu, SRWLOCK_INIT);
 static inline void tk_sync_reg_lock(void) { AcquireSRWLockExclusive(&tk_sync_reg_mu); }
 static inline void tk_sync_reg_unlock(void) { ReleaseSRWLockExclusive(&tk_sync_reg_mu); }
+#elif defined(__wasm__)
+static inline void tk_sync_reg_lock(void) {}
+static inline void tk_sync_reg_unlock(void) {}
 #else
 TK_GLOBAL(pthread_mutex_t tk_sync_reg_mu, PTHREAD_MUTEX_INITIALIZER);
 static inline void tk_sync_reg_lock(void) { pthread_mutex_lock(&tk_sync_reg_mu); }
@@ -658,6 +663,97 @@ static TK_NOINLINE int64_t tk_thread_join(int64_t h) {
     int64_t res = t->result;
     free(t);
     return res;
+}
+#elif defined(__wasm__)
+static inline int64_t tk_mutex_new(void) { return tk_sync_reg_alloc(TK_SKIND_MUTEX, (void*)1); }
+static inline int64_t tk_mutex_lock(int64_t h) { return tk_sync_reg_peek_locked(h, TK_SKIND_MUTEX, NULL) ? 1 : 0; }
+static inline int64_t tk_mutex_unlock(int64_t h) { return tk_sync_reg_peek_locked(h, TK_SKIND_MUTEX, NULL) ? 1 : 0; }
+static inline int64_t tk_mutex_free(int64_t h) { return tk_sync_reg_take(h, TK_SKIND_MUTEX) ? 1 : 0; }
+
+static inline int64_t tk_rwlock_new(void) { return tk_sync_reg_alloc(TK_SKIND_RWLOCK, (void*)1); }
+static inline int64_t tk_rwlock_read_lock(int64_t h) { return tk_sync_reg_peek_locked(h, TK_SKIND_RWLOCK, NULL) ? 1 : 0; }
+static inline int64_t tk_rwlock_read_unlock(int64_t h) { return tk_sync_reg_peek_locked(h, TK_SKIND_RWLOCK, NULL) ? 1 : 0; }
+static inline int64_t tk_rwlock_write_lock(int64_t h) { return tk_sync_reg_peek_locked(h, TK_SKIND_RWLOCK, NULL) ? 1 : 0; }
+static inline int64_t tk_rwlock_write_unlock(int64_t h) { return tk_sync_reg_peek_locked(h, TK_SKIND_RWLOCK, NULL) ? 1 : 0; }
+static inline int64_t tk_rwlock_free(int64_t h) { return tk_sync_reg_take(h, TK_SKIND_RWLOCK) ? 1 : 0; }
+
+typedef struct {
+    int64_t* ring;
+    uint32_t cap;
+    uint32_t head;
+    uint32_t tail;
+    uint32_t count;
+    int closed;
+} TkWasmChan;
+
+static TK_NOINLINE int64_t tk_sync_chan_new(int64_t cap) {
+    uint32_t c = cap <= 0 ? 1U : (cap > 1048576LL ? 1048576U : (uint32_t)cap);
+    TkWasmChan* ch = (TkWasmChan*)calloc(1, sizeof(TkWasmChan));
+    if (!ch) return 0;
+    ch->ring = (int64_t*)calloc((size_t)c, sizeof(int64_t));
+    if (!ch->ring) { free(ch); return 0; }
+    ch->cap = c;
+    return tk_sync_reg_alloc(TK_SKIND_CHAN, ch);
+}
+static TK_NOINLINE int64_t tk_sync_chan_send(int64_t h, int64_t val) {
+    TkWasmChan* ch = (TkWasmChan*)tk_sync_reg_peek_locked(h, TK_SKIND_CHAN, NULL);
+    if (!ch || ch->closed || ch->count >= ch->cap) return 0;
+    ch->ring[ch->tail] = val;
+    ch->tail = (ch->tail + 1U) % ch->cap;
+    ch->count++;
+    return 1;
+}
+static TK_NOINLINE int64_t tk_sync_chan_recv(int64_t h) {
+    TkWasmChan* ch = (TkWasmChan*)tk_sync_reg_peek_locked(h, TK_SKIND_CHAN, NULL);
+    if (!ch || ch->count == 0U) return 0;
+    int64_t v = ch->ring[ch->head];
+    ch->head = (ch->head + 1U) % ch->cap;
+    ch->count--;
+    return v;
+}
+static TK_NOINLINE int64_t tk_sync_chan_try_recv(int64_t h, int64_t def) {
+    TkWasmChan* ch = (TkWasmChan*)tk_sync_reg_peek_locked(h, TK_SKIND_CHAN, NULL);
+    if (!ch || ch->count == 0U) return def;
+    int64_t v = ch->ring[ch->head];
+    ch->head = (ch->head + 1U) % ch->cap;
+    ch->count--;
+    return v;
+}
+static TK_NOINLINE int64_t tk_sync_chan_close(int64_t h) {
+    TkWasmChan* ch = (TkWasmChan*)tk_sync_reg_peek_locked(h, TK_SKIND_CHAN, NULL);
+    if (!ch) return 0;
+    ch->closed = 1;
+    return 1;
+}
+static TK_NOINLINE int64_t tk_sync_chan_free(int64_t h) {
+    TkWasmChan* ch = (TkWasmChan*)tk_sync_reg_take(h, TK_SKIND_CHAN);
+    if (!ch) return 0;
+    free(ch->ring);
+    free(ch);
+    return 1;
+}
+
+typedef struct { int64_t result; } TkWasmThread;
+static TK_NOINLINE int64_t tk_thread_spawn_closure(int64_t cl_h, int64_t own_cl) {
+    TkWasmThread* t = (TkWasmThread*)calloc(1, sizeof(TkWasmThread));
+    if (!t) return 0;
+    t->result = tk_closure_call0(cl_h);
+    if (own_cl) tk_closure_free(cl_h);
+    return tk_sync_reg_alloc(TK_SKIND_THREAD, t);
+}
+static TK_NOINLINE int64_t tk_thread_spawn_fn(int64_t fn_ptr, int64_t arg) {
+    TkWasmThread* t = (TkWasmThread*)calloc(1, sizeof(TkWasmThread));
+    if (!t) return 0;
+    typedef int64_t (*TkFn1)(int64_t);
+    t->result = fn_ptr ? ((TkFn1)(uintptr_t)fn_ptr)(arg) : 0;
+    return tk_sync_reg_alloc(TK_SKIND_THREAD, t);
+}
+static TK_NOINLINE int64_t tk_thread_join(int64_t h) {
+    TkWasmThread* t = (TkWasmThread*)tk_sync_reg_take(h, TK_SKIND_THREAD);
+    if (!t) return 0;
+    int64_t r = t->result;
+    free(t);
+    return r;
 }
 #else
 static inline void tk_sync_cpu_pause(void) {

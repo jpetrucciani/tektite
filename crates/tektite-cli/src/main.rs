@@ -18,8 +18,9 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 use tektite_codegen_clif::{
     ClifJit, LinkOptions, ShebangCache, StandaloneRuntimeKind, build_cdylib,
-    build_executable_with_options, build_staticlib, compile_to_target_object, host_target_triple,
-    normalize_target_triple, wasm_emit::emit_wasm_module,
+    build_executable_with_options, build_staticlib, build_wasm32_c11_executable,
+    compile_to_target_object, host_target_triple, normalize_target_triple,
+    wasm_emit::emit_wasm_module,
 };
 use tektite_codegen_llvm::{LlvmTarget, emit_llvm_ir};
 use tektite_diag::{Category, DiagBag, Diagnostic};
@@ -845,9 +846,33 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                     return Ok(ExitCode::SUCCESS);
                 }
 
+                // Full C11 -> WASM32 reactor module + ES Module JS loader (`--target=wasm32-c11` / `--target=wasm32-browser`)
+                if matches!(target.as_deref(), Some("wasm32-c11" | "wasm32-browser")) {
+                    let out = output.clone().unwrap_or_else(|| {
+                        PathBuf::from(profile_dir).join(format!("{mod_name}.wasm"))
+                    });
+                    let (wasm_path, js_path) =
+                        build_wasm32_c11_executable(&unit.mir, &out, release)
+                            .map_err(|e| e.to_string())?;
+                    let wlen = std::fs::metadata(&wasm_path).map_or(0, |m| m.len());
+                    let jlen = std::fs::metadata(&js_path).map_or(0, |m| m.len());
+                    println!(
+                        "built wasm32-c11 browser module: {} ({} bytes) + loader: {} ({} bytes)",
+                        wasm_path.display(),
+                        wlen,
+                        js_path.display(),
+                        jlen
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+
                 // Standalone WebAssembly module (`--target=wasm32-wasip2`)
                 if target.as_deref().is_some_and(|t| t.starts_with("wasm32")) {
-                    let wasm_bytes = emit_wasm_module(&unit.mir)?;
+                    let wasm_bytes = emit_wasm_module(&unit.mir).map_err(|e| {
+                        format!(
+                            "{e}\nhint: use `--target=wasm32-c11` (or `--target=wasm32-browser`) to compile full Tektite programs with structs, arrays, buffers, and stdlib to browser WASM"
+                        )
+                    })?;
                     let out = output.clone().unwrap_or_else(|| {
                         PathBuf::from(profile_dir).join(format!("{mod_name}.wasm"))
                     });

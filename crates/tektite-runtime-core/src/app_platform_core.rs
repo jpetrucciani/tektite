@@ -1201,6 +1201,15 @@ impl ConnStream {
             Self::Tls(t) => t.sock.set_nonblocking(nb),
         }
     }
+
+    #[inline]
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_read_timeout(dur),
+            #[cfg(feature = "tls")]
+            Self::Tls(t) => t.sock.set_read_timeout(dur),
+        }
+    }
 }
 
 impl Read for ConnStream {
@@ -6173,7 +6182,32 @@ pub fn web_ws_accept(conn_id: i64) -> i64 {
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         );
         c.keep_alive = false;
-        i64::from(c.stream.write_all(resp.as_bytes()).is_ok() && c.stream.flush().is_ok())
+        if c.stream.write_all(resp.as_bytes()).is_ok() && c.stream.flush().is_ok() {
+            // Clear the inherited 5s HTTP request read timeout so idle WebSockets
+            // stay open cleanly (callers may override via `web_ws_set_timeout`).
+            let _ = c.stream.set_read_timeout(None);
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// Configure the read timeout (in milliseconds) on an active WebSocket/HTTP connection.
+/// `ms <= 0` clears the read timeout (infinite wait); `ms > 0` sets `Duration::from_millis(ms)`.
+/// Returns `1` on success, `0` if `conn_id` is invalid or the socket call failed.
+pub fn web_ws_set_timeout(conn_id: i64, ms: i64) -> i64 {
+    TL_WEB.with(|cell| {
+        let st = cell.borrow();
+        let Some(c) = st.get_conn(conn_id) else {
+            return 0;
+        };
+        let dur = if ms <= 0 {
+            None
+        } else {
+            Some(Duration::from_millis(ms as u64))
+        };
+        i64::from(c.stream.set_read_timeout(dur).is_ok())
     })
 }
 

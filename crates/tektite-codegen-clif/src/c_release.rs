@@ -480,8 +480,37 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "parquet_writer_push_i64" => Some(("tk_rt_parquet_writer_push_i64", 3)),
         "parquet_writer_push_f64_bits" => Some(("tk_rt_parquet_writer_push_f64_bits", 3)),
         "parquet_writer_push_str" => Some(("tk_rt_parquet_writer_push_str", 3)),
+        "parquet_writer_push_bool" => Some(("tk_rt_parquet_writer_push_bool", 3)),
+        "parquet_writer_push_null" => Some(("tk_rt_parquet_writer_push_null", 2)),
         "parquet_writer_flush" => Some(("tk_rt_parquet_writer_flush", 1)),
         "parquet_writer_close" => Some(("tk_rt_parquet_writer_close", 1)),
+        "parquet_read_row_groups" => Some(("tk_rt_parquet_read_row_groups", 3)),
+        "parquet_metadata_json" => Some(("tk_rt_parquet_metadata_json", 1)),
+        "df_read_parquet" => Some(("tk_rt_df_read_parquet", 3)),
+        "df_read_parquet_bytes" => Some(("tk_rt_df_read_parquet_bytes", 3)),
+        "df_read_parquet_row_groups" => Some(("tk_rt_df_read_parquet_row_groups", 3)),
+        "df_read_csv" => Some(("tk_rt_df_read_csv", 2)),
+        "df_read_jsonl" => Some(("tk_rt_df_read_jsonl", 2)),
+        "df_free" => Some(("tk_rt_df_free", 1)),
+        "df_row_count" => Some(("tk_rt_df_row_count", 1)),
+        "df_col_count" => Some(("tk_rt_df_col_count", 1)),
+        "df_schema_json" => Some(("tk_rt_df_schema_json", 1)),
+        "df_filter_cmp" => Some(("tk_rt_df_filter_cmp", 4)),
+        "df_hash_join" => Some(("tk_rt_df_hash_join", 5)),
+        "df_group_agg" => Some(("tk_rt_df_group_agg", 3)),
+        "df_sort" => Some(("tk_rt_df_sort", 2)),
+        "df_slice" => Some(("tk_rt_df_slice", 3)),
+        "df_col_stats" => Some(("tk_rt_df_col_stats", 2)),
+        "df_to_arrow_ipc_buf" => Some(("tk_rt_df_to_arrow_ipc_buf", 4)),
+        "df_col_is_null" => Some(("tk_rt_df_col_is_null", 3)),
+        "df_col_i64" => Some(("tk_rt_df_col_i64", 3)),
+        "df_col_f64_bits" => Some(("tk_rt_df_col_f64_bits", 3)),
+        "df_col_str" => Some(("tk_rt_df_col_str", 3)),
+        "lz4_compress_buf" => Some(("tk_rt_lz4_compress_buf", 4)),
+        "lz4_decompress_buf" => Some(("tk_rt_lz4_decompress_buf", 4)),
+        "buf_from_bytes" => Some(("tk_rt_buf_from_bytes", 1)),
+        "bytes_from_buf" => Some(("tk_rt_bytes_from_buf", 3)),
+        "sys_open_url" => Some(("tk_rt_sys_open_url", 1)),
         "parquet_read_json" => Some(("tk_rt_parquet_read_json", 2)),
         "http_get_status" => Some(("tk_rt_http_get_status", 1)),
         "http_get_body" => Some(("tk_rt_http_get_body", 1)),
@@ -1158,6 +1187,7 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "web_hub_bridge_redis" => Some(("tk_rt_web_hub_bridge_redis", 2)),
         "web_hub_bridge_pg" => Some(("tk_rt_web_hub_bridge_pg", 5)),
         "web_ws_accept" => Some(("tk_rt_web_ws_accept", 1)),
+        "web_ws_set_timeout" => Some(("tk_rt_web_ws_set_timeout", 2)),
         "web_ws_recv" => Some(("tk_rt_web_ws_recv", 1)),
         "web_ws_recv_buf" => Some(("tk_rt_web_ws_recv_buf", 2)),
         "web_ws_send" => Some(("tk_rt_web_ws_send", 2)),
@@ -1384,6 +1414,7 @@ fn is_heavy_runtime_sym(c_sym: &str) -> bool {
         || c_sym.starts_with("tk_rt_assert_")
         || c_sym.starts_with("tk_rt_regex_")
         || c_sym.starts_with("tk_rt_parquet_")
+        || c_sym.starts_with("tk_rt_df_")
 }
 
 /// Sharded C11 translation units for parallel multi-core compilation + BLAKE3 `.o` caching.
@@ -1465,6 +1496,44 @@ pub fn try_emit_c11_executable_sharded_with_opts(
         false,
         max_shards.max(1),
         pgo_or_lto,
+    )
+}
+
+/// Emit a sharded C11 unit for `--target=wasm32-c11`, retaining both `main` (if present)
+/// and every `export(...)` function as reachable roots so JS/WASM callers can invoke both
+/// `runMain(...)` and exported functions like `callStr('snek_eval_json', ...)`.
+#[must_use]
+pub fn try_emit_c11_wasm_sharded(mir: &MirModule, max_shards: usize) -> Option<C11LibraryOutput> {
+    let mut roots: Vec<String> = Vec::new();
+    let has_main = if let Some(main_fn) = mir.find_fn("main") {
+        if !is_c_scalar(&main_fn.ret_ty)
+            || matches!(main_fn.ret_ty, MirType::Slice(_) | MirType::BitStruct(_))
+            || !main_fn.params.is_empty()
+        {
+            return None;
+        }
+        roots.push("main".to_string());
+        true
+    } else {
+        false
+    };
+    for f in &mir.functions {
+        if f.export.is_some() && f.name != "main" {
+            roots.push(f.name.clone());
+        }
+    }
+    if roots.is_empty() {
+        return None;
+    }
+    emit_c11_unit(
+        mir,
+        &roots,
+        !has_main,
+        false,
+        false,
+        false,
+        max_shards.max(1),
+        false,
     )
 }
 
@@ -1856,6 +1925,12 @@ fn emit_c11_unit(
                                 | "regex_replace_all_buf"
                                 | "regex_is_match_buf"
                                 | "web_router_match_buf"
+                                | "lz4_compress_buf"
+                                | "lz4_decompress_buf"
+                                | "buf_from_bytes"
+                                | "bytes_from_buf"
+                                | "df_read_parquet_bytes"
+                                | "df_to_arrow_ipc_buf"
                         ) {
                             uses_native_buf_arr = true;
                         }
@@ -2362,11 +2437,18 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
     };
 
     if !use_native_str_arena && tier != RuntimeTier::None {
+        out.push_str("#ifndef __wasm__\n");
         if tier == RuntimeTier::Full {
             out.push_str("#define TK_HAS_FULL_RUNTIME 1\n");
         }
         out.push_str("#define TK_FULL_STR_FAST 1\n");
         out.push_str(FULL_STR_FAST_C11_PREAMBLE);
+        out.push_str("#else\n");
+        out.push_str("extern int64_t tk_fstr_new_view(const uint8_t* ptr, int64_t len);\n");
+        out.push_str("extern int64_t tk_fstr_new_utf8(const uint8_t* ptr, int64_t len);\n");
+        out.push_str("extern int64_t tk_fstr_free(int64_t id);\n");
+        out.push_str("extern const uint8_t* tk_fstr_lookup(int64_t id, int64_t* out_len);\n");
+        out.push_str("#endif\n");
     }
 
     if uses_native_buf_arr {
@@ -2634,6 +2716,43 @@ static inline int64_t tk_c11_regex_replace_all_buf(int64_t re_id, int64_t src_h,
     return need;\n\
 }\n\
 #define tk_rt_regex_replace_all_buf tk_c11_regex_replace_all_buf\n",
+                );
+            }
+            if used_intrinsics
+                .iter()
+                .any(|(s, _)| *s == "tk_rt_df_read_parquet_bytes")
+            {
+                out.push_str(
+                    "extern int64_t tk_rt_df_read_parquet_raw(const uint8_t* ptr, int64_t len, int64_t cols_id, int64_t max_rows);\n\
+static inline int64_t tk_c11_df_read_parquet_bytes(int64_t buf_h, int64_t cols_id, int64_t max_rows) {\n\
+    TkBuf* sb = tk_buf_lookup(buf_h);\n\
+    if (!sb || !sb->ptr || sb->len <= 0) return 0;\n\
+    return tk_rt_df_read_parquet_raw(sb->ptr, sb->len, cols_id, max_rows);\n\
+}\n\
+#define tk_rt_df_read_parquet_bytes tk_c11_df_read_parquet_bytes\n",
+                );
+            }
+            if used_intrinsics
+                .iter()
+                .any(|(s, _)| *s == "tk_rt_df_to_arrow_ipc_buf")
+            {
+                out.push_str(
+                    "extern int64_t tk_rt_df_to_arrow_ipc_raw(int64_t tbl_id, int64_t off, int64_t lim, uint8_t* dst_ptr, int64_t dst_cap);\n\
+static inline int64_t tk_c11_df_to_arrow_ipc_buf(int64_t tbl_id, int64_t off, int64_t lim, int64_t out_buf_h) {\n\
+    TkBuf* db = tk_buf_lookup(out_buf_h);\n\
+    if (__builtin_expect(!db, 0)) return -1;\n\
+    int64_t rem = db->cap - db->len;\n\
+    int64_t need = tk_rt_df_to_arrow_ipc_raw(tbl_id, off, lim, rem > 0 ? (db->ptr + db->len) : NULL, rem);\n\
+    if (need < 0) return need;\n\
+    if (__builtin_expect(need > rem, 0)) {\n\
+        tk_buf_grow(db, db->len + need);\n\
+        need = tk_rt_df_to_arrow_ipc_raw(tbl_id, off, lim, db->ptr + db->len, db->cap - db->len);\n\
+        if (need < 0) return need;\n\
+    }\n\
+    db->len += need;\n\
+    return need;\n\
+}\n\
+#define tk_rt_df_to_arrow_ipc_buf tk_c11_df_to_arrow_ipc_buf\n",
                 );
             }
             if used_intrinsics
@@ -2912,6 +3031,103 @@ static inline int64_t tk_c11_web_router_match_buf(int64_t r, int64_t method_id, 
         }
         if used_intrinsics
             .iter()
+            .any(|(s, _)| *s == "tk_rt_lz4_compress_buf")
+        {
+            out.push_str(
+                "extern int64_t tk_rt_lz4_compress_raw(const uint8_t* src_ptr, int64_t src_len, uint8_t* dst_ptr, int64_t dst_cap);\n\
+static inline int64_t tk_c11_lz4_compress_buf(int64_t src_h, int64_t off, int64_t len, int64_t dst_h) {\n\
+    if (off < 0 || len < 0) return -1;\n\
+    TkBuf* sb = tk_buf_lookup(src_h);\n\
+    TkBuf* db = tk_buf_lookup(dst_h);\n\
+    if (__builtin_expect(!sb || !db, 0)) return -1;\n\
+    int64_t sst = off < sb->len ? off : sb->len;\n\
+    int64_t sn = len < (sb->len - sst) ? len : (sb->len - sst);\n\
+    int64_t hint = sn + (sn / 255) + 64;\n\
+    if (hint > db->cap - db->len) { tk_buf_grow(db, db->len + hint); sb = tk_buf_lookup(src_h); if (!sb) return -1; }\n\
+    int64_t rem = db->cap - db->len;\n\
+    int64_t need = tk_rt_lz4_compress_raw(sb->ptr ? (sb->ptr + sst) : NULL, sn, rem > 0 ? (db->ptr + db->len) : NULL, rem);\n\
+    if (need < 0) return need;\n\
+    if (__builtin_expect(need > rem, 0)) {\n\
+        tk_buf_grow(db, db->len + need);\n\
+        sb = tk_buf_lookup(src_h);\n\
+        need = tk_rt_lz4_compress_raw(sb && sb->ptr ? (sb->ptr + sst) : NULL, sn, db->ptr + db->len, db->cap - db->len);\n\
+        if (need < 0) return need;\n\
+    }\n\
+    db->len += need;\n\
+    return need;\n\
+}\n\
+#define tk_rt_lz4_compress_buf tk_c11_lz4_compress_buf\n",
+            );
+        }
+        if used_intrinsics
+            .iter()
+            .any(|(s, _)| *s == "tk_rt_lz4_decompress_buf")
+        {
+            out.push_str(
+                "extern int64_t tk_rt_lz4_decompress_raw(const uint8_t* src_ptr, int64_t src_len, uint8_t* dst_ptr, int64_t dst_cap);\n\
+static inline int64_t tk_c11_lz4_decompress_buf(int64_t src_h, int64_t off, int64_t len, int64_t dst_h) {\n\
+    if (off < 0 || len < 4) return -1;\n\
+    TkBuf* sb = tk_buf_lookup(src_h);\n\
+    TkBuf* db = tk_buf_lookup(dst_h);\n\
+    if (__builtin_expect(!sb || !db, 0)) return -1;\n\
+    int64_t sst = off < sb->len ? off : sb->len;\n\
+    int64_t sn = len < (sb->len - sst) ? len : (sb->len - sst);\n\
+    if (sn < 4 || !sb->ptr) return -1;\n\
+    uint32_t exp_u32 = 0; memcpy(&exp_u32, sb->ptr + sst, 4);\n\
+    int64_t hint = (int64_t)exp_u32;\n\
+    if (hint > db->cap - db->len) { tk_buf_grow(db, db->len + hint); sb = tk_buf_lookup(src_h); if (!sb) return -1; }\n\
+    int64_t rem = db->cap - db->len;\n\
+    int64_t need = tk_rt_lz4_decompress_raw(sb->ptr + sst, sn, rem > 0 ? (db->ptr + db->len) : NULL, rem);\n\
+    if (need < 0) return need;\n\
+    if (__builtin_expect(need > rem, 0)) {\n\
+        tk_buf_grow(db, db->len + need);\n\
+        sb = tk_buf_lookup(src_h);\n\
+        need = tk_rt_lz4_decompress_raw(sb && sb->ptr ? (sb->ptr + sst) : NULL, sn, db->ptr + db->len, db->cap - db->len);\n\
+        if (need < 0) return need;\n\
+    }\n\
+    db->len += need;\n\
+    return need;\n\
+}\n\
+#define tk_rt_lz4_decompress_buf tk_c11_lz4_decompress_buf\n",
+            );
+        }
+        if used_intrinsics
+            .iter()
+            .any(|(s, _)| *s == "tk_rt_buf_from_bytes")
+        {
+            out.push_str(
+                "extern int64_t tk_rt_bytes_copy_raw(int64_t b, uint8_t* dst_ptr, int64_t dst_cap);\n\
+static inline int64_t tk_c11_buf_from_bytes(int64_t b_id) {\n\
+    int64_t n = tk_rt_bytes_copy_raw(b_id, NULL, 0);\n\
+    int64_t h = tk_buf_new(n > 16 ? n : 16);\n\
+    if (n > 0) {\n\
+        TkBuf* b = tk_buf_lookup(h);\n\
+        if (b) { tk_rt_bytes_copy_raw(b_id, b->ptr, n); b->len = n; }\n\
+    }\n\
+    return h;\n\
+}\n\
+#define tk_rt_buf_from_bytes tk_c11_buf_from_bytes\n",
+            );
+        }
+        if used_intrinsics
+            .iter()
+            .any(|(s, _)| *s == "tk_rt_bytes_from_buf")
+        {
+            out.push_str(
+                "extern int64_t tk_rt_bytes_from_raw(const uint8_t* ptr, int64_t len);\n\
+static inline int64_t tk_c11_bytes_from_buf(int64_t buf_h, int64_t off, int64_t len) {\n\
+    if (off < 0 || len < 0) return tk_rt_bytes_from_raw(NULL, 0);\n\
+    TkBuf* sb = tk_buf_lookup(buf_h);\n\
+    if (!sb) return tk_rt_bytes_from_raw(NULL, 0);\n\
+    int64_t sst = off < sb->len ? off : sb->len;\n\
+    int64_t sn = len < (sb->len - sst) ? len : (sb->len - sst);\n\
+    return tk_rt_bytes_from_raw(sb->ptr ? (sb->ptr + sst) : NULL, sn);\n\
+}\n\
+#define tk_rt_bytes_from_buf tk_c11_bytes_from_buf\n",
+            );
+        }
+        if used_intrinsics
+            .iter()
             .any(|(s, _)| *s == "tk_rt_web_ws_send_bin")
         {
             out.push_str(
@@ -3075,6 +3291,7 @@ static inline int64_t tk_c11_base64_decode_to_buf(int64_t s_id, int64_t out_buf_
         out.push('\n');
     }
     if !use_native_str_arena && tier != RuntimeTier::None {
+        out.push_str("#ifndef __wasm__\n");
         out.push_str(
             "#define tk_rt_str_len tk_fstr_len\n\
 #define tk_rt_str_new_utf8 tk_fstr_new_utf8\n\
@@ -3140,6 +3357,7 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
 #define tk_rt_web_resp_send_sbuf tk_fsbuf_web_resp_send\n\n",
             );
         }
+        out.push_str("#endif\n");
     }
 
     // Emit compile-time constant `.rodata` integer lookup arrays (`const NAME: [T; N] = [...]`)
@@ -3638,6 +3856,10 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                 | "buf_push_hex_u8"
                 | "buf_sha256_hex_range"
                 | "regex_replace_all_buf"
+                | "lz4_compress_buf"
+                | "lz4_decompress_buf"
+                | "df_to_arrow_ipc_buf"
+                | "buf_from_bytes"
                 | "buf_read_file"
                 | "buf_read_stdin"
                 | "buf_readdir"
@@ -4069,12 +4291,12 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
         if main_fn.ret_ty == MirType::Void {
             let _ = write!(
                 main_dst,
-                "int main(int argc, const char** argv) {{\n    tk_rt_init_args(argc, argv);\n{init_st_call}{init_lits_call}{init_assets_call}{init_cbs_call}    tk_fn_main();\n    tk_rt_stdout_flush();\n    return 0;\n}}\n",
+                "#ifdef __wasm__\nstatic int tk_wasm_inited = 0;\n__attribute__((constructor)) static void tk_wasm_ctor_init(void) {{\n    if (tk_wasm_inited) return;\n    tk_wasm_inited = 1;\n{init_st_call}{init_lits_call}{init_assets_call}{init_cbs_call}}}\nint64_t tk_wasm_entry_main(void) {{\n    tk_wasm_ctor_init();\n    tk_fn_main();\n    tk_rt_stdout_flush();\n    return 0;\n}}\n#else\nint main(int argc, const char** argv) {{\n    tk_rt_init_args(argc, argv);\n{init_st_call}{init_lits_call}{init_assets_call}{init_cbs_call}    tk_fn_main();\n    tk_rt_stdout_flush();\n    return 0;\n}}\n#endif\n",
             );
         } else {
             let _ = write!(
                 main_dst,
-                "int main(int argc, const char** argv) {{\n    tk_rt_init_args(argc, argv);\n{init_st_call}{init_lits_call}{init_assets_call}{init_cbs_call}    int64_t rc = tk_fn_main();\n    tk_rt_stdout_flush();\n    return (int)(rc & 255LL);\n}}\n",
+                "#ifdef __wasm__\nstatic int tk_wasm_inited = 0;\n__attribute__((constructor)) static void tk_wasm_ctor_init(void) {{\n    if (tk_wasm_inited) return;\n    tk_wasm_inited = 1;\n{init_st_call}{init_lits_call}{init_assets_call}{init_cbs_call}}}\nint64_t tk_wasm_entry_main(void) {{\n    tk_wasm_ctor_init();\n    int64_t rc = tk_fn_main();\n    tk_rt_stdout_flush();\n    return rc;\n}}\n#else\nint main(int argc, const char** argv) {{\n    tk_rt_init_args(argc, argv);\n{init_st_call}{init_lits_call}{init_assets_call}{init_cbs_call}    int64_t rc = tk_fn_main();\n    tk_rt_stdout_flush();\n    return (int)(rc & 255LL);\n}}\n#endif\n",
             );
         }
     } else if main_fn.ret_ty == MirType::Void {
@@ -4085,7 +4307,7 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
         };
         let _ = write!(
             main_dst,
-            "int main(void) {{\n{init_lits_call}    tk_fn_main();\n    return 0;\n}}\n"
+            "#ifdef __wasm__\nstatic int tk_wasm_inited = 0;\n__attribute__((constructor)) static void tk_wasm_ctor_init(void) {{\n    if (tk_wasm_inited) return;\n    tk_wasm_inited = 1;\n{init_lits_call}}}\nint64_t tk_wasm_entry_main(void) {{\n    tk_wasm_ctor_init();\n    tk_fn_main();\n    return 0;\n}}\n#else\nint main(void) {{\n{init_lits_call}    tk_fn_main();\n    return 0;\n}}\n#endif\n"
         );
     } else {
         let init_lits_call = if lit_list.is_empty() {
@@ -4095,7 +4317,7 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
         };
         let _ = write!(
             main_dst,
-            "int main(void) {{\n{init_lits_call}    return (int)(tk_fn_main() & 255LL);\n}}\n"
+            "#ifdef __wasm__\nstatic int tk_wasm_inited = 0;\n__attribute__((constructor)) static void tk_wasm_ctor_init(void) {{\n    if (tk_wasm_inited) return;\n    tk_wasm_inited = 1;\n{init_lits_call}}}\nint64_t tk_wasm_entry_main(void) {{\n    tk_wasm_ctor_init();\n    return tk_fn_main();\n}}\n#else\nint main(void) {{\n{init_lits_call}    return (int)(tk_fn_main() & 255LL);\n}}\n#endif\n"
         );
     }
     let _ = shard_inst_loads;
@@ -5970,6 +6192,10 @@ fn emit_fn_impl(
                             | "buf_push_buf"
                             | "buf_sha256_hex_range"
                             | "regex_replace_all_buf"
+                            | "lz4_compress_buf"
+                            | "lz4_decompress_buf"
+                            | "df_to_arrow_ipc_buf"
+                            | "buf_from_bytes"
                             | "buf_resize"
                             | "buf_clear"
                             | "buf_free"
@@ -7473,7 +7699,9 @@ fn emit_fn_impl(
             for &(val, tb) in &uniq_c {
                 slots[(val - min_v) as usize] = tb.0;
             }
-            out.push_str("#if defined(__GNUC__) && !defined(__STRICT_ANSI__)\n");
+            out.push_str(
+                "#if defined(__GNUC__) && !defined(__STRICT_ANSI__) && !defined(__wasm__)\n",
+            );
             let _ = writeln!(
                 out,
                 "    static const void* const tk_jt_{}[{table_len}] = {{",
@@ -10602,6 +10830,10 @@ fn emit_fn_impl(
                                         | "buf_push_hex_u8"
                                         | "buf_sha256_hex_range"
                                         | "regex_replace_all_buf"
+                                        | "lz4_compress_buf"
+                                        | "lz4_decompress_buf"
+                                        | "df_to_arrow_ipc_buf"
+                                        | "buf_from_bytes"
                                         | "buf_read_file"
                                         | "buf_read_stdin"
                                         | "buf_readdir"
@@ -11221,7 +11453,7 @@ fn emit_fn_impl(
                     };
                     if let Some((min_v, table_len)) = dense_range {
                         let is_hoisted = hoisted_jt_blocks.contains(&bb.id);
-                        out.push_str("#if defined(__GNUC__) && !defined(__STRICT_ANSI__)\n");
+                        out.push_str("#if defined(__GNUC__) && !defined(__STRICT_ANSI__) && !defined(__wasm__)\n");
                         if !is_hoisted {
                             let mut slots = vec![otherwise.0; table_len];
                             for &(val, tb) in &unique_cases {
@@ -11346,7 +11578,9 @@ fn emit_fn_impl(
         }
         if all_guards_ok && let (Some(lb), Some((_, db, _, Some(cg)))) = (latch_body, disp_entry) {
             let mut tail = String::new();
-            tail.push_str("#if defined(__GNUC__) && !defined(__STRICT_ANSI__)\n    {\n");
+            tail.push_str(
+                "#if defined(__GNUC__) && !defined(__STRICT_ANSI__) && !defined(__wasm__)\n    {\n",
+            );
             tail.push_str(lb);
             for (gb, g) in &guard_bodies {
                 tail.push_str(gb);
@@ -11402,6 +11636,42 @@ fn emit_fn_impl(
         }
     }
     out.push_str("}\n\n");
+    if ib_fast_proof.is_none() && f.export.is_some() {
+        let ret_ty_s = c_ty_for_fn(&f.ret_ty, false, is_exp, structs);
+        let _ = writeln!(out, "#ifdef __wasm__");
+        let _ = writeln!(out, "__attribute__((export_name(\"{}\"), used))", f.name);
+        let _ = write!(out, "{ret_ty_s} tk_wasm_export_{}(", c_symbol_name(&f.name));
+        for (i, p) in f.params.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let is_ptr = f
+                .locals
+                .get(p.local.0 as usize)
+                .is_some_and(|l| l.is_inout_ptr);
+            let _ = write!(
+                out,
+                "{} p_{}",
+                c_ty_for_fn(&p.ty, is_ptr, is_exp, structs),
+                p.local.0
+            );
+        }
+        if f.params.is_empty() {
+            out.push_str("void");
+        }
+        out.push_str(") {\n    ");
+        if ret_ty_s != "void" {
+            out.push_str("return ");
+        }
+        let _ = write!(out, "{emitted_fn_name}(");
+        for (i, p) in f.params.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "p_{}", p.local.0);
+        }
+        out.push_str(");\n}\n#endif\n\n");
+    }
     if !fast_preamble.is_empty() {
         parent_out.push_str(&fast_preamble);
     }
@@ -11530,3 +11800,4 @@ const NATIVE_CRYPTO_TLS_C11_PREAMBLE: &str = include_str!("c_runtime/crypto_tls.
 /// `str_arena_reset` (zero FFI crossings, zero per-string `malloc`/`free`, realloc-safe offsets).
 const NATIVE_STR_C11_PREAMBLE: &str = include_str!("c_runtime/str_intern.h");
 const FULL_STR_FAST_C11_PREAMBLE: &str = include_str!("c_runtime/full_str_fast.h");
+pub const WASM32_RT_C_SRC: &str = include_str!("c_runtime/wasm32_rt.c");
