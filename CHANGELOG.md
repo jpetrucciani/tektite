@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-30
+
+### Fixed
+
+- **Hot-Loop Container Reloads & PGO/LTO Giant-Dispatcher Specialization (`crates/tektite-codegen-clif/src/{c_release.rs,linker.rs}`, `crates/tektite-cli/tests/verification_deep.rs`)**:
+  - Guarded all 4 unconditional post-call `tk_arr_lookup_cold` / `tk_buf_lookup_cold` reload sites in `c_release.rs` with `!is_hot_fn && f.blocks.len() > 48`, keeping inline `tk_arr_lookup` / `tk_buf_lookup` on hot paths inside `#[hot]` functions (avoiding `noinline` caller-saved register clobbers in tight VM dispatch loops while keeping `tk_*_lookup_cold` inside `__builtin_expect(..., 0)` slow paths).
+  - Added `try_emit_c11_executable_sharded_with_opts(mir, max_shards, pgo_or_lto)` and plumbed `pgo_or_lto` identically across `--lto`, `--pgo-gen`, and `--pgo-use` builds (preserving 100% GCC `.gcda` CFG parity with zero `-Wcoverage-mismatch`): skips `TK_GIANT_DISPATCH_FN` (`__attribute__((optimize("O2", "no-unroll-loops")))`) so GCC keeps full `-O3`, cross-TU LTO inlining, and PGO profile specialization, and preserves container & struct-field handle shadows (`buf_shadows`, `arr_shadows`, `arr_ptr_shadows`, `obj_shadows`, `obj_field_buf_shadows`, `obj_field_arr_shadows`) on giant non-`#[hot]` dispatch helpers.
+  - Replaced blanket zero-clearing of shadows on non-PGO/non-LTO loop-bearing giant functions (`> 350` BBs) with a bounded top-K loop-hot shadow budget (keeping `66_local_s3_service.tek` cold `--release` at **`3.07 s`**).
+  - Added regression test `v046_hot_fn_inline_reloads_and_pgo_lto_giant_dispatcher_guards` in `crates/tektite-cli/tests/verification_deep.rs`.
+
 ## [0.4.6] - 2026-12-29
 
 ### Added

@@ -18,7 +18,7 @@ import std::dom_chat
 import std::openai as ai
 import std::decisions as dec
 
-cmd(name = "tek-ai-workbench", version = "0.4.6", about = "Full-stack Tektite WASM AI Chat & Multimodal Decisions Workbench")
+cmd(name = "tek-ai-workbench", version = "0.4.7", about = "Full-stack Tektite WASM AI Chat & Multimodal Decisions Workbench")
 derive(Cli)
 struct WorkbenchArgs {
     arg(short = "H", env = "HOST", help = "Bind host address")

@@ -1294,3 +1294,114 @@ pub fn main() -> i64 needs { Stdout } {
         panic!("TEKTITE_REQUIRE_DEEP_VERIFY=1 set, but qemu-aarch64 not found");
     }
 }
+
+#[test]
+fn v046_hot_fn_inline_reloads_and_pgo_lto_giant_dispatcher_guards() {
+    use tektite_codegen_clif::c_release::try_emit_c11_executable_sharded_with_opts;
+
+    // Build a synthetic program containing:
+    // 1. A `#[hot]` function with > 48 BBs doing `arr_push` + `arr_get` (must NOT emit
+    //    `tk_arr_lookup_cold` on unconditional post-call reloads).
+    // 2. A giant non-`#[hot]` loop-bearing helper with > 350 BBs (must emit `TK_GIANT_DISPATCH_FN`
+    //    only when `pgo_or_lto == false`, and must retain top-K hot shadows in both modes).
+    let mut src = String::from(
+        "fn opaque_helper(a: i64, b: i64, x: i64) -> i64 {\n    let _ = arr_push(a, x)\n    let _ = buf_push(b, x & 255)\n    return arr_len(a) + buf_len(b)\n}\n\n",
+    );
+    src.push_str("#[hot]\nfn hot_loop(a: i64, b: i64, n: i64) -> i64 {\n    var acc = 0\n    var i = 0\n    while i < n {\n");
+    for k in 0..30 {
+        src.push_str(&format!(
+            "        if (i + {k}) % 3 == 0 {{ acc = acc + arr_get(a, 0) + buf_get(b, 0) }} else {{ acc = acc + {k} }}\n"
+        ));
+    }
+    src.push_str("        let _ = opaque_helper(a, b, i)\n        acc = acc + arr_get(a, 0) + buf_get(b, 0)\n        i = i + 1\n    }\n    return acc\n}\n\n");
+
+    src.push_str("fn giant_vm_helper(a: i64, b: i64, n: i64) -> i64 {\n    var acc = 0\n    var i = 0\n    while i < n {\n");
+    for k in 0..190 {
+        src.push_str(&format!(
+            "        if (i + {k}) % 7 == 0 {{ acc = acc + arr_get(a, 0) + buf_get(b, 0) }} else {{ acc = acc + {k} }}\n"
+        ));
+    }
+    src.push_str(
+        "        let _ = opaque_helper(a, b, i)\n        i = i + 1\n    }\n    return acc\n}\n\n",
+    );
+    src.push_str("pub fn main() -> i64 {\n    let a = arr_new(16)\n    let b = buf_new(16)\n    let _ = arr_push(a, 7)\n    let _ = buf_push(b, 9)\n    let x = hot_loop(a, b, 3) + giant_vm_helper(a, b, 2)\n    let _ = arr_free(a)\n    let _ = buf_free(b)\n    return x - x\n}\n");
+
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("hot_pgo_guard.tek".to_string(), src);
+    let mut diags = DiagBag::new();
+    let ast = parse(fid, &sm.get(fid).unwrap().source, &mut diags);
+    assert!(!diags.has_errors(), "parse errors: {:?}", diags.items());
+    let hir = lower("hot_pgo_guard", &ast, &mut diags);
+    assert!(!diags.has_errors(), "hir errors: {:?}", diags.items());
+    let (env, rep) = check_module(&hir, &CapabilityPolicy::default(), &mut diags);
+    assert!(!diags.has_errors(), "type errors: {:?}", diags.items());
+    let mir = lower_to_mir(&hir, &env, &rep);
+
+    let hot_bbs = mir.find_fn("hot_loop").unwrap().blocks.len();
+    let giant_bbs = mir.find_fn("giant_vm_helper").unwrap().blocks.len();
+    assert!(hot_bbs > 48, "expected hot_loop > 48 BBs, got {hot_bbs}");
+    assert!(
+        giant_bbs > 350,
+        "expected giant_vm_helper > 350 BBs, got {giant_bbs}"
+    );
+
+    let emit_std = try_emit_c11_executable_sharded_with_opts(&mir, 1, false).expect("std emit");
+    let emit_pgo = try_emit_c11_executable_sharded_with_opts(&mir, 1, true).expect("pgo emit");
+
+    // Helper: slice the actual definition of `fn_sym` (after forward declarations) up to next `\n}`
+    let fn_def_and_hdr = |src: &str, sym: &str| -> (String, String) {
+        let needle = format!("{sym}(");
+        // Find the occurrence whose signature ends with `) {` (the definition, not the prototype)
+        let mut pos = 0;
+        while let Some(rel) = src[pos..].find(&needle) {
+            let abs = pos + rel;
+            let line_end = src[abs..].find('\n').map_or(src.len(), |d| abs + d);
+            if src[abs..line_end].ends_with(") {") {
+                let hdr = src[abs.saturating_sub(80)..abs].to_string();
+                let body_end = src[line_end..]
+                    .find("\n}\n")
+                    .map_or(src.len(), |d| line_end + d + 3);
+                return (hdr, src[abs..body_end].to_string());
+            }
+            pos = line_end;
+        }
+        panic!("definition for {sym} not found in emitted C");
+    };
+
+    // 1. `#[hot]` hot_loop must NOT emit `tk_arr_lookup_cold` / `tk_buf_lookup_cold` on unconditional post-call reload
+    let (_, hot_body) = fn_def_and_hdr(&emit_std.c_source, "tk_fn_hot_loop");
+    assert!(
+        !hot_body.contains("TkArr* _ta = tk_arr_lookup_cold(")
+            && !hot_body.contains("TkBuf* _tb = tk_buf_lookup_cold("),
+        "#[hot] hot_loop must NOT use tk_*_lookup_cold on unconditional post-call reload"
+    );
+    assert!(
+        hot_body.contains("TkBuf* _tb = tk_buf_lookup(")
+            || hot_body.contains("TkArr* _ta = tk_arr_lookup("),
+        "#[hot] hot_loop should keep inline tk_buf_lookup/tk_arr_lookup on post-call reload"
+    );
+
+    // 2. Non-PGO giant_vm_helper gets TK_GIANT_DISPATCH_FN, while PGO/LTO omits TK_GIANT_DISPATCH_FN
+    let (giant_hdr_std, giant_body_std) =
+        fn_def_and_hdr(&emit_std.c_source, "tk_fn_giant_vm_helper");
+    assert!(
+        giant_hdr_std.contains("TK_GIANT_DISPATCH_FN"),
+        "non-PGO giant_vm_helper should carry TK_GIANT_DISPATCH_FN:\n{giant_hdr_std}"
+    );
+    let (giant_hdr_pgo, giant_body_pgo) =
+        fn_def_and_hdr(&emit_pgo.c_source, "tk_fn_giant_vm_helper");
+    assert!(
+        !giant_hdr_pgo.contains("TK_GIANT_DISPATCH_FN"),
+        "PGO/LTO giant_vm_helper must NOT emit TK_GIANT_DISPATCH_FN:\n{giant_hdr_pgo}"
+    );
+
+    // 3. Both loop-bearing giant_vm_helper (top-K) and PGO/LTO giant_vm_helper keep shadow pointers hoisted
+    assert!(
+        giant_body_std.contains("l_0_ptr = ") || giant_body_std.contains("l_0_arr = "),
+        "loop-bearing giant_vm_helper should retain top-K hot handle shadow even without PGO"
+    );
+    assert!(
+        giant_body_pgo.contains("l_0_ptr = ") || giant_body_pgo.contains("l_0_arr = "),
+        "PGO/LTO giant_vm_helper must retain hot handle shadows"
+    );
+}

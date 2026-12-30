@@ -1417,7 +1417,16 @@ pub fn try_emit_c11_executable(mir: &MirModule) -> Option<(String, RuntimeTier)>
     {
         return None;
     }
-    let out = emit_c11_unit(mir, &["main".to_string()], false, false, false, false, 1)?;
+    let out = emit_c11_unit(
+        mir,
+        &["main".to_string()],
+        false,
+        false,
+        false,
+        false,
+        1,
+        false,
+    )?;
     Some((out.c_source, out.tier))
 }
 
@@ -1427,6 +1436,18 @@ pub fn try_emit_c11_executable(mir: &MirModule) -> Option<(String, RuntimeTier)>
 pub fn try_emit_c11_executable_sharded(
     mir: &MirModule,
     max_shards: usize,
+) -> Option<C11LibraryOutput> {
+    try_emit_c11_executable_sharded_with_opts(mir, max_shards, false)
+}
+
+/// Same as [`try_emit_c11_executable_sharded`], with explicit `pgo_or_lto` awareness so `--lto`,
+/// `--pgo-gen`, and `--pgo-use` builds keep full `-O3` (no `TK_GIANT_DISPATCH_FN` downgrade) and
+/// preserve container handle shadows across giant dispatch helpers with identical PGO CFGs.
+#[must_use]
+pub fn try_emit_c11_executable_sharded_with_opts(
+    mir: &MirModule,
+    max_shards: usize,
+    pgo_or_lto: bool,
 ) -> Option<C11LibraryOutput> {
     let main_fn = mir.find_fn("main")?;
     if !is_c_scalar(&main_fn.ret_ty)
@@ -1443,6 +1464,7 @@ pub fn try_emit_c11_executable_sharded(
         false,
         false,
         max_shards.max(1),
+        pgo_or_lto,
     )
 }
 
@@ -1468,9 +1490,11 @@ pub fn try_emit_c11_library(
         force_native_str,
         force_native_composite,
         1,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_c11_unit(
     mir: &MirModule,
     roots: &[String],
@@ -1479,6 +1503,7 @@ fn emit_c11_unit(
     force_native_str: bool,
     force_native_composite: bool,
     max_shards: usize,
+    pgo_or_lto: bool,
 ) -> Option<C11LibraryOutput> {
     let main_fn = if library_mode {
         None
@@ -3808,6 +3833,7 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                     &bitstruct_sizes,
                     &embed_ids,
                     Some(hdr_qual),
+                    pgo_or_lto,
                     &mut out,
                 )?;
             }
@@ -3874,6 +3900,7 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                     &bitstruct_sizes,
                     &embed_ids,
                     Some("TK_FN_DEF"),
+                    pgo_or_lto,
                     sb,
                 )?;
             }
@@ -3897,6 +3924,7 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                 &bitstruct_sizes,
                 &embed_ids,
                 None,
+                pgo_or_lto,
                 &mut out,
             )?;
         }
@@ -4257,6 +4285,7 @@ fn emit_fn(
     bitstruct_sizes: &BTreeMap<String, usize>,
     embed_ids: &BTreeMap<Vec<u8>, usize>,
     fn_qual_override: Option<&str>,
+    pgo_or_lto: bool,
     out: &mut String,
 ) -> Option<()> {
     emit_fn_impl(
@@ -4276,6 +4305,7 @@ fn emit_fn(
         bitstruct_sizes,
         embed_ids,
         fn_qual_override,
+        pgo_or_lto,
         None,
         out,
     )
@@ -4299,6 +4329,7 @@ fn emit_fn_impl(
     bitstruct_sizes: &BTreeMap<String, usize>,
     embed_ids: &BTreeMap<Vec<u8>, usize>,
     fn_qual_override: Option<&str>,
+    pgo_or_lto: bool,
     ib_fast_proof: Option<&BitmaskBoundsProof>,
     parent_out: &mut String,
 ) -> Option<()> {
@@ -4379,7 +4410,7 @@ fn emit_fn_impl(
         fn_attrs.push_str("TK_THREADED_DISPATCH_FN ");
     } else if has_dense_switch {
         fn_attrs.push_str("TK_THREADED_FN ");
-    } else if !f.codegen_hints.hot && f.blocks.len() > 350 {
+    } else if !pgo_or_lto && !f.codegen_hints.hot && f.blocks.len() > 350 {
         fn_attrs.push_str("TK_GIANT_DISPATCH_FN ");
     }
     let emitted_fn_name = if ib_fast_proof.is_some() {
@@ -5199,12 +5230,72 @@ fn emit_fn_impl(
             l.id.0
         );
     }
-    // Prune `buf_shadows` and `arr_shadows` in huge non-hot functions (>120 BBs) where
+    // Prune `buf_shadows` and `arr_shadows` in huge non-hot, non-PGO/LTO functions (>120 BBs) where
     // reloading shadows across 100+ call sites bloats the CFG and causes quadratic GCC LRA/DF time.
-    if !f.codegen_hints.hot && f.blocks.len() > 350 {
-        buf_shadows.clear();
-        arr_shadows.clear();
-    } else if !f.codegen_hints.hot && f.blocks.len() > 120 {
+    // Under `--pgo-gen`/`--pgo-use`/`--lto` keep shadows intact for full PGO/LTO specialization;
+    // in loop-bearing giant functions without PGO/LTO keep the top-2 hottest shadows.
+    if !f.codegen_hints.hot && !pgo_or_lto && f.blocks.len() > 350 {
+        let mut total_calls = 0usize;
+        if has_loop {
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let MirInst::Call { callee, .. } = inst
+                        && (fn_map.contains_key(callee.as_str())
+                            || matches!(
+                                callee.as_str(),
+                                "buf_push"
+                                    | "buf_push_str"
+                                    | "buf_push_i64"
+                                    | "buf_push_buf"
+                                    | "buf_resize"
+                                    | "buf_clear"
+                                    | "net_read_buf"
+                                    | "net_read_buf_nb"
+                                    | "arr_push"
+                                    | "arr_resize"
+                                    | "arr_clear"
+                                    | "net_poll_wait"
+                            ))
+                    {
+                        total_calls += 1;
+                    }
+                }
+            }
+        }
+        if !has_loop || total_calls > 64 {
+            buf_shadows.clear();
+            arr_shadows.clear();
+        } else {
+            let mut local_uses: BTreeMap<LocalId, usize> = BTreeMap::new();
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let MirInst::LoadLocal(_, lid) = inst {
+                        *local_uses.entry(*lid).or_insert(0) += 1;
+                    }
+                }
+            }
+            if buf_shadows.len() > 2 {
+                let mut ranked: Vec<(usize, LocalId)> = buf_shadows
+                    .iter()
+                    .copied()
+                    .map(|lid| (local_uses.get(&lid).copied().unwrap_or(0), lid))
+                    .collect();
+                ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+                let keep: BTreeSet<LocalId> = ranked.into_iter().take(2).map(|(_, l)| l).collect();
+                buf_shadows.retain(|lid| keep.contains(lid));
+            }
+            if arr_shadows.len() > 2 {
+                let mut ranked: Vec<(usize, LocalId)> = arr_shadows
+                    .iter()
+                    .copied()
+                    .map(|lid| (local_uses.get(&lid).copied().unwrap_or(0), lid))
+                    .collect();
+                ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+                let keep: BTreeSet<LocalId> = ranked.into_iter().take(2).map(|(_, l)| l).collect();
+                arr_shadows.retain(|lid| keep.contains(lid));
+            }
+        }
+    } else if !f.codegen_hints.hot && !pgo_or_lto && f.blocks.len() > 120 {
         let mut total_calls = 0usize;
         for bb in &f.blocks {
             for inst in &bb.insts {
@@ -5945,16 +6036,59 @@ fn emit_fn_impl(
     let is_hot_fn = f.codegen_hints.hot;
     // Huge non-hot dispatchers (>350 basic blocks, e.g. HTTP/S3/SQLite routers) suffer
     // quadratic GCC LRA/DF compile-time blowups from hundreds of shadow-reload branches across
-    // hundreds of call sites without benefiting at runtime. Skip shadow hoisting on them.
-    let is_giant_dispatcher = !is_hot_fn && f.blocks.len() > 350;
-    if is_cold_fn || is_giant_dispatcher {
+    // hundreds of call sites. Under `--pgo-gen`/`--pgo-use`/`--lto`, preserve shadows so PGO/LTO
+    // can specialize hot VM helpers (`h.objs`, `vm.regs`). Without PGO/LTO, clear straight-line
+    // giant routers to 0, while keeping a tiny top-K budget (top 4 arr_ptr, top 2 obj) on
+    // loop-bearing giant functions so hot handles stay hoisted without blowing up compile time.
+    let is_giant_dispatcher = !is_hot_fn && !pgo_or_lto && f.blocks.len() > 350;
+    if is_cold_fn || (is_giant_dispatcher && !has_loops) {
         arr_ptr_shadows.clear();
         reassigned_arr_ptr_shadows.clear();
         obj_shadows.clear();
+    } else if is_giant_dispatcher && has_loops {
+        if arr_slot_reload_sites > 64 {
+            arr_ptr_shadows.clear();
+            reassigned_arr_ptr_shadows.clear();
+        } else {
+            let mut ranked_arr: Vec<(usize, LocalId)> = arr_ptr_shadows
+                .iter()
+                .copied()
+                .filter(|lid| arr_ptr_loop_uses.get(lid).copied().unwrap_or(0) >= 2)
+                .map(|lid| {
+                    let lu = arr_ptr_loop_uses.get(&lid).copied().unwrap_or(0);
+                    let u = arr_ptr_uses.get(&lid).copied().unwrap_or(0);
+                    (lu * 8 + u, lid)
+                })
+                .collect();
+            ranked_arr.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+            let keep_arr: BTreeSet<LocalId> =
+                ranked_arr.into_iter().take(4).map(|(_, l)| l).collect();
+            arr_ptr_shadows.retain(|lid| keep_arr.contains(lid));
+            reassigned_arr_ptr_shadows.retain(|lid| keep_arr.contains(lid));
+        }
+
+        if obj_slot_reload_sites > 64 {
+            obj_shadows.clear();
+        } else {
+            let mut ranked_obj: Vec<(usize, LocalId)> = obj_shadows
+                .iter()
+                .copied()
+                .filter(|lid| obj_loop_uses.get(lid).copied().unwrap_or(0) >= 2)
+                .map(|lid| {
+                    let lu = obj_loop_uses.get(&lid).copied().unwrap_or(0);
+                    let u = obj_uses.get(&lid).copied().unwrap_or(0);
+                    (lu * 8 + u, lid)
+                })
+                .collect();
+            ranked_obj.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+            let keep_obj: BTreeSet<LocalId> =
+                ranked_obj.into_iter().take(2).map(|(_, l)| l).collect();
+            obj_shadows.retain(|lid| keep_obj.contains(lid));
+        }
     }
     let arr_reload_budget = if is_hot_fn {
         MAX_HOT_SHADOW_RELOADS
-    } else if has_loops {
+    } else if has_loops || pgo_or_lto {
         MAX_LOOP_SHADOW_RELOADS
     } else {
         MAX_SHADOW_RELOADS
@@ -5965,6 +6099,8 @@ fn emit_fn_impl(
     {
         let cap_k = if is_hot_fn {
             (arr_reload_budget / arr_slot_reload_sites).max(16)
+        } else if pgo_or_lto {
+            (arr_reload_budget / arr_slot_reload_sites).max(4)
         } else if has_loops && arr_slot_reload_sites <= 64 {
             (arr_reload_budget / arr_slot_reload_sites).max(8)
         } else {
@@ -5976,7 +6112,10 @@ fn emit_fn_impl(
             .filter(|lid| {
                 let lu = arr_ptr_loop_uses.get(lid).copied().unwrap_or(0);
                 let u = arr_ptr_uses.get(lid).copied().unwrap_or(0);
-                is_hot_fn || (has_loops && lu >= 8) || u > arr_slot_reload_sites
+                is_hot_fn
+                    || (pgo_or_lto && u >= 2)
+                    || (has_loops && lu >= 8)
+                    || u > arr_slot_reload_sites
             })
             .map(|lid| {
                 let lu = arr_ptr_loop_uses.get(&lid).copied().unwrap_or(0);
@@ -5992,7 +6131,7 @@ fn emit_fn_impl(
     }
     let obj_reload_budget = if is_hot_fn {
         MAX_HOT_SHADOW_RELOADS
-    } else if has_loops {
+    } else if has_loops || pgo_or_lto {
         MAX_LOOP_SHADOW_RELOADS
     } else {
         MAX_SHADOW_RELOADS
@@ -6003,6 +6142,8 @@ fn emit_fn_impl(
     {
         let cap_k = if is_hot_fn {
             (obj_reload_budget / obj_slot_reload_sites).max(8)
+        } else if pgo_or_lto {
+            (obj_reload_budget / obj_slot_reload_sites).max(3)
         } else if has_loops && obj_slot_reload_sites <= 64 {
             (obj_reload_budget / obj_slot_reload_sites).max(4)
         } else {
@@ -6014,7 +6155,7 @@ fn emit_fn_impl(
             .filter(|lid| {
                 let lu = obj_loop_uses.get(lid).copied().unwrap_or(0);
                 let u = obj_uses.get(lid).copied().unwrap_or(0);
-                (has_loops && lu >= 8) || u > obj_slot_reload_sites
+                (pgo_or_lto && u >= 2) || (has_loops && lu >= 8) || u > obj_slot_reload_sites
             })
             .map(|lid| {
                 let lu = obj_loop_uses.get(&lid).copied().unwrap_or(0);
@@ -6177,7 +6318,7 @@ fn emit_fn_impl(
     // Function-wide `TkBuf*` shadows for struct-field ByteBufs (e.g. `h.str_arena` on
     // `inout h: Heap`), eliminating `tk_buf_lookup` across every arm of a VM dispatch loop!
     let mut obj_field_buf_shadows: BTreeSet<(LocalId, i64)> = BTreeSet::new();
-    if !obj_shadows.is_empty() {
+    if !obj_shadows.is_empty() && !is_giant_dispatcher {
         let mut scan_vreg_obj_field: BTreeMap<VReg, (LocalId, i64)> = BTreeMap::new();
         let mut ofb_uses: BTreeMap<(LocalId, i64), usize> = BTreeMap::new();
         let mut ofb_loop_uses: BTreeMap<(LocalId, i64), usize> = BTreeMap::new();
@@ -6214,7 +6355,7 @@ fn emit_fn_impl(
         }
         let ofb_budget = if is_hot_fn {
             MAX_HOT_SHADOW_RELOADS
-        } else if has_loops {
+        } else if has_loops || pgo_or_lto {
             MAX_LOOP_SHADOW_RELOADS
         } else {
             MAX_SHADOW_RELOADS
@@ -6224,7 +6365,7 @@ fn emit_fn_impl(
         {
             let cap_k = if is_hot_fn {
                 (ofb_budget / obj_field_buf_reload_sites).max(8)
-            } else if has_loops && obj_field_buf_reload_sites <= 64 {
+            } else if pgo_or_lto || (has_loops && obj_field_buf_reload_sites <= 64) {
                 (ofb_budget / obj_field_buf_reload_sites).max(4)
             } else if obj_field_buf_reload_sites > 128 {
                 0
@@ -6237,7 +6378,9 @@ fn emit_fn_impl(
                 .filter(|k| {
                     let lu = ofb_loop_uses.get(k).copied().unwrap_or(0);
                     let u = ofb_uses.get(k).copied().unwrap_or(0);
-                    (has_loops && lu >= 8) || u > obj_field_buf_reload_sites
+                    (pgo_or_lto && u >= 2)
+                        || (has_loops && lu >= 8)
+                        || u > obj_field_buf_reload_sites
                 })
                 .map(|k| {
                     let lu = ofb_loop_uses.get(&k).copied().unwrap_or(0);
@@ -6280,7 +6423,7 @@ fn emit_fn_impl(
     // Function-wide `TkArr*` shadows for struct-field arrays (e.g. `h.kinds`, `h.a`, `h.b` on
     // `inout h: Heap`), eliminating `tk_arr_lookup` across every arm of a VM dispatch loop!
     let mut obj_field_arr_shadows: BTreeSet<(LocalId, i64)> = BTreeSet::new();
-    if !obj_shadows.is_empty() {
+    if !obj_shadows.is_empty() && !is_giant_dispatcher {
         let mut scan_vreg_obj_field: BTreeMap<VReg, (LocalId, i64)> = BTreeMap::new();
         let mut ofa_uses: BTreeMap<(LocalId, i64), usize> = BTreeMap::new();
         let mut ofa_loop_uses: BTreeMap<(LocalId, i64), usize> = BTreeMap::new();
@@ -6329,7 +6472,7 @@ fn emit_fn_impl(
         }
         let ofa_budget = if is_hot_fn {
             MAX_HOT_SHADOW_RELOADS
-        } else if has_loops {
+        } else if has_loops || pgo_or_lto {
             MAX_LOOP_SHADOW_RELOADS
         } else {
             MAX_SHADOW_RELOADS
@@ -6339,6 +6482,8 @@ fn emit_fn_impl(
         {
             let cap_k = if is_hot_fn {
                 (ofa_budget / obj_field_arr_reload_sites).max(16)
+            } else if pgo_or_lto {
+                (ofa_budget / obj_field_arr_reload_sites).max(4)
             } else if has_loops && obj_field_arr_reload_sites <= 64 {
                 (ofa_budget / obj_field_arr_reload_sites).max(8)
             } else if obj_field_arr_reload_sites > 128 {
@@ -6352,7 +6497,9 @@ fn emit_fn_impl(
                 .filter(|k| {
                     let lu = ofa_loop_uses.get(k).copied().unwrap_or(0);
                     let u = ofa_uses.get(k).copied().unwrap_or(0);
-                    (has_loops && lu >= 8) || u > obj_field_arr_reload_sites
+                    (pgo_or_lto && u >= 2)
+                        || (has_loops && lu >= 8)
+                        || u > obj_field_arr_reload_sites
                 })
                 .map(|k| {
                     let lu = ofa_loop_uses.get(&k).copied().unwrap_or(0);
@@ -6673,6 +6820,7 @@ fn emit_fn_impl(
                 bitstruct_sizes,
                 embed_ids,
                 Some("static"),
+                pgo_or_lto,
                 Some(&proof),
                 &mut fast_preamble,
             )?;
@@ -9215,7 +9363,7 @@ fn emit_fn_impl(
                                     None => true,
                                 };
                                 if must_refresh {
-                                    let arr_lk = if f.blocks.len() > 48 {
+                                    let arr_lk = if !is_hot_fn && f.blocks.len() > 48 {
                                         "tk_arr_lookup_cold"
                                     } else {
                                         "tk_arr_lookup"
@@ -10332,7 +10480,7 @@ fn emit_fn_impl(
                                         && arg0_lid
                                             .is_none_or(|a0| !fresh_unique_bufs.contains(&a0)))
                                 {
-                                    let buf_lk = if f.blocks.len() > 48 {
+                                    let buf_lk = if !is_hot_fn && f.blocks.len() > 48 {
                                         "tk_buf_lookup_cold"
                                     } else {
                                         "tk_buf_lookup"
@@ -10625,7 +10773,7 @@ fn emit_fn_impl(
                                     if !must_refresh {
                                         continue;
                                     }
-                                    let buf_lk = if f.blocks.len() > 48 {
+                                    let buf_lk = if !is_hot_fn && f.blocks.len() > 48 {
                                         "tk_buf_lookup_cold"
                                     } else {
                                         "tk_buf_lookup"
@@ -10673,7 +10821,7 @@ fn emit_fn_impl(
                                     if !must_refresh {
                                         continue;
                                     }
-                                    let arr_lk = if f.blocks.len() > 48 {
+                                    let arr_lk = if !is_hot_fn && f.blocks.len() > 48 {
                                         "tk_arr_lookup_cold"
                                     } else {
                                         "tk_arr_lookup"

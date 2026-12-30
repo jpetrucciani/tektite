@@ -1048,7 +1048,18 @@ int main(int argc, char** argv) {{
 
     let show_t = std::env::var_os("TEKTITE_TIMINGS").is_some_and(|v| v != "0" && !v.is_empty());
     let t_emit0 = std::time::Instant::now();
-    if let Some(c_unit) = c_release::try_emit_c11_executable_sharded(mir, max_shards)
+    let has_sanitize = link_opts
+        .sanitize
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || std::env::var("TEKTITE_SANITIZE")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+    let pgo_or_lto = opt_speed
+        && !has_sanitize
+        && (link_opts.lto || link_opts.pgo_gen.is_some() || link_opts.pgo_use.is_some());
+    if let Some(c_unit) =
+        c_release::try_emit_c11_executable_sharded_with_opts(mir, max_shards, pgo_or_lto)
         && {
             let hdr = c_unit
                 .sharded
