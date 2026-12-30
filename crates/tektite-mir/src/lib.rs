@@ -472,6 +472,8 @@ fn synthesize_drop_glue_functions(
             source_file: String::new(),
             source_line: 0,
             codegen_hints: CodegenHints::default(),
+            abi_param_tys: Vec::new(),
+            abi_ret_ty: None,
         });
     }
 
@@ -612,6 +614,8 @@ fn synthesize_drop_glue_functions(
             source_file: String::new(),
             source_line: 0,
             codegen_hints: CodegenHints::default(),
+            abi_param_tys: Vec::new(),
+            abi_ret_ty: None,
         });
     }
 
@@ -638,9 +642,8 @@ fn lower_fn(
 ) -> MirFunction {
     let analysis = report.fn_summaries.get(env_lookup_name);
     let fn_info = env.functions.get(env_lookup_name);
-    let ret_ty = fn_info.map_or(MirType::Void, |fi| {
-        MirType::from_ty(&fi.ret_ty.substitute(type_subst))
-    });
+    let abi_ret_ty = fn_info.map(|fi| fi.ret_ty.substitute(type_subst));
+    let ret_ty = abi_ret_ty.as_ref().map_or(MirType::Void, MirType::from_ty);
 
     let mut builder = MirBuilder {
         env,
@@ -683,10 +686,12 @@ fn lower_fn(
     };
 
     let mut params = Vec::new();
+    let mut abi_param_tys = Vec::with_capacity(f.sig.params.len());
     for (idx, p) in f.sig.params.iter().enumerate() {
         let resolved_pty = fn_info
             .and_then(|fi| fi.params.get(idx))
             .map(|(_, _, t)| t.substitute(type_subst));
+        abi_param_tys.push(resolved_pty.clone().unwrap_or(Ty::I64));
         let ty = resolved_pty.as_ref().map_or(MirType::I64, MirType::from_ty);
         let is_inout = p.mode == ParamMode::Inout;
         let lid = builder.alloc_local(&p.name, ty.clone(), is_inout, is_inout);
@@ -798,6 +803,8 @@ fn lower_fn(
         source_file: String::new(),
         source_line: 0,
         codegen_hints: CodegenHints::default(),
+        abi_param_tys,
+        abi_ret_ty,
     }
 }
 
@@ -5558,6 +5565,8 @@ impl<'a> MirBuilder<'a> {
             source_file: String::new(),
             source_line: 0,
             codegen_hints: CodegenHints::default(),
+            abi_param_tys: Vec::new(),
+            abi_ret_ty: None,
         };
         self.lifted_closures.push(lifted_fn);
 
@@ -6598,6 +6607,8 @@ pub fn loop_work(n: i64, k: i64) -> i64 {
             source_file: String::new(),
             source_line: 0,
             codegen_hints: CodegenHints::default(),
+            abi_param_tys: Vec::new(),
+            abi_ret_ty: None,
         };
         let errs = verify::verify_function(&broken).expect_err("expected verify errors");
         assert!(

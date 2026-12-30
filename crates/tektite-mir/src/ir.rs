@@ -384,6 +384,12 @@ pub struct MirFunction {
     pub source_line: u32,
     #[serde(default)]
     pub codegen_hints: CodegenHints,
+    /// Declared checker parameter & return types preserved for exact C/WASM `export(c)` ABI
+    /// widths (`i32`/`u32`/`f32`/`bool`) while internal MIR widens integers to 64-bit registers.
+    #[serde(skip)]
+    pub abi_param_tys: Vec<Ty>,
+    #[serde(skip)]
+    pub abi_ret_ty: Option<Ty>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

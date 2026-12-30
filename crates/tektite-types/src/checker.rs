@@ -2761,6 +2761,8 @@ impl<'a> FnChecker<'a> {
                         | "mem_store_i64"
                         | "mem_store_f64"
                         | "mem_alloc"
+                        | "mem_free"
+                        | "buf_from_raw_ptr"
                         | "http_get_status"
                         | "cli_arg_count"
                         | "test_seed"

@@ -118,6 +118,37 @@ fn is_repr_c_value_struct(sname: &str, structs: &BTreeMap<String, StructInfo>) -
     })
 }
 
+fn wasm_export_c_ty(
+    ty: &MirType,
+    abi_ty: Option<&Ty>,
+    is_inout_ptr: bool,
+    structs: &BTreeMap<String, StructInfo>,
+) -> String {
+    if is_inout_ptr {
+        return c_ty_for_fn(ty, true, true, structs);
+    }
+    if let Some(at) = abi_ty {
+        match at {
+            Ty::Unit | Ty::Never => return "void".to_string(),
+            Ty::Bool | Ty::I8 | Ty::I16 | Ty::I32 => return "int32_t".to_string(),
+            Ty::U8 | Ty::U16 | Ty::U32 => return "uint32_t".to_string(),
+            Ty::I64 | Ty::Isize => return "int64_t".to_string(),
+            Ty::U64 | Ty::Usize => return "uint64_t".to_string(),
+            Ty::F32 => return "float".to_string(),
+            Ty::F64 => return "double".to_string(),
+            _ => {}
+        }
+    }
+    match ty {
+        MirType::Void => "void".to_string(),
+        MirType::Bool | MirType::U8 | MirType::U16 | MirType::I32 => "int32_t".to_string(),
+        MirType::U32 => "uint32_t".to_string(),
+        MirType::F32 => "float".to_string(),
+        MirType::F64 => "double".to_string(),
+        _ => c_ty_for_fn(ty, false, true, structs),
+    }
+}
+
 fn c_ty_for_fn(
     ty: &MirType,
     is_inout_ptr: bool,
@@ -215,6 +246,21 @@ fn inline_c_intrinsic_name(name: &str) -> Option<&'static str> {
         "buf_new" => Some("tk_buf_new"),
         "buf_free" => Some("tk_buf_free"),
         "buf_len" => Some("tk_buf_len"),
+        "buf_ptr" => Some("tk_buf_ptr"),
+        "buf_from_raw_ptr" => Some("tk_buf_from_raw_ptr"),
+        "mem_alloc" => Some("tk_mem_alloc"),
+        "mem_free" => Some("tk_mem_free"),
+        "mem_load_u8" => Some("tk_mem_load_u8"),
+        "mem_load_u16" => Some("tk_mem_load_u16"),
+        "mem_load_u32" => Some("tk_mem_load_u32"),
+        "mem_load_i32" => Some("tk_mem_load_i32"),
+        "mem_load_i64" => Some("tk_mem_load_i64"),
+        "mem_load_f32" => Some("tk_mem_load_f32"),
+        "mem_load_f64" => Some("tk_mem_load_f64"),
+        "mem_store_u8" => Some("tk_mem_store_u8"),
+        "mem_store_u32" => Some("tk_mem_store_u32"),
+        "mem_store_i64" => Some("tk_mem_store_i64"),
+        "mem_store_f64" => Some("tk_mem_store_f64"),
         "buf_get" => Some("tk_buf_get"),
         "buf_set" => Some("tk_buf_set"),
         "buf_push" => Some("tk_buf_push"),
@@ -1957,6 +2003,7 @@ fn emit_c11_unit(
     let is_tiny_header_fn = |idx: usize| -> bool {
         let f = reachable[idx];
         if f.name == "main"
+            || f.export.is_some()
             || fn_addr_targets.contains(f.name.as_str())
             || f.codegen_hints.cold
             || f.codegen_hints.inline == tektite_mir::InlineHint::Never
@@ -11637,10 +11684,14 @@ fn emit_fn_impl(
     }
     out.push_str("}\n\n");
     if ib_fast_proof.is_none() && f.export.is_some() {
-        let ret_ty_s = c_ty_for_fn(&f.ret_ty, false, is_exp, structs);
+        let wasm_ret_ty = wasm_export_c_ty(&f.ret_ty, f.abi_ret_ty.as_ref(), false, structs);
         let _ = writeln!(out, "#ifdef __wasm__");
         let _ = writeln!(out, "__attribute__((export_name(\"{}\"), used))", f.name);
-        let _ = write!(out, "{ret_ty_s} tk_wasm_export_{}(", c_symbol_name(&f.name));
+        let _ = write!(
+            out,
+            "{wasm_ret_ty} tk_wasm_export_{}(",
+            c_symbol_name(&f.name)
+        );
         for (i, p) in f.params.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
@@ -11652,7 +11703,7 @@ fn emit_fn_impl(
             let _ = write!(
                 out,
                 "{} p_{}",
-                c_ty_for_fn(&p.ty, is_ptr, is_exp, structs),
+                wasm_export_c_ty(&p.ty, f.abi_param_tys.get(i), is_ptr, structs),
                 p.local.0
             );
         }
@@ -11660,15 +11711,20 @@ fn emit_fn_impl(
             out.push_str("void");
         }
         out.push_str(") {\n    ");
-        if ret_ty_s != "void" {
-            out.push_str("return ");
+        if wasm_ret_ty != "void" {
+            let _ = write!(out, "return ({wasm_ret_ty})");
         }
         let _ = write!(out, "{emitted_fn_name}(");
         for (i, p) in f.params.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
-            let _ = write!(out, "p_{}", p.local.0);
+            let is_ptr = f
+                .locals
+                .get(p.local.0 as usize)
+                .is_some_and(|l| l.is_inout_ptr);
+            let internal_ty = c_ty_for_fn(&p.ty, is_ptr, is_exp, structs);
+            let _ = write!(out, "({internal_ty})p_{}", p.local.0);
         }
         out.push_str(");\n}\n#endif\n\n");
     }

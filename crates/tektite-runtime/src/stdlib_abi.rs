@@ -6124,30 +6124,34 @@ fn with_regex<R>(re_id: i64, f: impl FnOnce(&CompiledRegex) -> R) -> Option<R> {
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_regex_compile(pat: i64) -> i64 {
     let compiled = with_str(pat, |p| {
-        if let Ok(re) = regex::RegexBuilder::new(p)
+        match regex::RegexBuilder::new(p)
             .size_limit(4 * 1024 * 1024)
             .build()
         {
-            let fast = FastLinearRegex::try_compile(p);
-            return Some(CompiledRegex {
-                engine: RegexEngine::Linear(re),
-                fast,
-                pattern: p.to_string(),
-                anchored: OnceLock::new(),
-            });
+            Ok(re) => {
+                let fast = FastLinearRegex::try_compile(p);
+                Some(CompiledRegex {
+                    engine: RegexEngine::Linear(re),
+                    fast,
+                    pattern: p.to_string(),
+                    anchored: OnceLock::new(),
+                })
+            }
+            // Only fall back to `fancy-regex` on syntax errors (lookaheads/lookbehinds
+            // `(?=...)`/`(?!...)`/`(?<=...)`/`(?<!...)` and backreferences `\1`).
+            // Return `0` immediately on `CompiledTooBig` so callers (e.g. Python's `re`
+            // fallback) handle oversized Unicode patterns instead of failing silently at match time.
+            Err(regex::Error::Syntax(_)) => {
+                fancy_regex::Expr::parse_tree(p).ok()?;
+                Some(CompiledRegex {
+                    engine: RegexEngine::FancyLazy(OnceLock::new()),
+                    fast: None,
+                    pattern: p.to_string(),
+                    anchored: OnceLock::new(),
+                })
+            }
+            Err(_) => None,
         }
-        // Fallback to `fancy-regex` for lookaheads/lookbehinds (`(?=...)`, `(?!...)`,
-        // `(?<=...)`, `(?<!...)`) and backreferences (`\1`) while keeping linear-time
-        // `regex::Regex` as the primary zero-overhead engine.
-        // Validate syntax immediately via `Expr::parse_tree` and compile lazily on first match
-        // so unused module-level lookaround patterns (e.g. jinja2/bs4 imports) add ~0ms overhead.
-        fancy_regex::Expr::parse_tree(p).ok()?;
-        Some(CompiledRegex {
-            engine: RegexEngine::FancyLazy(OnceLock::new()),
-            fast: None,
-            pattern: p.to_string(),
-            anchored: OnceLock::new(),
-        })
     })
     .flatten();
     let Some(cre) = compiled else {
@@ -8211,6 +8215,19 @@ pub extern "C" fn tk_rt_buf_ptr(h: i64) -> i64 {
         .ok()
         .and_then(|t| t.get(&h).map(|v| v.as_ptr() as i64))
         .unwrap_or(0)
+}
+
+/// # Safety
+/// When `len > 0` and `ptr != 0`, `ptr` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_buf_from_raw_ptr(ptr: i64, len: i64) -> i64 {
+    let data = if ptr == 0 || len <= 0 {
+        Vec::new()
+    } else {
+        // SAFETY: Caller guarantees `ptr` points to `len` valid bytes.
+        unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) }.to_vec()
+    };
+    buf_table().lock().map_or(0, |mut t| t.alloc(data))
 }
 
 fn crc32_ieee(data: &[u8]) -> i64 {

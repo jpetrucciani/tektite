@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-30
+
+### Fixed
+
+- **`FancyLazy` Regression on `regex::Error::CompiledTooBig` (`crates/tektite-runtime/src/stdlib_abi.rs`)**:
+  - Updated `tk_rt_regex_compile` to fall through to lazy `fancy-regex` (`Expr::parse_tree` + `FancyLazy`) **only** on `Err(regex::Error::Syntax(_))` (lookarounds / backreferences), returning `0` immediately on `Err(regex::Error::CompiledTooBig(_))` so oversized Unicode patterns without lookarounds (such as `jinja2.utils._http_re`) cleanly signal callers to use their fallback instead of returning a handle whose lazy compile silently fails at match time.
+- **WASM32-C11 `export(c)` `i32`/`u32` Signature Width Preservation & Sharded Deduplication (`crates/tektite-codegen-clif/src/c_release.rs`)**:
+  - Added `wasm_export_c_ty` for `#ifdef __wasm__` `export(c)` trampolines so `i32`/`bool`/`u8`/`u16` emit `int32_t`, `u32` emits `uint32_t`, and `f32` emits `float` (JS `Number` instead of `BigInt`) while casting cleanly to/from internal 64-bit C11 registers — matching `facet`'s exact `snek.wasm` drop-in ABI (`snek_alloc(i32)->i32`, `snek_free(i32, i32)`, `snek_eval(i32, i32, i64)->i32`).
+  - Excluded `f.export.is_some()` from `is_tiny_header_fn` so small `export(c)` functions are emitted into a single C11 shard rather than `tk_common.h`, preventing duplicate `tk_wasm_export_*` symbol errors across multi-shard `--target=wasm32-c11` links without needing `#[inline(never)]`.
+
+### Added
+
+- **Zero-Copy `buf_ptr`, `buf_from_raw_ptr`, and `mem_*` Intrinsics in C11 & `--target=wasm32-c11` (`crates/tektite-codegen-clif/src/{c_release.rs,lib.rs,c_runtime/buf_arr.h}`, `crates/tektite-runtime/src/stdlib_abi.rs`, `crates/tektite-types/src/checker.rs`)**:
+  - Wired `buf_ptr(h)`, `buf_from_raw_ptr(ptr, len)`, `mem_alloc(size)`, `mem_free(ptr)`, `mem_load_{u8,u16,u32,i32,i64,f32,f64}`, and `mem_store_{u8,u32,i64,f64}` directly into C11 (`buf_arr.h` + `c_release.rs`) and JIT (`buf_from_raw_ptr`), enabling zero-copy linear-memory codecs (such as `snek`'s `FAC1` Arrow bridge) in `--target=wasm32-c11`.
+
 ## [0.4.8] - 2026-12-30
 
 ### Added

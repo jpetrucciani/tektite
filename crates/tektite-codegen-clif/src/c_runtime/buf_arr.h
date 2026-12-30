@@ -1382,6 +1382,103 @@ TK_HOT_INLINE int64_t tk_buf_len(int64_t h) {
     return b ? b->len : 0;
 }
 
+TK_HOT_INLINE int64_t tk_buf_ptr(int64_t h) {
+    TkBuf* b = tk_buf_lookup(h);
+    return (b && b->ptr) ? (int64_t)(uintptr_t)b->ptr : 0;
+}
+
+static inline int64_t tk_buf_from_raw_ptr(int64_t ptr, int64_t len) {
+    if (ptr == 0 || len <= 0) return tk_buf_new(16);
+    int64_t h = tk_buf_new(len > 16 ? len : 16);
+    TkBuf* b = tk_buf_lookup(h);
+    if (b && b->ptr) {
+        memcpy(b->ptr, (const void*)(uintptr_t)ptr, (size_t)len);
+        b->len = len;
+    }
+    return h;
+}
+
+static inline int64_t tk_mem_alloc(int64_t size) {
+    size_t n = size > 0 ? (size_t)size : 1U;
+    void* p = malloc(n);
+    return (int64_t)(uintptr_t)p;
+}
+
+static inline int64_t tk_mem_free(int64_t ptr) {
+    if (ptr != 0) free((void*)(uintptr_t)ptr);
+    return 0;
+}
+
+TK_HOT_INLINE int64_t tk_mem_load_u8(int64_t ptr) {
+    if (!ptr) return 0;
+    return (int64_t)(*(const uint8_t*)(uintptr_t)ptr);
+}
+
+TK_HOT_INLINE int64_t tk_mem_load_u16(int64_t ptr) {
+    if (!ptr) return 0;
+    uint16_t v = 0;
+    memcpy(&v, (const void*)(uintptr_t)ptr, sizeof(v));
+    return (int64_t)v;
+}
+
+TK_HOT_INLINE int64_t tk_mem_load_u32(int64_t ptr) {
+    if (!ptr) return 0;
+    uint32_t v = 0;
+    memcpy(&v, (const void*)(uintptr_t)ptr, sizeof(v));
+    return (int64_t)v;
+}
+
+TK_HOT_INLINE int64_t tk_mem_load_i32(int64_t ptr) {
+    if (!ptr) return 0;
+    int32_t v = 0;
+    memcpy(&v, (const void*)(uintptr_t)ptr, sizeof(v));
+    return (int64_t)v;
+}
+
+TK_HOT_INLINE int64_t tk_mem_load_i64(int64_t ptr) {
+    if (!ptr) return 0;
+    int64_t v = 0;
+    memcpy(&v, (const void*)(uintptr_t)ptr, sizeof(v));
+    return v;
+}
+
+TK_HOT_INLINE double tk_mem_load_f32(int64_t ptr) {
+    if (!ptr) return 0.0;
+    float v = 0.0f;
+    memcpy(&v, (const void*)(uintptr_t)ptr, sizeof(v));
+    return (double)v;
+}
+
+TK_HOT_INLINE double tk_mem_load_f64(int64_t ptr) {
+    if (!ptr) return 0.0;
+    double v = 0.0;
+    memcpy(&v, (const void*)(uintptr_t)ptr, sizeof(v));
+    return v;
+}
+
+TK_HOT_INLINE int64_t tk_mem_store_u8(int64_t ptr, int64_t val) {
+    if (ptr) *(uint8_t*)(uintptr_t)ptr = (uint8_t)val;
+    return 0;
+}
+
+TK_HOT_INLINE int64_t tk_mem_store_u32(int64_t ptr, int64_t val) {
+    if (ptr) {
+        uint32_t v = (uint32_t)val;
+        memcpy((void*)(uintptr_t)ptr, &v, sizeof(v));
+    }
+    return 0;
+}
+
+TK_HOT_INLINE int64_t tk_mem_store_i64(int64_t ptr, int64_t val) {
+    if (ptr) memcpy((void*)(uintptr_t)ptr, &val, sizeof(val));
+    return 0;
+}
+
+TK_HOT_INLINE int64_t tk_mem_store_f64(int64_t ptr, double val) {
+    if (ptr) memcpy((void*)(uintptr_t)ptr, &val, sizeof(val));
+    return 0;
+}
+
 static inline TkSlice tk_buf_as_slice(int64_t h) {
     TkBuf* b = tk_buf_lookup(h);
     return (b && b->ptr) ? (TkSlice){ b->ptr, b->len } : (TkSlice){ NULL, 0 };

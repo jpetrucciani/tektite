@@ -2395,6 +2395,10 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_buf_ptr as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_buf_from_raw_ptr",
+            tektite_runtime::stdlib_abi::tk_rt_buf_from_raw_ptr as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_buf_get",
             tektite_runtime::stdlib_abi::tk_rt_buf_get as *const u8,
         );
@@ -6150,6 +6154,11 @@ impl ClifJit {
             ("buf_free", "tk_rt_buf_free", &[types::I64]),
             ("buf_len", "tk_rt_buf_len", &[types::I64]),
             ("buf_ptr", "tk_rt_buf_ptr", &[types::I64]),
+            (
+                "buf_from_raw_ptr",
+                "tk_rt_buf_from_raw_ptr",
+                &[types::I64, types::I64],
+            ),
             ("buf_get", "tk_rt_buf_get", &[types::I64, types::I64]),
             (
                 "buf_set",

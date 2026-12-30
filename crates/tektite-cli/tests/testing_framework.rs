@@ -5078,9 +5078,13 @@ fn v047_fancy_regex_lookaround_and_backref_jit_and_release() {
     std::fs::write(
         &src,
         r##"fn main() -> i64 {
-    // 1. Positive lookbehind + positive lookahead (lazy fancy-regex; invalid syntax rejected eagerly)
+    // 1. Positive lookbehind + positive lookahead (lazy fancy-regex; invalid syntax & CompiledTooBig rejected eagerly)
     if regex_compile("(?<=foo[") != 0 {
         return 9
+    }
+    // Oversized Unicode DFA (>4 MiB) without lookarounds must return 0 immediately (never a dead FancyLazy handle!)
+    if regex_compile("(?:[\\w%-]{2,63}\\.){40}[\\w%-]{2,63}") != 0 {
+        return 8
     }
     let re_la = regex_compile("(?<=foo)(bar)(?=baz)")
     if re_la <= 0 {
@@ -5242,6 +5246,29 @@ fn greet_wasm(name: Str) -> Str {
     return f"hello {name} from wasm32-c11"
 }
 
+export(c)
+fn facet_alloc(n: i32) -> i32 {
+    return i32(mem_alloc(i64(n)))
+}
+
+export(c)
+fn facet_free(ptr: i32, _len: i32) {
+    let _ = mem_free(i64(ptr))
+}
+
+export(c)
+fn facet_eval_buf(ptr: i32, len: i32, fuel: i64) -> i32 {
+    let b = buf_from_raw_ptr(i64(ptr), i64(len))
+    let p = buf_ptr(b)
+    let magic = mem_load_u32(p)
+    let blen = buf_len(b)
+    let _ = buf_free(b)
+    if fuel < 10 || blen != i64(len) {
+        return -1
+    }
+    return i32(magic)
+}
+
 fn main() -> i64 {
     // 1. Struct + IntArr + ByteBuf + Map
     let p = Pair { a: 42, b: "tektite" }
@@ -5338,11 +5365,18 @@ app.writeFile('/virtual/in.txt', 'from-js-host');
 const r = app.runMain(['browser-arg']);
 const outFile = app.readFileText('/virtual/out.txt');
 const greeted = app.callStr('greet_wasm', 'world');
-console.log(JSON.stringify({{ exitCode: r.exitCode, stdout: r.stdout.trim(), outFile, greeted }}));
+// Verify i32/u32 export(c) trampoline widths (JS Number, not BigInt) + buf_from_raw_ptr + buf_ptr + mem_load_u32
+const p = app.exports.facet_alloc(16);
+if (typeof p !== 'number' || p <= 0) process.exit(5);
+new DataView(app.memory.buffer).setUint32(p, 0x31434146, true);
+const magic = app.exports.facet_eval_buf(p, 16, 1000n);
+app.exports.facet_free(p, 16);
+console.log(JSON.stringify({{ exitCode: r.exitCode, stdout: r.stdout.trim(), outFile, greeted, magic }}));
 if (r.exitCode !== 0) process.exit(1);
 if (!r.stdout.trim().startsWith('WASM32_C11_OK:browser-arg:')) process.exit(2);
 if (outFile !== 'from-js-host:browser-arg') process.exit(3);
 if (greeted !== 'hello world from wasm32-c11') process.exit(4);
+if (typeof magic !== 'number' || magic !== 0x31434146) process.exit(6);
 "#,
             js = serde_json::to_string(out_js.to_str().unwrap()).unwrap(),
             wasm = serde_json::to_string(out_wasm.to_str().unwrap()).unwrap(),
