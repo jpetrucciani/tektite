@@ -2416,6 +2416,7 @@ impl<'a> FnChecker<'a> {
                         | "lz4_compress"
                         | "lz4_decompress"
                         | "bytes_from_buf"
+                        | "web_req_body_bytes"
                         | "zip_finish"
                         | "zip_read_bytes" => {
                             return Ty::Struct("Bytes".to_string());
@@ -2557,6 +2558,9 @@ impl<'a> FnChecker<'a> {
                         | "auth_ed25519_keypair"
                         | "auth_jwt_sign_ed25519"
                         | "auth_jwt_verify_ed25519"
+                        | "auth_jwt_verify_rs256_jwk"
+                        | "blake3_hex_buf"
+                        | "toml_to_json"
                         | "auth_csrf_token"
                         | "auth_webauthn_challenge"
                         | "auth_webauthn_verify_register"
@@ -3251,6 +3255,9 @@ impl<'a> FnChecker<'a> {
                         | "web_resp_header"
                         | "web_resp_cookie"
                         | "web_resp_clear_cookie"
+                        | "web_resp_send_bytes"
+                        | "web_resp_send_buf"
+                        | "web_set_max_body_bytes"
                         | "web_multipart_bytes"
                         | "auth_csrf_verify"
                         | "auth_webauthn_verify_assert"

@@ -3417,6 +3417,56 @@ mod web_platform_abi {
         })
     }
     #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_web_resp_send_bytes(
+        conn: i64,
+        status: i64,
+        ct: i64,
+        extra: i64,
+        body_bytes: i64,
+    ) -> i64 {
+        let c = get_str(ct).unwrap_or_default();
+        let e = get_str(extra).unwrap_or_default();
+        let b = get_bytes(body_bytes).unwrap_or_default();
+        crate::app_platform_core::web_resp_send_bytes(conn, status, &c, &e, &b)
+    }
+    /// # Safety
+    /// When `len > 0`, `ptr` must point to `len` readable bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn tk_rt_web_resp_send_raw(
+        conn: i64,
+        status: i64,
+        ct: i64,
+        extra: i64,
+        ptr: *const u8,
+        len: i64,
+    ) -> i64 {
+        if len < 0 || (len > 0 && ptr.is_null()) {
+            return 0;
+        }
+        let slice = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: Caller verified `ptr` and `len`.
+            unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+        };
+        with_str2(ct, extra, |c, e| {
+            crate::app_platform_core::web_resp_send_bytes(conn, status, c, e, slice)
+        })
+        .unwrap_or_else(|| {
+            let c = get_str(ct).unwrap_or_default();
+            let e = get_str(extra).unwrap_or_default();
+            crate::app_platform_core::web_resp_send_bytes(conn, status, &c, &e, slice)
+        })
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_web_req_body_bytes(conn: i64) -> i64 {
+        insert_bytes(crate::app_platform_core::web_req_body_bytes_vec(conn))
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_web_set_max_body_bytes(limit: i64) -> i64 {
+        crate::app_platform_core::web_set_max_body_bytes(limit)
+    }
+    #[unsafe(no_mangle)]
     pub extern "C" fn tk_rt_web_resp_send_sbuf(conn: i64, status: i64, ct: i64, extra: i64) -> i64 {
         crate::coreutils_core::sbuf_take_and_recycle(|b| {
             with_str2(ct, extra, |c, e| {
@@ -4142,6 +4192,20 @@ mod web_assets_and_pool_abi {
             let _ = with_str2(token, pubkey_b64, |t, pk| {
                 crate::web_auth_core::auth_jwt_verify_ed25519_into(t, pk, out);
             });
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tk_rt_auth_jwt_verify_rs256_jwk(
+        token: i64,
+        n_b64url: i64,
+        e_b64url: i64,
+    ) -> i64 {
+        insert_str_with(|out| {
+            let t = get_str(token).unwrap_or_default();
+            let n = get_str(n_b64url).unwrap_or_default();
+            let e = get_str(e_b64url).unwrap_or_default();
+            crate::web_auth_core::auth_jwt_verify_rs256_jwk_into(&t, &n, &e, out);
         })
     }
 
@@ -6683,6 +6747,22 @@ pub unsafe extern "C" fn tk_rt_bytes_copy_raw(b: i64, dst_ptr: *mut u8, dst_cap:
 pub extern "C" fn tk_rt_sys_open_url(url: i64) -> i64 {
     let u = get_str(url).unwrap_or_default();
     crate::posix_sys::sys_open_url(&u)
+}
+
+/// # Safety
+/// When `len > 0`, `ptr` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_blake3_hex_raw(ptr: *const u8, len: i64) -> i64 {
+    if len < 0 || (len > 0 && ptr.is_null()) {
+        return insert_str(crate::toolbox_hash_net::blake3_bytes_hex(&[], 32));
+    }
+    let slice = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller verified `ptr` and `len`.
+        unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+    };
+    insert_str(crate::toolbox_hash_net::blake3_bytes_hex(slice, 32))
 }
 
 #[unsafe(no_mangle)]

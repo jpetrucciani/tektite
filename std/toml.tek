@@ -8,3 +8,9 @@ pub struct TomlError {
 pub struct TomlDocument {
     key_count: usize,
 }
+
+/// Parse a full TOML document (including nested tables and arrays) into compact JSON,
+/// or return `""` on syntax error.
+pub fn to_json(toml_str: Str) -> Str {
+    return toml_to_json(toml_str)
+}

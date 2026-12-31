@@ -4604,13 +4604,13 @@ impl<'a> MirBuilder<'a> {
                         return (dst, rty);
                     }
                 }
-                if method == "sqrt" {
+                if method == "sqrt" && args.is_empty() {
                     let (rv, _) = self.lower_expr(receiver);
                     let dst = self.new_vreg(MirType::F64);
                     self.push_inst(MirInst::Sqrt(dst, rv));
                     return (dst, MirType::F64);
                 }
-                if method == "to_json" {
+                if method == "to_json" && args.is_empty() {
                     let (rv, _) = self.lower_expr(receiver);
                     let key_v = self.new_vreg(MirType::I64);
                     self.push_inst(MirInst::ConstStr(key_v, "value".to_string()));

@@ -36,6 +36,13 @@ pub fn csrf_ok(token: Str, session_id: Str, secret: Str) -> i64 {
     return auth_csrf_verify(token, session_id, secret)
 }
 
+/// Verify an RS256 (RSASSA-PKCS1-v1_5 + SHA-256) JWT against a JWK public key `(n_b64url, e_b64url)`
+/// (e.g. Google OIDC `id_token`). Strictly enforces header `alg == "RS256"` and validates `exp`/`nbf`.
+/// Returns verified claims JSON or `""` on failure.
+pub fn jwt_verify_rs256_jwk(token: Str, n_b64url: Str, e_b64url: Str) -> Str {
+    return auth_jwt_verify_rs256_jwk(token, n_b64url, e_b64url)
+}
+
 // WebAuthn / Passkey helpers (ES256 P-256 `alg = -7` & EdDSA Ed25519 `alg = -8`)
 pub fn webauthn_challenge() -> Str {
     return auth_webauthn_challenge()

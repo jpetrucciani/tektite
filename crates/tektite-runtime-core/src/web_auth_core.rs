@@ -933,6 +933,287 @@ pub fn auth_jwt_verify_ed25519(token: &str, pubkey_b64: &str) -> String {
     out
 }
 
+// --- Pure-Rust RFC 8017 §8.2.2 RS256 (RSASSA-PKCS1-v1_5 + SHA-256) JWK Verifier ---
+
+fn b64url_decode_vec_strict(src: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let max_in = (max_bytes * 4).div_ceil(3) + 4;
+    if src.len() > max_in {
+        return None;
+    }
+    let mut buf = vec![0u8; max_bytes];
+    let n = b64url_decode_strict(src, &mut buf)?;
+    buf.truncate(n);
+    Some(buf)
+}
+
+fn be_bytes_to_limbs(be: &[u8], m: usize) -> Vec<u64> {
+    let mut limbs = vec![0u64; m];
+    let n = be.len();
+    for (i, &b) in be.iter().enumerate() {
+        let pos = n - 1 - i;
+        let li = pos / 8;
+        let shift = (pos % 8) * 8;
+        if li < m {
+            limbs[li] |= u64::from(b) << shift;
+        }
+    }
+    limbs
+}
+
+fn limbs_to_be_bytes(limbs: &[u64], out_len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; out_len];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pos = out_len - 1 - i;
+        let li = pos / 8;
+        let shift = (pos % 8) * 8;
+        if li < limbs.len() {
+            *slot = ((limbs[li] >> shift) & 0xFF) as u8;
+        }
+    }
+    out
+}
+
+fn cmp_limbs(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+    for i in (0..a.len().max(b.len())).rev() {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        match av.cmp(&bv) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn sub_limbs_in_place(a: &mut [u64], b: &[u64]) {
+    let mut borrow: u128 = 0;
+    for j in 0..a.len() {
+        let lhs = u128::from(a[j]);
+        let rhs = u128::from(b[j]) + borrow;
+        if lhs >= rhs {
+            a[j] = (lhs - rhs) as u64;
+            borrow = 0;
+        } else {
+            a[j] = ((1u128 << 64) + lhs - rhs) as u64;
+            borrow = 1;
+        }
+    }
+}
+
+/// CIOS Montgomery multiplication: computes `(a * b * R^-1) mod n` where `R = 2^(64*m)`.
+fn mont_mul(a: &[u64], b: &[u64], n: &[u64], n0_prime: u64) -> Vec<u64> {
+    let m = n.len();
+    let mut t = vec![0u64; m + 2];
+    for &bi in b.iter().take(m) {
+        let mut c: u128 = 0;
+        for j in 0..m {
+            let sum = u128::from(t[j]) + u128::from(a[j]) * u128::from(bi) + c;
+            t[j] = sum as u64;
+            c = sum >> 64;
+        }
+        let sum = u128::from(t[m]) + c;
+        t[m] = sum as u64;
+        t[m + 1] = (sum >> 64) as u64;
+
+        let u = t[0].wrapping_mul(n0_prime);
+        let mut c2: u128 = (u128::from(t[0]) + u128::from(u) * u128::from(n[0])) >> 64;
+        for j in 1..m {
+            let sum = u128::from(t[j]) + u128::from(u) * u128::from(n[j]) + c2;
+            t[j - 1] = sum as u64;
+            c2 = sum >> 64;
+        }
+        let sum = u128::from(t[m]) + c2;
+        t[m - 1] = sum as u64;
+        t[m] = t[m + 1].wrapping_add((sum >> 64) as u64);
+        t[m + 1] = 0;
+    }
+    if t[m] != 0 || cmp_limbs(&t[..m], n) != std::cmp::Ordering::Less {
+        sub_limbs_in_place(&mut t[..m], n);
+    }
+    t.truncate(m);
+    t
+}
+
+/// Verify an RFC 8017 §8.2.2 RSASSA-PKCS1-v1_5 SHA-256 signature using big-endian JWK `(n, e)`.
+/// Enforces 2048..=8192-bit odd modulus, odd exponent `e >= 3`, exact signature length `k`,
+/// `sig < n`, and constant-time comparison against the full EMSA-PKCS1-v1_5 DigestInfo block.
+pub fn rsa_pkcs1_sha256_verify(n_be: &[u8], e_be: &[u8], msg: &[u8], sig_be: &[u8]) -> bool {
+    const SHA256_DIGEST_INFO: [u8; 19] = [
+        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+        0x05, 0x00, 0x04, 0x20,
+    ];
+    // Strip leading zero bytes from JWK unsigned big-endian integers
+    let n_trim = match n_be.iter().position(|&b| b != 0) {
+        Some(pos) => &n_be[pos..],
+        None => return false,
+    };
+    let e_trim = match e_be.iter().position(|&b| b != 0) {
+        Some(pos) => &e_be[pos..],
+        None => return false,
+    };
+    let k = n_trim.len();
+    let bit_len = (k - 1) * 8 + (8 - n_trim[0].leading_zeros() as usize);
+    if !(2048..=8192).contains(&bit_len) || (n_trim[k - 1] & 1) == 0 {
+        return false;
+    }
+    if e_trim.is_empty() || e_trim.len() > 8 {
+        return false;
+    }
+    let mut e_val: u64 = 0;
+    for &b in e_trim {
+        e_val = (e_val << 8) | u64::from(b);
+    }
+    if e_val < 3 || (e_val & 1) == 0 {
+        return false;
+    }
+    if sig_be.len() != k {
+        return false;
+    }
+
+    let m = k.div_ceil(8);
+    let n_limbs = be_bytes_to_limbs(n_trim, m);
+    let s_limbs = be_bytes_to_limbs(sig_be, m);
+    if cmp_limbs(&s_limbs, &n_limbs) != std::cmp::Ordering::Less {
+        return false;
+    }
+
+    // Compute n0_prime = -n[0]^(-1) mod 2^64 via 6 Newton-Raphson iterations
+    let n0 = n_limbs[0];
+    let mut inv: u64 = 1;
+    for _ in 0..6 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(n0.wrapping_mul(inv)));
+    }
+    let n0_prime = inv.wrapping_neg();
+
+    // Compute R^2 mod n by repeated doubling of 1 (`2 * 64 * m` doublings)
+    let mut r2 = vec![0u64; m];
+    r2[0] = 1;
+    let total_bits = m * 64 * 2;
+    for _ in 0..total_bits {
+        let mut carry = 0u64;
+        for limb in &mut r2 {
+            let next_carry = *limb >> 63;
+            *limb = (*limb << 1) | carry;
+            carry = next_carry;
+        }
+        if carry != 0 || cmp_limbs(&r2, &n_limbs) != std::cmp::Ordering::Less {
+            sub_limbs_in_place(&mut r2, &n_limbs);
+        }
+    }
+
+    let mut one = vec![0u64; m];
+    one[0] = 1;
+    let s_mont = mont_mul(&s_limbs, &r2, &n_limbs, n0_prime);
+    let mut acc = mont_mul(&one, &r2, &n_limbs, n0_prime);
+    let top_bit = 63 - e_val.leading_zeros();
+    for bit_idx in (0..=top_bit).rev() {
+        acc = mont_mul(&acc, &acc, &n_limbs, n0_prime);
+        if ((e_val >> bit_idx) & 1) != 0 {
+            acc = mont_mul(&acc, &s_mont, &n_limbs, n0_prime);
+        }
+    }
+    let em_limbs = mont_mul(&acc, &one, &n_limbs, n0_prime);
+    let em = limbs_to_be_bytes(&em_limbs, k);
+
+    // Construct exact expected EMSA-PKCS1-v1_5 block: 0x00 || 0x01 || 0xFF..0xFF || 0x00 || DigestInfo || H
+    let digest = sha256_raw(msg);
+    let t_len = SHA256_DIGEST_INFO.len() + digest.len(); // 51 bytes
+    if k < t_len + 11 {
+        return false;
+    }
+    let ps_len = k - t_len - 3;
+    let mut expected = vec![0xFFu8; k];
+    expected[0] = 0x00;
+    expected[1] = 0x01;
+    expected[2 + ps_len] = 0x00;
+    expected[3 + ps_len..3 + ps_len + SHA256_DIGEST_INFO.len()]
+        .copy_from_slice(&SHA256_DIGEST_INFO);
+    expected[3 + ps_len + SHA256_DIGEST_INFO.len()..].copy_from_slice(&digest);
+
+    const_eq_bytes(&em, &expected)
+}
+
+/// Verify an asymmetric RS256 (RSASSA-PKCS1-v1_5 SHA-256) JWT against a JWK public key `(n_b64url, e_b64url)`.
+/// Strictly enforces header `alg == "RS256"` (immune to `alg:none`/HS256 confusion) and validates `exp`/`nbf`.
+/// Writes verified claims JSON into `out` (or leaves `out` empty on any failure).
+pub fn auth_jwt_verify_rs256_jwk_into(
+    token: &str,
+    n_b64url: &str,
+    e_b64url: &str,
+    out: &mut String,
+) {
+    out.clear();
+    let trimmed = token.trim();
+    let Some(dot1) = trimmed.find('.') else {
+        return;
+    };
+    let rest = &trimmed[dot1 + 1..];
+    let Some(rel_dot2) = rest.find('.') else {
+        return;
+    };
+    let dot2 = dot1 + 1 + rel_dot2;
+    if trimmed[dot2 + 1..].contains('.') {
+        return;
+    }
+    let hdr_b64 = &trimmed[..dot1];
+    let pay_b64 = &trimmed[dot1 + 1..dot2];
+    let sig_b64 = &trimmed[dot2 + 1..];
+
+    let mut hdr_buf = [0u8; 2048];
+    let Some(hdr_n) = b64url_decode_strict(hdr_b64, &mut hdr_buf) else {
+        return;
+    };
+    let Ok(hdr_str) = std::str::from_utf8(&hdr_buf[..hdr_n]) else {
+        return;
+    };
+    if !jwt_header_is_strict_alg(hdr_str, "RS256") {
+        return;
+    }
+
+    let Some(n_bytes) = b64url_decode_vec_strict(n_b64url.trim().trim_end_matches('='), 1025)
+    else {
+        return;
+    };
+    let Some(e_bytes) = b64url_decode_vec_strict(e_b64url.trim().trim_end_matches('='), 16) else {
+        return;
+    };
+    let Some(sig_bytes) = b64url_decode_vec_strict(sig_b64, 1024) else {
+        return;
+    };
+    if !rsa_pkcs1_sha256_verify(&n_bytes, &e_bytes, &trimmed.as_bytes()[..dot2], &sig_bytes) {
+        return;
+    }
+
+    let Some(pay_bytes) = b64url_decode_vec_strict(pay_b64, 16 * 1024) else {
+        return;
+    };
+    let Ok(pay_str) = std::str::from_utf8(&pay_bytes) else {
+        return;
+    };
+    let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    let now = dur.as_secs() as i64;
+    match extract_json_top_level_i64_strict(pay_str, "exp") {
+        Ok(Some(exp_ts)) if now >= exp_ts => return,
+        Err(()) => return,
+        _ => {}
+    }
+    match extract_json_top_level_i64_strict(pay_str, "nbf") {
+        Ok(Some(nbf_ts)) if now < nbf_ts => return,
+        Err(()) => return,
+        _ => {}
+    }
+    out.push_str(pay_str);
+}
+
+#[must_use]
+pub fn auth_jwt_verify_rs256_jwk(token: &str, n_b64url: &str, e_b64url: &str) -> String {
+    let mut out = String::new();
+    auth_jwt_verify_rs256_jwk_into(token, n_b64url, e_b64url, &mut out);
+    out
+}
+
 /// Zero-allocation domain-separated HMAC-SHA256 CSRF token generator bound to `session_id`.
 pub fn auth_csrf_token_into(session_id: &str, secret: &str, out: &mut String) {
     out.clear();

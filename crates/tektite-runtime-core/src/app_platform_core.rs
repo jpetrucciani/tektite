@@ -3816,9 +3816,27 @@ fn next_ready_conn(listener_id: i64, timeout_ms: i64) -> Result<Option<ActiveCon
 }
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
-const MAX_HTTP_BODY_BYTES: usize = 24 * 1024 * 1024;
+const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 24 * 1024 * 1024;
+const HARD_MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024 * 1024;
+static MAX_HTTP_BODY_BYTES_ATOMIC: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_HTTP_BODY_BYTES);
 const MAX_HTTP_HEADERS: usize = 128;
 const MAX_HTTP_URI_BYTES: usize = 8 * 1024;
+
+#[inline]
+fn max_http_body_bytes() -> usize {
+    MAX_HTTP_BODY_BYTES_ATOMIC.load(Ordering::Relaxed)
+}
+
+/// Configure the maximum accepted HTTP request body size in bytes (default: 24 MiB, max: 2 GiB).
+/// When `limit > 0`, updates the cap (clamped to `[1024, 2 GiB]`) and returns the previous cap.
+/// When `limit <= 0`, returns the current cap without modifying it.
+pub fn web_set_max_body_bytes(limit: i64) -> i64 {
+    if limit <= 0 {
+        return max_http_body_bytes() as i64;
+    }
+    let clamped = (limit as usize).clamp(1024, HARD_MAX_HTTP_BODY_BYTES);
+    MAX_HTTP_BODY_BYTES_ATOMIC.swap(clamped, Ordering::Relaxed) as i64
+}
 
 #[inline]
 fn is_http_token_byte(b: u8) -> bool {
@@ -3933,7 +3951,7 @@ pub fn validate_http_head_mode(
             let parsed = val
                 .parse::<usize>()
                 .map_err(|_| (413, "Payload Too Large"))?;
-            if parsed > MAX_HTTP_BODY_BYTES {
+            if parsed > max_http_body_bytes() {
                 return Err((413, "Payload Too Large"));
             }
             if let Some(prev) = content_len {
@@ -4065,7 +4083,7 @@ pub fn decode_chunked_body(data: &[u8]) -> ChunkDecode {
         let Some(new_total) = out.len().checked_add(chunk_len) else {
             return ChunkDecode::Error(413, "Payload Too Large");
         };
-        if new_total > MAX_HTTP_BODY_BYTES {
+        if new_total > max_http_body_bytes() {
             return ChunkDecode::Error(413, "Payload Too Large");
         }
         let Some(chunk_end) = pos.checked_add(chunk_len).and_then(|x| x.checked_add(2)) else {
@@ -4337,7 +4355,7 @@ fn parse_req_in_place(conn: &mut ActiveConn, nonblocking_plain: bool) -> ParseOu
                 if hdr_end.is_none() && conn.read_buf.len() > MAX_HTTP_HEADER_BYTES {
                     return ParseOutcome::Error(431, "Request Header Fields Too Large");
                 }
-                if conn.read_buf.len() > MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES + 4 {
+                if conn.read_buf.len() > MAX_HTTP_HEADER_BYTES + max_http_body_bytes() + 4 {
                     return ParseOutcome::Error(413, "Payload Too Large");
                 }
             }
@@ -4359,9 +4377,6 @@ fn parse_req_in_place(conn: &mut ActiveConn, nonblocking_plain: bool) -> ParseOu
     }
     conn.body.clear();
     conn.body_bytes.clear();
-    let keep_raw_bytes = web_header_slice(&conn.headers, "Content-Type")
-        .to_ascii_lowercase()
-        .contains("multipart/form-data");
     let req_end = match mode {
         HttpBodyMode::Fixed(cl) => {
             let body_start = he + 4;
@@ -4371,9 +4386,7 @@ fn parse_req_in_place(conn: &mut ActiveConn, nonblocking_plain: bool) -> ParseOu
             }
             if end > body_start {
                 let raw_slice = &conn.read_buf[body_start..end];
-                if keep_raw_bytes {
-                    conn.body_bytes.extend_from_slice(raw_slice);
-                }
+                conn.body_bytes.extend_from_slice(raw_slice);
                 match std::str::from_utf8(raw_slice) {
                     Ok(s) => conn.body.push_str(s),
                     Err(_) => conn.body.push_str(&String::from_utf8_lossy(raw_slice)),
@@ -4385,12 +4398,12 @@ fn parse_req_in_place(conn: &mut ActiveConn, nonblocking_plain: bool) -> ParseOu
             let Some((decoded, consumed_end)) = chunked_done else {
                 return ParseOutcome::Error(400, "Bad Request");
             };
-            if keep_raw_bytes {
+            if !decoded.is_empty() {
                 conn.body_bytes.extend_from_slice(&decoded);
-            }
-            match std::str::from_utf8(&decoded) {
-                Ok(s) => conn.body.push_str(s),
-                Err(_) => conn.body.push_str(&String::from_utf8_lossy(&decoded)),
+                match std::str::from_utf8(&decoded) {
+                    Ok(s) => conn.body.push_str(s),
+                    Err(_) => conn.body.push_str(&String::from_utf8_lossy(&decoded)),
+                }
             }
             consumed_end
         }
@@ -4583,8 +4596,30 @@ pub fn web_req_read(conn_id: i64) -> String {
         let Some(conn) = st.get_conn_mut(conn_id) else {
             return String::new();
         };
-        let _ = parse_req_in_place(conn, false);
-        format!("{} {}", conn.method, conn.path)
+        match parse_req_in_place(conn, false) {
+            ParseOutcome::Ok => format!("{} {}", conn.method, conn.path),
+            ParseOutcome::Error(code, reason) => {
+                let err_resp = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reason}",
+                    reason.len()
+                );
+                let _ = conn.stream.write_all(err_resp.as_bytes());
+                conn.keep_alive = false;
+                String::new()
+            }
+            ParseOutcome::Eof => {
+                conn.keep_alive = false;
+                String::new()
+            }
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            ParseOutcome::WouldBlock => String::new(),
+        }
     })
 }
 
@@ -4865,12 +4900,23 @@ pub fn web_resp_clear_cookie(conn_id: i64, name: &str, flags: &str) -> i64 {
     web_resp_cookie(conn_id, name, "", 0, flags)
 }
 
-pub fn web_resp_send(
+/// Return the lossless raw binary request body bytes for `conn_id` (populated for all non-empty bodies).
+pub fn web_req_body_bytes_vec(conn_id: i64) -> Vec<u8> {
+    TL_WEB.with(|cell| {
+        let st = cell.borrow();
+        st.get_conn(conn_id)
+            .map(|c| c.body_bytes.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// Send a lossless binary HTTP/1.1 response with the exact same `resp_headers` / keep-alive handling as `web_resp_send`.
+pub fn web_resp_send_bytes(
     conn_id: i64,
     status: i64,
     content_type: &str,
     extra_headers: &str,
-    body: &str,
+    body: &[u8],
 ) -> i64 {
     let status = if (100..=599).contains(&status) {
         status
@@ -4879,7 +4925,7 @@ pub fn web_resp_send(
     };
     let reason = http_reason(status);
     let ct_raw = if content_type.is_empty() {
-        "text/plain; charset=utf-8"
+        "application/octet-stream"
     } else {
         content_type
     };
@@ -4899,7 +4945,7 @@ pub fn web_resp_send(
             );
             c.resp_headers.clear();
             c.reqs_served = c.reqs_served.saturating_add(1);
-            let ok = write_all_pair(&mut c.stream, &hdr, body.as_bytes()).is_ok()
+            let ok = write_all_pair(&mut c.stream, &hdr, body).is_ok()
                 && match c.stream {
                     ConnStream::Plain(_) => true,
                     #[cfg(feature = "tls")]
@@ -4917,6 +4963,21 @@ pub fn web_resp_send(
         st.hdr_buf = hdr;
         res
     })
+}
+
+pub fn web_resp_send(
+    conn_id: i64,
+    status: i64,
+    content_type: &str,
+    extra_headers: &str,
+    body: &str,
+) -> i64 {
+    let ct = if content_type.is_empty() {
+        "text/plain; charset=utf-8"
+    } else {
+        content_type
+    };
+    web_resp_send_bytes(conn_id, status, ct, extra_headers, body.as_bytes())
 }
 
 pub fn web_sse_begin(conn_id: i64) -> i64 {

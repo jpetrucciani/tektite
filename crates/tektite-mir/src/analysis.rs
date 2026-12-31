@@ -43,6 +43,7 @@ pub(crate) fn builtin_return_mir_type(fname: &str) -> MirType {
         | "lz4_compress"
         | "lz4_decompress"
         | "bytes_from_buf"
+        | "web_req_body_bytes"
         | "zip_finish"
         | "zip_read_bytes" => MirType::Bytes,
         "mem_load_f32" | "mem_load_f64" => MirType::F64,
@@ -209,6 +210,9 @@ pub(crate) fn builtin_return_mir_type(fname: &str) -> MirType {
         | "auth_ed25519_keypair"
         | "auth_jwt_sign_ed25519"
         | "auth_jwt_verify_ed25519"
+        | "auth_jwt_verify_rs256_jwk"
+        | "blake3_hex_buf"
+        | "toml_to_json"
         | "auth_csrf_token"
         | "auth_webauthn_challenge"
         | "auth_webauthn_verify_register"

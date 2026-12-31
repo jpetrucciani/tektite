@@ -3255,6 +3255,34 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_web_multipart_bytes as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_web_resp_send_bytes",
+            tektite_runtime::stdlib_abi::tk_rt_web_resp_send_bytes as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_web_resp_send_buf",
+            tektite_runtime::stdlib_abi::tk_rt_web_resp_send_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_web_req_body_bytes",
+            tektite_runtime::stdlib_abi::tk_rt_web_req_body_bytes as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_web_set_max_body_bytes",
+            tektite_runtime::stdlib_abi::tk_rt_web_set_max_body_bytes as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_auth_jwt_verify_rs256_jwk",
+            tektite_runtime::stdlib_abi::tk_rt_auth_jwt_verify_rs256_jwk as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_blake3_hex_buf",
+            tektite_runtime::stdlib_abi::tk_rt_blake3_hex_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_toml_to_json",
+            tektite_runtime::stdlib_abi::tk_rt_toml_to_json as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_auth_hash_password_argon2",
             tektite_runtime::stdlib_abi::tk_rt_auth_hash_password_argon2 as *const u8,
         );
@@ -7102,6 +7130,45 @@ impl ClifJit {
                 "tk_rt_web_multipart_bytes",
                 &[types::I64, types::I64],
             ),
+            (
+                "web_resp_send_bytes",
+                "tk_rt_web_resp_send_bytes",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "web_resp_send_buf",
+                "tk_rt_web_resp_send_buf",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "web_req_body_bytes",
+                "tk_rt_web_req_body_bytes",
+                &[types::I64],
+            ),
+            (
+                "web_set_max_body_bytes",
+                "tk_rt_web_set_max_body_bytes",
+                &[types::I64],
+            ),
+            (
+                "auth_jwt_verify_rs256_jwk",
+                "tk_rt_auth_jwt_verify_rs256_jwk",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "blake3_hex_buf",
+                "tk_rt_blake3_hex_buf",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("toml_to_json", "tk_rt_toml_to_json", &[types::I64]),
             (
                 "auth_hash_password_argon2",
                 "tk_rt_auth_hash_password_argon2",

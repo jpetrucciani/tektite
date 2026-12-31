@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.10] - 2026-12-31
+
+### Added
+
+- **Binary HTTP Request/Response Bodies & Configurable Body Cap in `std::web` (`std/web.tek`, `crates/tektite-runtime-core/src/{app_platform_core.rs,core_abi.rs}`, `crates/tektite-runtime/src/stdlib_abi.rs`, `crates/tektite-types/src/checker.rs`, `crates/tektite-mir/src/analysis.rs`, `crates/tektite-codegen-clif/src/{lib.rs,c_release.rs,c_runtime/wasm32_rt.c}`)**:
+  - Added `web_resp_send_bytes(conn, status, content_type, extra_headers, body: Bytes) -> i64` (`web::send_bytes`) and zero-copy `web_resp_send_buf(conn, status, content_type, extra_headers, buf: ByteBuf, off, len) -> i64` (`web::send_buf`) writing raw binary payloads directly over HTTP/1.1 without UTF-8 conversion while preserving `resp_headers`, `resp_cookie`, and keep-alive semantics.
+  - Updated HTTP/1.1 fixed-length and chunked request parsing to always preserve raw request bytes in `conn.body_bytes` (not only for `multipart/form-data`) and exposed `web_req_body_bytes(conn) -> Bytes` (`web::req_body_bytes`).
+  - Replaced the hardcoded 24 MiB request cap with an atomic configurable limit via `web_set_max_body_bytes(limit) -> i64` (`web::set_max_body_bytes`, default 24 MiB, clamped `[1 KiB, 2 GiB]`, `limit <= 0` queries current cap).
+- **Zero-Dependency RS256 JWK Signature Verification in `std::auth` (`std/auth.tek`, `crates/tektite-runtime-core/src/{web_auth_core.rs,core_abi.rs}`, `crates/tektite-runtime/src/stdlib_abi.rs`)**:
+  - Added `auth_jwt_verify_rs256_jwk(token, n_b64url, e_b64url) -> Str` (`auth::jwt_verify_rs256_jwk`) backed by a zero-dependency pure-Rust RFC 8017 §8.2.2 CIOS Montgomery RSASSA-PKCS1-v1_5 SHA-256 verifier (2048–8192-bit odd modulus, strict header `alg == "RS256"`, `exp`/`nbf` enforcement, constant-time EMSA-PKCS1-v1_5 comparison), enabling Google OIDC `id_token` and COSE `-257` verification across all runtime tiers including slim `CoreWeb` binaries.
+- **Full 256-Bit `blake3_hex_buf` & Full-Spec `toml_to_json` (`std/toml.tek`, `crates/tektite-runtime-core/src/{toolbox_hash_net.rs,toolbox_extra.rs,core_abi.rs}`, `crates/tektite-runtime/src/stdlib_abi.rs`, `crates/tektite-codegen-clif/src/{lib.rs,c_release.rs}`)**:
+  - Added `blake3_hex_buf(buf: ByteBuf, off, len) -> Str` returning full 64-character 256-bit BLAKE3 hex (zero-copy `tk_rt_blake3_hex_raw` across `CoreSlim`, `CoreWeb`, and `Full` tiers).
+  - Added `toml_to_json(toml_str: Str) -> Str` (`toml::to_json`) parsing full TOML documents including nested tables and arrays of tables into compact JSON (returning `""` on invalid TOML).
+  - Added cryptographic `ring`/OpenSSL cross-verification unit tests in `crates/tektite-runtime/src/stdlib_abi.rs` and end-to-end JIT + C11 `--release` + `CoreWeb` integration test `v0410_pinax_binary_web_rs256_blake3_toml_jit_and_release` in `crates/tektite-cli/tests/testing_framework.rs`.
+
 ## [0.4.9] - 2026-12-30
 
 ### Fixed

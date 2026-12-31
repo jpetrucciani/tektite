@@ -1673,6 +1673,13 @@ int64_t tk_rt_web_conn_close(int64_t c) { (void)c; return 0; }
 int64_t tk_rt_web_req_read(int64_t c) { (void)c; return 0; }
 int64_t tk_rt_web_req_field(int64_t c, int64_t f, int64_t k) { (void)c; (void)f; (void)k; return 0; }
 int64_t tk_rt_web_resp_send(int64_t c, int64_t s, int64_t ct, int64_t h, int64_t b) { (void)c; (void)s; (void)ct; (void)h; (void)b; return 0; }
+int64_t tk_rt_web_resp_send_bytes(int64_t c, int64_t s, int64_t ct, int64_t h, int64_t b) { (void)c; (void)s; (void)ct; (void)h; (void)b; return 0; }
+int64_t tk_rt_web_resp_send_raw(int64_t c, int64_t s, int64_t ct, int64_t h, const uint8_t* p, int64_t l) { (void)c; (void)s; (void)ct; (void)h; (void)p; (void)l; return 0; }
+int64_t tk_rt_web_req_body_bytes(int64_t c) { (void)c; return 0; }
+int64_t tk_rt_web_set_max_body_bytes(int64_t l) { (void)l; return 0; }
+int64_t tk_rt_auth_jwt_verify_rs256_jwk(int64_t t, int64_t n, int64_t e) { (void)t; (void)n; (void)e; return 0; }
+int64_t tk_rt_blake3_hex_raw(const uint8_t* p, int64_t l) { (void)p; (void)l; return 0; }
+int64_t tk_rt_toml_to_json(int64_t s) { (void)s; return 0; }
 int64_t tk_rt_web_router_new(void) { return 0; }
 int64_t tk_rt_web_route(int64_t r, int64_t m, int64_t p, int64_t n) { (void)r; (void)m; (void)p; (void)n; return 0; }
 int64_t tk_rt_web_router_add_id(int64_t r, int64_t m, int64_t p, int64_t id) { (void)r; (void)m; (void)p; (void)id; return 0; }

@@ -1348,6 +1348,276 @@ pub fn run_curl(args: &[String]) -> i64 {
     0
 }
 
+// ============================================================================
+// Pure-Rust Zero-Dep Official BLAKE3 Implementation (always available in Core)
+// ============================================================================
+
+const B3_IV: [u32; 8] = [
+    0x6A09_E667,
+    0xBB67_AE85,
+    0x3C6E_F372,
+    0xA54F_F53A,
+    0x510E_527F,
+    0x9B05_688C,
+    0x1F83_D9AB,
+    0x5BE0_CD19,
+];
+const B3_MSG_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+const CHUNK_START: u32 = 1 << 0;
+const CHUNK_END: u32 = 1 << 1;
+const PARENT: u32 = 1 << 2;
+const ROOT: u32 = 1 << 3;
+
+#[inline]
+fn b3_g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
+    state[d] = (state[d] ^ state[a]).rotate_right(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(12);
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(my);
+    state[d] = (state[d] ^ state[a]).rotate_right(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(7);
+}
+
+fn b3_round(state: &mut [u32; 16], m: &[u32; 16]) {
+    b3_g(state, 0, 4, 8, 12, m[0], m[1]);
+    b3_g(state, 1, 5, 9, 13, m[2], m[3]);
+    b3_g(state, 2, 6, 10, 14, m[4], m[5]);
+    b3_g(state, 3, 7, 11, 15, m[6], m[7]);
+    b3_g(state, 0, 5, 10, 15, m[8], m[9]);
+    b3_g(state, 1, 6, 11, 12, m[10], m[11]);
+    b3_g(state, 2, 7, 8, 13, m[12], m[13]);
+    b3_g(state, 3, 4, 9, 14, m[14], m[15]);
+}
+
+fn b3_compress(
+    cv: &[u32; 8],
+    block_words: &[u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 16] {
+    let mut state = [
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        B3_IV[0],
+        B3_IV[1],
+        B3_IV[2],
+        B3_IV[3],
+        counter as u32,
+        (counter >> 32) as u32,
+        block_len,
+        flags,
+    ];
+    let mut m = *block_words;
+    for r in 0..7 {
+        b3_round(&mut state, &m);
+        if r < 6 {
+            let mut next = [0u32; 16];
+            for i in 0..16 {
+                next[i] = m[B3_MSG_PERM[i]];
+            }
+            m = next;
+        }
+    }
+    for i in 0..8 {
+        state[i] ^= state[i + 8];
+        state[i + 8] ^= cv[i];
+    }
+    state
+}
+
+#[inline]
+fn words_from_le_bytes(block: &[u8; 64]) -> [u32; 16] {
+    let mut w = [0u32; 16];
+    for (i, slot) in w.iter_mut().enumerate() {
+        *slot = u32::from_le_bytes([
+            block[i * 4],
+            block[i * 4 + 1],
+            block[i * 4 + 2],
+            block[i * 4 + 3],
+        ]);
+    }
+    w
+}
+
+struct B3Output {
+    input_cv: [u32; 8],
+    block_words: [u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+}
+
+impl B3Output {
+    fn chaining_value(&self) -> [u32; 8] {
+        let out = b3_compress(
+            &self.input_cv,
+            &self.block_words,
+            self.counter,
+            self.block_len,
+            self.flags,
+        );
+        let mut cv = [0u32; 8];
+        cv.copy_from_slice(&out[..8]);
+        cv
+    }
+
+    fn root_bytes(&self, out_slice: &mut [u8]) {
+        for (ctr, chunk) in out_slice.chunks_mut(64).enumerate() {
+            let words = b3_compress(
+                &self.input_cv,
+                &self.block_words,
+                ctr as u64,
+                self.block_len,
+                self.flags | ROOT,
+            );
+            for (word, dst) in words.iter().zip(chunk.chunks_mut(4)) {
+                let b = word.to_le_bytes();
+                dst.copy_from_slice(&b[..dst.len()]);
+            }
+        }
+    }
+}
+
+fn b3_chunk_output(chunk: &[u8], chunk_counter: u64) -> B3Output {
+    let mut cv = B3_IV;
+    if chunk.is_empty() {
+        return B3Output {
+            input_cv: cv,
+            block_words: [0u32; 16],
+            counter: chunk_counter,
+            block_len: 0,
+            flags: CHUNK_START | CHUNK_END,
+        };
+    }
+    let mut off = 0usize;
+    let mut blocks_compressed = 0usize;
+    while chunk.len() - off > 64 {
+        let mut blk = [0u8; 64];
+        blk.copy_from_slice(&chunk[off..off + 64]);
+        let flags = if blocks_compressed == 0 {
+            CHUNK_START
+        } else {
+            0
+        };
+        let out = b3_compress(&cv, &words_from_le_bytes(&blk), chunk_counter, 64, flags);
+        cv.copy_from_slice(&out[..8]);
+        off += 64;
+        blocks_compressed += 1;
+    }
+    let rem = &chunk[off..];
+    let mut blk = [0u8; 64];
+    blk[..rem.len()].copy_from_slice(rem);
+    let mut flags = CHUNK_END;
+    if blocks_compressed == 0 {
+        flags |= CHUNK_START;
+    }
+    B3Output {
+        input_cv: cv,
+        block_words: words_from_le_bytes(&blk),
+        counter: chunk_counter,
+        block_len: rem.len() as u32,
+        flags,
+    }
+}
+
+fn b3_parent_output(left: [u32; 8], right: [u32; 8]) -> B3Output {
+    let mut block_words = [0u32; 16];
+    block_words[..8].copy_from_slice(&left);
+    block_words[8..].copy_from_slice(&right);
+    B3Output {
+        input_cv: B3_IV,
+        block_words,
+        counter: 0,
+        block_len: 64,
+        flags: PARENT,
+    }
+}
+
+#[must_use]
+pub fn blake3_bytes_hex(data: &[u8], out_len: usize) -> String {
+    let root = if data.len() <= 1024 {
+        b3_chunk_output(data, 0)
+    } else {
+        let num_chunks = data.len().div_ceil(1024);
+        let threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(8);
+        let cvs: Vec<[u32; 8]> = if data.len() >= 131_072 && threads > 1 {
+            let per_t = num_chunks.div_ceil(threads);
+            std::thread::scope(|sc| {
+                let mut handles = Vec::new();
+                for t in 0..threads {
+                    let c_start = t * per_t;
+                    let c_end = ((t + 1) * per_t).min(num_chunks);
+                    if c_start >= c_end {
+                        break;
+                    }
+                    handles.push(sc.spawn(move || {
+                        let mut local = Vec::with_capacity(c_end - c_start);
+                        for idx in c_start..c_end {
+                            let s = idx * 1024;
+                            let e = (s + 1024).min(data.len());
+                            local.push(b3_chunk_output(&data[s..e], idx as u64).chaining_value());
+                        }
+                        local
+                    }));
+                }
+                let mut all = Vec::with_capacity(num_chunks);
+                for h in handles {
+                    all.extend(h.join().unwrap_or_default());
+                }
+                all
+            })
+        } else {
+            (0..num_chunks)
+                .map(|idx| {
+                    let s = idx * 1024;
+                    let e = (s + 1024).min(data.len());
+                    b3_chunk_output(&data[s..e], idx as u64).chaining_value()
+                })
+                .collect()
+        };
+
+        let mut stack: Vec<[u32; 8]> = Vec::with_capacity(64);
+        for (idx, mut cv) in cvs.into_iter().enumerate() {
+            let mut total_chunks = (idx + 1) as u64;
+            while (total_chunks & 1) == 0 && idx + 1 < num_chunks {
+                if let Some(left) = stack.pop() {
+                    cv = b3_parent_output(left, cv).chaining_value();
+                }
+                total_chunks >>= 1;
+            }
+            stack.push(cv);
+        }
+        while stack.len() > 2 {
+            let right = stack.pop().unwrap();
+            let left = stack.pop().unwrap();
+            stack.push(b3_parent_output(left, right).chaining_value());
+        }
+        let right = stack.pop().unwrap();
+        let left = stack.pop().unwrap();
+        b3_parent_output(left, right)
+    };
+
+    let mut digest = vec![0u8; out_len];
+    root.root_bytes(&mut digest);
+    let mut hex = String::with_capacity(out_len * 2);
+    for b in digest {
+        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{b:02x}"));
+    }
+    hex
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

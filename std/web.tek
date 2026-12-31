@@ -55,6 +55,27 @@ pub fn send_asset(conn: i64, req_headers: Str, asset: i64) -> i64 {
     return web_resp_asset(conn, req_headers, asset)
 }
 
+/// Send a lossless raw binary response from a `Bytes` handle (e.g. `.png`, `.pdf`, `.glb`, `.zip`).
+pub fn send_bytes(conn: i64, status: i64, content_type: Str, extra_headers: Str, body: Bytes) -> i64 {
+    return web_resp_send_bytes(conn, status, content_type, extra_headers, body)
+}
+
+/// Send a lossless raw binary response directly from `buf[off..off+len]` (zero-copy).
+pub fn send_buf(conn: i64, status: i64, content_type: Str, extra_headers: Str, buf: ByteBuf, off: i64, len: i64) -> i64 {
+    return web_resp_send_buf(conn, status, content_type, extra_headers, buf, off, len)
+}
+
+/// Read the lossless raw binary request body for `conn` as a `Bytes` handle.
+pub fn req_body_bytes(conn: i64) -> Bytes {
+    return web_req_body_bytes(conn)
+}
+
+/// Set the maximum HTTP request body size in bytes (default: 24 MiB, max: 2 GiB).
+/// Pass `<= 0` to query the current limit; returns the previous/current limit.
+pub fn set_max_body_bytes(limit: i64) -> i64 {
+    return web_set_max_body_bytes(limit)
+}
+
 /// Send a binary RFC 6455 WebSocket frame (opcode 0x82) directly from `buf[off..off+len]`.
 pub fn ws_send_bin(conn: i64, buf: ByteBuf, off: i64, len: i64) -> i64 {
     return web_ws_send_bin(conn, buf, off, len)

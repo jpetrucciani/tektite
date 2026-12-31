@@ -7142,6 +7142,93 @@ pub extern "C" fn tk_rt_web_resp_send(
     )
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_resp_send_bytes(
+    conn: i64,
+    status: i64,
+    ct: i64,
+    extra: i64,
+    body_bytes: i64,
+) -> i64 {
+    let b = crate::composite::get_bytes_cloned(body_bytes).unwrap_or_default();
+    tektite_runtime_core::app_platform_core::web_resp_send_bytes(
+        conn,
+        status,
+        &get_str_cloned(ct).unwrap_or_default(),
+        &get_str_cloned(extra).unwrap_or_default(),
+        &b,
+    )
+}
+/// # Safety
+/// When `len > 0`, `ptr` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_web_resp_send_raw(
+    conn: i64,
+    status: i64,
+    ct: i64,
+    extra: i64,
+    ptr: *const u8,
+    len: i64,
+) -> i64 {
+    if len < 0 || (len > 0 && ptr.is_null()) {
+        return 0;
+    }
+    let slice = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller verified `ptr` and `len`.
+        unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+    };
+    tektite_runtime_core::app_platform_core::web_resp_send_bytes(
+        conn,
+        status,
+        &get_str_cloned(ct).unwrap_or_default(),
+        &get_str_cloned(extra).unwrap_or_default(),
+        slice,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_resp_send_buf(
+    conn: i64,
+    status: i64,
+    ct: i64,
+    extra: i64,
+    buf_h: i64,
+    off: i64,
+    len: i64,
+) -> i64 {
+    if off < 0 || len < 0 {
+        return 0;
+    }
+    let bytes = buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            t.get(&buf_h).map(|v| {
+                let st = (off as usize).min(v.len());
+                let en = st.saturating_add(len as usize).min(v.len());
+                v[st..en].to_vec()
+            })
+        })
+        .unwrap_or_default();
+    tektite_runtime_core::app_platform_core::web_resp_send_bytes(
+        conn,
+        status,
+        &get_str_cloned(ct).unwrap_or_default(),
+        &get_str_cloned(extra).unwrap_or_default(),
+        &bytes,
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_req_body_bytes(conn: i64) -> i64 {
+    crate::composite::insert_bytes(
+        tektite_runtime_core::app_platform_core::web_req_body_bytes_vec(conn),
+    )
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_set_max_body_bytes(limit: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_set_max_body_bytes(limit)
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_web_resp_send_sbuf(conn: i64, status: i64, ct: i64, extra: i64) -> i64 {
     let c = get_str_cloned(ct).unwrap_or_default();
     let e = get_str_cloned(extra).unwrap_or_default();
@@ -7946,6 +8033,17 @@ pub extern "C" fn tk_rt_auth_jwt_verify_ed25519(token: i64, pubkey_b64: i64) -> 
         tektite_runtime_core::web_auth_core::auth_jwt_verify_ed25519(
             &get_str_cloned(token).unwrap_or_default(),
             &get_str_cloned(pubkey_b64).unwrap_or_default(),
+        ),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_auth_jwt_verify_rs256_jwk(token: i64, n_b64url: i64, e_b64url: i64) -> i64 {
+    insert_str(
+        tektite_runtime_core::web_auth_core::auth_jwt_verify_rs256_jwk(
+            &get_str_cloned(token).unwrap_or_default(),
+            &get_str_cloned(n_b64url).unwrap_or_default(),
+            &get_str_cloned(e_b64url).unwrap_or_default(),
         ),
     )
 }
@@ -13512,6 +13610,48 @@ pub extern "C" fn tk_rt_sys_open_url(url_id: i64) -> i64 {
     tektite_runtime_core::posix_sys::sys_open_url(&u)
 }
 
+/// # Safety
+/// When `len > 0`, `ptr` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_blake3_hex_raw(ptr: *const u8, len: i64) -> i64 {
+    let slice = if len <= 0 || ptr.is_null() {
+        &[]
+    } else {
+        // SAFETY: Caller verified `ptr` and `len`.
+        unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+    };
+    insert_str(blake3::hash(slice).to_hex().to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_blake3_hex_buf(buf_h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len < 0 {
+        return insert_str(blake3::hash(&[]).to_hex().to_string());
+    }
+    let slice = buf_table()
+        .lock()
+        .ok()
+        .and_then(|t| {
+            t.get(&buf_h).map(|v| {
+                let st = (off as usize).min(v.len());
+                let en = st.saturating_add(len as usize).min(v.len());
+                v[st..en].to_vec()
+            })
+        })
+        .unwrap_or_default();
+    insert_str(blake3::hash(&slice).to_hex().to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_toml_to_json(toml_id: i64) -> i64 {
+    let src = get_str_cloned(toml_id).unwrap_or_default();
+    let json = match toml::from_str::<toml::Value>(&src) {
+        Ok(val) => serde_json::to_string(&val).unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    insert_str(json)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_zip_new() -> i64 {
     tektite_runtime_core::media_formats::zip_new()
@@ -13581,4 +13721,329 @@ pub extern "C" fn tk_rt_git_head_commit(dir: i64) -> i64 {
 pub extern "C" fn tk_rt_git_blob_hash(b: i64) -> i64 {
     let bytes = crate::composite::get_bytes_cloned(b).unwrap_or_default();
     insert_str(tektite_runtime_core::media_formats::git_blob_hash(&bytes))
+}
+
+#[cfg(test)]
+mod v0410_pinax_tests {
+    use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{
+        RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256, RsaKeyPair, RsaPublicKeyComponents,
+    };
+
+    fn b64url_decode(s: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity((s.len() * 3) / 4 + 2);
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for b in s.bytes() {
+            let v: u32 = match b {
+                b'A'..=b'Z' => u32::from(b - b'A'),
+                b'a'..=b'z' => u32::from(b - b'a') + 26,
+                b'0'..=b'9' => u32::from(b - b'0') + 52,
+                b'-' => 62,
+                b'_' => 63,
+                b'=' => break,
+                _ => panic!("invalid b64url char: {b}"),
+            };
+            acc = (acc << 6) | v;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((acc >> bits) & 0xFF) as u8);
+            }
+        }
+        out
+    }
+
+    fn b64url_encode(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+        let mut i = 0;
+        while i + 3 <= bytes.len() {
+            let v = (u32::from(bytes[i]) << 16)
+                | (u32::from(bytes[i + 1]) << 8)
+                | u32::from(bytes[i + 2]);
+            out.push(T[((v >> 18) & 63) as usize] as char);
+            out.push(T[((v >> 12) & 63) as usize] as char);
+            out.push(T[((v >> 6) & 63) as usize] as char);
+            out.push(T[(v & 63) as usize] as char);
+            i += 3;
+        }
+        let rem = bytes.len() - i;
+        if rem == 1 {
+            let v = u32::from(bytes[i]) << 16;
+            out.push(T[((v >> 18) & 63) as usize] as char);
+            out.push(T[((v >> 12) & 63) as usize] as char);
+        } else if rem == 2 {
+            let v = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8);
+            out.push(T[((v >> 18) & 63) as usize] as char);
+            out.push(T[((v >> 12) & 63) as usize] as char);
+            out.push(T[((v >> 6) & 63) as usize] as char);
+        }
+        out
+    }
+
+    fn der_len(len: usize, out: &mut Vec<u8>) {
+        if len < 128 {
+            out.push(len as u8);
+        } else if len < 256 {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xFF) as u8);
+        }
+    }
+
+    fn der_uint(be: &[u8], out: &mut Vec<u8>) {
+        let stripped = match be.iter().position(|&b| b != 0) {
+            Some(p) => &be[p..],
+            None => &[0u8],
+        };
+        let need_zero = (stripped[0] & 0x80) != 0;
+        out.push(0x02);
+        der_len(stripped.len() + usize::from(need_zero), out);
+        if need_zero {
+            out.push(0x00);
+        }
+        out.extend_from_slice(stripped);
+    }
+
+    /// Build a PKCS#1 RSAPrivateKey DER from a test-only 2048-bit RSA JWK and cross-check
+    /// against `ring::signature::RsaKeyPair` and `RsaPublicKeyComponents`.
+    fn test_rsa2048_keypair() -> (RsaKeyPair, &'static str, &'static str) {
+        const N_B64: &str = "mik6ZGANSTN_YU9cXstqhuYGxT549Bss4KpbaAx7xYCbm7eNRjMix6kE0IkitnaHk0mdbbrmFXn-xHSFMmrkOYabBhPbGqYjIrwOdduMov9RJ31B3HhBULQHy_T75wApPArwACkECJq2TcqxHvybrnS40JS0U95X6PoWid74EGgFRROgvP5Zb9kRbEONRSZ1_z5QfwO9awu4ZONzRwcxNciNU-NCLDCr7kmxBLwCU-mL7vTxpWoC4mvThPSGTVcztadEM3VaQtG0BQTX_Nk4NVBrSS2A8e30C6Vq9X_vk549_YaUBTriaAa1gCwYr9Qg4wW9VAudsIl0J-EORKviUQ";
+        const E_B64: &str = "AQAB";
+        const D_B64: &str = "L4QVo2qXrcBZuryjU_SO2RV9cL5YuaTGqFjZ47A1ViLV06E3wjNwvOmzujMKqALQtu0xwOiikmwPwq3HgErCHZkHn0_vcL9UhRhBvMH3DyZy9SD-c939A8r5vDu-iOzbyM32O5Zoz94f4spe3ZYuxg7kCCZNjqwxnHW5DLXU7_kla4hiwbBZQqpjSjjXqX1Daj9drC37qkCoXYgKATHwn9wBeH9fR9cct5oQ_uPpLLtIECeld3kzxth-BndZegIOa6RRUkQMCKIeTzjVyJPErap6uLICxzVTQxnGveQaOJR81chMbMj14vMkRUOqx7xJ2RIjIi4gB8Tij8WKAGR7IQ";
+        const P_B64: &str = "yf2qh1BgcDf5XmWSNPQPjEbWAR_V66OXsK6HWwoftGNasMmHZipkdAFoKvzs47Gbbck4daByhiukBcq7Xgo9vfTUafkTkkrjCK4k1cvW7akUbDHK7VTXwB_DmW2x7-D2jW-NTYfSFRLK1i-XQDhiLsx4aFlDE_3Nru23moFf5PM";
+        const Q_B64: &str = "w2GYkdg_44CfckiKl3NloLqAVu5KNaQ3rBUMnSO14v8U7dIHNGz7tfbvABZYsygUEGquueBIJjsi_UpteSaqo7XW2FHV48pU-zbzAXa-McqY9m7sNwhaGagxlgVi1Q5tBRT0e3NNzKzRhzR_jc2il0eSjP3PGZd_7E2gdQF3PKs";
+        const DP_B64: &str = "bM6XWLLEcE7GpsHiI2JBKdhSmWJz0q5aHRO22CS49Wv7w3Wb2T4GxLKpUVbTqMfYqSgWoM5gQsQpY_FUQxETN0s2TSueDlUGvXtJXl2iln1ZAftEi9oDKnwx2mlLy6MMTR4FKPl8AlwQJZaXTEHTKdB9IADNcGxsqslk-PauGF8";
+        const DQ_B64: &str = "EVwXkUXUj2M7R404ezJuojRP-OldQJzhsXGBWGj23T9q3aKer0LLrqRNIgXaRbjW54qDEdLitjrk5fp59ZzA5qDegQPsbDvrBxMfzk59obDtnF_Iry8XylXOahT6bhHFEAGHo3xgOkJUr52zg6b0vlpGpC5c-1ohrJ5NFnhV3tc";
+        const QI_B64: &str = "JGDGPUexSF9D0YszfHYDZEUtSGqlKrb5NMv5ZQSnU6YmrsxdrIQDp_Q1GXfkOiO2lMmRo1JxJLprnRxY1aLLz2J2TdH75U-uOtVzY_9BJLQCDtYOvAc92YbIOWVUAJH3mS1n9e1rcIlJ1xIF0B8qD65WLA1F13Fr4BurJi5FpXI";
+
+        let mut body = Vec::new();
+        der_uint(&[0u8], &mut body); // version = 0
+        for part in [N_B64, E_B64, D_B64, P_B64, Q_B64, DP_B64, DQ_B64, QI_B64] {
+            der_uint(&b64url_decode(part), &mut body);
+        }
+        let mut der = Vec::with_capacity(body.len() + 8);
+        der.push(0x30);
+        der_len(body.len(), &mut der);
+        der.extend_from_slice(&body);
+        let kp = RsaKeyPair::from_der(&der).expect("valid test RSA-2048 PKCS#1 DER");
+        (kp, N_B64, E_B64)
+    }
+
+    fn sign_rs256(kp: &RsaKeyPair, header_json: &str, payload_json: &str) -> String {
+        let hdr = b64url_encode(header_json.as_bytes());
+        let pay = b64url_encode(payload_json.as_bytes());
+        let signing_input = format!("{hdr}.{pay}");
+        let rng = SystemRandom::new();
+        let mut sig = vec![0u8; kp.public().modulus_len()];
+        kp.sign(&RSA_PKCS1_SHA256, &rng, signing_input.as_bytes(), &mut sig)
+            .expect("ring RS256 sign");
+        format!("{signing_input}.{}", b64url_encode(&sig))
+    }
+
+    #[test]
+    fn rs256_jwk_matches_ring_and_openssl_and_enforces_security_invariants() {
+        let (kp, n_b64, e_b64) = test_rsa2048_keypair();
+
+        // 1. Verify OpenSSL-signed sample JWT with BOTH ring and tektite_runtime_core
+        const OPENSSL_JWT: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6Imdvb2dsZS10ZXN0LTEiLCJ0eXAiOiJKV1QifQ.eyJzdWIiOiIxMDc2OTE1MDM1MDAwNjE1MDcxNTExMzA4MjM2NyIsImVtYWlsIjoiYWxpY2VAZXhhbXBsZS5jb20iLCJleHAiOjQxMDI0NDQ4MDAsIm5iZiI6MTcwMDAwMDAwMH0.FvONk91AOmqJ-liLF9N3Pgjsrsp-SkKBJFvZ15Sr1PREPUor_61l9H7d5Y64mdXbx6xPVPgSBogGky3bWvIcxOrCYD8BNtNDRDQ1dL6gRfHXRRFOmZMEgBeFcpxoGlgGJtOFqRVW2M3rBqTd20YKhIKas6dsXl0MmXLdUHuJLELPxK97EscS0_nU_LJAlW5PBr5php7v2rn9f9OojUv7bJd5kpIBBthEF0cFY_a5hqgAYfyqI5bzDWmhYt3F0SKTi2vkGStpR4l_VFa3OzbUbfFcBJw2GoiMEtU35idPBgm7fQy-apvt26V4iWRvHN7XtVkLK_GcDnxtBs_AvLI8nA";
+        let parts: Vec<&str> = OPENSSL_JWT.split('.').collect();
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        let sig_bytes = b64url_decode(parts[2]);
+        let n_bytes = b64url_decode(n_b64);
+        let e_bytes = b64url_decode(e_b64);
+        RsaPublicKeyComponents {
+            n: &n_bytes,
+            e: &e_bytes,
+        }
+        .verify(
+            &RSA_PKCS1_2048_8192_SHA256,
+            signing_input.as_bytes(),
+            &sig_bytes,
+        )
+        .expect("ring verifies OpenSSL RS256 signature");
+
+        let claims = tektite_runtime_core::web_auth_core::auth_jwt_verify_rs256_jwk(
+            OPENSSL_JWT,
+            n_b64,
+            e_b64,
+        );
+        assert!(
+            claims.contains("\"email\":\"alice@example.com\""),
+            "expected verified OpenSSL RS256 claims, got: {claims:?}"
+        );
+
+        // Also tolerate trailing '=' padding on JWK n/e
+        let claims_padded = tektite_runtime_core::web_auth_core::auth_jwt_verify_rs256_jwk(
+            OPENSSL_JWT,
+            &format!("{n_b64}=="),
+            e_b64,
+        );
+        assert_eq!(claims_padded, claims);
+
+        // 2. Dynamically sign a fresh JWT with ring and verify with our pure-Rust verifier
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let fresh_payload = format!(
+            r#"{{"iss":"https://accounts.google.com","sub":"42","nbf":{},"exp":{}}}"#,
+            now - 60,
+            now + 3600
+        );
+        let fresh_jwt = sign_rs256(
+            &kp,
+            r#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#,
+            &fresh_payload,
+        );
+        assert_eq!(
+            tektite_runtime_core::web_auth_core::auth_jwt_verify_rs256_jwk(
+                &fresh_jwt, n_b64, e_b64
+            ),
+            fresh_payload
+        );
+
+        // 3. Tampered signature must be rejected
+        let mut tampered = fresh_jwt.clone().into_bytes();
+        let last = tampered.len() - 1;
+        tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
+        let tampered_str = String::from_utf8(tampered).unwrap();
+        assert_eq!(
+            tektite_runtime_core::web_auth_core::auth_jwt_verify_rs256_jwk(
+                &tampered_str,
+                n_b64,
+                e_b64
+            ),
+            ""
+        );
+
+        // 4. Algorithm confusion (`alg: HS256` or `alg: none`) must be rejected even if validly RSA-signed
+        let hs256_hdr_jwt = sign_rs256(&kp, r#"{"alg":"HS256","typ":"JWT"}"#, &fresh_payload);
+        assert_eq!(
+            tektite_runtime_core::web_auth_core::auth_jwt_verify_rs256_jwk(
+                &hs256_hdr_jwt,
+                n_b64,
+                e_b64
+            ),
+            ""
+        );
+        let none_hdr_jwt = sign_rs256(&kp, r#"{"alg":"none","typ":"JWT"}"#, &fresh_payload);
+        assert_eq!(
+            tektite_runtime_core::web_auth_core::auth_jwt_verify_rs256_jwk(
+                &none_hdr_jwt,
+                n_b64,
+                e_b64
+            ),
+            ""
+        );
+
+        // 5. Expired `exp` and future `nbf` must be rejected
+        let expired_jwt = sign_rs256(
+            &kp,
+            r#"{"alg":"RS256"}"#,
+            &format!(r#"{{"sub":"42","exp":{}}}"#, now - 10),
+        );
+        assert_eq!(
+            tektite_runtime_core::web_auth_core::auth_jwt_verify_rs256_jwk(
+                &expired_jwt,
+                n_b64,
+                e_b64
+            ),
+            ""
+        );
+        let future_nbf_jwt = sign_rs256(
+            &kp,
+            r#"{"alg":"RS256"}"#,
+            &format!(r#"{{"sub":"42","nbf":{},"exp":{}}}"#, now + 600, now + 3600),
+        );
+        assert_eq!(
+            tektite_runtime_core::web_auth_core::auth_jwt_verify_rs256_jwk(
+                &future_nbf_jwt,
+                n_b64,
+                e_b64
+            ),
+            ""
+        );
+
+        // 6. Weak modulus (< 2048 bits) and even exponent rejected
+        assert!(
+            !tektite_runtime_core::web_auth_core::rsa_pkcs1_sha256_verify(
+                &[0xFF; 128],
+                &[1, 0, 1],
+                b"hello",
+                &[0; 128]
+            )
+        );
+        assert!(
+            !tektite_runtime_core::web_auth_core::rsa_pkcs1_sha256_verify(
+                &n_bytes,
+                &[2],
+                signing_input.as_bytes(),
+                &sig_bytes
+            )
+        );
+    }
+
+    #[test]
+    fn blake3_hex_raw_matches_blake3_crate_across_chunk_boundaries() {
+        let cases: Vec<Vec<u8>> = vec![
+            vec![],
+            b"hello world".to_vec(),
+            vec![0x00, 0x89, 0x50, 0x4E, 0x47, 0xFF, 0xFE, 0x80],
+            (0..2500u32)
+                .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+                .collect(),
+        ];
+        for data in &cases {
+            let expected = blake3::hash(data).to_hex().to_string();
+            let core_hex = tektite_runtime_core::toolbox_hash_net::blake3_bytes_hex(data, 32);
+            assert_eq!(
+                core_hex,
+                expected,
+                "core blake3_bytes_hex mismatch on len={}",
+                data.len()
+            );
+            let rt_id = unsafe { tk_rt_blake3_hex_raw(data.as_ptr(), data.len() as i64) };
+            assert_eq!(get_str_cloned(rt_id).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn toml_to_json_parses_nested_tables_and_arrays() {
+        let toml_src = r#"
+title = "pinax"
+tags = ["v2", "static", "single-bin"]
+
+[server]
+port = 8080
+max_body_mb = 256
+
+[[routes]]
+path = "/blob"
+binary = true
+
+[[routes]]
+path = "/oidc"
+binary = false
+"#;
+        let sid = insert_str(toml_src.to_string());
+        let jid = tk_rt_toml_to_json(sid);
+        let json_str = get_str_cloned(jid).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid JSON");
+        assert_eq!(parsed["title"], "pinax");
+        assert_eq!(parsed["tags"][1], "static");
+        assert_eq!(parsed["server"]["port"], 8080);
+        assert_eq!(parsed["routes"][0]["path"], "/blob");
+        assert_eq!(parsed["routes"][1]["binary"], false);
+
+        // Invalid TOML returns empty string
+        let bad_id = insert_str("not = [valid toml".to_string());
+        let bad_res = get_str_cloned(tk_rt_toml_to_json(bad_id)).unwrap();
+        assert_eq!(bad_res, "");
+    }
 }

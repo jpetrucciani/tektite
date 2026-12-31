@@ -5771,3 +5771,330 @@ WebAssembly.instantiate(fs.readFileSync({})).then(({{ instance }}) => {{
         String::from_utf8_lossy(&node.stderr)
     );
 }
+
+#[test]
+fn v0410_pinax_binary_web_rs256_blake3_toml_jit_and_release() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // Pick a free ephemeral port via loopback probe
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let bin_payload: [u8; 15] = [
+        0x00, 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE, 0x80, 0xC0, 0x00, 0x7F,
+    ];
+    let expected_b3_slice = blake3::hash(&bin_payload[2..10]).to_hex().to_string();
+    let expected_b3_empty = blake3::hash(&[]).to_hex().to_string();
+
+    const N_B64: &str = "mik6ZGANSTN_YU9cXstqhuYGxT549Bss4KpbaAx7xYCbm7eNRjMix6kE0IkitnaHk0mdbbrmFXn-xHSFMmrkOYabBhPbGqYjIrwOdduMov9RJ31B3HhBULQHy_T75wApPArwACkECJq2TcqxHvybrnS40JS0U95X6PoWid74EGgFRROgvP5Zb9kRbEONRSZ1_z5QfwO9awu4ZONzRwcxNciNU-NCLDCr7kmxBLwCU-mL7vTxpWoC4mvThPSGTVcztadEM3VaQtG0BQTX_Nk4NVBrSS2A8e30C6Vq9X_vk549_YaUBTriaAa1gCwYr9Qg4wW9VAudsIl0J-EORKviUQ";
+    const SAMPLE_JWT: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6Imdvb2dsZS10ZXN0LTEiLCJ0eXAiOiJKV1QifQ.eyJzdWIiOiIxMDc2OTE1MDM1MDAwNjE1MDcxNTExMzA4MjM2NyIsImVtYWlsIjoiYWxpY2VAZXhhbXBsZS5jb20iLCJleHAiOjQxMDI0NDQ4MDAsIm5iZiI6MTcwMDAwMDAwMH0.FvONk91AOmqJ-liLF9N3Pgjsrsp-SkKBJFvZ15Sr1PREPUor_61l9H7d5Y64mdXbx6xPVPgSBogGky3bWvIcxOrCYD8BNtNDRDQ1dL6gRfHXRRFOmZMEgBeFcpxoGlgGJtOFqRVW2M3rBqTd20YKhIKas6dsXl0MmXLdUHuJLELPxK97EscS0_nU_LJAlW5PBr5php7v2rn9f9OojUv7bJd5kpIBBthEF0cFY_a5hqgAYfyqI5bzDWmhYt3F0SKTi2vkGStpR4l_VFa3OzbUbfFcBJw2GoiMEtU35idPBgm7fQy-apvt26V4iWRvHN7XtVkLK_GcDnxtBs_AvLI8nA";
+    let mut tampered_jwt = SAMPLE_JWT.to_string();
+    let last_ch = tampered_jwt.pop().unwrap();
+    tampered_jwt.push(if last_ch == 'A' { 'B' } else { 'A' });
+
+    // 1. Full end-to-end .tek program testing web binary req/resp + max_body_bytes + RS256 + blake3_hex_buf + toml_to_json
+    let src = td.path().join("pinax_v0410.tek");
+    std::fs::write(
+        &src,
+        format!(
+            r##"import std::web as web
+import std::auth as auth
+import std::toml as toml
+
+fn main() -> i64 {{
+    // --- 1. RS256 JWK verification ---
+    let n_b64 = "{N_B64}"
+    let tok = "{SAMPLE_JWT}"
+    let bad_tok = "{tampered_jwt}"
+    let claims = auth::jwt_verify_rs256_jwk(tok, n_b64, "AQAB")
+    if !str_contains(claims, "\"email\":\"alice@example.com\"") {{ return 11 }}
+    let bad_claims = auth::jwt_verify_rs256_jwk(bad_tok, n_b64, "AQAB")
+    if str_len(bad_claims) != 0 {{ return 12 }}
+
+    // --- 2. blake3_hex_buf (empty + non-UTF-8 subslice) ---
+    let b_empty = buf_new(8)
+    let h_empty = blake3_hex_buf(b_empty, 0, 0)
+    if !str_eq(h_empty, "{expected_b3_empty}") {{ return 13 }}
+    let _ = buf_free(b_empty)
+
+    let b_raw = buf_new(32)
+    let _ = buf_push(b_raw, 0)
+    let _ = buf_push(b_raw, 137)
+    let _ = buf_push(b_raw, 80)
+    let _ = buf_push(b_raw, 78)
+    let _ = buf_push(b_raw, 71)
+    let _ = buf_push(b_raw, 13)
+    let _ = buf_push(b_raw, 10)
+    let _ = buf_push(b_raw, 26)
+    let _ = buf_push(b_raw, 10)
+    let _ = buf_push(b_raw, 255)
+    let _ = buf_push(b_raw, 254)
+    let _ = buf_push(b_raw, 128)
+    let _ = buf_push(b_raw, 192)
+    let _ = buf_push(b_raw, 0)
+    let _ = buf_push(b_raw, 127)
+    let h_slice = blake3_hex_buf(b_raw, 2, 8)
+    if !str_eq(h_slice, "{expected_b3_slice}") {{ return 14 }}
+    let _ = buf_free(b_raw)
+
+    // --- 3. toml_to_json (nested tables + arrays + invalid input) ---
+    let t_src = "app = \"pinax\"\nports = [80, 443]\n[db]\nwal = true\n[[peers]]\nname = \"alpha\"\n"
+    let j = toml::to_json(t_src)
+    if !str_contains(j, "\"app\":\"pinax\"") {{ return 15 }}
+    if !str_contains(j, "\"ports\":[80,443]") {{ return 16 }}
+    if !str_contains(j, "\"wal\":true") {{ return 17 }}
+    if !str_contains(j, "\"name\":\"alpha\"") {{ return 18 }}
+    let j_bad = toml::to_json("broken = [1, 2")
+    if str_len(j_bad) != 0 {{ return 19 }}
+
+    // --- 4. Configurable max body cap + binary HTTP req/resp ---
+    let prev_cap = web::set_max_body_bytes(0)
+    if prev_cap != 25165824 {{ return 20 }}
+    let old1 = web::set_max_body_bytes(67108864)
+    if old1 != 25165824 || web::set_max_body_bytes(0) != 67108864 {{ return 21 }}
+    let old2 = web::set_max_body_bytes(1024)
+    if old2 != 67108864 || web::set_max_body_bytes(0) != 1024 {{ return 22 }}
+
+    let port_str = env_get("PINAX_TEST_PORT")
+    let listener = web_listen(f"127.0.0.1:{{port_str}}")
+    if listener <= 0 {{ return 23 }}
+    let _ = stdout_write("READY\n")
+    let _ = stdout_flush()
+
+    // Request 1: POST /echo-bytes -> web_req_body_bytes -> web_resp_send_bytes
+    let c1 = web_accept(listener, 5000)
+    if c1 <= 0 {{ return 24 }}
+    let req1 = web_req_read(c1)
+    if !str_starts_with(req1, "POST /echo-bytes") {{ return 25 }}
+    let raw1 = web::req_body_bytes(c1)
+    if bytes_len(raw1) != 15 {{ return 26 }}
+    if bytes_get_u8(raw1, 0) != 0 || bytes_get_u8(raw1, 1) != 137 || bytes_get_u8(raw1, 9) != 255 {{ return 27 }}
+    let _ = web::send_bytes(c1, 200, "application/octet-stream", "X-Mode: bytes", raw1)
+    let _ = web_conn_close(c1)
+
+    // Request 2: POST /echo-buf -> web_req_body_bytes -> ByteBuf slice -> web_resp_send_buf
+    let c2 = web_accept(listener, 5000)
+    if c2 <= 0 {{ return 28 }}
+    let req2 = web_req_read(c2)
+    if !str_starts_with(req2, "POST /echo-buf") {{ return 29 }}
+    let raw2 = web::req_body_bytes(c2)
+    let inner = buf_from_bytes(raw2)
+    let padded = buf_new(32)
+    let _ = buf_push(padded, 65)
+    let _ = buf_push(padded, 66)
+    let _ = buf_push(padded, 67)
+    let _ = buf_push_buf(padded, inner, 0, 15)
+    let _ = buf_push(padded, 88)
+    let _ = buf_push(padded, 89)
+    let _ = buf_push(padded, 90)
+    let _ = web::send_buf(c2, 200, "application/octet-stream", "X-Mode: buf", padded, 3, 15)
+    let _ = buf_free(inner)
+    let _ = buf_free(padded)
+    let _ = web_conn_close(c2)
+
+    // Request 3: POST /too-big (1500 bytes > 1024 cap) -> web_req_read writes 413 and returns ""
+    let c3 = web_accept(listener, 5000)
+    if c3 <= 0 {{ return 30 }}
+    let req3 = web_req_read(c3)
+    if str_len(req3) != 0 {{ return 31 }}
+    let _ = web_conn_close(c3)
+
+    let _ = web_listener_close(listener)
+    let _ = stdout_write("PINAX_V0410_OK\n")
+    return 0
+}}
+"##
+        ),
+    )
+    .expect("write pinax_v0410.tek");
+
+    let run_http_client_check = |p: u16, expected: &[u8], child: &mut std::process::Child| {
+        let addr = format!("127.0.0.1:{p}");
+        let connect_retry = |child: &mut std::process::Child| {
+            for _ in 0..100 {
+                if let Ok(s) = TcpStream::connect(&addr) {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    return s;
+                }
+                if let Ok(Some(st)) = child.try_wait() {
+                    let mut so = String::new();
+                    let mut se = String::new();
+                    if let Some(mut o) = child.stdout.take() {
+                        let _ = o.read_to_string(&mut so);
+                    }
+                    if let Some(mut e) = child.stderr.take() {
+                        let _ = e.read_to_string(&mut se);
+                    }
+                    panic!("server exited early ({st}):\nstdout={so}\nstderr={se}");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("failed to connect to {addr}");
+        };
+
+        let mut send_post = |path: &str, body: &[u8]| -> Vec<u8> {
+            let mut s = connect_retry(child);
+            let req_hdr = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(req_hdr.as_bytes()).expect("write hdr");
+            s.write_all(body).expect("write body");
+            s.flush().expect("flush");
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).expect("read resp");
+            resp
+        };
+
+        let split_http = |label: &str, raw: &[u8]| -> (String, Vec<u8>) {
+            let idx = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{label}: missing HTTP header separator (got {} bytes: {:?})",
+                        raw.len(),
+                        String::from_utf8_lossy(raw)
+                    )
+                });
+            (
+                String::from_utf8_lossy(&raw[..idx]).into_owned(),
+                raw[idx + 4..].to_vec(),
+            )
+        };
+
+        // 1. /echo-bytes
+        let (h1, b1) = split_http("/echo-bytes", &send_post("/echo-bytes", expected));
+        assert!(h1.starts_with("HTTP/1.1 200"), "bad status1: {h1}");
+        assert!(h1.contains("X-Mode: bytes"), "missing X-Mode bytes: {h1}");
+        assert_eq!(b1, expected, "binary echo-bytes corrupted");
+
+        // 2. /echo-buf
+        let (h2, b2) = split_http("/echo-buf", &send_post("/echo-buf", expected));
+        assert!(h2.starts_with("HTTP/1.1 200"), "bad status2: {h2}");
+        assert!(h2.contains("X-Mode: buf"), "missing X-Mode buf: {h2}");
+        assert_eq!(b2, expected, "binary echo-buf corrupted");
+
+        // 3. /too-big -> 413 Payload Too Large
+        let big = vec![0xABu8; 1500];
+        let (h3, _) = split_http("/too-big", &send_post("/too-big", &big));
+        assert!(
+            h3.starts_with("HTTP/1.1 413"),
+            "expected 413 Payload Too Large, got: {h3}"
+        );
+    };
+
+    // Run under Cranelift JIT
+    let mut jit_child = Command::new(tektite_bin())
+        .args(["run", "--no-cache", src.to_str().unwrap()])
+        .env("PINAX_TEST_PORT", port.to_string())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn pinax JIT");
+    run_http_client_check(port, &bin_payload, &mut jit_child);
+    let jit_out = jit_child.wait_with_output().expect("wait pinax JIT");
+    assert!(
+        jit_out.status.success()
+            && String::from_utf8_lossy(&jit_out.stdout).contains("PINAX_V0410_OK"),
+        "pinax JIT failed (code={:?}):\nstdout={}\nstderr={}",
+        jit_out.status.code(),
+        String::from_utf8_lossy(&jit_out.stdout),
+        String::from_utf8_lossy(&jit_out.stderr)
+    );
+
+    // Build and run under C11 --release
+    let probe2 = TcpListener::bind("127.0.0.1:0").expect("bind probe2");
+    let port2 = probe2.local_addr().unwrap().port();
+    drop(probe2);
+
+    let bin = td.path().join("pinax_v0410_rel");
+    let bld = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build pinax --release");
+    assert!(
+        bld.status.success(),
+        "pinax --release build failed:\nstderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let mut rel_child = Command::new(&bin)
+        .env("PINAX_TEST_PORT", port2.to_string())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn pinax --release");
+    run_http_client_check(port2, &bin_payload, &mut rel_child);
+    let rel_out = rel_child.wait_with_output().expect("wait pinax --release");
+    assert!(
+        rel_out.status.success()
+            && String::from_utf8_lossy(&rel_out.stdout).contains("PINAX_V0410_OK"),
+        "pinax --release failed (code={:?}):\nstdout={}\nstderr={}",
+        rel_out.status.code(),
+        String::from_utf8_lossy(&rel_out.stdout),
+        String::from_utf8_lossy(&rel_out.stderr)
+    );
+
+    // 2. Verify CoreWeb slim tier: web binary + RS256 + blake3_hex_buf (no toml_to_json) links cleanly against libtektite_runtime_core_web.a
+    let slim_src = td.path().join("pinax_coreweb.tek");
+    std::fs::write(
+        &slim_src,
+        format!(
+            r##"fn main() -> i64 {{
+    let cap = web_set_max_body_bytes(0)
+    if cap <= 0 {{ return 1 }}
+    let claims = auth_jwt_verify_rs256_jwk("{SAMPLE_JWT}", "{N_B64}", "AQAB")
+    if !str_contains(claims, "alice@example.com") {{ return 2 }}
+    let bb = buf_new(8)
+    let h = blake3_hex_buf(bb, 0, 0)
+    let _ = buf_free(bb)
+    if !str_eq(h, "{expected_b3_empty}") {{ return 3 }}
+    let _ = stdout_write("COREWEB_OK\n")
+    return 0
+}}
+"##
+        ),
+    )
+    .expect("write pinax_coreweb.tek");
+    let slim_bin = td.path().join("pinax_coreweb_rel");
+    let slim_bld = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            slim_src.to_str().unwrap(),
+            "-o",
+            slim_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build pinax_coreweb --release");
+    assert!(
+        slim_bld.status.success(),
+        "CoreWeb build failed:\nstderr={}",
+        String::from_utf8_lossy(&slim_bld.stderr)
+    );
+    let slim_size = std::fs::metadata(&slim_bin).expect("stat slim_bin").len();
+    assert!(
+        slim_size < 1_500_000,
+        "expected CoreWeb binary < 1.5 MB, got {} bytes",
+        slim_size
+    );
+    let slim_run = Command::new(&slim_bin).output().expect("exec slim_bin");
+    assert!(
+        slim_run.status.success()
+            && String::from_utf8_lossy(&slim_run.stdout).trim() == "COREWEB_OK",
+        "CoreWeb run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&slim_run.stdout),
+        String::from_utf8_lossy(&slim_run.stderr)
+    );
+}

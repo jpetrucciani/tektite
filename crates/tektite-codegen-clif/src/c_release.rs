@@ -1313,6 +1313,10 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "web_resp_header" => Some(("tk_rt_web_resp_header", 3)),
         "web_resp_cookie" => Some(("tk_rt_web_resp_cookie", 5)),
         "web_resp_clear_cookie" => Some(("tk_rt_web_resp_clear_cookie", 3)),
+        "web_resp_send_bytes" => Some(("tk_rt_web_resp_send_bytes", 5)),
+        "web_resp_send_buf" => Some(("tk_rt_web_resp_send_buf", 7)),
+        "web_req_body_bytes" => Some(("tk_rt_web_req_body_bytes", 1)),
+        "web_set_max_body_bytes" => Some(("tk_rt_web_set_max_body_bytes", 1)),
         "web_multipart_get" => Some(("tk_rt_web_multipart_get", 3)),
         "web_multipart_filename" => Some(("tk_rt_web_multipart_filename", 3)),
         "web_multipart_bytes" => Some(("tk_rt_web_multipart_bytes", 2)),
@@ -1320,6 +1324,9 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "auth_ed25519_keypair" => Some(("tk_rt_auth_ed25519_keypair", 0)),
         "auth_jwt_sign_ed25519" => Some(("tk_rt_auth_jwt_sign_ed25519", 3)),
         "auth_jwt_verify_ed25519" => Some(("tk_rt_auth_jwt_verify_ed25519", 2)),
+        "auth_jwt_verify_rs256_jwk" => Some(("tk_rt_auth_jwt_verify_rs256_jwk", 3)),
+        "blake3_hex_buf" => Some(("tk_rt_blake3_hex_buf", 3)),
+        "toml_to_json" => Some(("tk_rt_toml_to_json", 1)),
         "auth_csrf_token" => Some(("tk_rt_auth_csrf_token", 2)),
         "auth_csrf_verify" => Some(("tk_rt_auth_csrf_verify", 3)),
         "auth_webauthn_challenge" => Some(("tk_rt_auth_webauthn_challenge", 0)),
@@ -1454,6 +1461,7 @@ fn is_heavy_runtime_sym(c_sym: &str) -> bool {
             | "tk_rt_web_router_match_buf"
             | "tk_rt_tektite_build_project"
             | "tk_rt_json_kv_i64"
+            | "tk_rt_toml_to_json"
             | "tk_rt_http_get_status"
             | "tk_rt_http_get_body"
     ) || c_sym.starts_with("tk_rt_test_")
@@ -1977,6 +1985,8 @@ fn emit_c11_unit(
                                 | "bytes_from_buf"
                                 | "df_read_parquet_bytes"
                                 | "df_to_arrow_ipc_buf"
+                                | "web_resp_send_buf"
+                                | "blake3_hex_buf"
                         ) {
                             uses_native_buf_arr = true;
                         }
@@ -3171,6 +3181,38 @@ static inline int64_t tk_c11_bytes_from_buf(int64_t buf_h, int64_t off, int64_t 
     return tk_rt_bytes_from_raw(sb->ptr ? (sb->ptr + sst) : NULL, sn);\n\
 }\n\
 #define tk_rt_bytes_from_buf tk_c11_bytes_from_buf\n",
+            );
+        }
+        if used_intrinsics
+            .iter()
+            .any(|(s, _)| *s == "tk_rt_web_resp_send_buf")
+        {
+            out.push_str(
+                "extern int64_t tk_rt_web_resp_send_raw(int64_t conn, int64_t status, int64_t ct, int64_t extra, const uint8_t* ptr, int64_t len);\n\
+static inline int64_t tk_c11_web_resp_send_buf(int64_t conn, int64_t status, int64_t ct, int64_t extra, int64_t buf_h, int64_t off, int64_t len) {\n\
+    if (off < 0 || len < 0) return 0;\n\
+    TkBuf* b = tk_buf_lookup(buf_h);\n\
+    if (!b || off > b->len || len > b->len - off) return 0;\n\
+    return tk_rt_web_resp_send_raw(conn, status, ct, extra, len > 0 ? (b->ptr + off) : (const uint8_t*)\"\", len);\n\
+}\n\
+#define tk_rt_web_resp_send_buf tk_c11_web_resp_send_buf\n",
+            );
+        }
+        if used_intrinsics
+            .iter()
+            .any(|(s, _)| *s == "tk_rt_blake3_hex_buf")
+        {
+            out.push_str(
+                "extern int64_t tk_rt_blake3_hex_raw(const uint8_t* ptr, int64_t len);\n\
+static inline int64_t tk_c11_blake3_hex_buf(int64_t buf_h, int64_t off, int64_t len) {\n\
+    if (off < 0 || len < 0) return tk_rt_blake3_hex_raw((const uint8_t*)\"\", 0);\n\
+    TkBuf* b = tk_buf_lookup(buf_h);\n\
+    if (!b) return tk_rt_blake3_hex_raw((const uint8_t*)\"\", 0);\n\
+    int64_t st = off < b->len ? off : b->len;\n\
+    int64_t n = len < (b->len - st) ? len : (b->len - st);\n\
+    return tk_rt_blake3_hex_raw((n > 0 && b->ptr) ? (b->ptr + st) : (const uint8_t*)\"\", n);\n\
+}\n\
+#define tk_rt_blake3_hex_buf tk_c11_blake3_hex_buf\n",
             );
         }
         if used_intrinsics
