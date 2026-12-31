@@ -126,7 +126,7 @@ pub fn fill_os_random(dst: &mut [u8]) -> bool {
             }
             off += chunk as usize;
         }
-        return true;
+        true
     }
     #[cfg(not(windows))]
     {
@@ -1672,6 +1672,184 @@ pub fn aes256_gcm_open(
         return None;
     }
     Some(aes256_gcm_ctr(&aes, &j0, ct))
+}
+
+struct Aes128 {
+    rk: [[u8; 16]; 11],
+}
+
+impl Drop for Aes128 {
+    fn drop(&mut self) {
+        for r in &mut self.rk {
+            zeroize_bytes(r);
+        }
+    }
+}
+
+impl Aes128 {
+    fn new(key: &[u8; 16]) -> Self {
+        const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+        let mut w = [[0u8; 4]; 44];
+        for i in 0..4 {
+            w[i].copy_from_slice(&key[i * 4..(i + 1) * 4]);
+        }
+        for i in 4..44 {
+            let mut tmp = w[i - 1];
+            if i % 4 == 0 {
+                tmp = [
+                    aes_sbox_ct(tmp[1]) ^ RCON[(i / 4) - 1],
+                    aes_sbox_ct(tmp[2]),
+                    aes_sbox_ct(tmp[3]),
+                    aes_sbox_ct(tmp[0]),
+                ];
+            }
+            for j in 0..4 {
+                w[i][j] = w[i - 4][j] ^ tmp[j];
+            }
+        }
+        let mut rk = [[0u8; 16]; 11];
+        for r in 0..11 {
+            for c in 0..4 {
+                rk[r][c * 4..(c + 1) * 4].copy_from_slice(&w[r * 4 + c]);
+            }
+        }
+        for slot in &mut w {
+            zeroize_bytes(slot);
+        }
+        Self { rk }
+    }
+
+    fn encrypt_block(&self, input: &[u8; 16]) -> [u8; 16] {
+        let mut s = *input;
+        for i in 0..16 {
+            s[i] ^= self.rk[0][i];
+        }
+        for r in 1..=10 {
+            for b in &mut s {
+                *b = aes_sbox_ct(*b);
+            }
+            let t = s;
+            s = [
+                t[0], t[5], t[10], t[15], t[4], t[9], t[14], t[3], t[8], t[13], t[2], t[7], t[12],
+                t[1], t[6], t[11],
+            ];
+            if r < 10 {
+                for c in 0..4 {
+                    let i = c * 4;
+                    let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                    let xor = a0 ^ a1 ^ a2 ^ a3;
+                    s[i] = a0 ^ xor ^ xtime(a0 ^ a1);
+                    s[i + 1] = a1 ^ xor ^ xtime(a1 ^ a2);
+                    s[i + 2] = a2 ^ xor ^ xtime(a2 ^ a3);
+                    s[i + 3] = a3 ^ xor ^ xtime(a3 ^ a0);
+                }
+            }
+            for i in 0..16 {
+                s[i] ^= self.rk[r][i];
+            }
+        }
+        s
+    }
+}
+
+fn aes128_gcm_ctr(aes: &Aes128, j0: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    let mut ctr_blk = *j0;
+    let mut ctr = u32::from_be_bytes([j0[12], j0[13], j0[14], j0[15]]);
+    let mut out = Vec::with_capacity(data.len());
+    for chunk in data.chunks(16) {
+        ctr = ctr.wrapping_add(1);
+        ctr_blk[12..16].copy_from_slice(&ctr.to_be_bytes());
+        let ks = aes.encrypt_block(&ctr_blk);
+        for (i, &b) in chunk.iter().enumerate() {
+            out.push(b ^ ks[i]);
+        }
+    }
+    out
+}
+
+/// NIST SP 800-38D AES-128-GCM AEAD seal (96-bit nonce, returns `ciphertext || tag(16)`).
+#[must_use]
+pub fn aes128_gcm_seal(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    let aes = Aes128::new(key);
+    let h = u128::from_be_bytes(aes.encrypt_block(&[0u8; 16]));
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(nonce);
+    j0[15] = 1;
+    let mut ct = aes128_gcm_ctr(&aes, &j0, plaintext);
+    let s = ghash_compute(h, aad, &ct);
+    let ej0 = aes.encrypt_block(&j0);
+    let mut tag = [0u8; 16];
+    for i in 0..16 {
+        tag[i] = s[i] ^ ej0[i];
+    }
+    ct.extend_from_slice(&tag);
+    ct
+}
+
+/// NIST SP 800-38D AES-128-GCM AEAD open (constant-time tag verification before plaintext release).
+#[must_use]
+pub fn aes128_gcm_open(
+    key: &[u8; 16],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ct_and_tag: &[u8],
+) -> Option<Vec<u8>> {
+    if ct_and_tag.len() < 16 {
+        return None;
+    }
+    let (ct, tag) = ct_and_tag.split_at(ct_and_tag.len() - 16);
+    let aes = Aes128::new(key);
+    let h = u128::from_be_bytes(aes.encrypt_block(&[0u8; 16]));
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(nonce);
+    j0[15] = 1;
+    let s = ghash_compute(h, aad, ct);
+    let ej0 = aes.encrypt_block(&j0);
+    let mut expected = [0u8; 16];
+    for i in 0..16 {
+        expected[i] = s[i] ^ ej0[i];
+    }
+    if !ct_eq(&expected, tag) {
+        return None;
+    }
+    Some(aes128_gcm_ctr(&aes, &j0, ct))
+}
+
+/// RFC 5869 HKDF-SHA256 Extract: `PRK = HMAC-SHA256(salt, ikm)`.
+#[must_use]
+pub fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
+    let zero_salt = [0u8; 32];
+    let key = if salt.is_empty() {
+        &zero_salt[..]
+    } else {
+        salt
+    };
+    hmac_sha256_raw(key, ikm)
+}
+
+/// RFC 5869 HKDF-SHA256 Expand: produces `out_len` bytes (`<= 255 * 32`).
+#[must_use]
+pub fn hkdf_sha256_expand(prk: &[u8; 32], info: &[u8], out_len: usize) -> Vec<u8> {
+    let max_len = 255 * 32;
+    let n_bytes = out_len.min(max_len);
+    let mut okm = Vec::with_capacity(n_bytes);
+    let mut t_prev: Vec<u8> = Vec::new();
+    let mut counter: u8 = 1;
+    while okm.len() < n_bytes {
+        let mut msg = Vec::with_capacity(t_prev.len() + info.len() + 1);
+        msg.extend_from_slice(&t_prev);
+        msg.extend_from_slice(info);
+        msg.push(counter);
+        let t = hmac_sha256_raw(prk, &msg);
+        let take = (n_bytes - okm.len()).min(32);
+        okm.extend_from_slice(&t[..take]);
+        t_prev = t.to_vec();
+        if counter == 255 {
+            break;
+        }
+        counter += 1;
+    }
+    okm
 }
 
 #[cfg(test)]

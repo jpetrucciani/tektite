@@ -86,3 +86,39 @@ pub fn ws_send_bin(conn: i64, buf: ByteBuf, off: i64, len: i64) -> i64 {
 pub fn ws_recv_buf(conn: i64, out_buf: ByteBuf) -> i64 {
     return web_ws_recv_buf(conn, out_buf)
 }
+
+/// Upgrade an accepted HTTP connection into a detached, thread-safe full-duplex WebSocket (`ws_id > 0`).
+/// Immediately removes `conn` from the HTTP worker epoll/kqueue loop so any thread can read/write concurrently.
+pub fn ws_accept_duplex(conn: i64) -> i64 {
+    return web_ws_accept_duplex(conn)
+}
+
+/// Dial an outbound RFC 6455 WebSocket (`ws://` or `wss://`) with optional custom headers (`ws_id > 0`).
+pub fn ws_dial(url: Str, extra_headers: Str, timeout_ms: i64) -> i64 {
+    return ws_connect(url, extra_headers, timeout_ms)
+}
+
+pub fn ws_duplex_send_text(ws_id: i64, msg: Str) -> i64 {
+    return ws_send_text(ws_id, msg)
+}
+
+pub fn ws_duplex_send_bin(ws_id: i64, buf: ByteBuf, off: i64, len: i64) -> i64 {
+    return ws_send_bin(ws_id, buf, off, len)
+}
+
+pub fn ws_duplex_send_ping(ws_id: i64, payload: Str) -> i64 {
+    return ws_send_ping(ws_id, payload)
+}
+
+pub fn ws_duplex_recv_buf(ws_id: i64, out_buf: ByteBuf, timeout_ms: i64) -> i64 {
+    return ws_recv_buf(ws_id, out_buf, timeout_ms)
+}
+
+pub fn ws_duplex_close(ws_id: i64) -> i64 {
+    return ws_close(ws_id)
+}
+
+/// Perform a binary-safe HTTP/HTTPS request sending `body_buf[off..off+len]` directly (returns `http_resp_*` handle).
+pub fn fetch_buf(method: Str, url: Str, extra_headers: Str, body_buf: ByteBuf, off: i64, len: i64) -> i64 {
+    return http_client_fetch_buf(method, url, extra_headers, body_buf, off, len)
+}

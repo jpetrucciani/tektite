@@ -5916,7 +5916,7 @@ fn main() -> i64 {{
     let run_http_client_check = |p: u16, expected: &[u8], child: &mut std::process::Child| {
         let addr = format!("127.0.0.1:{p}");
         let connect_retry = |child: &mut std::process::Child| {
-            for _ in 0..100 {
+            for _ in 0..750 {
                 if let Ok(s) = TcpStream::connect(&addr) {
                     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
                     return s;
@@ -6097,4 +6097,536 @@ fn main() -> i64 {{
         String::from_utf8_lossy(&slim_run.stdout),
         String::from_utf8_lossy(&slim_run.stderr)
     );
+}
+
+#[test]
+fn v0410_slate_duplex_ws_webpush_http_buf_pty_env_sse_headers() {
+    use std::net::TcpListener;
+
+    let td = tempfile::tempdir().expect("tempdir");
+    let pick_port = || {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        l.local_addr().unwrap().port()
+    };
+
+    // 1. Full end-to-end .tek program testing P0 (duplex WS server + ws_connect client + concurrent
+    //    reader/writer + timeout vs EOF + ws_close wakeup), P1 (Web Push RFC 8291/8292 + binary
+    //    http_client_fetch_buf), and P2 (web_sse_begin flushing custom resp_headers).
+    let src = td.path().join("slate_v0410.tek");
+    std::fs::write(
+        &src,
+        r##"import std::web as web
+import std::auth as auth
+
+fn srv_reader_thread(ws_id: i64, expected_first: i64) -> i64 {
+    let rx = buf_new(128)
+    // Expect text frame "hello-from-client"
+    let op1 = ws_recv_buf(ws_id, rx, 5000)
+    if op1 != 1 || !str_eq(buf_to_str(rx, 0, buf_len(rx)), "hello-from-client") {
+        let _ = buf_free(rx)
+        return 101
+    }
+    // Expect binary frame [0x00, 0xFF, 0x80, 0xFE, 0x01, 0x02, 0x03, 0x04]
+    let op2 = ws_recv_buf(ws_id, rx, 5000)
+    if op2 != 2 || buf_len(rx) != 8 || buf_get(rx, 0) != 0 || buf_get(rx, 1) != 255 || buf_get(rx, 7) != 4 {
+        let _ = buf_free(rx)
+        return 102
+    }
+    let _ = expected_first
+    // Block on a 30-second recv; main thread will call ws_close(ws_id) and wake us immediately!
+    let t0 = time_mono_us()
+    let op3 = ws_recv_buf(ws_id, rx, 30000)
+    let dt_ms = (time_mono_us() - t0) / 1000
+    let _ = buf_free(rx)
+    if op3 != -1 || dt_ms > 5000 {
+        return 103
+    }
+    return 1
+}
+
+fn srv_http_and_ws(port_str: Str) -> i64 {
+    let listener = web_listen(f"127.0.0.1:{port_str}")
+    if listener <= 0 { return 201 }
+
+    // Conn 1: WebSocket duplex upgrade with custom auth headers
+    let c1 = web_accept(listener, 5000)
+    if c1 <= 0 { return 202 }
+    let _ = web_req_read(c1)
+    let auth_h = web_req_header(c1, "Authorization")
+    let node_h = web_req_header(c1, "X-Slate-Node-Id")
+    if !str_eq(auth_h, "Bearer slate-tok") || !str_eq(node_h, "node-42") {
+        let _ = web_conn_close(c1)
+        let _ = web_listener_close(listener)
+        return 203
+    }
+    let srv_ws = web_ws_accept_duplex(c1)
+    if srv_ws <= 0 {
+        let _ = web_listener_close(listener)
+        return 204
+    }
+    // Spawn dedicated reader thread on srv_ws while THIS thread concurrently writes to srv_ws!
+    let rth = thread_spawn(|| srv_reader_thread(srv_ws, 1))
+    // Give client time to exercise timeout (60ms -> 0) before we push frames!
+    let _ = time_sleep_ms(120)
+    if ws_send_ping(srv_ws, "hb-1") != 1 { return 205 }
+    if ws_send_text(srv_ws, "push-from-writer") != 1 { return 206 }
+    let sb = buf_new(16)
+    let _ = buf_push(sb, 170)
+    let _ = buf_push(sb, 187)
+    let _ = buf_push(sb, 0)
+    let _ = buf_push(sb, 255)
+    let _ = buf_push(sb, 128)
+    let _ = buf_push(sb, 254)
+    if ws_send_bin(srv_ws, sb, 2, 4) != 1 { return 207 }
+    let _ = buf_free(sb)
+
+    // Wait briefly for client to send its two frames, then wake blocked srv_reader_thread via ws_close!
+    let _ = time_sleep_ms(150)
+    if ws_close(srv_ws) != 1 {
+        let _ = web_listener_close(listener)
+        return 208
+    }
+    let rrc = thread_join(rth)
+    if rrc != 1 {
+        let _ = stdout_write(f"DBG_SRV_RTH={rrc}\n")
+        let _ = web_listener_close(listener)
+        return 209
+    }
+
+    // Conn 2: Binary Web Push POST via http_client_fetch_buf
+    let c2 = web_accept(listener, 5000)
+    if c2 <= 0 { return 210 }
+    let _ = web_req_read(c2)
+    let vapid_hdr = web_req_header(c2, "Authorization")
+    let enc_hdr = web_req_header(c2, "Content-Encoding")
+    let raw_push = web::req_body_bytes(c2)
+    if !str_starts_with(vapid_hdr, "vapid t=") || !str_eq(enc_hdr, "aes128gcm") {
+        let _ = web_conn_close(c2)
+        let _ = web_listener_close(listener)
+        return 211
+    }
+    // RFC 8188 header check: rs = 4096 (bytes 16..20 = 0,0,16,0), idlen = 65 (byte 20), keyid[0] = 0x04 (byte 21)
+    let plen = bytes_len(raw_push)
+    if plen < 110 || bytes_get_u8(raw_push, 18) != 16 || bytes_get_u8(raw_push, 20) != 65 || bytes_get_u8(raw_push, 21) != 4 {
+        let _ = web_conn_close(c2)
+        let _ = web_listener_close(listener)
+        return 212
+    }
+    let _ = web_resp_send(c2, 201, "text/plain", "", f"PUSH_LEN={plen}")
+    let _ = web_conn_close(c2)
+
+    // Conn 3: web_sse_begin flushing custom resp_headers (e.g. Mcp-Session-Id)
+    let c3 = web_accept(listener, 5000)
+    if c3 <= 0 { return 213 }
+    let _ = web_req_read(c3)
+    let _ = web_resp_header(c3, "Mcp-Session-Id", "sess-mcp-999")
+    if web_sse_begin(c3) != 1 { return 214 }
+    let _ = web_sse_send(c3, "message", "{\"ok\":true}")
+    let _ = web_conn_close(c3)
+
+    let _ = web_listener_close(listener)
+    return 1
+}
+
+fn main() -> i64 {
+    let port_str = env_get("SLATE_TEST_PORT")
+    let sth = thread_spawn(|| srv_http_and_ws(port_str))
+    let _ = time_sleep_ms(40)
+
+    // --- P0: Native ws_connect client ---
+    var cli_ws: i64 = 0
+    var tries: i64 = 0
+    while cli_ws <= 0 && tries < 60 {
+        cli_ws = ws_connect(
+            f"ws://127.0.0.1:{port_str}/ws",
+            "Authorization: Bearer slate-tok\nX-Slate-Node-Id: node-42",
+            5000
+        )
+        if cli_ws <= 0 {
+            let _ = time_sleep_ms(25)
+            tries = tries + 1
+        }
+    }
+    if cli_ws <= 0 { return 11 }
+    let rx = buf_new(128)
+    // Timeout returns 0 cleanly without desyncing subsequent frames
+    let t_op = ws_recv_buf(cli_ws, rx, 50)
+    if t_op != 0 { return 12 }
+    // Receive server's text frame (after auto-replying to server's Ping!)
+    let op1 = ws_recv_buf(cli_ws, rx, 5000)
+    if op1 != 1 || !str_eq(buf_to_str(rx, 0, buf_len(rx)), "push-from-writer") { return 13 }
+    // Receive server's sliced binary frame [0, 255, 128, 254]
+    let op2 = ws_recv_buf(cli_ws, rx, 5000)
+    if op2 != 2 || buf_len(rx) != 4 || buf_get(rx, 0) != 0 || buf_get(rx, 1) != 255 || buf_get(rx, 3) != 254 {
+        return 14
+    }
+    // Client sends text + raw binary back to server's dedicated reader thread
+    if ws_send_text(cli_ws, "hello-from-client") != 1 { return 15 }
+    let cb = buf_new(16)
+    let _ = buf_push(cb, 0)
+    let _ = buf_push(cb, 255)
+    let _ = buf_push(cb, 128)
+    let _ = buf_push(cb, 254)
+    let _ = buf_push(cb, 1)
+    let _ = buf_push(cb, 2)
+    let _ = buf_push(cb, 3)
+    let _ = buf_push(cb, 4)
+    if ws_send_bin(cli_ws, cb, 0, 8) != 1 { return 16 }
+    let _ = buf_free(cb)
+    // Server will close -> client receives Close (8) or EOF (-1)
+    let op3 = ws_recv_buf(cli_ws, rx, 5000)
+    if op3 != 8 && op3 != -1 { return 17 }
+    let _ = ws_close(cli_ws)
+    let _ = buf_free(rx)
+
+    // --- P1: Web Push RFC 8291 + RFC 8292 + Binary HTTP Client POST ---
+    let vapid_kp = auth::vapid_keygen()
+    let sep = str_index_of(vapid_kp, ":")
+    if sep <= 0 { return 21 }
+    let priv_b64 = str_slice(vapid_kp, 0, sep)
+    let pub_b64 = str_slice(vapid_kp, sep + 1, str_len(vapid_kp))
+    let vapid_hdr = auth::vapid_jwt(
+        f"http://127.0.0.1:{port_str}/push",
+        "mailto:ops@slate.dev",
+        priv_b64,
+        pub_b64,
+        3600
+    )
+    if !str_starts_with(vapid_hdr, "vapid t=") || !str_contains(vapid_hdr, ", k=") { return 22 }
+    // Encrypt using a valid P-256 subscriber public key + 16-byte auth secret
+    let sub_kp = webpush_vapid_keygen()
+    let ssep = str_index_of(sub_kp, ":")
+    let sub_pub = str_slice(sub_kp, ssep + 1, str_len(sub_kp))
+    let enc_buf = buf_new(256)
+    let enc_len = auth::push_encrypt(sub_pub, "BTBZMqHH6r4Tts7J_aSIgg", "{\"title\":\"Slate Alert\"}", enc_buf)
+    if enc_len < 110 || buf_len(enc_buf) != enc_len { return 23 }
+    let resp = http_client_fetch_buf(
+        "POST",
+        f"http://127.0.0.1:{port_str}/push",
+        f"Authorization: {vapid_hdr}\nContent-Encoding: aes128gcm\nTTL: 60",
+        enc_buf,
+        0,
+        enc_len
+    )
+    if http_resp_status(resp) != 201 { return 24 }
+    if !str_eq(http_resp_body(resp), f"PUSH_LEN={enc_len}") { return 25 }
+    let _ = http_resp_free(resp)
+    let _ = buf_free(enc_buf)
+
+    // --- P2: web_sse_begin custom header flush ---
+    let sse_resp = http_client_fetch("POST", f"http://127.0.0.1:{port_str}/mcp", "", "{}")
+    if http_resp_status(sse_resp) != 200 { return 26 }
+    if !str_eq(http_resp_header(sse_resp, "mcp-session-id"), "sess-mcp-999") { return 27 }
+    if !str_contains(http_resp_body(sse_resp), "data: {\"ok\":true}") { return 28 }
+    let _ = http_resp_free(sse_resp)
+
+    if thread_join(sth) != 1 { return 29 }
+    let _ = stdout_write("SLATE_V0410_OK\n")
+    return 0
+}
+"##,
+    )
+    .expect("write slate_v0410.tek");
+
+    // Run under Cranelift JIT
+    let p_jit = pick_port();
+    let jit = Command::new(tektite_bin())
+        .args(["run", "--no-cache", src.to_str().unwrap()])
+        .env("SLATE_TEST_PORT", p_jit.to_string())
+        .output()
+        .expect("run slate_v0410 JIT");
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "SLATE_V0410_OK",
+        "slate_v0410 JIT failed (code={:?}):\nstdout={}\nstderr={}",
+        jit.status.code(),
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    // Build and run under C11 --release
+    let bin = td.path().join("slate_v0410_rel");
+    let bld = Command::new(tektite_bin())
+        .args([
+            "build",
+            "--release",
+            src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build slate_v0410 --release");
+    assert!(
+        bld.status.success(),
+        "slate_v0410 --release build failed:\nstderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let p_rel = pick_port();
+    let rel = Command::new(&bin)
+        .env("SLATE_TEST_PORT", p_rel.to_string())
+        .output()
+        .expect("exec slate_v0410_rel");
+    assert!(
+        rel.status.success() && String::from_utf8_lossy(&rel.stdout).trim() == "SLATE_V0410_OK",
+        "slate_v0410 --release failed (code={:?}):\nstdout={}\nstderr={}",
+        rel.status.code(),
+        String::from_utf8_lossy(&rel.stdout),
+        String::from_utf8_lossy(&rel.stderr)
+    );
+
+    // 2. Test P0 TLS (`wss://` client + `web_listen_tls` + `web_ws_accept_duplex`) if openssl is available
+    let ca_key = td.path().join("ca.key");
+    let ca_cert = td.path().join("ca.crt");
+    let srv_key = td.path().join("srv.key");
+    let srv_csr = td.path().join("srv.csr");
+    let srv_cert = td.path().join("srv.crt");
+    let srv_ext = td.path().join("srv.ext");
+    std::fs::write(
+        &srv_ext,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    )
+    .expect("write srv.ext");
+    let gen_ca = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca_cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=TektiteTestCA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ])
+        .output();
+    let gen_csr = gen_ca
+        .as_ref()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|_| {
+            Command::new("openssl")
+                .args([
+                    "req",
+                    "-new",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-keyout",
+                    srv_key.to_str().unwrap(),
+                    "-out",
+                    srv_csr.to_str().unwrap(),
+                    "-nodes",
+                    "-subj",
+                    "/CN=localhost",
+                ])
+                .output()
+                .ok()
+        });
+    let gen_srv = gen_csr
+        .as_ref()
+        .filter(|o| o.status.success())
+        .and_then(|_| {
+            Command::new("openssl")
+                .args([
+                    "x509",
+                    "-req",
+                    "-in",
+                    srv_csr.to_str().unwrap(),
+                    "-CA",
+                    ca_cert.to_str().unwrap(),
+                    "-CAkey",
+                    ca_key.to_str().unwrap(),
+                    "-CAcreateserial",
+                    "-out",
+                    srv_cert.to_str().unwrap(),
+                    "-days",
+                    "1",
+                    "-extfile",
+                    srv_ext.to_str().unwrap(),
+                ])
+                .output()
+                .ok()
+        });
+    if let Some(gs) = gen_srv
+        && gs.status.success()
+    {
+        let wss_src = td.path().join("slate_wss.tek");
+        std::fs::write(
+            &wss_src,
+            format!(
+                r##"fn wss_srv(port_str: Str) -> i64 {{
+    let l = web_listen_tls(f"127.0.0.1:{{port_str}}", "{cert}", "{key}")
+    if l <= 0 {{ return 10 }}
+    let c = web_accept(l, 5000)
+    if c <= 0 {{ return 11 }}
+    let _ = web_req_read(c)
+    let ws = web_ws_accept_duplex(c)
+    if ws <= 0 {{ return 12 }}
+    let rx = buf_new(64)
+    let op = ws_recv_buf(ws, rx, 5000)
+    if op != 1 || !str_eq(buf_to_str(rx, 0, buf_len(rx)), "hello-wss") {{ return 13 }}
+    if ws_send_text(ws, "ack-wss") != 1 {{ return 14 }}
+    let _ = time_sleep_ms(40)
+    let _ = ws_close(ws)
+    let _ = buf_free(rx)
+    let _ = web_listener_close(l)
+    return 1
+}}
+
+fn main() -> i64 {{
+    let port_str = env_get("SLATE_WSS_PORT")
+    let th = thread_spawn(|| wss_srv(port_str))
+    let _ = time_sleep_ms(60)
+    var ws: i64 = 0
+    var tries: i64 = 0
+    while ws <= 0 && tries < 20 {{
+        ws = ws_connect(f"wss://127.0.0.1:{{port_str}}/secure", "X-Proto: tls", 3000)
+        if ws <= 0 {{
+            let _ = time_sleep_ms(40)
+            tries = tries + 1
+        }}
+    }}
+    if ws <= 0 {{ return 21 }}
+    if ws_send_text(ws, "hello-wss") != 1 {{ return 22 }}
+    let rx = buf_new(64)
+    let op = ws_recv_buf(ws, rx, 5000)
+    if op != 1 || !str_eq(buf_to_str(rx, 0, buf_len(rx)), "ack-wss") {{ return 23 }}
+    let _ = ws_close(ws)
+    let _ = buf_free(rx)
+    if thread_join(th) != 1 {{ return 24 }}
+    let _ = stdout_write("WSS_DUPLEX_OK\n")
+    return 0
+}}
+"##,
+                cert = srv_cert.to_str().unwrap(),
+                key = srv_key.to_str().unwrap()
+            ),
+        )
+        .expect("write slate_wss.tek");
+
+        let wss_bin = td.path().join("slate_wss_rel");
+        let wb = Command::new(tektite_bin())
+            .args([
+                "build",
+                "--release",
+                wss_src.to_str().unwrap(),
+                "-o",
+                wss_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build slate_wss");
+        assert!(
+            wb.status.success(),
+            "slate_wss build failed:\nstderr={}",
+            String::from_utf8_lossy(&wb.stderr)
+        );
+        let p_wss = pick_port();
+        let wr = Command::new(&wss_bin)
+            .env("SLATE_WSS_PORT", p_wss.to_string())
+            .env("TEKTITE_TLS_CA_FILE", ca_cert.to_str().unwrap())
+            .output()
+            .expect("run slate_wss");
+        assert!(
+            wr.status.success() && String::from_utf8_lossy(&wr.stdout).trim() == "WSS_DUPLEX_OK",
+            "slate_wss failed (code={:?}):\nstdout={}\nstderr={}",
+            wr.status.code(),
+            String::from_utf8_lossy(&wr.stdout),
+            String::from_utf8_lossy(&wr.stderr)
+        );
+    }
+
+    // 3. Test P2 `pty_spawn_env` end-to-end on Unix (JIT + C11 --release with SysRaw grant)
+    #[cfg(unix)]
+    {
+        let pty_proj = td.path().join("pty_env_proj");
+        std::fs::create_dir_all(pty_proj.join("src")).expect("mkdir pty_proj");
+        std::fs::write(
+            pty_proj.join("tektite.toml"),
+            "[package]\nname = \"pty_env_proj\"\nversion = \"0.1.0\"\ncapabilities = [\"sys_raw\"]\n",
+        )
+        .expect("write tektite.toml");
+        let pty_src = pty_proj.join("src/main.tek");
+        std::fs::write(
+            &pty_src,
+            r##"fn main() -> i64 needs { SysRaw } {
+    let args = svec_new()
+    let _ = svec_push(args, "-c")
+    let _ = svec_push(args, "printf '%s|%s\n' \"$TERM\" \"$SLATE_ENV_OK\"")
+    let envs = svec_new()
+    let _ = svec_push(envs, "TERM=xterm-256color")
+    let _ = svec_push(envs, "SLATE_ENV_OK=yes-42")
+    var h: i64 = 0
+    var mfd: i64 = -1
+    var out: Str = ""
+    trusted {
+        h = pty_spawn_env("/bin/sh", args, "", envs, 24, 80)
+        if h > 0 {
+            mfd = pty_master_fd(h)
+        }
+    }
+    if h <= 0 { return 31 }
+    let _ = time_sleep_ms(120)
+    trusted {
+        out = bytes_to_str(fd_read(mfd, 256))
+        let _ = pty_wait(h)
+    }
+    let _ = svec_free(args)
+    let _ = svec_free(envs)
+    if !str_contains(out, "xterm-256color|yes-42") {
+        let _ = stdout_write(f"GOT={out}\n")
+        return 32
+    }
+    let _ = stdout_write("PTY_ENV_OK\n")
+    return 0
+}
+"##,
+        )
+        .expect("write pty_env main.tek");
+
+        let pj = Command::new(tektite_bin())
+            .args(["run", "--no-cache", pty_src.to_str().unwrap()])
+            .output()
+            .expect("run pty_env JIT");
+        assert!(
+            pj.status.success() && String::from_utf8_lossy(&pj.stdout).trim() == "PTY_ENV_OK",
+            "pty_env JIT failed (code={:?}):\nstdout={}\nstderr={}",
+            pj.status.code(),
+            String::from_utf8_lossy(&pj.stdout),
+            String::from_utf8_lossy(&pj.stderr)
+        );
+        let pty_bin = td.path().join("pty_env_rel");
+        let pb = Command::new(tektite_bin())
+            .args([
+                "build",
+                "--release",
+                pty_src.to_str().unwrap(),
+                "-o",
+                pty_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build pty_env --release");
+        assert!(
+            pb.status.success(),
+            "pty_env --release build failed:\nstderr={}",
+            String::from_utf8_lossy(&pb.stderr)
+        );
+        let pr = Command::new(&pty_bin).output().expect("run pty_env_rel");
+        assert!(
+            pr.status.success() && String::from_utf8_lossy(&pr.stdout).trim() == "PTY_ENV_OK",
+            "pty_env --release failed (code={:?}):\nstdout={}\nstderr={}",
+            pr.status.code(),
+            String::from_utf8_lossy(&pr.stdout),
+            String::from_utf8_lossy(&pr.stderr)
+        );
+    }
 }

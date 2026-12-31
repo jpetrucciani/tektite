@@ -2963,6 +2963,7 @@ fn inject_transparent_schemas(
         std::collections::BTreeMap::new();
     for (mod_ns, mut mod_items) in imported_mods {
         let mut rename_map = std::collections::BTreeMap::new();
+        let mut def_only_renames = std::collections::BTreeMap::new();
         for it in &mod_items {
             if let tektite_syntax::ast::ItemKind::Fn(f) = &it.kind
                 && f.sig.name != "main"
@@ -2978,9 +2979,15 @@ fn inject_transparent_schemas(
                     }
                 } else {
                     let count = pub_fn_counts.get(&f.sig.name).copied().unwrap_or(0);
-                    if count > 1 || root_fn_names.contains(&f.sig.name) {
+                    let is_intrinsic =
+                        tektite_codegen_clif::c_release::is_stdlib_intrinsic(&f.sig.name);
+                    if count > 1 || root_fn_names.contains(&f.sig.name) || is_intrinsic {
                         let qualified = format!("{mod_ns}__{}", f.sig.name);
-                        rename_map.insert(f.sig.name.clone(), qualified.clone());
+                        if is_intrinsic && count <= 1 && !root_fn_names.contains(&f.sig.name) {
+                            def_only_renames.insert(f.sig.name.clone(), qualified.clone());
+                        } else {
+                            rename_map.insert(f.sig.name.clone(), qualified.clone());
+                        }
                         if selective_imports.get(&f.sig.name).map(String::as_str)
                             == Some(mod_ns.as_str())
                         {
@@ -2990,13 +2997,18 @@ fn inject_transparent_schemas(
                 }
             }
         }
-        if !rename_map.is_empty() {
+        if !rename_map.is_empty() || !def_only_renames.is_empty() {
             for it in &mut mod_items {
                 if let tektite_syntax::ast::ItemKind::Fn(f) = &mut it.kind {
-                    if let Some(new_name) = rename_map.get(&f.sig.name) {
+                    if let Some(new_name) = rename_map
+                        .get(&f.sig.name)
+                        .or_else(|| def_only_renames.get(&f.sig.name))
+                    {
                         f.sig.name = new_name.clone();
                     }
-                    rewrite_block_idents(&mut f.body, &rename_map);
+                    if !rename_map.is_empty() {
+                        rewrite_block_idents(&mut f.body, &rename_map);
+                    }
                 }
             }
         }

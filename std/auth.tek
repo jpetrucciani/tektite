@@ -43,6 +43,21 @@ pub fn jwt_verify_rs256_jwk(token: Str, n_b64url: Str, e_b64url: Str) -> Str {
     return auth_jwt_verify_rs256_jwk(token, n_b64url, e_b64url)
 }
 
+/// Generate a fresh P-256 Web Push VAPID keypair (`"<b64url_priv32>:<b64url_pub65>"`).
+pub fn vapid_keygen() -> Str {
+    return webpush_vapid_keygen()
+}
+
+/// Mint an RFC 8292 VAPID `Authorization` header value (`"vapid t=<es256_jwt>, k=<pub_b64url>"`).
+pub fn vapid_jwt(endpoint: Str, subject: Str, priv_b64url: Str, pub_b64url: Str, ttl_secs: i64) -> Str {
+    return webpush_vapid_jwt(endpoint, subject, priv_b64url, pub_b64url, ttl_secs)
+}
+
+/// Encrypt a Web Push payload using RFC 8291 (`aes128gcm`) directly into `out_buf` (returns bytes written or -1).
+pub fn push_encrypt(p256dh_b64url: Str, auth_b64url: Str, plaintext: Str, out_buf: ByteBuf) -> i64 {
+    return webpush_encrypt(p256dh_b64url, auth_b64url, plaintext, out_buf)
+}
+
 // WebAuthn / Passkey helpers (ES256 P-256 `alg = -7` & EdDSA Ed25519 `alg = -8`)
 pub fn webauthn_challenge() -> Str {
     return auth_webauthn_challenge()

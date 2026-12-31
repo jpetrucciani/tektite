@@ -473,6 +473,10 @@ fn inline_c_intrinsic_name(name: &str) -> Option<&'static str> {
 }
 
 /// Direct stdlib C-ABI intrinsics callable straight from user `.tek` code.
+pub fn is_stdlib_intrinsic(name: &str) -> bool {
+    stdlib_intrinsic_spec(name).is_some()
+}
+
 fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
     match name {
         "blake3_i64" => Some(("tk_rt_blake3_i64", 1)),
@@ -864,6 +868,7 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "proc_try_wait" => Some(("tk_rt_proc_try_wait", 1)),
         "proc_kill" => Some(("tk_rt_proc_kill", 2)),
         "pty_spawn" => Some(("tk_rt_pty_spawn", 5)),
+        "pty_spawn_env" => Some(("tk_rt_pty_spawn_env", 6)),
         "pty_master_fd" => Some(("tk_rt_pty_master_fd", 1)),
         "pty_resize" => Some(("tk_rt_pty_resize", 3)),
         "pty_try_wait" => Some(("tk_rt_pty_try_wait", 1)),
@@ -1035,6 +1040,7 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "http_client_request" => Some(("tk_rt_http_client_request", 4)),
         "http_client_post" => Some(("tk_rt_http_client_post", 3)),
         "http_client_fetch" => Some(("tk_rt_http_client_fetch", 4)),
+        "http_client_fetch_buf" => Some(("tk_rt_http_client_fetch_buf", 6)),
         "http_resp_status" => Some(("tk_rt_http_resp_status", 1)),
         "http_resp_headers_json" => Some(("tk_rt_http_resp_headers_json", 1)),
         "http_resp_header" => Some(("tk_rt_http_resp_header", 2)),
@@ -1317,6 +1323,16 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "web_resp_send_buf" => Some(("tk_rt_web_resp_send_buf", 7)),
         "web_req_body_bytes" => Some(("tk_rt_web_req_body_bytes", 1)),
         "web_set_max_body_bytes" => Some(("tk_rt_web_set_max_body_bytes", 1)),
+        "web_ws_accept_duplex" => Some(("tk_rt_web_ws_accept_duplex", 1)),
+        "ws_connect" => Some(("tk_rt_ws_connect", 3)),
+        "ws_send_text" => Some(("tk_rt_ws_send_text", 2)),
+        "ws_send_bin" => Some(("tk_rt_ws_send_bin", 4)),
+        "ws_send_ping" => Some(("tk_rt_ws_send_ping", 2)),
+        "ws_recv_buf" => Some(("tk_rt_ws_recv_buf", 3)),
+        "ws_close" => Some(("tk_rt_ws_close", 1)),
+        "webpush_vapid_keygen" => Some(("tk_rt_webpush_vapid_keygen", 0)),
+        "webpush_vapid_jwt" => Some(("tk_rt_webpush_vapid_jwt", 5)),
+        "webpush_encrypt" => Some(("tk_rt_webpush_encrypt", 4)),
         "web_multipart_get" => Some(("tk_rt_web_multipart_get", 3)),
         "web_multipart_filename" => Some(("tk_rt_web_multipart_filename", 3)),
         "web_multipart_bytes" => Some(("tk_rt_web_multipart_bytes", 2)),
@@ -1362,11 +1378,17 @@ pub enum RuntimeTier {
 }
 
 fn is_toolbox_runtime_sym(c_sym: &str) -> bool {
-    c_sym.starts_with("tk_rt_swiss_") || c_sym == "tk_rt_web_listen_tls"
+    c_sym.starts_with("tk_rt_swiss_")
+        || matches!(
+            c_sym,
+            "tk_rt_web_listen_tls" | "tk_rt_ws_connect" | "tk_rt_http_client_fetch_buf"
+        )
 }
 
 fn is_web_runtime_sym(c_sym: &str) -> bool {
     c_sym.starts_with("tk_rt_web_")
+        || c_sym.starts_with("tk_rt_ws_")
+        || c_sym.starts_with("tk_rt_webpush_")
         || c_sym.starts_with("tk_rt_auth_")
         || c_sym.starts_with("tk_rt_http_")
         || c_sym.starts_with("tk_rt_redis_")
@@ -1987,6 +2009,10 @@ fn emit_c11_unit(
                                 | "df_to_arrow_ipc_buf"
                                 | "web_resp_send_buf"
                                 | "blake3_hex_buf"
+                                | "ws_send_bin"
+                                | "ws_recv_buf"
+                                | "http_client_fetch_buf"
+                                | "webpush_encrypt"
                         ) {
                             uses_native_buf_arr = true;
                         }
@@ -3259,6 +3285,89 @@ static inline int64_t tk_c11_web_ws_recv_buf(int64_t conn, int64_t out_buf_h) {\
         }
         if used_intrinsics
             .iter()
+            .any(|(s, _)| *s == "tk_rt_ws_send_bin")
+        {
+            out.push_str(
+                "extern int64_t tk_rt_ws_send_bin_raw(int64_t ws_id, const uint8_t* ptr, int64_t len);\n\
+static inline int64_t tk_c11_ws_send_bin(int64_t ws_id, int64_t buf_h, int64_t off, int64_t len) {\n\
+    if (off < 0 || len < 0) return 0;\n\
+    TkBuf* b = tk_buf_lookup(buf_h);\n\
+    if (!b || off > b->len || len > b->len - off) return 0;\n\
+    return tk_rt_ws_send_bin_raw(ws_id, len > 0 ? (b->ptr + off) : (const uint8_t*)\"\", len);\n\
+}\n\
+#define tk_rt_ws_send_bin tk_c11_ws_send_bin\n",
+            );
+        }
+        if used_intrinsics
+            .iter()
+            .any(|(s, _)| *s == "tk_rt_ws_recv_buf")
+        {
+            out.push_str(
+                "extern int64_t tk_rt_ws_recv_raw(int64_t ws_id, int64_t timeout_ms, const uint8_t** out_ptr, int64_t* out_len);\n\
+static inline int64_t tk_c11_ws_recv_buf(int64_t ws_id, int64_t out_buf_h, int64_t timeout_ms) {\n\
+    const uint8_t* ptr = NULL;\n\
+    int64_t n = 0;\n\
+    int64_t op = tk_rt_ws_recv_raw(ws_id, timeout_ms, &ptr, &n);\n\
+    if (op == 1 || op == 2) {\n\
+        TkBuf* b = tk_buf_lookup(out_buf_h);\n\
+        if (b) {\n\
+            b->len = 0;\n\
+            if (n > 0 && ptr) {\n\
+                if (n > b->cap) tk_buf_grow(b, n);\n\
+                memcpy(b->ptr, ptr, (size_t)n);\n\
+                b->len = n;\n\
+            }\n\
+            tk_buf_set_alive(b, 1U);\n\
+        }\n\
+    }\n\
+    return op;\n\
+}\n\
+#define tk_rt_ws_recv_buf tk_c11_ws_recv_buf\n",
+            );
+        }
+        if used_intrinsics
+            .iter()
+            .any(|(s, _)| *s == "tk_rt_http_client_fetch_buf")
+        {
+            out.push_str(
+                "extern int64_t tk_rt_http_client_fetch_raw(int64_t method, int64_t url, int64_t headers, const uint8_t* ptr, int64_t len);\n\
+static inline int64_t tk_c11_http_client_fetch_buf(int64_t method, int64_t url, int64_t headers, int64_t buf_h, int64_t off, int64_t len) {\n\
+    if (off < 0 || len < 0) return 0;\n\
+    TkBuf* b = tk_buf_lookup(buf_h);\n\
+    if (!b || off > b->len || len > b->len - off) return 0;\n\
+    return tk_rt_http_client_fetch_raw(method, url, headers, len > 0 ? (b->ptr + off) : (const uint8_t*)\"\", len);\n\
+}\n\
+#define tk_rt_http_client_fetch_buf tk_c11_http_client_fetch_buf\n",
+            );
+        }
+        if used_intrinsics
+            .iter()
+            .any(|(s, _)| *s == "tk_rt_webpush_encrypt")
+        {
+            out.push_str(
+                "extern int64_t tk_rt_webpush_encrypt_raw(int64_t p256dh, int64_t auth, int64_t pt, const uint8_t** out_ptr, int64_t* out_len);\n\
+static inline int64_t tk_c11_webpush_encrypt(int64_t p256dh, int64_t auth, int64_t pt, int64_t out_buf_h) {\n\
+    const uint8_t* ptr = NULL;\n\
+    int64_t n = 0;\n\
+    int64_t rc = tk_rt_webpush_encrypt_raw(p256dh, auth, pt, &ptr, &n);\n\
+    if (rc >= 0) {\n\
+        TkBuf* b = tk_buf_lookup(out_buf_h);\n\
+        if (!b) return -1;\n\
+        b->len = 0;\n\
+        if (n > 0 && ptr) {\n\
+            if (n > b->cap) tk_buf_grow(b, n);\n\
+            memcpy(b->ptr, ptr, (size_t)n);\n\
+            b->len = n;\n\
+        }\n\
+        tk_buf_set_alive(b, 1U);\n\
+    }\n\
+    return rc;\n\
+}\n\
+#define tk_rt_webpush_encrypt tk_c11_webpush_encrypt\n",
+            );
+        }
+        if used_intrinsics
+            .iter()
             .any(|(s, _)| *s == "tk_rt_base64_encode_buf" || *s == "tk_rt_base64_decode_to_buf")
         {
             out.push_str(
@@ -3949,6 +4058,10 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                 | "lz4_decompress_buf"
                 | "df_to_arrow_ipc_buf"
                 | "buf_from_bytes"
+                | "ws_recv_buf"
+                | "web_ws_recv_buf"
+                | "webpush_encrypt"
+                | "base64_decode_to_buf"
                 | "buf_read_file"
                 | "buf_read_stdin"
                 | "buf_readdir"
@@ -6285,6 +6398,10 @@ fn emit_fn_impl(
                             | "lz4_decompress_buf"
                             | "df_to_arrow_ipc_buf"
                             | "buf_from_bytes"
+                            | "ws_recv_buf"
+                            | "web_ws_recv_buf"
+                            | "webpush_encrypt"
+                            | "base64_decode_to_buf"
                             | "buf_resize"
                             | "buf_clear"
                             | "buf_free"
@@ -10923,6 +11040,10 @@ fn emit_fn_impl(
                                         | "lz4_decompress_buf"
                                         | "df_to_arrow_ipc_buf"
                                         | "buf_from_bytes"
+                                        | "ws_recv_buf"
+                                        | "web_ws_recv_buf"
+                                        | "webpush_encrypt"
+                                        | "base64_decode_to_buf"
                                         | "buf_read_file"
                                         | "buf_read_stdin"
                                         | "buf_readdir"

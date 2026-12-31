@@ -879,6 +879,16 @@ pub fn http_request_detailed(
     extra_headers: &str,
     body: &str,
 ) -> io::Result<HttpDetailedResp> {
+    http_request_detailed_bytes(method, url, extra_headers, body.as_bytes())
+}
+
+#[cfg(feature = "web")]
+pub fn http_request_detailed_bytes(
+    method: &str,
+    url: &str,
+    extra_headers: &str,
+    body: &[u8],
+) -> io::Result<HttpDetailedResp> {
     let has_ctrl = |s: &str| s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0));
     if method.is_empty()
         || method.len() > 16
@@ -974,8 +984,8 @@ pub fn http_request_detailed(
     } else {
         String::new()
     };
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: tektite-http/0.1\r\nAccept: */*\r\n{cl_hdr}{hdr_block}Connection: close\r\n\r\n{body}"
+    let req_head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: tektite-http/0.1\r\nAccept: */*\r\n{cl_hdr}{hdr_block}Connection: close\r\n\r\n"
     );
     let mut stream = TcpStream::connect(&addr)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
@@ -990,6 +1000,14 @@ pub fn http_request_detailed(
             let _ = roots.add_parsable_certificates(
                 webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),
             );
+            if let Ok(ca_path) = std::env::var("TEKTITE_TLS_CA_FILE")
+                && let Ok(ca_bytes) = std::fs::read(&ca_path)
+            {
+                use rustls_pki_types::pem::PemObject as _;
+                for cert in rustls_pki_types::CertificateDer::pem_slice_iter(&ca_bytes).flatten() {
+                    let _ = roots.add(cert);
+                }
+            }
             #[allow(deprecated)]
             let provider = rustls::crypto::ring::default_provider();
             let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
@@ -1002,20 +1020,26 @@ pub fn http_request_detailed(
             let conn = rustls::ClientConnection::new(Arc::new(cfg), server_name)
                 .map_err(|e| io::Error::other(e.to_string()))?;
             let mut tls_stream = rustls::StreamOwned::new(conn, stream);
-            tls_stream.write_all(req.as_bytes())?;
+            tls_stream.write_all(req_head.as_bytes())?;
+            if !body.is_empty() {
+                tls_stream.write_all(body)?;
+            }
             tls_stream.flush()?;
             let _ = tls_stream.take(MAX_RESP_BYTES).read_to_end(&mut raw);
         }
         #[cfg(not(feature = "tls"))]
         {
-            let _ = (host_only, req, MAX_RESP_BYTES);
+            let _ = (host_only, req_head, body, MAX_RESP_BYTES);
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "https:// requires tektite-runtime-core built with `--features tls`",
             ));
         }
     } else {
-        stream.write_all(req.as_bytes())?;
+        stream.write_all(req_head.as_bytes())?;
+        if !body.is_empty() {
+            stream.write_all(body)?;
+        }
         stream.flush()?;
         let _ = stream.take(MAX_RESP_BYTES).read_to_end(&mut raw);
     }
@@ -1079,8 +1103,8 @@ fn http_client_resps() -> &'static Mutex<BTreeMap<i64, HttpClientResponse>> {
 }
 
 #[cfg(feature = "web")]
-pub fn http_client_fetch(method: &str, url: &str, extra_headers: &str, body: &str) -> i64 {
-    let resp = match http_request_detailed(method, url, extra_headers, body) {
+pub fn http_client_fetch_bytes(method: &str, url: &str, extra_headers: &str, body: &[u8]) -> i64 {
+    let resp = match http_request_detailed_bytes(method, url, extra_headers, body) {
         Ok((st, _fmt, headers, b)) => HttpClientResponse {
             status: i64::from(st),
             headers,
@@ -1097,6 +1121,11 @@ pub fn http_client_fetch(method: &str, url: &str, extra_headers: &str, body: &st
         tbl.insert(id, resp);
     }
     id
+}
+
+#[cfg(feature = "web")]
+pub fn http_client_fetch(method: &str, url: &str, extra_headers: &str, body: &str) -> i64 {
+    http_client_fetch_bytes(method, url, extra_headers, body.as_bytes())
 }
 
 #[cfg(feature = "web")]

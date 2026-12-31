@@ -745,6 +745,7 @@ pub fn proc_spawn(cmd: &str, args: &[String], cwd: &str, env_kv: &[String]) -> i
         .stderr(std::process::Stdio::piped());
 
     match c.spawn() {
+        #[cfg_attr(not(unix), allow(unused_mut))]
         Ok(mut child) => {
             #[cfg(unix)]
             let (stdin_fd, stdout_fd, stderr_fd) = {
@@ -929,6 +930,17 @@ fn set_winsize_fd(fd: i32, rows: i64, cols: i64) -> i64 {
 }
 
 pub fn pty_spawn(cmd: &str, args: &[String], cwd: &str, rows: i64, cols: i64) -> i64 {
+    pty_spawn_env(cmd, args, cwd, &[], rows, cols)
+}
+
+pub fn pty_spawn_env(
+    cmd: &str,
+    args: &[String],
+    cwd: &str,
+    env_kv: &[String],
+    rows: i64,
+    cols: i64,
+) -> i64 {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -991,6 +1003,13 @@ pub fn pty_spawn(cmd: &str, args: &[String], cwd: &str, rows: i64, cols: i64) ->
         if !cwd.is_empty() {
             c.current_dir(cwd);
         }
+        for kv in env_kv {
+            if let Some((k, v)) = kv.split_once('=')
+                && !k.is_empty()
+            {
+                c.env(k, v);
+            }
+        }
         // SAFETY: `pre_exec` runs only async-signal-safe syscalls (`setsid`, `ioctl`, `dup2`, `close`).
         unsafe {
             c.pre_exec(move || {
@@ -1040,7 +1059,7 @@ pub fn pty_spawn(cmd: &str, args: &[String], cwd: &str, rows: i64, cols: i64) ->
     }
     #[cfg(not(unix))]
     {
-        let _ = (cmd, args, cwd, rows, cols);
+        let _ = (cmd, args, cwd, env_kv, rows, cols);
         set_last_errno(ENOSYS_VAL);
         -1
     }

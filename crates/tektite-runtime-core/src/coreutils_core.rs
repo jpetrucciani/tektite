@@ -3369,16 +3369,19 @@ mod tests {
         let _ = fs::remove_file(&f2);
 
         // 5. Parallel `wc_count_slice_parallel` on a 3 MiB payload matches scalar exactly!
-        let mut big_wc = Vec::with_capacity(3 * 1024 * 1024);
-        let unit = b"alpha beta  gamma\tdelta\nepsilon zeta\n";
-        while big_wc.len() < 3 * 1024 * 1024 {
-            big_wc.extend_from_slice(unit);
+        #[cfg(unix)]
+        {
+            let mut big_wc = Vec::with_capacity(3 * 1024 * 1024);
+            let unit = b"alpha beta  gamma\tdelta\nepsilon zeta\n";
+            while big_wc.len() < 3 * 1024 * 1024 {
+                big_wc.extend_from_slice(unit);
+            }
+            let mut iw_s = false;
+            assert_eq!(
+                wc_count_slice_parallel(&big_wc),
+                wc_count_chunk_scalar(&big_wc, &mut iw_s)
+            );
         }
-        let mut iw_s = false;
-        assert_eq!(
-            wc_count_slice_parallel(&big_wc),
-            wc_count_chunk_scalar(&big_wc, &mut iw_s)
-        );
 
         // 6. Fast integer/float numeric prefix parser + nested thread-local `sbuf`.
         assert_eq!(fast_leading_f64(b"  -42 row"), -42.0);

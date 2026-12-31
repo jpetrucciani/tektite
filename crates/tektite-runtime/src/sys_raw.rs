@@ -691,6 +691,30 @@ pub extern "C" fn tk_rt_pty_spawn(cmd: i64, args_svec: i64, cwd: i64, rows: i64,
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_pty_spawn_env(
+    cmd: i64,
+    args_svec: i64,
+    cwd: i64,
+    env_svec: i64,
+    rows: i64,
+    cols: i64,
+) -> i64 {
+    let c = get_str_cloned(cmd).unwrap_or_default();
+    let args = if args_svec > 0 {
+        crate::stdlib_abi::svec_to_vec(args_svec)
+    } else {
+        Vec::new()
+    };
+    let cw = get_str_cloned(cwd).unwrap_or_default();
+    let env_kv = if env_svec > 0 {
+        crate::stdlib_abi::svec_to_vec(env_svec)
+    } else {
+        Vec::new()
+    };
+    tektite_runtime_core::posix_sys::pty_spawn_env(&c, &args, &cw, &env_kv, rows, cols)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_pty_master_fd(h: i64) -> i64 {
     tektite_runtime_core::posix_sys::pty_master_fd(h)
 }

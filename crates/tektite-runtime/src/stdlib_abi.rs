@@ -4338,6 +4338,59 @@ pub extern "C" fn tk_rt_http_client_fetch(method: i64, url: i64, headers: i64, b
     let b = get_str_cloned(body).unwrap_or_default();
     tektite_runtime_core::http_data_core::http_client_fetch(&m, &u, &h, &b)
 }
+/// # Safety
+/// When `len > 0`, `ptr` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_http_client_fetch_raw(
+    method: i64,
+    url: i64,
+    headers: i64,
+    ptr: *const u8,
+    len: i64,
+) -> i64 {
+    if len < 0 || (len > 0 && ptr.is_null()) {
+        return 0;
+    }
+    let m = get_str_cloned(method).unwrap_or_else(|| "POST".to_string());
+    let u = get_str_cloned(url).unwrap_or_default();
+    let h = get_str_cloned(headers).unwrap_or_default();
+    let body = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller verified `ptr` and `len`.
+        unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+    };
+    tektite_runtime_core::http_data_core::http_client_fetch_bytes(&m, &u, &h, body)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_http_client_fetch_buf(
+    method: i64,
+    url: i64,
+    headers: i64,
+    body_buf: i64,
+    off: i64,
+    len: i64,
+) -> i64 {
+    if off < 0 || len < 0 {
+        return 0;
+    }
+    let Some(bytes) = buf_table().lock().ok().and_then(|t| {
+        let b = t.get(&body_buf)?;
+        let s = off as usize;
+        let e = s.saturating_add(len as usize);
+        if e <= b.len() {
+            Some(b[s..e].to_vec())
+        } else {
+            None
+        }
+    }) else {
+        return 0;
+    };
+    let m = get_str_cloned(method).unwrap_or_else(|| "POST".to_string());
+    let u = get_str_cloned(url).unwrap_or_default();
+    let h = get_str_cloned(headers).unwrap_or_default();
+    tektite_runtime_core::http_data_core::http_client_fetch_bytes(&m, &u, &h, &bytes)
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_http_resp_status(resp: i64) -> i64 {
     tektite_runtime_core::http_data_core::http_resp_status(resp)
@@ -7375,6 +7428,185 @@ pub extern "C" fn tk_rt_web_ws_recv_buf(conn: i64, out_buf: i64) -> i64 {
         b.extend_from_slice(&payload);
     }
     op
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_web_ws_accept_duplex(conn: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::web_ws_accept_duplex(conn)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ws_connect(url: i64, extra_headers: i64, timeout_ms: i64) -> i64 {
+    let u = get_str_cloned(url).unwrap_or_default();
+    let h = get_str_cloned(extra_headers).unwrap_or_default();
+    tektite_runtime_core::app_platform_core::ws_connect(&u, &h, timeout_ms)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ws_send_text(ws_id: i64, msg: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::ws_send_text(
+        ws_id,
+        &get_str_cloned(msg).unwrap_or_default(),
+    )
+}
+/// # Safety
+/// `ptr` must be valid for `len` readable bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_ws_send_bin_raw(ws_id: i64, ptr: *const u8, len: i64) -> i64 {
+    if len < 0 || (len > 0 && ptr.is_null()) {
+        return 0;
+    }
+    let slice = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller verified `ptr` and `len`.
+        unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+    };
+    tektite_runtime_core::app_platform_core::ws_send_bin(ws_id, slice)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ws_send_bin(ws_id: i64, buf: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len < 0 {
+        return 0;
+    }
+    let Some(bytes) = buf_table().lock().ok().and_then(|t| {
+        let b = t.get(&buf)?;
+        let s = off as usize;
+        let e = s.saturating_add(len as usize);
+        if e <= b.len() {
+            Some(b[s..e].to_vec())
+        } else {
+            None
+        }
+    }) else {
+        return 0;
+    };
+    tektite_runtime_core::app_platform_core::ws_send_bin(ws_id, &bytes)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ws_send_ping(ws_id: i64, payload: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::ws_send_ping(
+        ws_id,
+        &get_str_cloned(payload).unwrap_or_default(),
+    )
+}
+/// # Safety
+/// `out_ptr` and `out_len` must be valid non-null writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_ws_recv_raw(
+    ws_id: i64,
+    timeout_ms: i64,
+    out_ptr: *mut *const u8,
+    out_len: *mut i64,
+) -> i64 {
+    let (op, ptr, len) =
+        tektite_runtime_core::app_platform_core::ws_recv_raw_tls(ws_id, timeout_ms);
+    if !out_ptr.is_null() {
+        // SAFETY: Caller provided valid output pointer.
+        unsafe { *out_ptr = ptr };
+    }
+    if !out_len.is_null() {
+        // SAFETY: Caller provided valid output pointer.
+        unsafe { *out_len = len as i64 };
+    }
+    op
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ws_recv_buf(ws_id: i64, out_buf: i64, timeout_ms: i64) -> i64 {
+    let (op, payload) =
+        tektite_runtime_core::app_platform_core::ws_recv_frame_timeout(ws_id, timeout_ms);
+    if (op == 1 || op == 2)
+        && let Ok(mut t) = buf_table().lock()
+        && let Some(b) = t.get_mut(&out_buf)
+    {
+        b.clear();
+        b.extend_from_slice(&payload);
+    }
+    op
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_ws_close(ws_id: i64) -> i64 {
+    tektite_runtime_core::app_platform_core::ws_close(ws_id)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_webpush_vapid_keygen() -> i64 {
+    insert_str(tektite_runtime_core::webauthn_p256::webpush_vapid_keygen())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_webpush_vapid_jwt(
+    endpoint: i64,
+    subject: i64,
+    priv_b64: i64,
+    pub_b64: i64,
+    ttl_secs: i64,
+) -> i64 {
+    let ep = get_str_cloned(endpoint).unwrap_or_default();
+    let sub = get_str_cloned(subject).unwrap_or_default();
+    let pr = get_str_cloned(priv_b64).unwrap_or_default();
+    let pu = get_str_cloned(pub_b64).unwrap_or_default();
+    insert_str(tektite_runtime_core::webauthn_p256::webpush_vapid_jwt(
+        &ep, &sub, &pr, &pu, ttl_secs,
+    ))
+}
+/// # Safety
+/// `out_ptr` and `out_len` must be valid non-null writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_webpush_encrypt_raw(
+    p256dh: i64,
+    auth: i64,
+    plaintext: i64,
+    out_ptr: *mut *const u8,
+    out_len: *mut i64,
+) -> i64 {
+    thread_local! {
+        static TL_WEBPUSH_RT_OUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let p = get_str_cloned(p256dh).unwrap_or_default();
+    let a = get_str_cloned(auth).unwrap_or_default();
+    let pt = get_str_cloned(plaintext).unwrap_or_default();
+    let Some(enc) = tektite_runtime_core::webauthn_p256::webpush_encrypt(&p, &a, pt.as_bytes())
+    else {
+        if !out_ptr.is_null() {
+            unsafe { *out_ptr = std::ptr::null() };
+        }
+        if !out_len.is_null() {
+            unsafe { *out_len = 0 };
+        }
+        return -1;
+    };
+    let n = enc.len() as i64;
+    TL_WEBPUSH_RT_OUT.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        *buf = enc;
+        if !out_ptr.is_null() {
+            unsafe { *out_ptr = buf.as_ptr() };
+        }
+        if !out_len.is_null() {
+            unsafe { *out_len = n };
+        }
+    });
+    n
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_webpush_encrypt(
+    p256dh: i64,
+    auth: i64,
+    plaintext: i64,
+    out_buf: i64,
+) -> i64 {
+    let p = get_str_cloned(p256dh).unwrap_or_default();
+    let a = get_str_cloned(auth).unwrap_or_default();
+    let pt = get_str_cloned(plaintext).unwrap_or_default();
+    let Some(enc) = tektite_runtime_core::webauthn_p256::webpush_encrypt(&p, &a, pt.as_bytes())
+    else {
+        return -1;
+    };
+    let n = enc.len() as i64;
+    if let Ok(mut t) = buf_table().lock()
+        && let Some(b) = t.get_mut(&out_buf)
+    {
+        b.clear();
+        b.extend_from_slice(&enc);
+        return n;
+    }
+    -1
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_web_conn_close(conn: i64) -> i64 {

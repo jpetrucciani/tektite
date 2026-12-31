@@ -3283,6 +3283,54 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_toml_to_json as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_web_ws_accept_duplex",
+            tektite_runtime::stdlib_abi::tk_rt_web_ws_accept_duplex as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ws_connect",
+            tektite_runtime::stdlib_abi::tk_rt_ws_connect as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ws_send_text",
+            tektite_runtime::stdlib_abi::tk_rt_ws_send_text as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ws_send_bin",
+            tektite_runtime::stdlib_abi::tk_rt_ws_send_bin as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ws_send_ping",
+            tektite_runtime::stdlib_abi::tk_rt_ws_send_ping as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ws_recv_buf",
+            tektite_runtime::stdlib_abi::tk_rt_ws_recv_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ws_close",
+            tektite_runtime::stdlib_abi::tk_rt_ws_close as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_http_client_fetch_buf",
+            tektite_runtime::stdlib_abi::tk_rt_http_client_fetch_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_webpush_vapid_keygen",
+            tektite_runtime::stdlib_abi::tk_rt_webpush_vapid_keygen as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_webpush_vapid_jwt",
+            tektite_runtime::stdlib_abi::tk_rt_webpush_vapid_jwt as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_webpush_encrypt",
+            tektite_runtime::stdlib_abi::tk_rt_webpush_encrypt as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_pty_spawn_env",
+            tektite_runtime::sys_raw::tk_rt_pty_spawn_env as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_auth_hash_password_argon2",
             tektite_runtime::stdlib_abi::tk_rt_auth_hash_password_argon2 as *const u8,
         );
@@ -7169,6 +7217,72 @@ impl ClifJit {
                 &[types::I64, types::I64, types::I64],
             ),
             ("toml_to_json", "tk_rt_toml_to_json", &[types::I64]),
+            (
+                "web_ws_accept_duplex",
+                "tk_rt_web_ws_accept_duplex",
+                &[types::I64],
+            ),
+            (
+                "ws_connect",
+                "tk_rt_ws_connect",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "ws_send_text",
+                "tk_rt_ws_send_text",
+                &[types::I64, types::I64],
+            ),
+            (
+                "ws_send_bin",
+                "tk_rt_ws_send_bin",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "ws_send_ping",
+                "tk_rt_ws_send_ping",
+                &[types::I64, types::I64],
+            ),
+            (
+                "ws_recv_buf",
+                "tk_rt_ws_recv_buf",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("ws_close", "tk_rt_ws_close", &[types::I64]),
+            (
+                "http_client_fetch_buf",
+                "tk_rt_http_client_fetch_buf",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            ("webpush_vapid_keygen", "tk_rt_webpush_vapid_keygen", &[]),
+            (
+                "webpush_vapid_jwt",
+                "tk_rt_webpush_vapid_jwt",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "webpush_encrypt",
+                "tk_rt_webpush_encrypt",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "pty_spawn_env",
+                "tk_rt_pty_spawn_env",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
             (
                 "auth_hash_password_argon2",
                 "tk_rt_auth_hash_password_argon2",

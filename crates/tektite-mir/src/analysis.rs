@@ -213,6 +213,8 @@ pub(crate) fn builtin_return_mir_type(fname: &str) -> MirType {
         | "auth_jwt_verify_rs256_jwk"
         | "blake3_hex_buf"
         | "toml_to_json"
+        | "webpush_vapid_keygen"
+        | "webpush_vapid_jwt"
         | "auth_csrf_token"
         | "auth_webauthn_challenge"
         | "auth_webauthn_verify_register"

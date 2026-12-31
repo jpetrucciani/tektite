@@ -30,9 +30,7 @@ use std::os::fd::FromRawFd;
 #[cfg(target_os = "windows")]
 use std::os::windows::io::AsRawSocket;
 use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1208,6 +1206,15 @@ impl ConnStream {
             Self::Plain(s) => s.set_read_timeout(dur),
             #[cfg(feature = "tls")]
             Self::Tls(t) => t.sock.set_read_timeout(dur),
+        }
+    }
+
+    #[inline]
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_write_timeout(dur),
+            #[cfg(feature = "tls")]
+            Self::Tls(t) => t.sock.set_write_timeout(dur),
         }
     }
 }
@@ -4981,13 +4988,19 @@ pub fn web_resp_send(
 }
 
 pub fn web_sse_begin(conn_id: i64) -> i64 {
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
     TL_WEB.with(|cell| {
         let mut st = cell.borrow_mut();
         let Some(c) = st.get_conn_mut(conn_id) else {
             return 0;
         };
         c.keep_alive = false;
+        let mut hdr = String::with_capacity(128 + c.resp_headers.len());
+        hdr.push_str(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n",
+        );
+        hdr.push_str(&c.resp_headers);
+        c.resp_headers.clear();
+        hdr.push_str("\r\n");
         i64::from(c.stream.write_all(hdr.as_bytes()).is_ok() && c.stream.flush().is_ok())
     })
 }
@@ -6470,6 +6483,1195 @@ pub fn web_ws_send(conn_id: i64, msg: &str) -> i64 {
 
 pub fn web_ws_send_bin(conn_id: i64, data: &[u8]) -> i64 {
     web_ws_send_frame(conn_id, 0x82, data)
+}
+
+// ============================================================================
+// Detached Full-Duplex WebSocket Server + Native ws:///wss:// Client (RFC 6455)
+// ============================================================================
+
+#[cfg(unix)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WsPollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const WS_POLLIN: i16 = 0x0001;
+const WS_POLLOUT: i16 = 0x0004;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "poll"]
+    fn ws_libc_poll(fds: *mut WsPollFd, nfds: usize, timeout: i32) -> i32;
+    #[link_name = "pipe"]
+    fn ws_libc_pipe(fds: *mut i32) -> i32;
+    #[link_name = "fcntl"]
+    fn ws_libc_fcntl(fd: i32, cmd: i32, ...) -> i32;
+    #[link_name = "read"]
+    fn ws_libc_read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    #[link_name = "write"]
+    fn ws_libc_write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+    #[link_name = "close"]
+    fn ws_libc_close(fd: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn ws_make_wake_pipe() -> Option<(i32, i32)> {
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    const O_NONBLOCK_VAL: i32 = 0x0004;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    const O_NONBLOCK_VAL: i32 = 0x0800;
+
+    let mut fds = [-1i32; 2];
+    // SAFETY: Standard POSIX `pipe(2)` with 2-element stack array.
+    if unsafe { ws_libc_pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    for &fd in &fds {
+        // SAFETY: Setting `FD_CLOEXEC` and `O_NONBLOCK` on freshly opened pipe descriptors.
+        unsafe {
+            let _ = ws_libc_fcntl(fd, F_SETFD, FD_CLOEXEC);
+            let fl = ws_libc_fcntl(fd, F_GETFL);
+            if fl >= 0 {
+                let _ = ws_libc_fcntl(fd, F_SETFL, fl | O_NONBLOCK_VAL);
+            }
+        }
+    }
+    Some((fds[0], fds[1]))
+}
+
+enum WsTransport {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    TlsServer(Box<(rustls::ServerConnection, TcpStream)>),
+    #[cfg(feature = "tls")]
+    TlsClient(Box<(rustls::ClientConnection, TcpStream)>),
+}
+
+impl WsTransport {
+    #[cfg(unix)]
+    fn raw_fd(&self) -> i32 {
+        match self {
+            Self::Plain(s) => s.as_raw_fd(),
+            #[cfg(feature = "tls")]
+            Self::TlsServer(b) => b.1.as_raw_fd(),
+            #[cfg(feature = "tls")]
+            Self::TlsClient(b) => b.1.as_raw_fd(),
+        }
+    }
+
+    fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_nonblocking(nb),
+            #[cfg(feature = "tls")]
+            Self::TlsServer(b) => b.1.set_nonblocking(nb),
+            #[cfg(feature = "tls")]
+            Self::TlsClient(b) => b.1.set_nonblocking(nb),
+        }
+    }
+
+    fn shutdown_both(&self) {
+        match self {
+            Self::Plain(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            #[cfg(feature = "tls")]
+            Self::TlsServer(b) => {
+                let _ = b.1.shutdown(std::net::Shutdown::Both);
+            }
+            #[cfg(feature = "tls")]
+            Self::TlsClient(b) => {
+                let _ = b.1.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    /// Attempt to read available plaintext bytes into `out` without blocking.
+    /// Returns `Ok(n > 0)` when bytes were appended, `Ok(0)` on clean EOF,
+    /// `Err(WouldBlock)` when waiting for socket readability, or other `Err` on fatal error.
+    fn try_read_into(&mut self, out: &mut Vec<u8>) -> io::Result<usize> {
+        let mut tmp = [0u8; 16 * 1024];
+        match self {
+            Self::Plain(sock) => {
+                let n = sock.read(&mut tmp)?;
+                if n > 0 {
+                    out.extend_from_slice(&tmp[..n]);
+                }
+                Ok(n)
+            }
+            #[cfg(feature = "tls")]
+            Self::TlsServer(b) => {
+                let (conn, sock) = &mut **b;
+                // 1. Drain any plaintext already decrypted inside rustls first.
+                match conn.reader().read(&mut tmp) {
+                    Ok(n) if n > 0 => {
+                        out.extend_from_slice(&tmp[..n]);
+                        return Ok(n);
+                    }
+                    Ok(_) => return Ok(0),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+                // 2. Pull more ciphertext from the non-blocking socket.
+                let tls_n = conn.read_tls(sock)?;
+                if tls_n == 0 {
+                    return Ok(0);
+                }
+                let state = conn
+                    .process_new_packets()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                // Flush any TLS protocol replies (e.g. KeyUpdate/CloseNotify) best-effort.
+                while conn.wants_write() {
+                    match conn.write_tls(sock) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+                if state.plaintext_bytes_to_read() > 0 {
+                    let n = conn.reader().read(&mut tmp)?;
+                    if n > 0 {
+                        out.extend_from_slice(&tmp[..n]);
+                        return Ok(n);
+                    }
+                }
+                if state.peer_has_closed() {
+                    return Ok(0);
+                }
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "tls need more"))
+            }
+            #[cfg(feature = "tls")]
+            Self::TlsClient(b) => {
+                let (conn, sock) = &mut **b;
+                match conn.reader().read(&mut tmp) {
+                    Ok(n) if n > 0 => {
+                        out.extend_from_slice(&tmp[..n]);
+                        return Ok(n);
+                    }
+                    Ok(_) => return Ok(0),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
+                let tls_n = conn.read_tls(sock)?;
+                if tls_n == 0 {
+                    return Ok(0);
+                }
+                let state = conn
+                    .process_new_packets()
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                while conn.wants_write() {
+                    match conn.write_tls(sock) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+                if state.plaintext_bytes_to_read() > 0 {
+                    let n = conn.reader().read(&mut tmp)?;
+                    if n > 0 {
+                        out.extend_from_slice(&tmp[..n]);
+                        return Ok(n);
+                    }
+                }
+                if state.peer_has_closed() {
+                    return Ok(0);
+                }
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "tls need more"))
+            }
+        }
+    }
+
+    /// Enqueue plaintext into TLS writer (no-op for Plain; Plain writes directly from slice).
+    fn enqueue_tls_write(&mut self, data: &[u8]) -> io::Result<bool> {
+        match self {
+            Self::Plain(_) => {
+                let _ = data;
+                Ok(false)
+            }
+            #[cfg(feature = "tls")]
+            Self::TlsServer(b) => {
+                b.0.writer().write_all(data)?;
+                Ok(true)
+            }
+            #[cfg(feature = "tls")]
+            Self::TlsClient(b) => {
+                b.0.writer().write_all(data)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Flush any pending TLS ciphertext non-blockingly. Returns `Ok(true)` if completely flushed,
+    /// `Ok(false)` if socket would block and needs `POLLOUT`.
+    fn try_flush_tls(&mut self) -> io::Result<bool> {
+        match self {
+            Self::Plain(_) => Ok(true),
+            #[cfg(feature = "tls")]
+            Self::TlsServer(b) => {
+                let (conn, sock) = &mut **b;
+                while conn.wants_write() {
+                    match conn.write_tls(sock) {
+                        Ok(0) => {
+                            return Err(io::Error::new(io::ErrorKind::WriteZero, "tls write 0"));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(true)
+            }
+            #[cfg(feature = "tls")]
+            Self::TlsClient(b) => {
+                let (conn, sock) = &mut **b;
+                while conn.wants_write() {
+                    match conn.write_tls(sock) {
+                        Ok(0) => {
+                            return Err(io::Error::new(io::ErrorKind::WriteZero, "tls write 0"));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
+struct WsIoState {
+    transport: WsTransport,
+    rx_buf: Vec<u8>,
+    frag_opcode: i64,
+    frag_buf: Vec<u8>,
+}
+
+struct WsConn {
+    is_client: bool,
+    closed: AtomicBool,
+    #[cfg(unix)]
+    sock_fd: i32,
+    #[cfg(unix)]
+    wake_r: i32,
+    #[cfg(unix)]
+    wake_w: i32,
+    io: Mutex<WsIoState>,
+    recv_mu: Mutex<()>,
+}
+
+impl WsConn {
+    fn new(transport: WsTransport, is_client: bool, initial_rx: Vec<u8>) -> Option<Self> {
+        transport.set_nonblocking(true).ok()?;
+        #[cfg(unix)]
+        let sock_fd = transport.raw_fd();
+        #[cfg(unix)]
+        let (wake_r, wake_w) = ws_make_wake_pipe()?;
+        Some(Self {
+            is_client,
+            closed: AtomicBool::new(false),
+            #[cfg(unix)]
+            sock_fd,
+            #[cfg(unix)]
+            wake_r,
+            #[cfg(unix)]
+            wake_w,
+            io: Mutex::new(WsIoState {
+                transport,
+                rx_buf: initial_rx,
+                frag_opcode: -1,
+                frag_buf: Vec::new(),
+            }),
+            recv_mu: Mutex::new(()),
+        })
+    }
+
+    fn wake_waiters(&self) {
+        #[cfg(unix)]
+        {
+            let b: u8 = 1;
+            // SAFETY: Non-blocking 1-byte write to owned self-pipe write end.
+            unsafe {
+                let _ = ws_libc_write(self.wake_w, (&b as *const u8).cast::<std::ffi::c_void>(), 1);
+            }
+        }
+    }
+
+    fn poll_socket(&self, events: i16, timeout_ms: i32) -> i32 {
+        #[cfg(unix)]
+        {
+            let mut fds = [
+                WsPollFd {
+                    fd: self.sock_fd,
+                    events,
+                    revents: 0,
+                },
+                WsPollFd {
+                    fd: self.wake_r,
+                    events: WS_POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: Valid 2-element `pollfd` array for owned descriptors.
+            let rc = unsafe { ws_libc_poll(fds.as_mut_ptr(), 2, timeout_ms) };
+            if rc > 0 && (fds[1].revents & WS_POLLIN) != 0 {
+                let mut drain = [0u8; 16];
+                unsafe {
+                    let _ = ws_libc_read(
+                        self.wake_r,
+                        drain.as_mut_ptr().cast::<std::ffi::c_void>(),
+                        drain.len(),
+                    );
+                }
+            }
+            rc
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = events;
+            let sleep_ms = if timeout_ms < 0 {
+                5u64
+            } else {
+                (timeout_ms as u64).min(5)
+            };
+            if sleep_ms > 0 {
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+            }
+            1
+        }
+    }
+}
+
+impl Drop for WsConn {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            let _ = ws_libc_close(self.wake_r);
+            let _ = ws_libc_close(self.wake_w);
+        }
+    }
+}
+
+static WS_CONNS: OnceLock<RwLock<HashMap<i64, Arc<WsConn>>>> = OnceLock::new();
+
+fn ws_conns() -> &'static RwLock<HashMap<i64, Arc<WsConn>>> {
+    WS_CONNS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn ws_get(ws_id: i64) -> Option<Arc<WsConn>> {
+    ws_conns().read().ok()?.get(&ws_id).cloned()
+}
+
+fn ws_build_frame(first_byte: u8, data: &[u8], masked: bool) -> Vec<u8> {
+    let mask_bit = if masked { 0x80u8 } else { 0u8 };
+    let mut frame = Vec::with_capacity(data.len() + 14);
+    frame.push(first_byte);
+    if data.len() < 126 {
+        frame.push(mask_bit | (data.len() as u8));
+    } else if data.len() < 65536 {
+        frame.push(mask_bit | 126);
+        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    } else {
+        frame.push(mask_bit | 127);
+        frame.extend_from_slice(&(data.len() as u64).to_be_bytes());
+    }
+    if masked {
+        let mut mask = [0u8; 4];
+        if !crate::crypto_pq_ssh::fill_os_random(&mut mask) {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0xA5A5_5A5Au32, |d| d.subsec_nanos());
+            mask = t.to_be_bytes();
+        }
+        frame.extend_from_slice(&mask);
+        let start = frame.len();
+        frame.extend_from_slice(data);
+        for (i, b) in frame[start..].iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+    } else {
+        frame.extend_from_slice(data);
+    }
+    frame
+}
+
+fn ws_write_all_duplex(conn: &WsConn, frame: &[u8]) -> bool {
+    if conn.closed.load(Ordering::Acquire) {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // First lock: for TLS enqueue the entire frame once, for Plain write as much as possible.
+    let mut plain_off = 0usize;
+    let is_tls = {
+        let mut io = match conn.io.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if conn.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        match io.transport.enqueue_tls_write(frame) {
+            Ok(true) => match io.transport.try_flush_tls() {
+                Ok(true) => return true,
+                Ok(false) => true,
+                Err(_) => return false,
+            },
+            Ok(false) => {
+                #[allow(irrefutable_let_patterns)]
+                if let WsTransport::Plain(ref mut sock) = io.transport {
+                    while plain_off < frame.len() {
+                        match sock.write(&frame[plain_off..]) {
+                            Ok(0) => return false,
+                            Ok(n) => plain_off += n,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => return false,
+                        }
+                    }
+                    if plain_off == frame.len() {
+                        return true;
+                    }
+                }
+                false
+            }
+            Err(_) => return false,
+        }
+    };
+
+    // Socket write buffer full: poll(POLLOUT) WITHOUT holding `conn.io` mutex!
+    loop {
+        if conn.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let rem_ms = (deadline - now).as_millis().min(2000) as i32;
+        let rc = conn.poll_socket(WS_POLLOUT, rem_ms.max(1));
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if conn.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut io = match conn.io.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if is_tls {
+            match io.transport.try_flush_tls() {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(_) => return false,
+            }
+        } else {
+            #[allow(irrefutable_let_patterns)]
+            if let WsTransport::Plain(ref mut sock) = io.transport {
+                while plain_off < frame.len() {
+                    match sock.write(&frame[plain_off..]) {
+                        Ok(0) => return false,
+                        Ok(n) => plain_off += n,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => return false,
+                    }
+                }
+                if plain_off == frame.len() {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+enum WsParsedFrame {
+    Incomplete,
+    Data(i64, Vec<u8>),
+    Close,
+    Ping(Vec<u8>),
+    Pong,
+    ProtocolError,
+}
+
+/// Parse at most one RFC 6455 frame from `io.rx_buf` without consuming partial bytes on `Incomplete`.
+fn ws_try_parse_next(io: &mut WsIoState, is_client: bool) -> WsParsedFrame {
+    const MAX_WS_FRAME_BYTES: u64 = 16 * 1024 * 1024;
+    let buf = &io.rx_buf;
+    if buf.len() < 2 {
+        return WsParsedFrame::Incomplete;
+    }
+    let b0 = buf[0];
+    let b1 = buf[1];
+    if (b0 & 0x70) != 0 {
+        return WsParsedFrame::ProtocolError;
+    }
+    let fin = (b0 & 0x80) != 0;
+    let opcode = b0 & 0x0f;
+    let masked = (b1 & 0x80) != 0;
+    // RFC 6455 §5.1: server requires masked client frames; client requires unmasked server frames.
+    if is_client == masked {
+        return WsParsedFrame::ProtocolError;
+    }
+    let mut hdr_len = 2usize;
+    let payload_len = match b1 & 0x7f {
+        126 => {
+            if buf.len() < 4 {
+                return WsParsedFrame::Incomplete;
+            }
+            hdr_len = 4;
+            u64::from(u16::from_be_bytes([buf[2], buf[3]]))
+        }
+        127 => {
+            if buf.len() < 10 {
+                return WsParsedFrame::Incomplete;
+            }
+            hdr_len = 10;
+            u64::from_be_bytes([
+                buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
+            ])
+        }
+        n => u64::from(n),
+    };
+    if opcode >= 8 && (!fin || payload_len > 125) {
+        return WsParsedFrame::ProtocolError;
+    }
+    if payload_len > MAX_WS_FRAME_BYTES
+        || (io.frag_buf.len() as u64).saturating_add(payload_len) > MAX_WS_FRAME_BYTES
+    {
+        return WsParsedFrame::ProtocolError;
+    }
+    let mask_offset = hdr_len;
+    if masked {
+        hdr_len += 4;
+    }
+    let total_len = hdr_len.saturating_add(payload_len as usize);
+    if buf.len() < total_len {
+        return WsParsedFrame::Incomplete;
+    }
+    let mut payload = buf[hdr_len..total_len].to_vec();
+    if masked {
+        let mask = [
+            buf[mask_offset],
+            buf[mask_offset + 1],
+            buf[mask_offset + 2],
+            buf[mask_offset + 3],
+        ];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+    }
+    io.rx_buf.drain(..total_len);
+    match opcode {
+        8 => WsParsedFrame::Close,
+        9 => WsParsedFrame::Ping(payload),
+        10 => WsParsedFrame::Pong,
+        0 => {
+            if io.frag_opcode < 0 {
+                return WsParsedFrame::ProtocolError;
+            }
+            io.frag_buf.extend_from_slice(&payload);
+            if fin {
+                let op = io.frag_opcode;
+                io.frag_opcode = -1;
+                let full = std::mem::take(&mut io.frag_buf);
+                WsParsedFrame::Data(op, full)
+            } else {
+                WsParsedFrame::Incomplete
+            }
+        }
+        1 | 2 => {
+            if io.frag_opcode >= 0 {
+                return WsParsedFrame::ProtocolError;
+            }
+            if fin {
+                WsParsedFrame::Data(i64::from(opcode), payload)
+            } else {
+                io.frag_opcode = i64::from(opcode);
+                io.frag_buf = payload;
+                WsParsedFrame::Incomplete
+            }
+        }
+        _ => WsParsedFrame::ProtocolError,
+    }
+}
+
+/// Upgrade an accepted HTTP connection (`conn_id`) to a detached, thread-safe full-duplex
+/// WebSocket (`ws_id > 0`), immediately removing it from `TL_WEB` and the worker epoll/kqueue
+/// loop so the HTTP worker is freed and any thread can concurrently read/write `ws_id`.
+/// Works on both plain TCP (`web_listen`) and TLS (`web_listen_tls`). Returns `0` on failure.
+pub fn web_ws_accept_duplex(conn_id: i64) -> i64 {
+    let taken = TL_WEB.with(|cell| {
+        let mut st = cell.borrow_mut();
+        {
+            let c = st.get_conn(conn_id)?;
+            let upgrade = web_header_slice(&c.headers, "Upgrade");
+            if !upgrade.eq_ignore_ascii_case("websocket") {
+                return None;
+            }
+            let ws_ver = web_header_slice(&c.headers, "Sec-WebSocket-Version");
+            if !ws_ver.is_empty() && ws_ver != "13" {
+                return None;
+            }
+            let key = web_header_slice(&c.headers, "Sec-WebSocket-Key");
+            if key.is_empty() || key.len() > 64 || key.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+                return None;
+            }
+        }
+        let mut c = st.remove_conn(conn_id)?;
+        #[cfg(target_os = "linux")]
+        if c.in_epoll
+            && let Some(&epfd) = st.epfds.get(&c.listener_id)
+        {
+            unsafe {
+                epoll_ctl(epfd, EPOLL_CTL_DEL, c.stream.raw_fd(), std::ptr::null_mut());
+            }
+            c.in_epoll = false;
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        if c.in_epoll
+            && let Some(&kqfd) = st.kqfds.get(&c.listener_id)
+        {
+            let ev = KEvent {
+                ident: c.stream.raw_fd() as usize,
+                filter: EVFILT_READ,
+                flags: EV_DELETE,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            unsafe {
+                kevent(kqfd, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null());
+            }
+            c.in_epoll = false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(inbox) = c.balancer_inbox.take() {
+            inbox.active_conns.fetch_sub(1, Ordering::Relaxed);
+        }
+        c.keep_alive = false;
+        Some(c)
+    });
+    let Some(mut c) = taken else {
+        return 0;
+    };
+    let key = web_header_slice(&c.headers, "Sec-WebSocket-Key").to_string();
+    let magic = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let digest = sha1_raw_20(magic.as_bytes());
+    let accept = String::from_utf8_lossy(&base64_encode(&digest, false)).into_owned();
+    let mut resp = String::with_capacity(160 + c.resp_headers.len());
+    resp.push_str(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+    );
+    resp.push_str(&accept);
+    resp.push_str("\r\n");
+    resp.push_str(&c.resp_headers);
+    resp.push_str("\r\n");
+    if c.stream.set_nonblocking(false).is_err()
+        || c.stream.write_all(resp.as_bytes()).is_err()
+        || c.stream.flush().is_err()
+    {
+        return 0;
+    }
+    let _ = c.stream.set_read_timeout(None);
+    let _ = c.stream.set_write_timeout(None);
+    let initial_rx = std::mem::take(&mut c.read_buf);
+    let _ = std::mem::take(&mut c.remote_ip);
+    let _ = std::mem::take(&mut c.method);
+    let _ = std::mem::take(&mut c.path);
+    let _ = std::mem::take(&mut c.headers);
+    let _ = std::mem::take(&mut c.body);
+    let _ = std::mem::take(&mut c.tag);
+    let _ = std::mem::take(&mut c.resp_headers);
+    let _ = std::mem::take(&mut c.body_bytes);
+    #[cfg(target_os = "linux")]
+    let _ = c.balancer_inbox.take();
+    let md = std::mem::ManuallyDrop::new(c);
+    // SAFETY: All other owned fields of `ActiveConn` were taken/cleared above, and
+    // `ManuallyDrop` suppresses `ActiveConn::drop` so `stream` is moved out exactly once.
+    let raw_stream = unsafe { std::ptr::read(&md.stream) };
+    let transport = match raw_stream {
+        ConnStream::Plain(s) => WsTransport::Plain(s),
+        #[cfg(feature = "tls")]
+        ConnStream::Tls(t) => {
+            let (conn, sock) = t.into_parts();
+            WsTransport::TlsServer(Box::new((conn, sock)))
+        }
+    };
+    let Some(ws) = WsConn::new(transport, false, initial_rx) else {
+        return 0;
+    };
+    let ws_id = next_id();
+    if let Ok(mut tbl) = ws_conns().write() {
+        tbl.insert(ws_id, Arc::new(ws));
+        ws_id
+    } else {
+        0
+    }
+}
+
+fn parse_ws_url(url: &str) -> Option<(bool, String, String, u16, String)> {
+    let trimmed = url.trim();
+    let (is_wss, rest) = if let Some(r) = trimmed.strip_prefix("wss://") {
+        (true, r)
+    } else {
+        let r = trimmed.strip_prefix("ws://")?;
+        (false, r)
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => match rest.find('?') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        },
+    };
+    if authority.is_empty()
+        || authority.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let default_port = if is_wss { 443u16 } else { 80u16 };
+    let (host_only, port) = if let Some(bracket_end) = authority.find(']') {
+        if !authority.starts_with('[') {
+            return None;
+        }
+        let h = &authority[1..bracket_end];
+        let after = &authority[bracket_end + 1..];
+        let p = if let Some(ps) = after.strip_prefix(':') {
+            ps.parse::<u16>().ok()?
+        } else if after.is_empty() {
+            default_port
+        } else {
+            return None;
+        };
+        (h.to_string(), p)
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        let p = ps.parse::<u16>().ok()?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    if host_only.is_empty() {
+        return None;
+    }
+    let req_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    Some((is_wss, authority.to_string(), host_only, port, req_path))
+}
+
+/// Dial an outbound RFC 6455 WebSocket (`ws://` or `wss://` via `rustls` + `webpki-root-certs`)
+/// with optional custom headers (`"Authorization: Bearer ...\nX-Node-Id: ..."`).
+/// Returns a thread-safe duplex `ws_id > 0` or `0` on failure.
+pub fn ws_connect(url: &str, extra_headers: &str, timeout_ms: i64) -> i64 {
+    use std::net::ToSocketAddrs;
+    let Some((is_wss, host_port, host_only, port, path)) = parse_ws_url(url) else {
+        return 0;
+    };
+    let timeout = Duration::from_millis(if timeout_ms <= 0 {
+        10_000
+    } else {
+        (timeout_ms as u64).clamp(100, 120_000)
+    });
+    let Ok(mut addrs) = (host_only.as_str(), port).to_socket_addrs() else {
+        return 0;
+    };
+    let mut stream_opt: Option<TcpStream> = None;
+    for addr in addrs.by_ref() {
+        if let Ok(s) = TcpStream::connect_timeout(&addr, timeout) {
+            stream_opt = Some(s);
+            break;
+        }
+    }
+    let Some(stream) = stream_opt else {
+        return 0;
+    };
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let mut nonce = [0u8; 16];
+    if !crate::crypto_pq_ssh::fill_os_random(&mut nonce) {
+        return 0;
+    }
+    let ws_key = String::from_utf8_lossy(&base64_encode(&nonce, false)).into_owned();
+    let expected_accept = String::from_utf8_lossy(&base64_encode(
+        &sha1_raw_20(format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()),
+        false,
+    ))
+    .into_owned();
+
+    let safe_extra = sanitize_extra_headers(extra_headers);
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n{safe_extra}\r\n"
+    );
+
+    let do_handshake = |rw: &mut dyn Read, w: &mut dyn Write| -> Option<Vec<u8>> {
+        w.write_all(req.as_bytes()).ok()?;
+        w.flush().ok()?;
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 2048];
+        let hdr_end = loop {
+            let n = rw.read(&mut tmp).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if buf.len() > MAX_HTTP_HEADER_BYTES {
+                return None;
+            }
+        };
+        let hdr_str = std::str::from_utf8(&buf[..hdr_end]).ok()?;
+        let status_line = hdr_str.lines().next()?;
+        let status_code = status_line.split_whitespace().nth(1)?;
+        if status_code != "101" {
+            return None;
+        }
+        let mut got_upgrade = false;
+        let mut got_accept = false;
+        for line in hdr_str.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                let kt = k.trim();
+                let vt = v.trim();
+                if kt.eq_ignore_ascii_case("upgrade") && vt.eq_ignore_ascii_case("websocket") {
+                    got_upgrade = true;
+                } else if kt.eq_ignore_ascii_case("sec-websocket-accept") && vt == expected_accept {
+                    got_accept = true;
+                }
+            }
+        }
+        if !got_upgrade || !got_accept {
+            return None;
+        }
+        Some(buf[hdr_end + 4..].to_vec())
+    };
+
+    let (transport, trailing_rx) = if is_wss {
+        #[cfg(feature = "tls")]
+        {
+            let mut roots = rustls::RootCertStore::empty();
+            let _ = roots.add_parsable_certificates(
+                webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),
+            );
+            if let Ok(ca_path) = std::env::var("TEKTITE_TLS_CA_FILE")
+                && let Ok(ca_bytes) = std::fs::read(&ca_path)
+            {
+                use rustls_pki_types::pem::PemObject as _;
+                for cert in rustls_pki_types::CertificateDer::pem_slice_iter(&ca_bytes).flatten() {
+                    let _ = roots.add(cert);
+                }
+            }
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            let Ok(cfg_b) = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+            else {
+                return 0;
+            };
+            let cfg = cfg_b.with_root_certificates(roots).with_no_client_auth();
+            let Ok(server_name) = rustls_pki_types::ServerName::try_from(host_only) else {
+                return 0;
+            };
+            let Ok(conn) = rustls::ClientConnection::new(Arc::new(cfg), server_name) else {
+                return 0;
+            };
+            let mut tls_stream = rustls::StreamOwned::new(conn, stream);
+            // Write request + read 101 response over blocking TLS stream first.
+            let read_handshake = |ts: &mut rustls::StreamOwned<
+                rustls::ClientConnection,
+                TcpStream,
+            >|
+             -> Option<Vec<u8>> {
+                ts.write_all(req.as_bytes()).ok()?;
+                ts.flush().ok()?;
+                let mut buf = Vec::with_capacity(1024);
+                let mut tmp = [0u8; 2048];
+                let hdr_end = loop {
+                    let n = ts.read(&mut tmp).ok()?;
+                    if n == 0 {
+                        return None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                    if buf.len() > MAX_HTTP_HEADER_BYTES {
+                        return None;
+                    }
+                };
+                let hdr_str = std::str::from_utf8(&buf[..hdr_end]).ok()?;
+                let status_code = hdr_str.lines().next()?.split_whitespace().nth(1)?;
+                if status_code != "101" {
+                    return None;
+                }
+                let mut got_upgrade = false;
+                let mut got_accept = false;
+                for line in hdr_str.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let kt = k.trim();
+                        let vt = v.trim();
+                        if kt.eq_ignore_ascii_case("upgrade")
+                            && vt.eq_ignore_ascii_case("websocket")
+                        {
+                            got_upgrade = true;
+                        } else if kt.eq_ignore_ascii_case("sec-websocket-accept")
+                            && vt == expected_accept
+                        {
+                            got_accept = true;
+                        }
+                    }
+                }
+                if !got_upgrade || !got_accept {
+                    return None;
+                }
+                Some(buf[hdr_end + 4..].to_vec())
+            };
+            let _ = &do_handshake;
+            let Some(tail) = read_handshake(&mut tls_stream) else {
+                return 0;
+            };
+            let (conn, sock) = tls_stream.into_parts();
+            let _ = sock.set_read_timeout(None);
+            let _ = sock.set_write_timeout(None);
+            (WsTransport::TlsClient(Box::new((conn, sock))), tail)
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            let _ = (&do_handshake, &host_only, &req, &expected_accept);
+            return 0;
+        }
+    } else {
+        let mut reader = match stream.try_clone() {
+            Ok(s) => s,
+            Err(_) => return 0,
+        };
+        let mut writer = stream;
+        let Some(tail) = do_handshake(&mut reader, &mut writer) else {
+            return 0;
+        };
+        drop(reader);
+        let _ = writer.set_read_timeout(None);
+        let _ = writer.set_write_timeout(None);
+        (WsTransport::Plain(writer), tail)
+    };
+
+    let Some(ws) = WsConn::new(transport, true, trailing_rx) else {
+        return 0;
+    };
+    let ws_id = next_id();
+    if let Ok(mut tbl) = ws_conns().write() {
+        tbl.insert(ws_id, Arc::new(ws));
+        ws_id
+    } else {
+        0
+    }
+}
+
+pub fn ws_send_text(ws_id: i64, msg: &str) -> i64 {
+    let Some(conn) = ws_get(ws_id) else {
+        return 0;
+    };
+    let frame = ws_build_frame(0x81, msg.as_bytes(), conn.is_client);
+    i64::from(ws_write_all_duplex(&conn, &frame))
+}
+
+pub fn ws_send_bin(ws_id: i64, data: &[u8]) -> i64 {
+    let Some(conn) = ws_get(ws_id) else {
+        return 0;
+    };
+    let frame = ws_build_frame(0x82, data, conn.is_client);
+    i64::from(ws_write_all_duplex(&conn, &frame))
+}
+
+pub fn ws_send_ping(ws_id: i64, payload: &str) -> i64 {
+    let Some(conn) = ws_get(ws_id) else {
+        return 0;
+    };
+    let bytes = payload.as_bytes();
+    let capped = &bytes[..bytes.len().min(125)];
+    let frame = ws_build_frame(0x89, capped, conn.is_client);
+    i64::from(ws_write_all_duplex(&conn, &frame))
+}
+
+/// Receive a complete RFC 6455 frame on a detached duplex `ws_id` with optional timeout (`timeout_ms`).
+/// Returns `(status, payload)`:
+/// - `1` = text frame payload
+/// - `2` = binary frame payload
+/// - `8` = close frame received
+/// - `0` = timed out / WouldBlock cleanly with all partial bytes preserved (zero stream desync)
+/// - `-1` = EOF / protocol error / closed
+pub fn ws_recv_frame_timeout(ws_id: i64, timeout_ms: i64) -> (i64, Vec<u8>) {
+    const MAX_WS_CTRL_FRAMES: usize = 32;
+    let Some(conn) = ws_get(ws_id) else {
+        return (-1, Vec::new());
+    };
+    let _recv_guard = match conn.recv_mu.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let deadline = if timeout_ms > 0 {
+        Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
+    } else {
+        None
+    };
+    let mut ctrl_frames = 0usize;
+    loop {
+        if conn.closed.load(Ordering::Acquire) {
+            return (-1, Vec::new());
+        }
+        // Step 1: Parse buffered frames or pull non-blocking socket bytes under short-held `io` lock.
+        let mut ping_reply: Option<Vec<u8>> = None;
+        let need_poll = {
+            let mut io = match conn.io.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            match ws_try_parse_next(&mut io, conn.is_client) {
+                WsParsedFrame::Data(op, payload) => return (op, payload),
+                WsParsedFrame::Close => return (8, Vec::new()),
+                WsParsedFrame::ProtocolError => return (-1, Vec::new()),
+                WsParsedFrame::Ping(p) => {
+                    ctrl_frames += 1;
+                    if ctrl_frames > MAX_WS_CTRL_FRAMES {
+                        return (-1, Vec::new());
+                    }
+                    ping_reply = Some(p);
+                    false
+                }
+                WsParsedFrame::Pong => {
+                    ctrl_frames += 1;
+                    if ctrl_frames > MAX_WS_CTRL_FRAMES {
+                        return (-1, Vec::new());
+                    }
+                    false
+                }
+                WsParsedFrame::Incomplete => {
+                    // Only pull from the non-blocking socket when `rx_buf` has no complete frame.
+                    // Returning `false` sends us straight back to `ws_try_parse_next` so every
+                    // buffered frame (e.g. Pong + Text in one TCP segment) is drained before polling!
+                    let io_ref = &mut *io;
+                    match io_ref.transport.try_read_into(&mut io_ref.rx_buf) {
+                        Ok(0) => return (-1, Vec::new()),
+                        Ok(_) => false,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => false,
+                        Err(_) => return (-1, Vec::new()),
+                    }
+                }
+            }
+        };
+
+        if let Some(p) = ping_reply {
+            let pong = ws_build_frame(0x8a, &p, conn.is_client);
+            let _ = ws_write_all_duplex(&conn, &pong);
+            continue;
+        }
+        if !need_poll {
+            continue;
+        }
+        if conn.closed.load(Ordering::Acquire) {
+            return (-1, Vec::new());
+        }
+        // Step 2: Poll WITHOUT holding `conn.io` so concurrent `ws_send_*` and `ws_close` never block!
+        let wait_ms: i32 = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return (0, Vec::new());
+                }
+                (dl - now).as_millis().min(i32::MAX as u128).max(1) as i32
+            }
+            None => -1,
+        };
+        let rc = conn.poll_socket(WS_POLLIN, wait_ms);
+        if rc == 0 {
+            return (0, Vec::new());
+        }
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return (-1, Vec::new());
+        }
+    }
+}
+
+/// Receive a detached duplex WebSocket frame into a thread-local scratch buffer for C11 `TkBuf`.
+pub fn ws_recv_raw_tls(ws_id: i64, timeout_ms: i64) -> (i64, *const u8, usize) {
+    let (op, payload) = ws_recv_frame_timeout(ws_id, timeout_ms);
+    TL_WS_LAST_BIN.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        *buf = payload;
+        (op, buf.as_ptr(), buf.len())
+    })
+}
+
+/// Send an RFC 6455 Close frame, shut down the socket (immediately unblocking any thread
+/// waiting in `ws_recv_buf`), and remove `ws_id` from `WS_CONNS`.
+pub fn ws_close(ws_id: i64) -> i64 {
+    let removed = ws_conns()
+        .write()
+        .ok()
+        .and_then(|mut tbl| tbl.remove(&ws_id));
+    let Some(conn) = removed else {
+        return 0;
+    };
+    let already_closed = conn.closed.swap(true, Ordering::AcqRel);
+    if !already_closed {
+        let close_frame = ws_build_frame(0x88, &[], conn.is_client);
+        if let Ok(mut io) = conn.io.lock() {
+            match io.transport {
+                WsTransport::Plain(ref mut sock) => {
+                    let _ = sock.write(&close_frame);
+                }
+                #[cfg(feature = "tls")]
+                WsTransport::TlsServer(ref mut b) => {
+                    let _ = b.0.writer().write_all(&close_frame);
+                    let _ = b.0.write_tls(&mut b.1);
+                }
+                #[cfg(feature = "tls")]
+                WsTransport::TlsClient(ref mut b) => {
+                    let _ = b.0.writer().write_all(&close_frame);
+                    let _ = b.0.write_tls(&mut b.1);
+                }
+            }
+            io.transport.shutdown_both();
+        }
+        conn.wake_waiters();
+    }
+    1
 }
 
 pub fn web_conn_close(conn_id: i64) -> i64 {
