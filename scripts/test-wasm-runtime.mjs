@@ -270,6 +270,12 @@ function createMockEnv(wasmBuf, initialStorage = {}) {
       hbuf.length = 0;
       return 0n;
     },
+    dom_html_patch: (s) => {
+      domHtml.set(rs(s), hbuf.join(''));
+      hbuf.length = 0;
+      return 0n;
+    },
+    dom_scroll_bottom: () => 0n,
     dom_json_get: (j, k) => {
       const js = rs(j);
       if (js !== lastJ) {
