@@ -2,8 +2,6 @@
 
 Tektite (`.tek`) is a zero-GC, memory-safe systems, data, and AI-native programming language combining **Mutable Value Semantics (MVS)**, **linear resources**, **capability-gated effects**, **decidable refinement types**, and **Plan 9 namespace ergonomics**.
 
----
-
 ## 1. Quick Start
 
 ```bash
@@ -17,8 +15,6 @@ tektite build --release src/main.tek -o my_app
 
 Single-file shebang scripts (`#!/usr/bin/env -S tektite run`) compile once into a BLAKE3-keyed native binary cache for **< 2 ms** warm execution.
 
----
-
 ## 2. Core Syntax & Types
 
 | Category              | Syntax / Types                                                                                    |
@@ -28,13 +24,11 @@ Single-file shebang scripts (`#!/usr/bin/env -S tektite run`) compile once into 
 | **Collections**       | `Vec<T>` (`[10, 20, 30]` or `vec_new()`), `Map<K, V>` (`map_new()`)                               |
 | **Bindings**          | `let x = 42` (immutable), `var acc = 0` (mutable)                                                 |
 | **Functions**         | `pub fn add(a: i64, b: i64) -> i64 { return a + b }`                                              |
-| **Closures**          | `let scale =                                                                                      | x   | x * 3 + 1` (zero-overhead inlined in MIR) |
+| **Closures**          | <code>let scale = \|x\| x * 3 + 1</code> (zero-overhead inlined in MIR)                            |
 | **Loops**             | `for i in 0..100 { ... }`, `while cond { ... }`                                                   |
 | **Control Flow**      | `if ... { ... } else { ... }`, `match x { ... }`                                                  |
 | **Cleanup**           | `defer sqlite_close(db)` (runs on normal exit, `return`, and `?` propagation)                     |
 | **Error Propagation** | `expr?` (propagates `< 0` error codes after running active `defer`s), `expr catch \|e\| fallback` |
-
----
 
 ## 3. Mutable Value Semantics (MVS) & Linearity
 
@@ -50,8 +44,6 @@ Tektite eliminates borrow-checker lifetime annotations without needing a garbage
   ```tektite
   pub linear struct MappedFile { fd: i32, len: usize }
   ```
-
----
 
 ## 4. Decidable Verified Contracts, Termination & Zero-Copy `bitstruct`
 
@@ -88,17 +80,13 @@ pub fn dns_questions(buf: Slice<u8>) -> u64
 
 Callee `ensures` clauses automatically propagate to call sites for chained bounds-check elision (see `examples/49_verified_contracts.tek`). Inspect proven contracts, termination counts, layouts, and bounds-check elision with `tektite inspect <fn> file.tek --json`.
 
----
-
 ## 5. Algebraic Effects, Capability-Gated `SysRaw` & Contract-Checked `trusted`
 
 Side effects (`Fs`, `Net`, `Clock`, `Rand`, `Trace`, `Mount`, `NineP`, `SysRaw`) are tracked explicitly via `needs`:
 
-- Pure functions compile to **~15.5 KB** standalone native binaries with **zero runtime initialization**.
+- Pure functions compile to **14.1 KB** standalone native binaries (**~15.5 KB** C11 `--release`) with **zero runtime initialization**.
 - Low-level OS/FFI primitives require `needs SysRaw`, a `trusted { ... }` block, AND explicit manifest permission (`capabilities = ["sys_raw"]` in `tektite.toml`).
 - Attach statically discharged preconditions directly to `trusted` blocks (`trusted requires(pred) { ... }`, `E0706`) and `extern "C"` declarations (`where`/`ensures`), and audit for bare `trusted` blocks with `tektite lint --strict-trusted` (`W007`).
-
----
 
 ## 6. Transparent External Schemas (`//! schema:`)
 

@@ -24,45 +24,101 @@ pub fn optimize_module(module: &mut MirModule) {
     let t_inl = t_inl0.elapsed();
 
     let mut dt = [std::time::Duration::ZERO; 9];
-    for func in &mut module.functions {
+    let n_fns = module.functions.len();
+    let workers = if n_fns >= 8 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(n_fns / 2)
+            .min(16)
+    } else {
+        1
+    };
+    let opt_one = |func: &mut MirFunction| {
+        promote_inlined_inout_ptrs(func);
+        fuse_temp_composite_locals(func);
+        sroa_non_escaping_composites(func);
+        sroa_flat_struct_vecs(func);
+        simplify_constants(func);
+        hoist_loop_accumulator_masks(func);
+        lower_nonneg_div_rem(func);
+        if_convert_pure_diamonds(func);
+        crate::ssa_opt::optimize_function_ssa(func);
+    };
+    if workers > 1 {
+        let t_par0 = std::time::Instant::now();
+        let mut buckets: Vec<Vec<(usize, MirFunction)>> =
+            (0..workers).map(|_| Vec::new()).collect();
+        let all_fns = std::mem::take(&mut module.functions);
+        // LPT bin-packing across workers so huge functions run in parallel on separate cores
+        let mut indexed: Vec<(usize, usize, MirFunction)> = all_fns
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| (count_insts(&f), i, f))
+            .collect();
+        indexed.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let mut loads = vec![0usize; workers];
+        for (sz, i, f) in indexed {
+            let best = loads
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &l)| l)
+                .map_or(0, |(w, _)| w);
+            loads[best] += sz.max(1);
+            buckets[best].push((i, f));
+        }
+        std::thread::scope(|s| {
+            for bucket in &mut buckets {
+                s.spawn(move || {
+                    for (_, func) in bucket.iter_mut() {
+                        opt_one(func);
+                    }
+                });
+            }
+        });
+        let mut restored: Vec<Option<MirFunction>> = (0..n_fns).map(|_| None).collect();
+        for bucket in buckets {
+            for (i, f) in bucket {
+                restored[i] = Some(f);
+            }
+        }
+        module.functions = restored.into_iter().flatten().collect();
         if show_t {
-            let t0 = std::time::Instant::now();
-            promote_inlined_inout_ptrs(func);
-            dt[0] += t0.elapsed();
-            let t1 = std::time::Instant::now();
-            fuse_temp_composite_locals(func);
-            dt[1] += t1.elapsed();
-            let t2 = std::time::Instant::now();
-            sroa_non_escaping_composites(func);
-            dt[2] += t2.elapsed();
-            let t3 = std::time::Instant::now();
-            sroa_flat_struct_vecs(func);
-            dt[3] += t3.elapsed();
-            let t4 = std::time::Instant::now();
-            simplify_constants(func);
-            dt[4] += t4.elapsed();
-            let t5 = std::time::Instant::now();
-            hoist_loop_accumulator_masks(func);
-            dt[5] += t5.elapsed();
-            let t6 = std::time::Instant::now();
-            lower_nonneg_div_rem(func);
-            dt[6] += t6.elapsed();
-            let t7 = std::time::Instant::now();
-            if_convert_pure_diamonds(func);
-            dt[7] += t7.elapsed();
-            let t8 = std::time::Instant::now();
-            crate::ssa_opt::optimize_function_ssa(func);
-            dt[8] += t8.elapsed();
-        } else {
-            promote_inlined_inout_ptrs(func);
-            fuse_temp_composite_locals(func);
-            sroa_non_escaping_composites(func);
-            sroa_flat_struct_vecs(func);
-            simplify_constants(func);
-            hoist_loop_accumulator_masks(func);
-            lower_nonneg_div_rem(func);
-            if_convert_pure_diamonds(func);
-            crate::ssa_opt::optimize_function_ssa(func);
+            dt[8] = t_par0.elapsed();
+        }
+    } else {
+        for func in &mut module.functions {
+            if show_t {
+                let t0 = std::time::Instant::now();
+                promote_inlined_inout_ptrs(func);
+                dt[0] += t0.elapsed();
+                let t1 = std::time::Instant::now();
+                fuse_temp_composite_locals(func);
+                dt[1] += t1.elapsed();
+                let t2 = std::time::Instant::now();
+                sroa_non_escaping_composites(func);
+                dt[2] += t2.elapsed();
+                let t3 = std::time::Instant::now();
+                sroa_flat_struct_vecs(func);
+                dt[3] += t3.elapsed();
+                let t4 = std::time::Instant::now();
+                simplify_constants(func);
+                dt[4] += t4.elapsed();
+                let t5 = std::time::Instant::now();
+                hoist_loop_accumulator_masks(func);
+                dt[5] += t5.elapsed();
+                let t6 = std::time::Instant::now();
+                lower_nonneg_div_rem(func);
+                dt[6] += t6.elapsed();
+                let t7 = std::time::Instant::now();
+                if_convert_pure_diamonds(func);
+                dt[7] += t7.elapsed();
+                let t8 = std::time::Instant::now();
+                crate::ssa_opt::optimize_function_ssa(func);
+                dt[8] += t8.elapsed();
+            } else {
+                opt_one(func);
+            }
         }
     }
     if show_t {

@@ -11,6 +11,7 @@
 import std::dom
 import std::dom_ui
 import std::dom_charts
+import std::dom_chat
 
 pub fn apply_theme(mode: Str) -> i64 {
     let next = if str_eq(mode, "light") == 1 { "light" } else { "dark" }
@@ -49,7 +50,7 @@ pub fn render_tab() -> i64 {
     let _ = dom::set_class("#tab-dx", "active", str_eq(t, "dx"))
     if str_eq(t, "sec") == 1 {
         let c = dom_ui::callout("ok", "Strict CSP (script-src 'self' 'wasm-unsafe-eval'; style-src 'self'), automatic CSRF headers, XSS-safe DOM builders, and TLA+-verified arena isolation.")
-        let kv = "<div class=\"tk-kv-list\"><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Inline JS / CSS</span><span class=\"tk-kv-v\">0 bytes (strict CSP)</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Auth &amp; Session</span><span class=\"tk-kv-v\">Argon2id + HttpOnly JWT</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Formal Proofs</span><span class=\"tk-kv-v\">16 TLA+ specs · 22 kills</span></div></div>"
+        let kv = "<div class=\"tk-kv-list\"><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Inline JS / CSS</span><span class=\"tk-kv-v\">0 bytes (strict CSP)</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Auth &amp; Session</span><span class=\"tk-kv-v\">Argon2id + HttpOnly JWT</span></div><div class=\"tk-kv-row\"><span class=\"tk-kv-k\">Formal Proofs</span><span class=\"tk-kv-v\">25 TLA+ specs · 43 kills</span></div></div>"
         let _ = dom::set_html("#tab-body", f"{c}{kv}")
     } else if str_eq(t, "dx") == 1 {
         let c = dom_ui::callout("info", "Use std::dom_ui helpers + dom::ui_css() so an agent can ship a dark/light multi-page WASM app in ~150 lines of pure .tek with <10 ms headless tests.")
@@ -68,6 +69,12 @@ pub fn render_cmd_list() -> i64 {
     let _ = dom::html_begin()
     if str_len(q) == 0 || str_contains("overview home architecture", q) == 1 {
         let _ = dom::html_push("<button type=\"button\" class=\"tk-cmd-item\" data-action=\"go\" data-id=\"/overview\"><span>Go to Overview</span><span class=\"tk-cmd-hint\">#/overview</span></button>")
+    }
+    if str_len(q) == 0 || str_contains("chat ai streaming decisions thought markdown fork", q) == 1 {
+        let _ = dom::html_push("<button type=\"button\" class=\"tk-cmd-item\" data-action=\"go\" data-id=\"/chat\"><span>Go to AI Chat &amp; Decisions</span><span class=\"tk-cmd-hint\">#/chat</span></button>")
+    }
+    if str_len(q) == 0 || str_contains("layouts shells sidebar split bento reader kanban", q) == 1 {
+        let _ = dom::html_push("<button type=\"button\" class=\"tk-cmd-item\" data-action=\"go\" data-id=\"/layouts\"><span>Go to Layout Shells</span><span class=\"tk-cmd-hint\">#/layouts</span></button>")
     }
     if str_len(q) == 0 || str_contains("forms controls buttons inputs switches slider", q) == 1 {
         let _ = dom::html_push("<button type=\"button\" class=\"tk-cmd-item\" data-action=\"go\" data-id=\"/controls\"><span>Go to Forms &amp; Controls</span><span class=\"tk-cmd-hint\">#/controls</span></button>")
@@ -98,15 +105,19 @@ pub fn render_cmd_list() -> i64 {
 
 pub fn render_ui() -> i64 {
     let r = dom_ui::route_path(dom::route())
+    let is_chat = str_eq(r, "/chat")
+    let is_lay = str_eq(r, "/layouts")
     let is_ctrl = str_eq(r, "/controls")
     let is_ovl = str_eq(r, "/overlays")
     let is_data = str_eq(r, "/data")
     let is_charts = str_eq(r, "/charts")
     let is_wf = str_eq(r, "/workflows")
     let is_fb = str_eq(r, "/feedback")
-    let is_home = if is_ctrl == 0 && is_ovl == 0 && is_data == 0 && is_charts == 0 && is_wf == 0 && is_fb == 0 { 1 } else { 0 }
+    let is_home = if is_chat == 0 && is_lay == 0 && is_ctrl == 0 && is_ovl == 0 && is_data == 0 && is_charts == 0 && is_wf == 0 && is_fb == 0 { 1 } else { 0 }
 
     let _ = dom::set_class("#nav-overview", "active", is_home)
+    let _ = dom::set_class("#nav-chat", "active", is_chat)
+    let _ = dom::set_class("#nav-layouts", "active", is_lay)
     let _ = dom::set_class("#nav-controls", "active", is_ctrl)
     let _ = dom::set_class("#nav-overlays", "active", is_ovl)
     let _ = dom::set_class("#nav-data", "active", is_data)
@@ -114,13 +125,15 @@ pub fn render_ui() -> i64 {
     let _ = dom::set_class("#nav-workflows", "active", is_wf)
     let _ = dom::set_class("#nav-feedback", "active", is_fb)
     let _ = dom::set_visible("#view-overview", is_home)
+    let _ = dom::set_visible("#view-chat", is_chat)
+    let _ = dom::set_visible("#view-layouts", is_lay)
     let _ = dom::set_visible("#view-controls", is_ctrl)
     let _ = dom::set_visible("#view-overlays", is_ovl)
     let _ = dom::set_visible("#view-data", is_data)
     let _ = dom::set_visible("#view-charts", is_charts)
     let _ = dom::set_visible("#view-workflows", is_wf)
     let _ = dom::set_visible("#view-feedback", is_fb)
-    let crumb = if is_ctrl == 1 { "Forms & Controls" } else if is_ovl == 1 { "Overlays & ⌘K" } else if is_data == 1 { "DataTable & Speed Lab" } else if is_charts == 1 { "Charts & Live SVG" } else if is_wf == 1 { "Kanban & Workflows" } else if is_fb == 1 { "Toasts & Callouts" } else { "Overview" }
+    let crumb = if is_chat == 1 { "AI Chat & Decisions" } else if is_lay == 1 { "Layout Shells" } else if is_ctrl == 1 { "Forms & Controls" } else if is_ovl == 1 { "Overlays & ⌘K" } else if is_data == 1 { "DataTable & GPU Lab" } else if is_charts == 1 { "Charts & Live SVG" } else if is_wf == 1 { "Kanban & Workflows" } else if is_fb == 1 { "Toasts & Callouts" } else { "Overview" }
     let _ = dom::set_text("#crumb", crumb)
 
     let _ = dom::set_visible("#demo-modal", dom::state_get(0))
@@ -435,7 +448,7 @@ pub fn render_wf_chrome() -> i64 {
 }
 
 pub fn render_account_menu() -> i64 {
-    let hd = dom_ui::menu_header("jacobi", "jacobi@tektite.dev · Ed25519", "Owner")
+    let hd = dom_ui::menu_header("demo", "demo@tektite.dev · Ed25519", "Workspace")
     let l1 = dom_ui::menu_label("Workspace")
     let i1 = dom_ui::menu_item("acct", "profile", "Profile & SSH Keys", "G P", 0)
     let i2 = dom_ui::menu_item("acct", "tokens", "API Tokens (JWT)", "G T", 0)
@@ -565,7 +578,7 @@ pub fn mount() -> i64 {
     let _ = dom::str_set(8, "")
     let _ = dom::store_put("ms_tags", "wasm32-wasip2", "1")
     let _ = dom::store_put("ms_tags", "aarch64-darwin", "1")
-    let _ = dom::store_load_json("term", "[{\"id\":\"t1\",\"kind\":\"ok\",\"text\":\"[ok] Tektite Studio WASM runtime booted (0 B arena leak)\"},{\"id\":\"t2\",\"kind\":\"info\",\"text\":\"[info] 16 TLA+ models + 22 mutation kills verified; 50+ UI components ready\"}]")
+    let _ = dom::store_load_json("term", "[{\"id\":\"t1\",\"kind\":\"ok\",\"text\":\"[ok] Tektite Studio WASM runtime booted (0 B arena leak)\"},{\"id\":\"t2\",\"kind\":\"info\",\"text\":\"[info] 25 TLA+ models + 43 mutation kills verified; 55+ UI components ready\"}]")
     let _ = apply_theme(dom::storage_get("studio_theme"))
     let _ = apply_toast_pos(dom::storage_get("studio_tpos"))
     let _ = seed_initial_services()
@@ -586,6 +599,8 @@ pub fn mount() -> i64 {
     let _ = dom::on("#open-cmd-btn", "click", "on_cmd_k")
     let _ = dom::on("#open-cmd2-btn", "click", "on_cmd_k")
     let _ = dom::on("#nav-overview", "click", "on_go_overview")
+    let _ = dom::on("#nav-chat", "click", "on_go_chat")
+    let _ = dom::on("#nav-layouts", "click", "on_go_layouts")
     let _ = dom::on("#nav-controls", "click", "on_go_controls")
     let _ = dom::on("#nav-overlays", "click", "on_go_overlays")
     let _ = dom::on("#nav-data", "click", "on_go_data")
@@ -686,10 +701,30 @@ pub fn mount() -> i64 {
     let _ = dom::on_delegate("#toast-lab-bar", "click", "on_toast_lab")
     let _ = dom::on("#t-custom-form", "submit", "on_custom_toast")
 
+    // AI Chat & Layout Shells
+    let _ = dom::state_set(42, 0)
+    let _ = dom::state_set(43, 0)
+    let _ = dom::state_set(44, 8)
+    let _ = dom::state_set(45, 1)
+    let _ = dom::state_set(46, 1)
+    let _ = dom::state_set(47, 0)
+    let _ = dom::str_set(9, "Compare Tektite SIMD & GPU compute against Rust and Go")
+    let _ = dom::str_set(10, "Checking canonical v0.5.0 benchmark suites in docs/BENCHMARKS.md.\n1. 32 MiB CSV scan via simd::find_all_byte hits 1.25 ms (27.2 GB/s).\n2. 32x50k batch RAG dot via std::gpu hits 3.47 ms (14.3x vs Rust).")
+    let _ = dom::str_set(11, "### Tektite v0.5.0 SIMD & GPU Summary\n\n| Workload | Tektite | Rust | Speedup |\n| :-- | --: | --: | --: |\n| 32 MiB CSV Scan | **1.25 ms** | 15.88 ms | **12.7x** |\n| RAG Batch Dot | **3.47 ms** | 49.76 ms | **14.3x** |\n| Quant Sweep (WGSL) | **1.33 ms** | 6.07 ms | **4.55x** |\n\n```tek\nimport std::simd\nlet hits = simd::find_all_byte(buf, 0, len, 44, out)\n```")
+    let _ = dom::on("#chat-thought-toggle", "click", "on_chat_thought_toggle")
+    let _ = dom::on("#chat-reset-btn", "click", "on_chat_reset")
+    let _ = dom::on_delegate("#chat-starters", "click", "on_chat_action")
+    let _ = dom::on_delegate("#chat-feed", "click", "on_chat_action")
+    let _ = dom::on_delegate("#chat-composer-slot", "click", "on_chat_action")
+    let _ = dom::on_delegate("#layout-tabs", "click", "on_layout_tab")
+    let _ = dom::on("#copy-layout-btn", "click", "on_copy_layout_code")
+
     let _ = dom::state_set(41, -1)
     let _ = hydrate_table_from_url()
     let _ = render_tab()
     let _ = render_cmd_list()
+    let _ = render_chat_view()
+    let _ = render_layouts()
     let _ = render_table()
     let _ = render_vscroll(0)
     let _ = render_df_auto()
@@ -713,6 +748,8 @@ pub fn on_route_change() -> i64 {
     return render_ui()
 }
 pub fn on_go_overview() -> i64 { let _ = dom::navigate("/overview"); return render_ui() }
+pub fn on_go_chat() -> i64 { let _ = dom::navigate("/chat"); return render_ui() }
+pub fn on_go_layouts() -> i64 { let _ = dom::navigate("/layouts"); return render_ui() }
 pub fn on_go_controls() -> i64 { let _ = dom::navigate("/controls"); return render_ui() }
 pub fn on_go_overlays() -> i64 { let _ = dom::navigate("/overlays"); return render_ui() }
 pub fn on_go_data() -> i64 { let _ = dom::navigate("/data"); return render_ui() }
@@ -888,7 +925,7 @@ pub fn on_term_submit() -> i64 {
     if str_eq(cmd, "help") == 1 {
         let _ = dom::store_put("term", f"t{seq + 1}", f"{{\"id\":\"t{seq + 1}\",\"kind\":\"ok\",\"text\":\"Commands: help | status | theme | clear\"}}")
     } else if str_eq(cmd, "status") == 1 {
-        let _ = dom::store_put("term", f"t{seq + 1}", f"{{\"id\":\"t{seq + 1}\",\"kind\":\"ok\",\"text\":\"epolld=healthy sse_subs=500 wasm_heap_leak=0B tla_models=16\"}}")
+        let _ = dom::store_put("term", f"t{seq + 1}", f"{{\"id\":\"t{seq + 1}\",\"kind\":\"ok\",\"text\":\"epolld=healthy sse_subs=500 wasm_heap_leak=0B tla_models=25\"}}")
     } else if str_eq(cmd, "theme") == 1 {
         let _ = on_toggle_theme()
         let _ = dom::store_put("term", f"t{seq + 1}", f"{{\"id\":\"t{seq + 1}\",\"kind\":\"ok\",\"text\":\"Toggled Obsidian Dark / Pumice Light theme.\"}}")
@@ -1873,6 +1910,220 @@ pub fn on_bench_1k_loaded(json_arr: Str) -> i64 {
     return dom::toast("ok", msg, 5200)
 }
 
+pub fn on_gpu_bench_done(json_str: Str) -> i64 {
+    let mode = dom::json_get(json_str, "mode")
+    let adapter = dom::json_get(json_str, "adapter")
+    let n = dom::json_get(json_str, "n")
+    let cpu_ms = dom::json_get(json_str, "cpu_ms")
+    let gpu_ms = dom::json_get(json_str, "gpu_ms")
+    let parity = dom::json_get(json_str, "parity")
+    let msg = if str_eq(mode, "webgpu") == 1 {
+        f"WebGPU WGSL ({adapter}): {n} elems · GPU {gpu_ms} ms vs CPU {cpu_ms} ms · parity={parity}"
+    } else {
+        f"Browser CPU Fallback ({adapter}): {n} elems · Float32 SAXPY {cpu_ms} ms · parity={parity}"
+    }
+    let _ = dom::set_visible("#gpu-bench-result", 1)
+    let _ = dom::set_text("#gpu-bench-result", msg)
+    let _ = dom::set_text("#kpi-bench", if str_eq(mode, "webgpu") == 1 { f"{gpu_ms} ms GPU" } else { f"{cpu_ms} ms CPU" })
+    return dom::toast("ok", msg, 4800)
+}
+
+pub fn render_chat_view() -> i64 {
+    let streaming = dom::state_get(42)
+    let branch = dom::state_get(45)
+    let show_th = dom::state_get(46)
+    let prompt = dom::str_get(9)
+    let thought_txt = dom::str_get(10)
+    let body_raw = dom::str_get(11)
+
+    let _ = dom::set_text("#chat-thought-toggle", if show_th != 0 { "Thoughts: Open" } else { "Thoughts: Collapsed" })
+    let _ = dom::set_text("#chat-status-pill", if streaming != 0 { "Streaming · WASM" } else { "Idle · Pure WASM" })
+
+    let s1 = dom_chat::starter_chip("mvs", "Explain MVS & Contracts", "Decidable where/ensures checks")
+    let s2 = dom_chat::starter_chip("simd", "Compare SIMD & GPU", "AVX-512, NEON, Vulkan WGSL")
+    let s3 = dom_chat::starter_chip("dec", "Simulate Decision Route", "Calibrated System One scores")
+    let _ = dom::set_html("#chat-starters", f"{s1}{s2}{s3}")
+
+    let u_msg = dom_chat::msg_user("u1", prompt, "")
+    let th_lbl = if streaming != 0 { "Thinking..." } else { "Thought process" }
+    let th_html = dom_chat::thought_block("a1", th_lbl, thought_txt, show_th, streaming)
+    let active_raw = if branch == 2 && streaming == 0 {
+        "### Branch 2 — Compiler & Footprint Focus\n\n- **Incremental check:** `1.59 ms` warm BLAKE3 check (**27.5x** faster than `cargo check`)\n- **Standalone ELF:** `14.1 KB` zero-runtime binary with empty `PATH`\n- **Formal proofs:** `25` TLA+ specs + `43` mutation kills via `everystate`\n\n```tek\ntotal\npub fn clamp(x: i64, hi: i64) -> i64\n    where hi >= 1\n    ensures result >= 0 && result < hi\n{ if x < 0 { return 0 }; if x >= hi { return hi - 1 }; return x }\n```"
+    } else {
+        body_raw
+    }
+    let body_html = dom_chat::render_markdown(active_raw)
+    let tool_html = dom_chat::tool_card("tc1", "bench_lookup", "ok", "{\"suite\":\"simd_gpu_large\",\"version\":\"0.5.0\"}", "csv_32mb=1.25ms rag_dot=3.47ms quant_wgsl=1.33ms")
+    let br_html = dom_chat::branch_nav("a1", branch, 2)
+    let model_lbl = if branch == 2 { "tektite-reasoner · branch 2" } else { "tektite-reasoner · v0.5.0" }
+    let a_msg = dom_chat::msg_assistant("a1", model_lbl, "0 B leak", th_html, body_html, tool_html, br_html, active_raw, streaming)
+    let _ = dom::html_begin()
+    let _ = dom::html_push(u_msg)
+    let _ = dom::html_push(a_msg)
+    let _ = dom::html_patch("#chat-feed")
+
+    let comp = dom_chat::composer("chat-prompt-input", "Ask about MVS, SIMD, GPU, or click a starter...", "chat_send", "chat_stop", streaming, "<span class=\"tk-chat-meta\">std::dom_chat · local demo</span>", "")
+    let _ = dom::set_html("#chat-composer-slot", comp)
+
+    let b1 = dom_chat::decision_bar("gpu_vulkan_wgsl", 74, 1)
+    let b2 = dom_chat::decision_bar("cpu_simd_rayon", 21, 0)
+    let b3 = dom_chat::decision_bar("scalar_fallback", 5, 0)
+    let dcard = dom_chat::decision_card("Compute Backend Router", "systemone-v1 · calibrated", "gpu_vulkan_wgsl", 74, f"{b1}{b2}{b3}")
+    let _ = dom::set_html("#chat-decision-slot", dcard)
+
+    let schema_raw = "{\n  \"name\": \"compute_route\",\n  \"choices\": [\"gpu_vulkan_wgsl\", \"cpu_simd_rayon\", \"scalar_fallback\"],\n  \"calibrated\": true,\n  \"max_latency_ms\": 5\n}"
+    let _ = dom::set_html("#chat-json-slot", dom_chat::highlight_json(schema_raw))
+    return 0
+}
+
+pub fn start_chat_stream(prompt: Str) -> i64 {
+    let old_tid = dom::state_get(43)
+    if old_tid > 0 { let _ = dom::clear_timer(old_tid) }
+    let _ = dom::str_set(9, prompt)
+    let _ = dom::str_set(10, "")
+    let _ = dom::str_set(11, "")
+    let _ = dom::state_set(42, 1)
+    let _ = dom::state_set(44, 0)
+    let _ = dom::state_set(45, 1)
+    let tid = dom::set_interval(55, "on_chat_stream_tick")
+    let _ = dom::state_set(43, tid)
+    let _ = render_chat_view()
+    return dom::scroll_bottom("#chat-feed", 0)
+}
+
+pub fn on_chat_stream_tick() -> i64 {
+    let step = dom::state_get(44) + 1
+    let _ = dom::state_set(44, step)
+    if step == 1 {
+        let _ = dom::str_set(10, "Inspecting request + verifying decidable bounds...")
+    } else if step == 2 {
+        let _ = dom::str_set(10, "Inspecting request + verifying decidable bounds...\nSelecting zero-GC MVS + portable SIMD/GPU facts.")
+    } else if step == 3 {
+        let _ = dom::str_set(11, "### Streaming Pure-WASM Response\n\n")
+    } else if step == 4 {
+        let _ = dom::str_set(11, "### Streaming Pure-WASM Response\n\nRendered via `dom::html_patch` keyed DOM morphing with **0 B arena leak**.\n\n")
+    } else if step == 5 {
+        let _ = dom::str_set(11, "### Streaming Pure-WASM Response\n\nRendered via `dom::html_patch` keyed DOM morphing with **0 B arena leak**.\n\n| Metric | Value |\n| :-- | --: |\n| Warm Check | **1.59 ms** |\n| Standalone ELF | **14.1 KB** |\n\n")
+    } else {
+        let _ = dom::str_set(11, "### Streaming Pure-WASM Response\n\nRendered via `dom::html_patch` keyed DOM morphing with **0 B arena leak**.\n\n| Metric | Value |\n| :-- | --: |\n| Warm Check | **1.59 ms** |\n| Standalone ELF | **14.1 KB** |\n\n```tek\nimport std::openai\nlet _ = dom::html_patch(\"#chat-feed\")\n```")
+        let tid = dom::state_get(43)
+        if tid > 0 { let _ = dom::clear_timer(tid) }
+        let _ = dom::state_set(43, 0)
+        let _ = dom::state_set(42, 0)
+    }
+    let _ = render_chat_view()
+    return dom::scroll_bottom("#chat-feed", 1)
+}
+
+pub fn on_chat_thought_toggle() -> i64 {
+    let next = if dom::state_get(46) != 0 { 0 } else { 1 }
+    let _ = dom::state_set(46, next)
+    return render_chat_view()
+}
+
+pub fn on_chat_reset() -> i64 {
+    let tid = dom::state_get(43)
+    if tid > 0 { let _ = dom::clear_timer(tid) }
+    let _ = dom::state_set(43, 0)
+    let _ = dom::state_set(42, 0)
+    let _ = dom::state_set(45, 1)
+    let _ = dom::str_set(9, "Compare Tektite SIMD & GPU compute against Rust and Go")
+    let _ = dom::str_set(10, "Checking canonical v0.5.0 benchmark suites in docs/BENCHMARKS.md.\n1. 32 MiB CSV scan via simd::find_all_byte hits 1.25 ms (27.2 GB/s).\n2. 32x50k batch RAG dot via std::gpu hits 3.47 ms (14.3x vs Rust).")
+    let _ = dom::str_set(11, "### Tektite v0.5.0 SIMD & GPU Summary\n\n| Workload | Tektite | Rust | Speedup |\n| :-- | --: | --: | --: |\n| 32 MiB CSV Scan | **1.25 ms** | 15.88 ms | **12.7x** |\n| RAG Batch Dot | **3.47 ms** | 49.76 ms | **14.3x** |\n| Quant Sweep (WGSL) | **1.33 ms** | 6.07 ms | **4.55x** |\n\n```tek\nimport std::simd\nlet hits = simd::find_all_byte(buf, 0, len, 44, out)\n```")
+    return render_chat_view()
+}
+
+pub fn on_chat_action() -> i64 {
+    let act = dom::event_action()
+    let id = dom::event_id()
+    if str_eq(act, "starter") == 1 {
+        let p = if str_eq(id, "mvs") == 1 {
+            "Explain Mutable Value Semantics and decidable contracts"
+        } else if str_eq(id, "dec") == 1 {
+            "Route this workload using std::decisions calibrated scores"
+        } else {
+            "Compare Tektite SIMD & GPU compute against Rust and Go"
+        }
+        return start_chat_stream(p)
+    }
+    if str_eq(act, "chat_send") == 1 {
+        let txt = dom::value("#chat-prompt-input")
+        if str_len(txt) == 0 { return dom::toast("info", "Type a prompt or click a starter chip.", 2000) }
+        let _ = dom::set_value("#chat-prompt-input", "")
+        return start_chat_stream(txt)
+    }
+    if str_eq(act, "chat_stop") == 1 {
+        let tid = dom::state_get(43)
+        if tid > 0 { let _ = dom::clear_timer(tid) }
+        let _ = dom::state_set(43, 0)
+        let _ = dom::state_set(42, 0)
+        let _ = render_chat_view()
+        return dom::toast("info", "Stopped live stream.", 1800)
+    }
+    if str_eq(act, "branch_prev") == 1 {
+        let _ = dom::state_set(45, 1)
+        return render_chat_view()
+    }
+    if str_eq(act, "branch_next") == 1 || str_eq(act, "fork_msg") == 1 || str_eq(act, "regen_msg") == 1 {
+        let next = if dom::state_get(45) == 1 { 2 } else { 1 }
+        let _ = dom::state_set(45, next)
+        let _ = render_chat_view()
+        return dom::toast("ok", f"Switched to branch {next} / 2.", 2000)
+    }
+    return 0
+}
+
+pub fn render_layouts() -> i64 {
+    let idx = dom::state_get(47)
+    var i = 0
+    while i < 6 {
+        let _ = dom::set_class(f"#ltab-{i}", "active", if i == idx { 1 } else { 0 })
+        i = i + 1
+    }
+    var html = ""
+    var code = ""
+    if idx == 1 {
+        html = dom_ui::layout_split("<div class=\"tk-panel\"><strong>Editor / Query</strong><p class=\"tk-field-help\">Resizable split left pane.</p></div>", "<div class=\"tk-panel\"><strong>Live Output</strong><p class=\"tk-field-help\">Synced inspector pane.</p></div>")
+        code = "import std::dom_ui\nlet body = dom_ui::layout_split(editor_html, preview_html)"
+    } else if idx == 2 {
+        let c1 = dom_ui::bento_cell(2, "<strong>Throughput</strong><div class=\"tk-kpi-val\">598M/s</div>")
+        let c2 = dom_ui::bento_cell(1, "<strong>ELF</strong><div class=\"tk-kpi-val\">14.1 KB</div>")
+        let c3 = dom_ui::bento_cell(1, "<strong>Check</strong><div class=\"tk-kpi-val\">1.59 ms</div>")
+        let c4 = dom_ui::bento_cell(2, "<strong>Verification</strong><div class=\"tk-kpi-val\">25 TLA+</div>")
+        html = dom_ui::layout_bento(f"{c1}{c2}{c3}{c4}")
+        code = "let grid = dom_ui::layout_bento(f\"{dom_ui::bento_cell(2, a)}{dom_ui::bento_cell(1, b)}\")"
+    } else if idx == 3 {
+        html = dom_ui::layout_reader("<div class=\"tk-panel\"><strong>68ch Reading Surface</strong><p class=\"tk-field-help\">Long-form prose constrained to optimal measure alongside sticky outline navigation.</p></div>", "<div class=\"tk-panel\"><strong>Outline</strong><div class=\"tk-field-help\">Overview · Contracts · SIMD</div></div>")
+        code = "let doc = dom_ui::layout_reader(article_html, toc_html)"
+    } else if idx == 4 {
+        let k1 = dom_ui::kanban_col("Queued", 2, "todo", "<div class=\"tk-kb-card\">WASM Studio</div><div class=\"tk-kb-card\">WebGPU Lab</div>")
+        let k2 = dom_ui::kanban_col("Shipped", 1, "done", "<div class=\"tk-kb-card\">v0.5.0 Release</div>")
+        html = dom_ui::layout_kanban(f"{k1}{k2}")
+        code = "let board = dom_ui::layout_kanban(f\"{dom_ui::kanban_col(\\\"Todo\\\", 2, \\\"todo\\\", cards)}\")"
+    } else if idx == 5 {
+        html = dom_ui::layout_chat("<div class=\"tk-panel\"><strong>Threads</strong><div class=\"tk-field-help\">#1 SIMD · #2 MVS</div></div>", "<strong>AI Assistant</strong>", "<div class=\"tk-panel\">Streaming message feed</div>", "<div class=\"tk-panel\">Composer dock</div>")
+        code = "let app = dom_ui::layout_chat(sidebar_html, header_html, feed_html, composer_html)"
+    } else {
+        html = dom_ui::layout_sidebar("<div class=\"tk-top-left\"><strong>AppShell</strong></div>", "<div class=\"tk-stack\"><span class=\"tk-tag tk-tag-open\">Overview</span><span class=\"tk-tag\">Metrics</span></div>", "<div class=\"tk-panel\"><strong>Main Workspace</strong><p class=\"tk-field-help\">Sticky topbar + 240px sidebar + responsive main panel.</p></div>")
+        code = "let app = dom_ui::layout_sidebar(topbar_html, sidebar_html, main_html)"
+    }
+    let _ = dom::set_html("#layout-stage", html)
+    let _ = dom::set_text("#layout-code", code)
+    return 0
+}
+
+pub fn on_layout_tab() -> i64 {
+    let id = dom::event_id()
+    let idx = parse_pos_i64(id)
+    let _ = dom::state_set(47, if idx >= 0 && idx < 6 { idx } else { 0 })
+    return render_layouts()
+}
+
+pub fn on_copy_layout_code() -> i64 {
+    let _ = dom::copy_text(dom::get_text("#layout-code"))
+    return dom::toast("ok", "Copied layout shell snippet.", 2200)
+}
+
 test "component_studio_kitchen_sink_headless" {
     let _ = dom::reset()
     let _ = mount()
@@ -1944,7 +2195,7 @@ test "component_studio_kitchen_sink_headless" {
     let _ = on_kanban_drop()
     assert_eq(str_eq(dom::store_field("kanban", "k2", "lane"), "done"), 1)
     assert_eq(on_open_acct(), 1)
-    assert(str_contains(dom::get_html("#acct-menu"), "jacobi@tektite.dev") == 1)
+    assert(str_contains(dom::get_html("#acct-menu"), "demo@tektite.dev") == 1)
     let _ = dom::set_event("rsel", "mesh")
     let _ = on_rich_sel_pick()
     assert(str_contains(dom::get_text("#rich-sel-label"), "Mesh") == 1)
@@ -1953,7 +2204,20 @@ test "component_studio_kitchen_sink_headless" {
     assert_eq(dom::state_get(32), 5)
     let _ = dom::set_value("#term-input", "status")
     let _ = on_term_submit()
-    assert(str_contains(dom::get_html("#term-body"), "tla_models=16") == 1)
+    assert(str_contains(dom::get_html("#term-body"), "tla_models=25") == 1)
+
+    // Verify AI Chat & Decisions (`std::dom_chat`), 6 Layout Shells (`std::dom_ui::layout_*`), and WebGPU callback
+    assert(str_contains(dom::get_html("#chat-feed"), "tk-chat-tbl") == 1)
+    assert(str_contains(dom::get_html("#chat-decision-slot"), "gpu_vulkan_wgsl") == 1)
+    assert(str_contains(dom::get_html("#chat-json-slot"), "tk-hl-key") == 1)
+    let _ = dom::set_event("branch_next", "a1")
+    let _ = on_chat_action()
+    assert_eq(dom::state_get(45), 2)
+    let _ = dom::set_event("ltab", "2")
+    let _ = on_layout_tab()
+    assert(str_contains(dom::get_html("#layout-stage"), "598M/s") == 1)
+    let _ = on_gpu_bench_done("{\"mode\":\"webgpu\",\"adapter\":\"TestGPU\",\"n\":262144,\"cpu_ms\":1.2,\"gpu_ms\":0.4,\"parity\":\"ok\"}")
+    assert(str_contains(dom::get_text("#gpu-bench-result"), "TestGPU") == 1)
 
     // Verify Power-User DataGrid: SVG sort/expand, latency micro-bar, Master Select-All, Region Facet, Density, Columns Popover
     assert(str_contains(dom::get_html("#dt-body"), "tk-lat-bar") == 1)

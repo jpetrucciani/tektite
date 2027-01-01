@@ -144,6 +144,14 @@ fn is_wasm_mem_intrinsic(name: &str) -> bool {
             | "mem_store_f64"
             | "mem_str_slice"
             | "mem_alloc"
+            | "ptr_get"
+            | "ptr_get_i64"
+            | "ptr_set"
+            | "ptr_set_i64"
+            | "ptr_get_u8"
+            | "ptr_set_u8"
+            | "ptr_get_f64"
+            | "ptr_set_f64"
     )
 }
 
@@ -1638,6 +1646,65 @@ fn emit_inst(
                                 "mem_store_i64" => body.extend_from_slice(&[0x37, 0x00, 0x00]),
                                 "mem_store_f64" => body.extend_from_slice(&[0x39, 0x00, 0x00]),
                                 _ => {}
+                            }
+                            if let Some(d) = dst
+                                && let Some(&sd) = vreg_map.get(d)
+                            {
+                                body.push(0x42);
+                                push_sleb(body, 0);
+                                body.push(0x21);
+                                push_uleb(body, sd as u64);
+                            }
+                        }
+                    }
+                    "ptr_get" | "ptr_get_i64" | "ptr_get_u8" | "ptr_get_f64" => {
+                        if let (Some(a0), Some(a1), Some(d)) = (args.first(), args.get(1), dst)
+                            && let (Some(&s0), Some(&s1), Some(&sd)) =
+                                (vreg_map.get(a0), vreg_map.get(a1), vreg_map.get(d))
+                        {
+                            body.push(0x20); // local.get ptr
+                            push_uleb(body, s0 as u64);
+                            body.push(0x20); // local.get idx
+                            push_uleb(body, s1 as u64);
+                            if callee.as_str() != "ptr_get_u8" {
+                                body.push(0x42); // i64.const 3
+                                push_sleb(body, 3);
+                                body.push(0x86); // i64.shl
+                            }
+                            body.push(0x7C); // i64.add
+                            body.push(0xA7); // i32.wrap_i64
+                            match callee.as_str() {
+                                "ptr_get_u8" => body.extend_from_slice(&[0x31, 0x00, 0x00]),
+                                "ptr_get_f64" => body.extend_from_slice(&[0x2B, 0x00, 0x00]),
+                                _ => body.extend_from_slice(&[0x29, 0x00, 0x00]),
+                            }
+                            body.push(0x21); // local.set dst
+                            push_uleb(body, sd as u64);
+                        }
+                    }
+                    "ptr_set" | "ptr_set_i64" | "ptr_set_u8" | "ptr_set_f64" => {
+                        if let (Some(a0), Some(a1), Some(a2)) =
+                            (args.first(), args.get(1), args.get(2))
+                            && let (Some(&s0), Some(&s1), Some(&s2)) =
+                                (vreg_map.get(a0), vreg_map.get(a1), vreg_map.get(a2))
+                        {
+                            body.push(0x20); // local.get ptr
+                            push_uleb(body, s0 as u64);
+                            body.push(0x20); // local.get idx
+                            push_uleb(body, s1 as u64);
+                            if callee.as_str() != "ptr_set_u8" {
+                                body.push(0x42); // i64.const 3
+                                push_sleb(body, 3);
+                                body.push(0x86); // i64.shl
+                            }
+                            body.push(0x7C); // i64.add
+                            body.push(0xA7); // i32.wrap_i64
+                            body.push(0x20); // local.get val
+                            push_uleb(body, s2 as u64);
+                            match callee.as_str() {
+                                "ptr_set_u8" => body.extend_from_slice(&[0x3C, 0x00, 0x00]),
+                                "ptr_set_f64" => body.extend_from_slice(&[0x39, 0x00, 0x00]),
+                                _ => body.extend_from_slice(&[0x37, 0x00, 0x00]),
                             }
                             if let Some(d) = dst
                                 && let Some(&sd) = vreg_map.get(d)

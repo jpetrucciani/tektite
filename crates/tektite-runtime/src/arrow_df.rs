@@ -329,6 +329,32 @@ impl<T: Copy + Default> NumericColumn<T> {
         }
     }
 
+    pub fn extend_nonnull_slice(&mut self, slice: &[T]) {
+        let start = self.values.len();
+        self.values.extend_from_slice(slice);
+        if let Some(bm) = &mut self.validity {
+            let end = start + slice.len();
+            let need_bytes = end.div_ceil(8);
+            if bm.len() < need_bytes {
+                bm.resize(need_bytes, 0);
+            }
+            let mut i = start;
+            while i < end && (i & 7) != 0 {
+                bm[i >> 3] |= 1u8 << (i & 7);
+                i += 1;
+            }
+            let full_end = end & !7;
+            if i < full_end {
+                bm[(i >> 3)..(full_end >> 3)].fill(0xFF);
+                i = full_end;
+            }
+            while i < end {
+                bm[i >> 3] |= 1u8 << (i & 7);
+                i += 1;
+            }
+        }
+    }
+
     pub fn push_null(&mut self) {
         let idx = self.values.len();
         self.values.push(T::default());
@@ -1026,20 +1052,34 @@ impl ColumnarTable {
     /// Materialize rows by index vector (used after selection-vector filtering or joins).
     #[must_use]
     pub fn take_rows(&self, indices: &[usize]) -> Self {
-        let mut columns = Vec::with_capacity(self.columns.len());
-        for (name, col) in &self.columns {
-            columns.push((name.clone(), col.take_indices(indices)));
-        }
+        let columns = if indices.len() >= 4096 && self.columns.len() >= 2 {
+            self.columns
+                .par_iter()
+                .map(|(name, col)| (name.clone(), col.take_indices(indices)))
+                .collect()
+        } else {
+            self.columns
+                .iter()
+                .map(|(name, col)| (name.clone(), col.take_indices(indices)))
+                .collect()
+        };
         Self { columns }
     }
 
     /// Materialize rows by optional index vector (emitting nulls for `None`, used in outer joins).
     #[must_use]
     pub fn take_opt_rows(&self, indices: &[Option<usize>]) -> Self {
-        let mut columns = Vec::with_capacity(self.columns.len());
-        for (name, col) in &self.columns {
-            columns.push((name.clone(), col.take_opt_indices(indices)));
-        }
+        let columns = if indices.len() >= 4096 && self.columns.len() >= 2 {
+            self.columns
+                .par_iter()
+                .map(|(name, col)| (name.clone(), col.take_opt_indices(indices)))
+                .collect()
+        } else {
+            self.columns
+                .iter()
+                .map(|(name, col)| (name.clone(), col.take_opt_indices(indices)))
+                .collect()
+        };
         Self { columns }
     }
 
@@ -1175,19 +1215,26 @@ impl ColumnarTable {
             row_groups_pruned: total_rgs - kept_rgs.len(),
         };
 
-        let mut builder = builder.with_row_groups(kept_rgs);
-        if let Some(cols) = projected_cols {
-            let mut indices = Vec::new();
-            for c in cols {
-                if let Ok(idx) = arrow_schema.index_of(c) {
-                    indices.push(idx);
+        let table = if kept_rgs.len() >= 2 {
+            let proj_owned: Option<Vec<String>> =
+                projected_cols.map(|cs| cs.iter().map(|s| (*s).to_string()).collect());
+            drop(builder);
+            read_parquet_file_parallel(path, proj_owned.as_deref(), Some(&kept_rgs), 0)?
+        } else {
+            let mut builder = builder.with_row_groups(kept_rgs);
+            if let Some(cols) = projected_cols {
+                let mut indices = Vec::new();
+                for c in cols {
+                    if let Ok(idx) = arrow_schema.index_of(c) {
+                        indices.push(idx);
+                    }
                 }
+                let mask = parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), indices);
+                builder = builder.with_projection(mask);
             }
-            let mask = parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), indices);
-            builder = builder.with_projection(mask);
-        }
-        let reader = builder.build()?;
-        let table = collect_batches(reader)?;
+            let reader = builder.build()?;
+            collect_batches(reader)?
+        };
         Ok((table, stats))
     }
 
@@ -1215,24 +1262,9 @@ impl ColumnarTable {
         path: &Path,
         projected_cols: Option<&[&str]>,
     ) -> Result<Self, DataFrameError> {
-        let file = File::open(path)?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
-        let arrow_schema = builder.schema().clone();
-
-        let reader = if let Some(cols) = projected_cols {
-            let mut indices = Vec::new();
-            for c in cols {
-                if let Ok(idx) = arrow_schema.index_of(c) {
-                    indices.push(idx);
-                }
-            }
-            let mask = parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), indices);
-            builder.with_projection(mask).build()?
-        } else {
-            builder.build()?
-        };
-
-        collect_batches(reader)
+        let proj_owned: Option<Vec<String>> =
+            projected_cols.map(|cs| cs.iter().map(|s| (*s).to_string()).collect());
+        read_parquet_file_parallel(path, proj_owned.as_deref(), None, 0)
     }
 }
 
@@ -1439,6 +1471,148 @@ pub fn edit_parquet_file(
     })
 }
 
+pub(super) fn read_parquet_file_parallel(
+    path: &Path,
+    projected_cols: Option<&[String]>,
+    row_groups: Option<&[usize]>,
+    max_rows: usize,
+) -> Result<ColumnarTable, DataFrameError> {
+    let meta = std::fs::metadata(path)?;
+    // For files <= 128 MiB, read once into an Arc-backed `bytes::Bytes` buffer so
+    // parallel row-group decoders share memory with zero per-thread open/seek overhead.
+    if meta.len() <= 128 * 1024 * 1024 {
+        let data = std::fs::read(path)?;
+        return read_parquet_bytes_parallel(
+            bytes::Bytes::from(data),
+            projected_cols,
+            row_groups,
+            max_rows,
+        );
+    }
+    let file = File::open(path)?;
+    let mut builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let arrow_schema = builder.schema().clone();
+    let total_rgs = builder.metadata().num_row_groups();
+    let kept: Vec<usize> = match row_groups {
+        Some(rgs) => rgs.to_vec(),
+        None => (0..total_rgs).collect(),
+    };
+    if kept.len() >= 2 && max_rows == 0 {
+        let proj_indices: Option<Vec<usize>> = projected_cols.map(|cols| {
+            cols.iter()
+                .filter_map(|c| arrow_schema.index_of(c).ok())
+                .collect()
+        });
+        drop(builder);
+        let rg_batches: Result<Vec<Vec<RecordBatch>>, DataFrameError> = kept
+            .into_par_iter()
+            .map(|rg_idx| {
+                let f = File::open(path)?;
+                let mut b = ParquetRecordBatchReaderBuilder::try_new(f)?;
+                b = b.with_row_groups(vec![rg_idx]);
+                if let Some(ref indices) = proj_indices {
+                    let mask = parquet::arrow::ProjectionMask::roots(
+                        b.parquet_schema(),
+                        indices.iter().copied(),
+                    );
+                    b = b.with_projection(mask);
+                }
+                let r = b.build()?;
+                let mut out = Vec::new();
+                for batch in r {
+                    out.push(batch?);
+                }
+                Ok(out)
+            })
+            .collect();
+        let all_batches: Vec<Result<RecordBatch, arrow_schema::ArrowError>> = rg_batches?
+            .into_iter()
+            .flat_map(|v| v.into_iter().map(Ok))
+            .collect();
+        return collect_record_batch_iter(all_batches, None);
+    }
+    if row_groups.is_some() {
+        builder = builder.with_row_groups(kept);
+    }
+    if let Some(cols) = projected_cols {
+        let indices: Vec<usize> = cols
+            .iter()
+            .filter_map(|c| arrow_schema.index_of(c).ok())
+            .collect();
+        let mask = parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), indices);
+        builder = builder.with_projection(mask);
+    }
+    if max_rows > 0 {
+        builder = builder.with_limit(max_rows);
+    }
+    let reader = builder.build()?;
+    collect_batches_limited(reader, if max_rows > 0 { Some(max_rows) } else { None })
+}
+
+pub(super) fn read_parquet_bytes_parallel(
+    buf: bytes::Bytes,
+    projected_cols: Option<&[String]>,
+    row_groups: Option<&[usize]>,
+    max_rows: usize,
+) -> Result<ColumnarTable, DataFrameError> {
+    let mut builder = ParquetRecordBatchReaderBuilder::try_new(buf.clone())?;
+    let arrow_schema = builder.schema().clone();
+    let total_rgs = builder.metadata().num_row_groups();
+    let kept: Vec<usize> = match row_groups {
+        Some(rgs) => rgs.to_vec(),
+        None => (0..total_rgs).collect(),
+    };
+    if kept.len() >= 2 && max_rows == 0 {
+        let proj_indices: Option<Vec<usize>> = projected_cols.map(|cols| {
+            cols.iter()
+                .filter_map(|c| arrow_schema.index_of(c).ok())
+                .collect()
+        });
+        drop(builder);
+        let rg_batches: Result<Vec<Vec<RecordBatch>>, DataFrameError> = kept
+            .into_par_iter()
+            .map(|rg_idx| {
+                let mut b = ParquetRecordBatchReaderBuilder::try_new(buf.clone())?;
+                b = b.with_row_groups(vec![rg_idx]);
+                if let Some(ref indices) = proj_indices {
+                    let mask = parquet::arrow::ProjectionMask::roots(
+                        b.parquet_schema(),
+                        indices.iter().copied(),
+                    );
+                    b = b.with_projection(mask);
+                }
+                let r = b.build()?;
+                let mut out = Vec::new();
+                for batch in r {
+                    out.push(batch?);
+                }
+                Ok(out)
+            })
+            .collect();
+        let all_batches: Vec<Result<RecordBatch, arrow_schema::ArrowError>> = rg_batches?
+            .into_iter()
+            .flat_map(|v| v.into_iter().map(Ok))
+            .collect();
+        return collect_record_batch_iter(all_batches, None);
+    }
+    if row_groups.is_some() {
+        builder = builder.with_row_groups(kept);
+    }
+    if let Some(cols) = projected_cols {
+        let indices: Vec<usize> = cols
+            .iter()
+            .filter_map(|c| arrow_schema.index_of(c).ok())
+            .collect();
+        let mask = parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), indices);
+        builder = builder.with_projection(mask);
+    }
+    if max_rows > 0 {
+        builder = builder.with_limit(max_rows);
+    }
+    let reader = builder.build()?;
+    collect_batches_limited(reader, if max_rows > 0 { Some(max_rows) } else { None })
+}
+
 fn collect_batches(
     reader: parquet::arrow::arrow_reader::ParquetRecordBatchReader,
 ) -> Result<ColumnarTable, DataFrameError> {
@@ -1449,6 +1623,16 @@ pub(super) fn collect_batches_limited(
     reader: parquet::arrow::arrow_reader::ParquetRecordBatchReader,
     max_rows: Option<usize>,
 ) -> Result<ColumnarTable, DataFrameError> {
+    collect_record_batch_iter(reader, max_rows)
+}
+
+fn collect_record_batch_iter<I>(
+    reader: I,
+    max_rows: Option<usize>,
+) -> Result<ColumnarTable, DataFrameError>
+where
+    I: IntoIterator<Item = Result<RecordBatch, arrow_schema::ArrowError>>,
+{
     let mut col_names: Vec<String> = Vec::new();
     let mut cols: Vec<Column> = Vec::new();
     let mut kinds: Vec<DataType> = Vec::new();
@@ -1460,27 +1644,27 @@ pub(super) fn collect_batches_limited(
             for f in batch.schema().fields() {
                 col_names.push(f.name().clone());
                 let dt = f.data_type().clone();
-                let nullable = f.is_nullable();
+                // Initialize non-null columns lazily: `push_null()` materializes the validity
+                // bitmap on the first actual null, so zero-null Parquet files skip all bitmap
+                // overhead and hit bulk `memcpy` paths.
                 let col = match &dt {
-                    DataType::Boolean => Column::Bool(NumericColumn::new(nullable)),
+                    DataType::Boolean => Column::Bool(NumericColumn::new(false)),
                     DataType::Int8 | DataType::Int16 | DataType::Int32 => {
-                        Column::I32(NumericColumn::new(nullable))
+                        Column::I32(NumericColumn::new(false))
                     }
-                    DataType::Int64 | DataType::Date64 => Column::I64(NumericColumn::new(nullable)),
+                    DataType::Int64 | DataType::Date64 => Column::I64(NumericColumn::new(false)),
                     DataType::UInt8 | DataType::UInt16 | DataType::UInt32 => {
-                        Column::U32(NumericColumn::new(nullable))
+                        Column::U32(NumericColumn::new(false))
                     }
-                    DataType::UInt64 => Column::U64(NumericColumn::new(nullable)),
-                    DataType::Float32 => Column::F32(NumericColumn::new(nullable)),
-                    DataType::Float64 => Column::F64(NumericColumn::new(nullable)),
-                    DataType::Date32 => Column::Date32(NumericColumn::new(nullable)),
-                    DataType::Timestamp(u, _) => {
-                        Column::Timestamp(*u, NumericColumn::new(nullable))
-                    }
+                    DataType::UInt64 => Column::U64(NumericColumn::new(false)),
+                    DataType::Float32 => Column::F32(NumericColumn::new(false)),
+                    DataType::Float64 => Column::F64(NumericColumn::new(false)),
+                    DataType::Date32 => Column::Date32(NumericColumn::new(false)),
+                    DataType::Timestamp(u, _) => Column::Timestamp(*u, NumericColumn::new(false)),
                     DataType::Decimal128(p, s) => {
-                        Column::Decimal128(*p, *s, NumericColumn::new(nullable))
+                        Column::Decimal128(*p, *s, NumericColumn::new(false))
                     }
-                    _ => Column::Str(Utf8ViewColumn::new(nullable)),
+                    _ => Column::Str(Utf8ViewColumn::new(false)),
                 };
                 kinds.push(dt);
                 cols.push(col);
@@ -1536,11 +1720,11 @@ pub(super) fn collect_batches_limited(
                 }
                 (DataType::Int32, Column::I32(dst)) => {
                     let a = arr.as_any().downcast_ref::<Int32Array>().unwrap();
-                    if !has_nulls && dst.validity.is_none() {
-                        dst.values.extend_from_slice(&a.values()[..take_n]);
+                    if !has_nulls {
+                        dst.extend_nonnull_slice(&a.values()[..take_n]);
                     } else {
                         for i in 0..take_n {
-                            if has_nulls && a.is_null(i) {
+                            if a.is_null(i) {
                                 dst.push_null();
                             } else {
                                 dst.push(a.value(i));
@@ -1550,11 +1734,11 @@ pub(super) fn collect_batches_limited(
                 }
                 (DataType::Int64, Column::I64(dst)) => {
                     let a = arr.as_any().downcast_ref::<Int64Array>().unwrap();
-                    if !has_nulls && dst.validity.is_none() {
-                        dst.values.extend_from_slice(&a.values()[..take_n]);
+                    if !has_nulls {
+                        dst.extend_nonnull_slice(&a.values()[..take_n]);
                     } else {
                         for i in 0..take_n {
-                            if has_nulls && a.is_null(i) {
+                            if a.is_null(i) {
                                 dst.push_null();
                             } else {
                                 dst.push(a.value(i));
@@ -1622,11 +1806,11 @@ pub(super) fn collect_batches_limited(
                 }
                 (DataType::Float32, Column::F32(dst)) => {
                     let a = arr.as_any().downcast_ref::<Float32Array>().unwrap();
-                    if !has_nulls && dst.validity.is_none() {
-                        dst.values.extend_from_slice(&a.values()[..take_n]);
+                    if !has_nulls {
+                        dst.extend_nonnull_slice(&a.values()[..take_n]);
                     } else {
                         for i in 0..take_n {
-                            if has_nulls && a.is_null(i) {
+                            if a.is_null(i) {
                                 dst.push_null();
                             } else {
                                 dst.push(a.value(i));
@@ -1636,11 +1820,11 @@ pub(super) fn collect_batches_limited(
                 }
                 (DataType::Float64, Column::F64(dst)) => {
                     let a = arr.as_any().downcast_ref::<Float64Array>().unwrap();
-                    if !has_nulls && dst.validity.is_none() {
-                        dst.values.extend_from_slice(&a.values()[..take_n]);
+                    if !has_nulls {
+                        dst.extend_nonnull_slice(&a.values()[..take_n]);
                     } else {
                         for i in 0..take_n {
-                            if has_nulls && a.is_null(i) {
+                            if a.is_null(i) {
                                 dst.push_null();
                             } else {
                                 dst.push(a.value(i));
@@ -1805,44 +1989,62 @@ pub enum GenericParquetColKind {
 }
 
 enum GenericColBuf {
-    Bool(Vec<Option<bool>>),
-    I32(Vec<Option<i32>>),
-    I64(Vec<Option<i64>>),
-    U32(Vec<Option<u32>>),
-    U64(Vec<Option<u64>>),
-    F32(Vec<Option<f32>>),
-    F64(Vec<Option<f64>>),
-    Date32(Vec<Option<i32>>),
-    Timestamp(TimeUnit, Vec<Option<i64>>),
-    Decimal128(u8, i8, Vec<Option<i128>>),
-    Str(Vec<Option<String>>),
+    Bool(BooleanBuilder),
+    I32(Int32Builder),
+    I64(Int64Builder),
+    U32(UInt32Builder),
+    U64(UInt64Builder),
+    F32(Float32Builder),
+    F64(Float64Builder),
+    Date32(Date32Builder),
+    Timestamp(TimeUnit, Int64Builder),
+    Decimal128(u8, i8, Decimal128Builder),
+    Str(StringBuilder),
 }
 
 impl GenericColBuf {
     fn len(&self) -> usize {
+        use arrow_array::builder::ArrayBuilder as _;
         match self {
-            Self::Bool(v) => v.len(),
-            Self::I32(v) | Self::Date32(v) => v.len(),
-            Self::I64(v) | Self::Timestamp(_, v) => v.len(),
-            Self::U32(v) => v.len(),
-            Self::U64(v) => v.len(),
-            Self::F32(v) => v.len(),
-            Self::F64(v) => v.len(),
-            Self::Decimal128(_, _, v) => v.len(),
-            Self::Str(v) => v.len(),
+            Self::Bool(b) => b.len(),
+            Self::I32(b) => b.len(),
+            Self::I64(b) | Self::Timestamp(_, b) => b.len(),
+            Self::U32(b) => b.len(),
+            Self::U64(b) => b.len(),
+            Self::F32(b) => b.len(),
+            Self::F64(b) => b.len(),
+            Self::Date32(b) => b.len(),
+            Self::Decimal128(_, _, b) => b.len(),
+            Self::Str(b) => b.len(),
         }
     }
-    fn clear(&mut self) {
+    fn finish_array(&mut self) -> Result<ArrayRef, DataFrameError> {
         match self {
-            Self::Bool(v) => v.clear(),
-            Self::I32(v) | Self::Date32(v) => v.clear(),
-            Self::I64(v) | Self::Timestamp(_, v) => v.clear(),
-            Self::U32(v) => v.clear(),
-            Self::U64(v) => v.clear(),
-            Self::F32(v) => v.clear(),
-            Self::F64(v) => v.clear(),
-            Self::Decimal128(_, _, v) => v.clear(),
-            Self::Str(v) => v.clear(),
+            Self::Bool(b) => Ok(Arc::new(b.finish())),
+            Self::I32(b) => Ok(Arc::new(b.finish())),
+            Self::I64(b) => Ok(Arc::new(b.finish())),
+            Self::U32(b) => Ok(Arc::new(b.finish())),
+            Self::U64(b) => Ok(Arc::new(b.finish())),
+            Self::F32(b) => Ok(Arc::new(b.finish())),
+            Self::F64(b) => Ok(Arc::new(b.finish())),
+            Self::Date32(b) => Ok(Arc::new(b.finish())),
+            Self::Timestamp(u, b) => {
+                let raw = b.finish();
+                let (_, values, nulls) = raw.into_parts();
+                let arr: ArrayRef = match u {
+                    TimeUnit::Second => Arc::new(TimestampSecondArray::new(values, nulls)),
+                    TimeUnit::Millisecond => {
+                        Arc::new(TimestampMillisecondArray::new(values, nulls))
+                    }
+                    TimeUnit::Microsecond => {
+                        Arc::new(TimestampMicrosecondArray::new(values, nulls))
+                    }
+                    TimeUnit::Nanosecond => Arc::new(TimestampNanosecondArray::new(values, nulls)),
+                };
+                Ok(arr)
+            }
+            Self::Decimal128(p, s, b) => Ok(Arc::new(b.finish().with_precision_and_scale(*p, *s)?)),
+            Self::Str(b) => Ok(Arc::new(b.finish())),
         }
     }
 }
@@ -1907,35 +2109,35 @@ impl GenericParquetWriter {
             match ty_norm.as_str() {
                 "bool" | "boolean" => {
                     fields.push(Field::new(cname, DataType::Boolean, true));
-                    cols.push(GenericColBuf::Bool(Vec::new()));
+                    cols.push(GenericColBuf::Bool(BooleanBuilder::with_capacity(4096)));
                 }
                 "i32" | "int32" => {
                     fields.push(Field::new(cname, DataType::Int32, true));
-                    cols.push(GenericColBuf::I32(Vec::new()));
+                    cols.push(GenericColBuf::I32(Int32Builder::with_capacity(4096)));
                 }
                 "i64" | "int" | "int64" => {
                     fields.push(Field::new(cname, DataType::Int64, true));
-                    cols.push(GenericColBuf::I64(Vec::new()));
+                    cols.push(GenericColBuf::I64(Int64Builder::with_capacity(4096)));
                 }
                 "u32" | "uint32" => {
                     fields.push(Field::new(cname, DataType::UInt32, true));
-                    cols.push(GenericColBuf::U32(Vec::new()));
+                    cols.push(GenericColBuf::U32(UInt32Builder::with_capacity(4096)));
                 }
                 "u64" | "uint64" => {
                     fields.push(Field::new(cname, DataType::UInt64, true));
-                    cols.push(GenericColBuf::U64(Vec::new()));
+                    cols.push(GenericColBuf::U64(UInt64Builder::with_capacity(4096)));
                 }
                 "f32" | "float32" => {
                     fields.push(Field::new(cname, DataType::Float32, true));
-                    cols.push(GenericColBuf::F32(Vec::new()));
+                    cols.push(GenericColBuf::F32(Float32Builder::with_capacity(4096)));
                 }
                 "f64" | "float" | "float64" | "double" => {
                     fields.push(Field::new(cname, DataType::Float64, true));
-                    cols.push(GenericColBuf::F64(Vec::new()));
+                    cols.push(GenericColBuf::F64(Float64Builder::with_capacity(4096)));
                 }
                 "date" | "date32" => {
                     fields.push(Field::new(cname, DataType::Date32, true));
-                    cols.push(GenericColBuf::Date32(Vec::new()));
+                    cols.push(GenericColBuf::Date32(Date32Builder::with_capacity(4096)));
                 }
                 "timestamp_s" => {
                     fields.push(Field::new(
@@ -1943,7 +2145,10 @@ impl GenericParquetWriter {
                         DataType::Timestamp(TimeUnit::Second, None),
                         true,
                     ));
-                    cols.push(GenericColBuf::Timestamp(TimeUnit::Second, Vec::new()));
+                    cols.push(GenericColBuf::Timestamp(
+                        TimeUnit::Second,
+                        Int64Builder::with_capacity(4096),
+                    ));
                 }
                 "timestamp_ms" => {
                     fields.push(Field::new(
@@ -1951,7 +2156,10 @@ impl GenericParquetWriter {
                         DataType::Timestamp(TimeUnit::Millisecond, None),
                         true,
                     ));
-                    cols.push(GenericColBuf::Timestamp(TimeUnit::Millisecond, Vec::new()));
+                    cols.push(GenericColBuf::Timestamp(
+                        TimeUnit::Millisecond,
+                        Int64Builder::with_capacity(4096),
+                    ));
                 }
                 "timestamp_us" | "timestamp" => {
                     fields.push(Field::new(
@@ -1959,7 +2167,10 @@ impl GenericParquetWriter {
                         DataType::Timestamp(TimeUnit::Microsecond, None),
                         true,
                     ));
-                    cols.push(GenericColBuf::Timestamp(TimeUnit::Microsecond, Vec::new()));
+                    cols.push(GenericColBuf::Timestamp(
+                        TimeUnit::Microsecond,
+                        Int64Builder::with_capacity(4096),
+                    ));
                 }
                 "timestamp_ns" => {
                     fields.push(Field::new(
@@ -1967,16 +2178,26 @@ impl GenericParquetWriter {
                         DataType::Timestamp(TimeUnit::Nanosecond, None),
                         true,
                     ));
-                    cols.push(GenericColBuf::Timestamp(TimeUnit::Nanosecond, Vec::new()));
+                    cols.push(GenericColBuf::Timestamp(
+                        TimeUnit::Nanosecond,
+                        Int64Builder::with_capacity(4096),
+                    ));
                 }
                 "str" | "string" | "utf8" => {
                     fields.push(Field::new(cname, DataType::Utf8, true));
-                    cols.push(GenericColBuf::Str(Vec::new()));
+                    cols.push(GenericColBuf::Str(StringBuilder::with_capacity(
+                        4096,
+                        4096 * 16,
+                    )));
                 }
                 other => {
                     if let Some((p, s)) = parse_decimal_spec(other) {
                         fields.push(Field::new(cname, DataType::Decimal128(p, s), true));
-                        cols.push(GenericColBuf::Decimal128(p, s, Vec::new()));
+                        cols.push(GenericColBuf::Decimal128(
+                            p,
+                            s,
+                            Decimal128Builder::with_capacity(4096),
+                        ));
                     } else {
                         return Err(DataFrameError::Schema(format!(
                             "unsupported Parquet column type `{other}`"
@@ -1990,8 +2211,9 @@ impl GenericParquetWriter {
         }
         let schema = Arc::new(Schema::new(fields));
         let file = File::create(path)?;
+        let zstd_lvl = ZstdLevel::try_new(1).unwrap_or_default();
         let props = WriterProperties::builder()
-            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_compression(Compression::ZSTD(zstd_lvl))
             .build();
         let writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props))?;
         Ok(Self {
@@ -2004,16 +2226,16 @@ impl GenericParquetWriter {
 
     pub fn push_bool(&mut self, col_idx: usize, val: bool) -> Result<(), DataFrameError> {
         match self.cols.get_mut(col_idx) {
-            Some(GenericColBuf::Bool(v)) => {
-                v.push(Some(val));
+            Some(GenericColBuf::Bool(b)) => {
+                b.append_value(val);
                 Ok(())
             }
-            Some(GenericColBuf::I64(v)) => {
-                v.push(Some(i64::from(val)));
+            Some(GenericColBuf::I64(b)) => {
+                b.append_value(i64::from(val));
                 Ok(())
             }
-            Some(GenericColBuf::I32(v)) => {
-                v.push(Some(i32::from(val)));
+            Some(GenericColBuf::I32(b)) => {
+                b.append_value(i32::from(val));
                 Ok(())
             }
             _ => Err(DataFrameError::Schema(format!(
@@ -2024,15 +2246,16 @@ impl GenericParquetWriter {
 
     pub fn push_null(&mut self, col_idx: usize) -> Result<(), DataFrameError> {
         match self.cols.get_mut(col_idx) {
-            Some(GenericColBuf::Bool(v)) => v.push(None),
-            Some(GenericColBuf::I32(v) | GenericColBuf::Date32(v)) => v.push(None),
-            Some(GenericColBuf::I64(v) | GenericColBuf::Timestamp(_, v)) => v.push(None),
-            Some(GenericColBuf::U32(v)) => v.push(None),
-            Some(GenericColBuf::U64(v)) => v.push(None),
-            Some(GenericColBuf::F32(v)) => v.push(None),
-            Some(GenericColBuf::F64(v)) => v.push(None),
-            Some(GenericColBuf::Decimal128(_, _, v)) => v.push(None),
-            Some(GenericColBuf::Str(v)) => v.push(None),
+            Some(GenericColBuf::Bool(b)) => b.append_null(),
+            Some(GenericColBuf::I32(b)) => b.append_null(),
+            Some(GenericColBuf::Date32(b)) => b.append_null(),
+            Some(GenericColBuf::I64(b) | GenericColBuf::Timestamp(_, b)) => b.append_null(),
+            Some(GenericColBuf::U32(b)) => b.append_null(),
+            Some(GenericColBuf::U64(b)) => b.append_null(),
+            Some(GenericColBuf::F32(b)) => b.append_null(),
+            Some(GenericColBuf::F64(b)) => b.append_null(),
+            Some(GenericColBuf::Decimal128(_, _, b)) => b.append_null(),
+            Some(GenericColBuf::Str(b)) => b.append_null(),
             None => {
                 return Err(DataFrameError::Schema(format!(
                     "column {col_idx} out of bounds"
@@ -2044,14 +2267,15 @@ impl GenericParquetWriter {
 
     pub fn push_i64(&mut self, col_idx: usize, val: i64) -> Result<(), DataFrameError> {
         match self.cols.get_mut(col_idx) {
-            Some(GenericColBuf::Bool(v)) => v.push(Some(val != 0)),
-            Some(GenericColBuf::I32(v) | GenericColBuf::Date32(v)) => v.push(Some(val as i32)),
-            Some(GenericColBuf::I64(v) | GenericColBuf::Timestamp(_, v)) => v.push(Some(val)),
-            Some(GenericColBuf::U32(v)) => v.push(Some(val as u32)),
-            Some(GenericColBuf::U64(v)) => v.push(Some(val as u64)),
-            Some(GenericColBuf::F32(v)) => v.push(Some(val as f32)),
-            Some(GenericColBuf::F64(v)) => v.push(Some(val as f64)),
-            Some(GenericColBuf::Decimal128(_, _, v)) => v.push(Some(i128::from(val))),
+            Some(GenericColBuf::Bool(b)) => b.append_value(val != 0),
+            Some(GenericColBuf::I32(b)) => b.append_value(val as i32),
+            Some(GenericColBuf::Date32(b)) => b.append_value(val as i32),
+            Some(GenericColBuf::I64(b) | GenericColBuf::Timestamp(_, b)) => b.append_value(val),
+            Some(GenericColBuf::U32(b)) => b.append_value(val as u32),
+            Some(GenericColBuf::U64(b)) => b.append_value(val as u64),
+            Some(GenericColBuf::F32(b)) => b.append_value(val as f32),
+            Some(GenericColBuf::F64(b)) => b.append_value(val as f64),
+            Some(GenericColBuf::Decimal128(_, _, b)) => b.append_value(i128::from(val)),
             _ => {
                 return Err(DataFrameError::Schema(format!(
                     "column {col_idx} does not accept i64"
@@ -2063,13 +2287,13 @@ impl GenericParquetWriter {
 
     pub fn push_f64(&mut self, col_idx: usize, val: f64) -> Result<(), DataFrameError> {
         match self.cols.get_mut(col_idx) {
-            Some(GenericColBuf::F64(v)) => v.push(Some(val)),
-            Some(GenericColBuf::F32(v)) => v.push(Some(val as f32)),
-            Some(GenericColBuf::I64(v)) => v.push(Some(val as i64)),
-            Some(GenericColBuf::I32(v)) => v.push(Some(val as i32)),
-            Some(GenericColBuf::Decimal128(_, s, v)) => {
+            Some(GenericColBuf::F64(b)) => b.append_value(val),
+            Some(GenericColBuf::F32(b)) => b.append_value(val as f32),
+            Some(GenericColBuf::I64(b)) => b.append_value(val as i64),
+            Some(GenericColBuf::I32(b)) => b.append_value(val as i32),
+            Some(GenericColBuf::Decimal128(_, s, b)) => {
                 let scaled = (val * 10_f64.powi(i32::from(*s))).round() as i128;
-                v.push(Some(scaled));
+                b.append_value(scaled);
             }
             _ => {
                 return Err(DataFrameError::Schema(format!(
@@ -2082,15 +2306,15 @@ impl GenericParquetWriter {
 
     pub fn push_str(&mut self, col_idx: usize, val: &str) -> Result<(), DataFrameError> {
         match self.cols.get_mut(col_idx) {
-            Some(GenericColBuf::Str(v)) => {
-                v.push(Some(val.to_string()));
+            Some(GenericColBuf::Str(b)) => {
+                b.append_value(val);
                 Ok(())
             }
-            Some(GenericColBuf::Decimal128(_, s, v)) => {
+            Some(GenericColBuf::Decimal128(_, s, b)) => {
                 let parsed = ops::parse_decimal128(val, *s).ok_or_else(|| {
                     DataFrameError::Schema(format!("invalid decimal `{val}` for col {col_idx}"))
                 })?;
-                v.push(Some(parsed));
+                b.append_value(parsed);
                 Ok(())
             }
             _ => Err(DataFrameError::Schema(format!(
@@ -2116,112 +2340,8 @@ impl GenericParquetWriter {
             }
         }
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.cols.len());
-        for c in &self.cols {
-            match c {
-                GenericColBuf::Bool(v) => {
-                    let mut b = BooleanBuilder::with_capacity(n);
-                    for &x in v {
-                        b.append_option(x);
-                    }
-                    arrays.push(Arc::new(b.finish()));
-                }
-                GenericColBuf::I32(v) => {
-                    let mut b = Int32Builder::with_capacity(n);
-                    for &x in v {
-                        b.append_option(x);
-                    }
-                    arrays.push(Arc::new(b.finish()));
-                }
-                GenericColBuf::I64(v) => {
-                    let mut b = Int64Builder::with_capacity(n);
-                    for &x in v {
-                        b.append_option(x);
-                    }
-                    arrays.push(Arc::new(b.finish()));
-                }
-                GenericColBuf::U32(v) => {
-                    let mut b = UInt32Builder::with_capacity(n);
-                    for &x in v {
-                        b.append_option(x);
-                    }
-                    arrays.push(Arc::new(b.finish()));
-                }
-                GenericColBuf::U64(v) => {
-                    let mut b = UInt64Builder::with_capacity(n);
-                    for &x in v {
-                        b.append_option(x);
-                    }
-                    arrays.push(Arc::new(b.finish()));
-                }
-                GenericColBuf::F32(v) => {
-                    let mut b = Float32Builder::with_capacity(n);
-                    for &x in v {
-                        b.append_option(x);
-                    }
-                    arrays.push(Arc::new(b.finish()));
-                }
-                GenericColBuf::F64(v) => {
-                    let mut b = Float64Builder::with_capacity(n);
-                    for &x in v {
-                        b.append_option(x);
-                    }
-                    arrays.push(Arc::new(b.finish()));
-                }
-                GenericColBuf::Date32(v) => {
-                    let mut b = Date32Builder::with_capacity(n);
-                    for &x in v {
-                        b.append_option(x);
-                    }
-                    arrays.push(Arc::new(b.finish()));
-                }
-                GenericColBuf::Timestamp(u, v) => {
-                    let arr: ArrayRef = match u {
-                        TimeUnit::Second => {
-                            let mut b = TimestampSecondBuilder::with_capacity(n);
-                            for &x in v {
-                                b.append_option(x);
-                            }
-                            Arc::new(b.finish())
-                        }
-                        TimeUnit::Millisecond => {
-                            let mut b = TimestampMillisecondBuilder::with_capacity(n);
-                            for &x in v {
-                                b.append_option(x);
-                            }
-                            Arc::new(b.finish())
-                        }
-                        TimeUnit::Microsecond => {
-                            let mut b = TimestampMicrosecondBuilder::with_capacity(n);
-                            for &x in v {
-                                b.append_option(x);
-                            }
-                            Arc::new(b.finish())
-                        }
-                        TimeUnit::Nanosecond => {
-                            let mut b = TimestampNanosecondBuilder::with_capacity(n);
-                            for &x in v {
-                                b.append_option(x);
-                            }
-                            Arc::new(b.finish())
-                        }
-                    };
-                    arrays.push(arr);
-                }
-                GenericColBuf::Decimal128(p, s, v) => {
-                    let mut b = Decimal128Builder::with_capacity(n);
-                    for &x in v {
-                        b.append_option(x);
-                    }
-                    arrays.push(Arc::new(b.finish().with_precision_and_scale(*p, *s)?));
-                }
-                GenericColBuf::Str(v) => {
-                    let mut b = StringBuilder::with_capacity(n, n * 16);
-                    for s in v {
-                        b.append_option(s.as_deref());
-                    }
-                    arrays.push(Arc::new(b.finish()));
-                }
-            }
+        for c in &mut self.cols {
+            arrays.push(c.finish_array()?);
         }
         let batch = RecordBatch::try_new(Arc::clone(&self.schema), arrays)?;
         let Some(w) = self.writer.as_mut() else {
@@ -2229,9 +2349,6 @@ impl GenericParquetWriter {
         };
         w.write(&batch)?;
         w.flush()?;
-        for c in &mut self.cols {
-            c.clear();
-        }
         self.total_rows += n;
         Ok(n)
     }

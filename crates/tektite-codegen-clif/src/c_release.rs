@@ -300,9 +300,45 @@ fn inline_c_intrinsic_name(name: &str) -> Option<&'static str> {
         "buf_readdir_typed" => Some("tk_buf_readdir_typed"),
         "buf_write_stdout" => Some("tk_buf_write_stdout"),
         "buf_reverse_range" => Some("tk_buf_reverse_range"),
+        "buf_to_lower" => Some("tk_buf_to_lower"),
+        "buf_to_upper" => Some("tk_buf_to_upper"),
+        "buf_xor_mask" => Some("tk_buf_xor_mask"),
+        "buf_is_ascii" => Some("tk_buf_is_ascii"),
+        "buf_utf8_validate" => Some("tk_buf_utf8_validate"),
+        "arr_sum_i64" => Some("tk_arr_sum_i64"),
+        "arr_min_i64" => Some("tk_arr_min_i64"),
+        "arr_max_i64" => Some("tk_arr_max_i64"),
+        "arr_sum_f64" => Some("tk_arr_sum_f64"),
+        "arr_axpy_f64" => Some("tk_arr_axpy_f64"),
+        "arr_add_f64" => Some("tk_arr_add_f64"),
+        "arr_mul_f64" => Some("tk_arr_mul_f64"),
+        "arr_matmul_f64" => Some("tk_arr_matmul_f64"),
+        "buf_find_all_byte" => Some("tk_buf_find_all_byte"),
+        "arr_sub_f64" => Some("tk_arr_sub_f64"),
+        "arr_div_f64" => Some("tk_arr_div_f64"),
+        "arr_fma_f64" => Some("tk_arr_fma_f64"),
+        "arr_scale_f64" => Some("tk_arr_scale_f64"),
+        "arr_add_scalar_f64" => Some("tk_arr_add_scalar_f64"),
+        "arr_min_f64" => Some("tk_arr_min_f64"),
+        "arr_max_f64" => Some("tk_arr_max_f64"),
+        "arr_unary_f64" => Some("tk_arr_unary_f64"),
+        "arr_filter_mask_f64" => Some("tk_arr_filter_mask_f64"),
+        "arr_gemm_f64" => Some("tk_arr_gemm_f64"),
+        "arr_sort_f64" => Some("tk_arr_sort_f64"),
+        "arr_argsort_f64" => Some("tk_arr_argsort_f64"),
+        "arr_take_f64" => Some("tk_arr_take_f64"),
+        "arr_cmp_f64" => Some("tk_arr_cmp_f64"),
+        "arr_cmp_scalar_f64" => Some("tk_arr_cmp_scalar_f64"),
         "arr_new" => Some("tk_arr_new"),
         "arr_free" => Some("tk_arr_free"),
         "arr_len" => Some("tk_arr_len"),
+        "arr_raw_ptr" | "arr_ptr" => Some("tk_arr_raw_ptr"),
+        "ptr_get" | "ptr_get_i64" => Some("tk_ptr_get"),
+        "ptr_set" | "ptr_set_i64" => Some("tk_ptr_set"),
+        "ptr_get_u8" => Some("tk_ptr_get_u8"),
+        "ptr_set_u8" => Some("tk_ptr_set_u8"),
+        "ptr_get_f64" => Some("tk_ptr_get_f64"),
+        "ptr_set_f64" => Some("tk_ptr_set_f64"),
         "arr_get" => Some("tk_arr_get"),
         "arr_set" => Some("tk_arr_set"),
         "arr_push" => Some("tk_arr_push"),
@@ -556,6 +592,93 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "df_col_i64" => Some(("tk_rt_df_col_i64", 3)),
         "df_col_f64_bits" => Some(("tk_rt_df_col_f64_bits", 3)),
         "df_col_str" => Some(("tk_rt_df_col_str", 3)),
+        "df_new_empty" => Some(("tk_rt_df_new_empty", 0)),
+        "df_add_col_i64_arr" => Some(("tk_rt_df_add_col_i64_arr", 5)),
+        "df_add_col_f64_arr" => Some(("tk_rt_df_add_col_f64_arr", 5)),
+        "df_add_col_str_svec" => Some(("tk_rt_df_add_col_str_svec", 3)),
+        "df_col_idx" => Some(("tk_rt_df_col_idx", 2)),
+        "df_col_to_arr_i64" => Some(("tk_rt_df_col_to_arr_i64", 3)),
+        "df_col_to_arr_f64" => Some(("tk_rt_df_col_to_arr_f64", 3)),
+        "gpu_init" => Some(("tk_rt_gpu_init", 0)),
+        "gpu_free" => Some(("tk_rt_gpu_free", 1)),
+        "gpu_device_name" => Some(("tk_rt_gpu_device_name", 1)),
+        "gpu_backend_name" => Some(("tk_rt_gpu_backend_name", 1)),
+        "gpu_is_hardware" => Some(("tk_rt_gpu_is_hardware", 1)),
+        "gpu_buf_new" => Some(("tk_rt_gpu_buf_new", 2)),
+        "gpu_buf_from_arr_f32" => Some(("tk_rt_gpu_buf_from_arr_f32", 4)),
+        "gpu_buf_from_arr_f64" => Some(("tk_rt_gpu_buf_from_arr_f64", 4)),
+        "gpu_buf_from_arr_u64" => Some(("tk_rt_gpu_buf_from_arr_u64", 4)),
+        "gpu_buf_from_buf" => Some(("tk_rt_gpu_buf_from_buf", 4)),
+        "gpu_buf_read_to_arr_f32" => Some(("tk_rt_gpu_buf_read_to_arr_f32", 5)),
+        "gpu_buf_read_to_arr_f64" => Some(("tk_rt_gpu_buf_read_to_arr_f64", 5)),
+        "gpu_buf_read_to_arr_u64" => Some(("tk_rt_gpu_buf_read_to_arr_u64", 5)),
+        "gpu_buf_read_to_buf" => Some(("tk_rt_gpu_buf_read_to_buf", 3)),
+        "gpu_buf_free" => Some(("tk_rt_gpu_buf_free", 1)),
+        "gpu_matmul_f32" => Some(("tk_rt_gpu_matmul_f32", 7)),
+        "gpu_dot_batch_f32" => Some(("tk_rt_gpu_dot_batch_f32", 7)),
+        "gpu_axpy_f32" => Some(("tk_rt_gpu_axpy_f32", 5)),
+        "gpu_elementwise_f32" => Some(("tk_rt_gpu_elementwise_f32", 6)),
+        "gpu_reduce_sum_f32" => Some(("tk_rt_gpu_reduce_sum_f32", 3)),
+        "gpu_kernel_wgsl" => Some(("tk_rt_gpu_kernel_wgsl", 3)),
+        "gpu_dispatch3" => Some(("tk_rt_gpu_dispatch3", 6)),
+        "gpu_kernel_free" => Some(("tk_rt_gpu_kernel_free", 1)),
+        "gpu_available" => Some(("tk_rt_gpu_available", 0)),
+        "gpu_sync" => Some(("tk_rt_gpu_sync", 1)),
+        "gpu_buf_upload" => Some(("tk_rt_gpu_buf_upload", 5)),
+        "gpu_buf_download" => Some(("tk_rt_gpu_buf_download", 5)),
+        "gpu_gemm_f64" => Some(("tk_rt_gpu_gemm_f64", 9)),
+        "gpu_gemm_f32" => Some(("tk_rt_gpu_gemm_f32", 9)),
+        "gpu_ewise_f64" => Some(("tk_rt_gpu_ewise_f64", 6)),
+        "gpu_reduce_f64" => Some(("tk_rt_gpu_reduce_f64", 5)),
+        "gpu_fft_f64" => Some(("tk_rt_gpu_fft_f64", 5)),
+        "gpu_radix_sort_u64" => Some(("tk_rt_gpu_radix_sort_u64", 4)),
+        "gpu_dispatch" => Some(("tk_rt_gpu_dispatch", 7)),
+        "jit_available" => Some(("tk_rt_jit_available", 0)),
+        "jit_ctx_new" => Some(("tk_rt_jit_ctx_new", 1)),
+        "jit_ctx_free" => Some(("tk_rt_jit_ctx_free", 1)),
+        "jit_last_error" => Some(("tk_rt_jit_last_error", 1)),
+        "jit_fn_begin" => Some(("tk_rt_jit_fn_begin", 3)),
+        "jit_fn_begin_sig" => Some(("tk_rt_jit_fn_begin_sig", 4)),
+        "jit_fn_finalize" => Some(("tk_rt_jit_fn_finalize", 1)),
+        "jit_fn_addr" => Some(("tk_rt_jit_fn_addr", 2)),
+        "jit_block_new" => Some(("tk_rt_jit_block_new", 1)),
+        "jit_block_switch" => Some(("tk_rt_jit_block_switch", 2)),
+        "jit_block_seal" => Some(("tk_rt_jit_block_seal", 2)),
+        "jit_seal_all" => Some(("tk_rt_jit_seal_all", 1)),
+        "jit_param" => Some(("tk_rt_jit_param", 2)),
+        "jit_var_new" => Some(("tk_rt_jit_var_new", 2)),
+        "jit_var_def" => Some(("tk_rt_jit_var_def", 3)),
+        "jit_var_use" => Some(("tk_rt_jit_var_use", 2)),
+        "jit_iconst" => Some(("tk_rt_jit_iconst", 2)),
+        "jit_fconst" => Some(("tk_rt_jit_fconst", 2)),
+        "jit_ibinop" => Some(("tk_rt_jit_ibinop", 4)),
+        "jit_fbinop" => Some(("tk_rt_jit_fbinop", 4)),
+        "jit_funary" => Some(("tk_rt_jit_funary", 3)),
+        "jit_icmp" => Some(("tk_rt_jit_icmp", 4)),
+        "jit_fcmp" => Some(("tk_rt_jit_fcmp", 4)),
+        "jit_cast" => Some(("tk_rt_jit_cast", 3)),
+        "jit_select" => Some(("tk_rt_jit_select", 4)),
+        "jit_load" => Some(("tk_rt_jit_load", 4)),
+        "jit_store" => Some(("tk_rt_jit_store", 5)),
+        "jit_jump" => Some(("tk_rt_jit_jump", 2)),
+        "jit_brif" => Some(("tk_rt_jit_brif", 4)),
+        "jit_call_helper0" => Some(("tk_rt_jit_call_helper0", 3)),
+        "jit_call_helper1" => Some(("tk_rt_jit_call_helper1", 4)),
+        "jit_call_helper2" => Some(("tk_rt_jit_call_helper2", 5)),
+        "jit_call_helper3" => Some(("tk_rt_jit_call_helper3", 6)),
+        "jit_call_helper4" => Some(("tk_rt_jit_call_helper4", 7)),
+        "jit_call_helper6" => Some(("tk_rt_jit_call_helper6", 9)),
+        "jit_ret" => Some(("tk_rt_jit_ret", 2)),
+        "jit_ret_void" => Some(("tk_rt_jit_ret_void", 1)),
+        "jit_call0" => Some(("tk_rt_jit_call0", 2)),
+        "jit_call1" => Some(("tk_rt_jit_call1", 3)),
+        "jit_call2" => Some(("tk_rt_jit_call2", 4)),
+        "jit_call3" => Some(("tk_rt_jit_call3", 5)),
+        "jit_call4" => Some(("tk_rt_jit_call4", 6)),
+        "jit_call6" => Some(("tk_rt_jit_call6", 8)),
+        "jit_call_f64_1" => Some(("tk_rt_jit_call_f64_1", 3)),
+        "jit_call_f64_2" => Some(("tk_rt_jit_call_f64_2", 4)),
+        "jit_call_ptr" => Some(("tk_rt_jit_call_ptr", 3)),
         "lz4_compress_buf" => Some(("tk_rt_lz4_compress_buf", 4)),
         "lz4_decompress_buf" => Some(("tk_rt_lz4_decompress_buf", 4)),
         "buf_from_bytes" => Some(("tk_rt_buf_from_bytes", 1)),
@@ -1488,6 +1611,7 @@ fn is_heavy_runtime_sym(c_sym: &str) -> bool {
             | "tk_rt_http_get_body"
     ) || c_sym.starts_with("tk_rt_test_")
         || c_sym.starts_with("tk_rt_assert_")
+        || c_sym.starts_with("tk_rt_gpu_")
         || c_sym.starts_with("tk_rt_regex_")
         || c_sym.starts_with("tk_rt_parquet_")
         || c_sym.starts_with("tk_rt_df_")
@@ -1879,6 +2003,12 @@ fn emit_c11_unit(
                                 | "buf_find_byte"
                                 | "buf_find_any3"
                                 | "buf_find_sub"
+                                | "buf_to_lower"
+                                | "buf_to_upper"
+                                | "buf_xor_mask"
+                                | "buf_is_ascii"
+                                | "buf_utf8_validate"
+                                | "buf_find_all_byte"
                                 | "slice_find_byte"
                                 | "slice_find_any3"
                         ) {
@@ -2007,12 +2137,27 @@ fn emit_c11_unit(
                                 | "bytes_from_buf"
                                 | "df_read_parquet_bytes"
                                 | "df_to_arrow_ipc_buf"
+                                | "df_add_col_i64_arr"
+                                | "df_add_col_f64_arr"
+                                | "df_col_to_arr_i64"
+                                | "df_col_to_arr_f64"
                                 | "web_resp_send_buf"
                                 | "blake3_hex_buf"
                                 | "ws_send_bin"
                                 | "ws_recv_buf"
                                 | "http_client_fetch_buf"
                                 | "webpush_encrypt"
+                                | "gpu_buf_from_arr_f32"
+                                | "gpu_buf_from_arr_f64"
+                                | "gpu_buf_from_arr_u64"
+                                | "gpu_buf_from_buf"
+                                | "gpu_buf_read_to_arr_f32"
+                                | "gpu_buf_read_to_arr_f64"
+                                | "gpu_buf_read_to_arr_u64"
+                                | "gpu_buf_read_to_buf"
+                                | "gpu_buf_upload"
+                                | "gpu_buf_download"
+                                | "gpu_dispatch"
                         ) {
                             uses_native_buf_arr = true;
                         }
@@ -2211,8 +2356,8 @@ static inline int64_t tk_runtime_bound(int64_t x) {
 #define TK_NOIPA __attribute__((noipa))
 #define TK_COLD_NOIPA __attribute__((cold, noinline, noipa))
 #if !defined(__STRICT_ANSI__)
-#define TK_THREADED_FN __attribute__((optimize("no-crossjumping")))
-#define TK_THREADED_DISPATCH_FN __attribute__((optimize("no-crossjumping", "no-tree-vectorize")))
+#define TK_THREADED_FN __attribute__((optimize("no-crossjumping", "no-tree-tail-merge")))
+#define TK_THREADED_DISPATCH_FN __attribute__((optimize("no-crossjumping", "no-tree-tail-merge")))
 #define TK_GIANT_DISPATCH_FN __attribute__((optimize("O2", "no-unroll-loops")))
 #else
 #define TK_THREADED_FN
@@ -2254,6 +2399,9 @@ static inline int64_t tk_runtime_bound(int64_t x) {
 #define TK_GLOBAL_NOINIT(decl) static decl
 #define TK_FN_VIS static
 #define TK_FN_DEF static
+#endif
+#if !defined(TK_COLD_RT_DEF)
+#define TK_COLD_RT_DEF TK_FN_DEF TK_NOINLINE
 #endif
 
 #ifdef TK_SHARD_EXTERN
@@ -2452,6 +2600,51 @@ static TK_NOINLINE uint64_t tk_c11_rand_u64(void) {
     // Emit `extern` declarations for any direct stdlib C-ABI intrinsics called by user code.
     if !use_native_str_arena {
         for &(c_sym, arity) in &used_intrinsics {
+            if c_sym == "tk_rt_gpu_reduce_sum_f32" {
+                out.push_str(
+                    "extern double tk_rt_gpu_reduce_sum_f32(int64_t, int64_t, int64_t);\n",
+                );
+                continue;
+            }
+            if c_sym == "tk_rt_gpu_reduce_f64" {
+                out.push_str(
+                    "extern double tk_rt_gpu_reduce_f64(int64_t, int64_t, int64_t, int64_t, int64_t);\n",
+                );
+                continue;
+            }
+            if c_sym == "tk_rt_gpu_axpy_f32" {
+                out.push_str(
+                    "extern int64_t tk_rt_gpu_axpy_f32(int64_t, int64_t, double, int64_t, int64_t);\n",
+                );
+                continue;
+            }
+            if c_sym == "tk_rt_gpu_gemm_f64" || c_sym == "tk_rt_gpu_gemm_f32" {
+                let _ = writeln!(
+                    out,
+                    "extern int64_t {c_sym}(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double, double);"
+                );
+                continue;
+            }
+            if c_sym == "tk_rt_jit_fconst" {
+                out.push_str("extern int64_t tk_rt_jit_fconst(int64_t, double);\n");
+                continue;
+            }
+            if c_sym == "tk_rt_jit_call_f64_1" {
+                out.push_str("extern double tk_rt_jit_call_f64_1(int64_t, int64_t, double);\n");
+                continue;
+            }
+            if c_sym == "tk_rt_jit_call_f64_2" {
+                out.push_str(
+                    "extern double tk_rt_jit_call_f64_2(int64_t, int64_t, double, double);\n",
+                );
+                continue;
+            }
+            if c_sym == "tk_rt_jit_last_error" {
+                out.push_str(
+                    "extern int64_t tk_rt_jit_last_error_raw(int64_t, uint8_t*, int64_t);\n",
+                );
+                continue;
+            }
             let _ = write!(out, "extern int64_t {c_sym}(");
             if arity == 0 {
                 out.push_str("void");
@@ -2488,8 +2681,11 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
             out.push_str(NATIVE_STR_C11_PREAMBLE);
         }
     }
+    let has_non_jit_rt = used_intrinsics
+        .iter()
+        .any(|&(sym, _)| !sym.starts_with("tk_rt_jit_") || sym == "tk_rt_jit_last_error");
     let tier = if use_native_str_arena
-        || (used_intrinsics.is_empty()
+        || (!has_non_jit_rt
             && !uses_str_intern
             && !uses_assets
             && !needs_rt_callback_reg
@@ -2557,6 +2753,9 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
         }
         if uses_net {
             out.push_str("#define TK_NEED_NET 1\n");
+            if !sharded_mode {
+                out.push_str("#define TK_NEED_WINSOCK 1\n");
+            }
         }
         if uses_fd_poll {
             out.push_str("#define TK_NEED_FD_POLL 1\n");
@@ -2565,6 +2764,13 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
             );
         }
         out.push_str(NATIVE_BUF_ARR_C11_PREAMBLE);
+        if uses_net {
+            if sharded_mode {
+                out.push_str(NATIVE_NET_POLL_EXTERN_DECLS);
+            } else {
+                out.push_str(NATIVE_NET_POLL_C11_PREAMBLE);
+            }
+        }
         if uses_native_composite {
             out.push_str("#define TK_COMPOSITE_SELECTIVE 1\n");
             if uses_comp_obj {
@@ -2591,7 +2797,11 @@ TK_INLINE size_t tk_fmt_i64(uint8_t* dst, int64_t n) {\n\
             out.push_str(NATIVE_SYNC_C11_PREAMBLE);
         }
         if uses_crypto_tls {
-            out.push_str(NATIVE_CRYPTO_TLS_C11_PREAMBLE);
+            if sharded_mode {
+                out.push_str(NATIVE_CRYPTO_TLS_EXTERN_DECLS);
+            } else {
+                out.push_str(NATIVE_CRYPTO_TLS_C11_PREAMBLE);
+            }
         }
         if tier == RuntimeTier::Full {
             if used_intrinsics
@@ -2836,6 +3046,235 @@ static inline int64_t tk_c11_df_to_arrow_ipc_buf(int64_t tbl_id, int64_t off, in
     return need;\n\
 }\n\
 #define tk_rt_df_to_arrow_ipc_buf tk_c11_df_to_arrow_ipc_buf\n",
+                );
+            }
+            if used_intrinsics
+                .iter()
+                .any(|(s, _)| *s == "tk_rt_df_add_col_i64_arr")
+            {
+                out.push_str(
+                    "extern int64_t tk_rt_df_add_col_i64_raw(int64_t tbl_id, int64_t name_id, const int64_t* ptr, int64_t len);\n\
+static inline int64_t tk_c11_df_add_col_i64_arr(int64_t tbl_id, int64_t name_id, int64_t arr_h, int64_t off, int64_t len) {\n\
+    if (off < 0 || len < 0) return -1;\n\
+    TkArr* a = tk_arr_lookup(arr_h);\n\
+    if (!a || off > a->len) return -1;\n\
+    int64_t n = len < (a->len - off) ? len : (a->len - off);\n\
+    return tk_rt_df_add_col_i64_raw(tbl_id, name_id, n > 0 ? (a->ptr + off) : NULL, n);\n\
+}\n\
+#define tk_rt_df_add_col_i64_arr tk_c11_df_add_col_i64_arr\n",
+                );
+            }
+            if used_intrinsics
+                .iter()
+                .any(|(s, _)| *s == "tk_rt_df_add_col_f64_arr")
+            {
+                out.push_str(
+                    "extern int64_t tk_rt_df_add_col_f64_raw(int64_t tbl_id, int64_t name_id, const int64_t* ptr, int64_t len);\n\
+static inline int64_t tk_c11_df_add_col_f64_arr(int64_t tbl_id, int64_t name_id, int64_t arr_h, int64_t off, int64_t len) {\n\
+    if (off < 0 || len < 0) return -1;\n\
+    TkArr* a = tk_arr_lookup(arr_h);\n\
+    if (!a || off > a->len) return -1;\n\
+    int64_t n = len < (a->len - off) ? len : (a->len - off);\n\
+    return tk_rt_df_add_col_f64_raw(tbl_id, name_id, n > 0 ? (a->ptr + off) : NULL, n);\n\
+}\n\
+#define tk_rt_df_add_col_f64_arr tk_c11_df_add_col_f64_arr\n",
+                );
+            }
+            if used_intrinsics
+                .iter()
+                .any(|(s, _)| *s == "tk_rt_df_col_to_arr_i64")
+            {
+                out.push_str(
+                    "extern int64_t tk_rt_df_col_to_arr_i64_raw(int64_t tbl_id, int64_t col_idx, int64_t* dst_ptr, int64_t cap);\n\
+static inline int64_t tk_c11_df_col_to_arr_i64(int64_t tbl_id, int64_t col_idx, int64_t dst_arr) {\n\
+    TkArr* a = tk_arr_lookup(dst_arr);\n\
+    if (!a) return -1;\n\
+    int64_t need = tk_rt_df_col_to_arr_i64_raw(tbl_id, col_idx, a->cap > 0 ? a->ptr : NULL, a->cap);\n\
+    if (need < 0) return need;\n\
+    if (need > a->cap) {\n\
+        tk_arr_grow(a, need);\n\
+        need = tk_rt_df_col_to_arr_i64_raw(tbl_id, col_idx, a->ptr, a->cap);\n\
+        if (need < 0) return need;\n\
+    }\n\
+    a->len = need;\n\
+    return need;\n\
+}\n\
+#define tk_rt_df_col_to_arr_i64 tk_c11_df_col_to_arr_i64\n",
+                );
+            }
+            if used_intrinsics
+                .iter()
+                .any(|(s, _)| *s == "tk_rt_df_col_to_arr_f64")
+            {
+                out.push_str(
+                    "extern int64_t tk_rt_df_col_to_arr_f64_raw(int64_t tbl_id, int64_t col_idx, int64_t* dst_ptr, int64_t cap);\n\
+static inline int64_t tk_c11_df_col_to_arr_f64(int64_t tbl_id, int64_t col_idx, int64_t dst_arr) {\n\
+    TkArr* a = tk_arr_lookup(dst_arr);\n\
+    if (!a) return -1;\n\
+    int64_t need = tk_rt_df_col_to_arr_f64_raw(tbl_id, col_idx, a->cap > 0 ? a->ptr : NULL, a->cap);\n\
+    if (need < 0) return need;\n\
+    if (need > a->cap) {\n\
+        tk_arr_grow(a, need);\n\
+        need = tk_rt_df_col_to_arr_f64_raw(tbl_id, col_idx, a->ptr, a->cap);\n\
+        if (need < 0) return need;\n\
+    }\n\
+    a->len = need;\n\
+    return need;\n\
+}\n\
+#define tk_rt_df_col_to_arr_f64 tk_c11_df_col_to_arr_f64\n",
+                );
+            }
+            if used_intrinsics
+                .iter()
+                .any(|(s, _)| *s == "tk_rt_gpu_buf_from_arr_f32")
+            {
+                out.push_str(
+                    "extern int64_t tk_rt_gpu_buf_from_arr_f32_raw(int64_t dev, const int64_t* ptr, int64_t len);\n\
+static inline int64_t tk_c11_gpu_buf_from_arr_f32(int64_t dev, int64_t arr_h, int64_t off, int64_t len) {\n\
+    if (off < 0 || len <= 0) return 0;\n\
+    TkArr* a = tk_arr_lookup(arr_h);\n\
+    if (!a || !a->ptr || off >= a->len) return 0;\n\
+    int64_t n = len < (a->len - off) ? len : (a->len - off);\n\
+    return tk_rt_gpu_buf_from_arr_f32_raw(dev, a->ptr + off, n);\n\
+}\n\
+#define tk_rt_gpu_buf_from_arr_f32 tk_c11_gpu_buf_from_arr_f32\n",
+                );
+            }
+            if used_intrinsics.iter().any(|(s, _)| {
+                *s == "tk_rt_gpu_buf_from_arr_f64" || *s == "tk_rt_gpu_buf_from_arr_u64"
+            }) {
+                out.push_str(
+                    "extern int64_t tk_rt_gpu_buf_from_bytes_raw(int64_t dev, const uint8_t* ptr, int64_t len);\n\
+static inline int64_t tk_c11_gpu_buf_from_arr_words(int64_t dev, int64_t arr_h, int64_t off, int64_t len) {\n\
+    if (off < 0 || len <= 0) return 0;\n\
+    TkArr* a = tk_arr_lookup(arr_h);\n\
+    if (!a || !a->ptr || off >= a->len) return 0;\n\
+    int64_t n = len < (a->len - off) ? len : (a->len - off);\n\
+    return tk_rt_gpu_buf_from_bytes_raw(dev, (const uint8_t*)(a->ptr + off), n * 8);\n\
+}\n\
+#define tk_rt_gpu_buf_from_arr_f64 tk_c11_gpu_buf_from_arr_words\n\
+#define tk_rt_gpu_buf_from_arr_u64 tk_c11_gpu_buf_from_arr_words\n",
+                );
+            }
+            if used_intrinsics
+                .iter()
+                .any(|(s, _)| *s == "tk_rt_gpu_buf_from_buf")
+            {
+                out.push_str(
+                    "extern int64_t tk_rt_gpu_buf_from_bytes_raw(int64_t dev, const uint8_t* ptr, int64_t len);\n\
+static inline int64_t tk_c11_gpu_buf_from_buf(int64_t dev, int64_t buf_h, int64_t off, int64_t len) {\n\
+    if (off < 0 || len <= 0) return 0;\n\
+    TkBuf* b = tk_buf_lookup(buf_h);\n\
+    if (!b || !b->ptr || off >= b->len) return 0;\n\
+    int64_t n = len < (b->len - off) ? len : (b->len - off);\n\
+    return tk_rt_gpu_buf_from_bytes_raw(dev, b->ptr + off, n);\n\
+}\n\
+#define tk_rt_gpu_buf_from_buf tk_c11_gpu_buf_from_buf\n",
+                );
+            }
+            if used_intrinsics
+                .iter()
+                .any(|(s, _)| *s == "tk_rt_gpu_buf_read_to_arr_f32")
+            {
+                out.push_str(
+                    "extern int64_t tk_rt_gpu_buf_read_to_arr_f32_raw(int64_t dev, int64_t gbuf, int64_t* dst_ptr, int64_t len);\n\
+static inline int64_t tk_c11_gpu_buf_read_to_arr_f32(int64_t dev, int64_t gbuf, int64_t dst_arr, int64_t off, int64_t len) {\n\
+    if (off < 0 || len <= 0) return 0;\n\
+    TkArr* a = tk_arr_lookup(dst_arr);\n\
+    if (!a) return 0;\n\
+    if (off + len > a->len) { tk_arr_resize(dst_arr, off + len); a = tk_arr_lookup(dst_arr); if (!a || !a->ptr) return 0; }\n\
+    return tk_rt_gpu_buf_read_to_arr_f32_raw(dev, gbuf, a->ptr + off, len);\n\
+}\n\
+#define tk_rt_gpu_buf_read_to_arr_f32 tk_c11_gpu_buf_read_to_arr_f32\n",
+                );
+            }
+            if used_intrinsics.iter().any(|(s, _)| {
+                *s == "tk_rt_gpu_buf_read_to_arr_f64" || *s == "tk_rt_gpu_buf_read_to_arr_u64"
+            }) {
+                out.push_str(
+                    "extern int64_t tk_rt_gpu_buf_download_raw(int64_t dev, int64_t gbuf, uint8_t* dst_ptr, int64_t nbytes);\n\
+static inline int64_t tk_c11_gpu_buf_read_to_arr_words(int64_t dev, int64_t gbuf, int64_t dst_arr, int64_t off, int64_t len) {\n\
+    if (off < 0 || len <= 0) return 0;\n\
+    TkArr* a = tk_arr_lookup(dst_arr);\n\
+    if (!a) return 0;\n\
+    if (off + len > a->len) { tk_arr_resize(dst_arr, off + len); a = tk_arr_lookup(dst_arr); if (!a || !a->ptr) return 0; }\n\
+    int64_t got = tk_rt_gpu_buf_download_raw(dev, gbuf, (uint8_t*)(a->ptr + off), len * 8);\n\
+    return got > 0 ? (got / 8) : 0;\n\
+}\n\
+#define tk_rt_gpu_buf_read_to_arr_f64 tk_c11_gpu_buf_read_to_arr_words\n\
+#define tk_rt_gpu_buf_read_to_arr_u64 tk_c11_gpu_buf_read_to_arr_words\n",
+                );
+            }
+            if used_intrinsics
+                .iter()
+                .any(|(s, _)| *s == "tk_rt_gpu_buf_read_to_buf")
+            {
+                out.push_str(
+                    "extern int64_t tk_rt_gpu_buf_read_raw(int64_t dev, int64_t gbuf, uint8_t* dst_ptr, int64_t dst_cap);\n\
+static inline int64_t tk_c11_gpu_buf_read_to_buf(int64_t dev, int64_t gbuf, int64_t dst_buf) {\n\
+    TkBuf* db = tk_buf_lookup(dst_buf);\n\
+    if (!db) return -1;\n\
+    int64_t rem = db->cap - db->len;\n\
+    int64_t need = tk_rt_gpu_buf_read_raw(dev, gbuf, rem > 0 ? (db->ptr + db->len) : NULL, rem);\n\
+    if (need < 0) return need;\n\
+    if (need > rem) {\n\
+        tk_buf_grow(db, db->len + need);\n\
+        need = tk_rt_gpu_buf_read_raw(dev, gbuf, db->ptr + db->len, db->cap - db->len);\n\
+        if (need < 0) return need;\n\
+    }\n\
+    db->len += need;\n\
+    return need;\n\
+}\n\
+#define tk_rt_gpu_buf_read_to_buf tk_c11_gpu_buf_read_to_buf\n",
+                );
+            }
+            if used_intrinsics
+                .iter()
+                .any(|(s, _)| *s == "tk_rt_gpu_buf_upload")
+            {
+                out.push_str(
+                    "extern int64_t tk_rt_gpu_buf_upload_raw(int64_t dev, int64_t gbuf, const uint8_t* ptr, int64_t len);\n\
+static inline int64_t tk_c11_gpu_buf_upload(int64_t dev, int64_t gbuf, int64_t host_buf, int64_t off, int64_t nbytes) {\n\
+    if (off < 0 || nbytes <= 0) return 0;\n\
+    TkBuf* b = tk_buf_lookup(host_buf);\n\
+    if (!b || !b->ptr || off >= b->len) return 0;\n\
+    int64_t n = nbytes < (b->len - off) ? nbytes : (b->len - off);\n\
+    return tk_rt_gpu_buf_upload_raw(dev, gbuf, b->ptr + off, n);\n\
+}\n\
+#define tk_rt_gpu_buf_upload tk_c11_gpu_buf_upload\n",
+                );
+            }
+            if used_intrinsics
+                .iter()
+                .any(|(s, _)| *s == "tk_rt_gpu_buf_download")
+            {
+                out.push_str(
+                    "extern int64_t tk_rt_gpu_buf_download_raw(int64_t dev, int64_t gbuf, uint8_t* dst_ptr, int64_t nbytes);\n\
+static inline int64_t tk_c11_gpu_buf_download(int64_t dev, int64_t host_buf, int64_t off, int64_t gbuf, int64_t nbytes) {\n\
+    if (off < 0 || nbytes <= 0) return 0;\n\
+    TkBuf* b = tk_buf_lookup(host_buf);\n\
+    if (!b) return 0;\n\
+    if (off + nbytes > b->cap) tk_buf_grow(b, off + nbytes);\n\
+    int64_t got = tk_rt_gpu_buf_download_raw(dev, gbuf, b->ptr + off, nbytes);\n\
+    if (got > 0 && off + got > b->len) b->len = off + got;\n\
+    return got;\n\
+}\n\
+#define tk_rt_gpu_buf_download tk_c11_gpu_buf_download\n",
+                );
+            }
+            if used_intrinsics
+                .iter()
+                .any(|(s, _)| *s == "tk_rt_gpu_dispatch")
+            {
+                out.push_str(
+                    "extern int64_t tk_rt_gpu_dispatch_raw(int64_t dev, int64_t kern, const int64_t* bptr, int64_t blen, const uint8_t* uptr, int64_t ulen, int64_t gx, int64_t gy, int64_t gz);\n\
+static inline int64_t tk_c11_gpu_dispatch(int64_t dev, int64_t kern, int64_t bind_arr, int64_t uni_buf, int64_t gx, int64_t gy, int64_t gz) {\n\
+    TkArr* ba = tk_arr_lookup(bind_arr);\n\
+    if (!ba || !ba->ptr || ba->len <= 0) return 0;\n\
+    TkBuf* ub = uni_buf > 0 ? tk_buf_lookup(uni_buf) : NULL;\n\
+    return tk_rt_gpu_dispatch_raw(dev, kern, ba->ptr, ba->len, ub ? ub->ptr : NULL, ub ? ub->len : 0, gx, gy, gz);\n\
+}\n\
+#define tk_rt_gpu_dispatch tk_c11_gpu_dispatch\n",
                 );
             }
             if used_intrinsics
@@ -3488,6 +3927,24 @@ static inline int64_t tk_c11_base64_decode_to_buf(int64_t s_id, int64_t out_buf_
     if !used_intrinsics.is_empty() || uses_str_intern || uses_assets || needs_rt_callback_reg {
         out.push('\n');
     }
+    if used_intrinsics
+        .iter()
+        .any(|(s, _)| *s == "tk_rt_jit_last_error")
+    {
+        out.push_str(
+            "static inline int64_t tk_c11_jit_last_error(int64_t ctx_id) {\n\
+    uint8_t tmp[512];\n\
+    int64_t n = tk_rt_jit_last_error_raw(ctx_id, tmp, (int64_t)sizeof(tmp));\n\
+    if (n < 0) n = 0;\n\
+#if defined(TK_FULL_STR_FAST) || defined(__wasm__)\n\
+    return tk_fstr_new_utf8(tmp, n);\n\
+#else\n\
+    return tk_rt_str_intern(tmp, (size_t)n);\n\
+#endif\n\
+}\n\
+#define tk_rt_jit_last_error tk_c11_jit_last_error\n",
+        );
+    }
     if !use_native_str_arena && tier != RuntimeTier::None {
         out.push_str("#ifndef __wasm__\n");
         out.push_str(
@@ -4006,6 +4463,17 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                 | "regex_captures_bounds_buf"
                 | "regex_captures_bounds_anchored_buf"
                 | "net_poll_wait"
+                | "buf_find_all_byte"
+                | "arr_sort_f64"
+                | "arr_argsort_f64"
+                | "arr_take_f64"
+                | "arr_cmp_f64"
+                | "arr_cmp_scalar_f64"
+                | "gpu_buf_read_to_arr_f32"
+                | "gpu_buf_read_to_arr_f64"
+                | "gpu_buf_read_to_arr_u64"
+                | "df_col_to_arr_i64"
+                | "df_col_to_arr_f64"
                 | "__drop_handle"
         ) || name.starts_with("closure_call")
     };
@@ -4057,6 +4525,9 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                 | "lz4_compress_buf"
                 | "lz4_decompress_buf"
                 | "df_to_arrow_ipc_buf"
+                | "arr_filter_mask_f64"
+                | "gpu_buf_read_to_buf"
+                | "gpu_buf_download"
                 | "buf_from_bytes"
                 | "ws_recv_buf"
                 | "web_ws_recv_buf"
@@ -4328,6 +4799,21 @@ static inline int64_t tk_fsbuf_web_resp_send(int64_t conn, int64_t status, int64
                     sb,
                 )?;
             }
+        }
+        if uses_native_buf_arr && (uses_net || uses_crypto_tls) {
+            let mut rt_cold = String::new();
+            rt_cold.push_str("#define TK_SHARD_EXTERN 1\n");
+            if uses_net {
+                rt_cold.push_str("#define TK_NEED_WINSOCK 1\n");
+            }
+            rt_cold.push_str("#include \"tk_common.h\"\n\n");
+            if uses_net {
+                rt_cold.push_str(NATIVE_NET_POLL_C11_PREAMBLE);
+            }
+            if uses_crypto_tls {
+                rt_cold.push_str(NATIVE_CRYPTO_TLS_C11_PREAMBLE);
+            }
+            sharded_bodies.push(rt_cold);
         }
     } else {
         for f in &reachable {
@@ -4667,6 +5153,20 @@ fn infer_vreg_types(
                         MirType::Slice(Box::new(MirType::U8))
                     } else if callee == "arr_as_slice" {
                         MirType::Slice(Box::new(MirType::I64))
+                    } else if matches!(
+                        callee.as_str(),
+                        "ptr_get_f64"
+                            | "mem_load_f64"
+                            | "mem_load_f32"
+                            | "arr_sum_f64"
+                            | "arr_min_f64"
+                            | "arr_max_f64"
+                            | "gpu_reduce_sum_f32"
+                            | "gpu_reduce_f64"
+                            | "jit_call_f64_1"
+                            | "jit_call_f64_2"
+                    ) {
+                        MirType::F64
                     } else {
                         fn_map
                             .get(callee.as_str())
@@ -4777,7 +5277,7 @@ fn emit_fn_impl(
             }
             max_v
                 .checked_sub(min_v)
-                .is_some_and(|span| (0..=256).contains(&span))
+                .is_some_and(|span| (0..=511).contains(&span))
         } else {
             false
         }
@@ -4832,7 +5332,7 @@ fn emit_fn_impl(
     }
     if f.codegen_hints.threaded_dispatch {
         fn_attrs.push_str("TK_THREADED_DISPATCH_FN ");
-    } else if has_dense_switch {
+    } else if has_dense_switch && has_loop {
         fn_attrs.push_str("TK_THREADED_FN ");
     } else if !pgo_or_lto && !f.codegen_hints.hot && f.blocks.len() > 350 {
         fn_attrs.push_str("TK_GIANT_DISPATCH_FN ");
@@ -4919,35 +5419,11 @@ fn emit_fn_impl(
     }
 
     let vtypes = infer_vreg_types(f, fn_map, structs);
-    for (vr, (ty, is_ptr)) in &vtypes {
-        if *ty == MirType::Void {
-            continue;
-        }
-        let is_val_struct = !*is_ptr
-            && is_exp
-            && matches!(ty, MirType::Struct(sn) if is_repr_c_value_struct(sn, structs));
-        let init = if is_val_struct {
-            "{0}"
-        } else if *is_ptr || matches!(ty, MirType::BitStruct(_) | MirType::Ptr) {
-            "NULL"
-        } else if matches!(ty, MirType::Slice(_)) {
-            "{NULL, 0}"
-        } else if *ty == MirType::F64 || *ty == MirType::F32 {
-            "0.0"
-        } else if *ty == MirType::F64x2 {
-            "{0.0, 0.0}"
-        } else if *ty == MirType::I64x2 {
-            "{0, 0}"
-        } else {
-            "0"
-        };
-        let _ = writeln!(
-            out,
-            "    {} v_{} = {init};",
-            c_ty_for_fn(ty, *is_ptr, is_exp, structs),
-            vr.0
-        );
-    }
+    // Bookmark where VReg declarations will be inserted once `emitted_blocks` is built
+    // so we can (a) omit declarations for folded/dead VRegs and (b) color single-BB
+    // VRegs using their exact emitted C line intervals (respecting all multi-instruction
+    // fusions like `sbuf_begin..sbuf_finish` and `fused_sql_exec`).
+    let vreg_decl_pos = out.len();
 
     // Collect compile-time integer/string constants, address-taken locals, LoadLocal origins,
     // and register-cached `(ptr, len)` shadows for `ByteBuf` / `IntArr` / `Vec` locals!
@@ -5519,6 +5995,9 @@ fn emit_fn_impl(
                             | "net_udp_recv_from"
                             | "tls_read_buf"
                             | "sqlite_col_to_buf"
+                            | "arr_filter_mask_f64"
+                            | "gpu_buf_read_to_buf"
+                            | "gpu_buf_download"
                             | "__drop_handle"
                     )
                     || callee.starts_with("crypto_")
@@ -5542,6 +6021,17 @@ fn emit_fn_impl(
                             | "regex_find_all_bounds_buf"
                             | "regex_captures_bounds_buf"
                             | "regex_captures_bounds_anchored_buf"
+                            | "buf_find_all_byte"
+                            | "arr_sort_f64"
+                            | "arr_argsort_f64"
+                            | "arr_take_f64"
+                            | "arr_cmp_f64"
+                            | "arr_cmp_scalar_f64"
+                            | "gpu_buf_read_to_arr_f32"
+                            | "gpu_buf_read_to_arr_f64"
+                            | "gpu_buf_read_to_arr_u64"
+                            | "df_col_to_arr_i64"
+                            | "df_col_to_arr_f64"
                             | "__drop_handle"
                     )
                 {
@@ -6415,6 +6905,9 @@ fn emit_fn_impl(
                             | "net_udp_recv_from"
                             | "tls_read_buf"
                             | "sqlite_col_to_buf"
+                            | "arr_filter_mask_f64"
+                            | "gpu_buf_read_to_buf"
+                            | "gpu_buf_download"
                             | "__drop_handle"
                     )
                     || callee.starts_with("crypto_")
@@ -7648,23 +8141,30 @@ fn emit_fn_impl(
     }
 
     // Direct-threaded VM dispatch detection:
-    // Matches interpreter loops with either a single guard or a short chain of loop/reload/EOF
-    // guards (`hdr` -> ... -> `disp` with dense computed-goto `SwitchInt` -> `>= 8` arms jumping
-    // back either via a shared `latch` or direct `continue` -> `hdr`), and tail-duplicates the
-    // compact guard+fetch+`goto *tk_jt[op]` into each opcode arm so every opcode gets its own
-    // CPU indirect branch predictor slot!
+    // Matches interpreter loops with zero guards (`while true { ... match op { ... } }`), a single
+    // guard, or a multi-hop chain of loop/reload/EOF guards and straight-line decode blocks
+    // (`hdr` -> ... -> `disp` with dense computed-goto `SwitchInt` -> `>= 8` arms jumping back via
+    // a shared `latch`, direct `continue` -> `hdr`, or conditional fast-path `Branch` -> `hdr`),
+    // and tail-duplicates the compact guard+fetch+`goto *tk_jt[op]` into each opcode arm so every
+    // opcode gets its own CPU indirect branch predictor slot!
     struct ThreadedVmGuard {
         bb_id: tektite_mir::BlockId,
         cond_vreg: VReg,
         hot_on_then: bool,
         cold_id: tektite_mir::BlockId,
     }
+    enum ThreadedVmStep {
+        Guard(ThreadedVmGuard),
+        Pass(tektite_mir::BlockId),
+    }
     struct ThreadedVmLoop {
         target_id: tektite_mir::BlockId,
         latch_id: Option<tektite_mir::BlockId>,
-        guards: Vec<ThreadedVmGuard>,
+        steps: Vec<ThreadedVmStep>,
         disp_id: tektite_mir::BlockId,
         max_splice_sites: usize,
+        allow_branch_splice: bool,
+        giant_fn: bool,
     }
     let mut threaded_vm_loops: Vec<ThreadedVmLoop> = Vec::new();
     let mut hoisted_jt_blocks: BTreeSet<tektite_mir::BlockId> = BTreeSet::new();
@@ -7703,6 +8203,11 @@ fn emit_fn_impl(
                     | MirInst::StoreLocal(..)
                     | MirInst::ConstInt(..)
                     | MirInst::ConstBool(..)
+                    | MirInst::ConstFloat(..)
+                    | MirInst::CastIntToFloat(..)
+                    | MirInst::CastFloatToInt(..)
+                    | MirInst::F64ToBits(..)
+                    | MirInst::I64ToF64Bits(..)
                     | MirInst::BinOp(..)
                     | MirInst::UnaryOp(..)
             )
@@ -7713,6 +8218,11 @@ fn emit_fn_impl(
             | MirInst::LoadPtr(..)
             | MirInst::ConstInt(..)
             | MirInst::ConstBool(..)
+            | MirInst::ConstFloat(..)
+            | MirInst::CastIntToFloat(..)
+            | MirInst::CastFloatToInt(..)
+            | MirInst::F64ToBits(..)
+            | MirInst::I64ToF64Bits(..)
             | MirInst::BinOp(..)
             | MirInst::UnaryOp(..)
             | MirInst::StructField { .. }
@@ -7720,7 +8230,27 @@ fn emit_fn_impl(
             MirInst::Call { callee, .. } => {
                 matches!(
                     callee.as_str(),
-                    "__obj_get" | "arr_len" | "vec_len" | "buf_len"
+                    "__obj_get"
+                        | "arr_len"
+                        | "vec_len"
+                        | "buf_len"
+                        | "arr_get"
+                        | "vec_get"
+                        | "buf_get"
+                        | "arr_raw_ptr"
+                        | "arr_ptr"
+                        | "buf_ptr"
+                        | "ptr_get"
+                        | "ptr_get_i64"
+                        | "ptr_get_u8"
+                        | "ptr_get_f64"
+                        | "mem_load_u8"
+                        | "mem_load_u16"
+                        | "mem_load_u32"
+                        | "mem_load_i32"
+                        | "mem_load_i64"
+                        | "mem_load_f32"
+                        | "mem_load_f64"
                 )
             }
             _ => false,
@@ -7731,6 +8261,11 @@ fn emit_fn_impl(
             | MirInst::LoadPtr(..)
             | MirInst::ConstInt(..)
             | MirInst::ConstBool(..)
+            | MirInst::ConstFloat(..)
+            | MirInst::CastIntToFloat(..)
+            | MirInst::CastFloatToInt(..)
+            | MirInst::F64ToBits(..)
+            | MirInst::I64ToF64Bits(..)
             | MirInst::BinOp(..)
             | MirInst::UnaryOp(..)
             | MirInst::StructField { .. }
@@ -7738,11 +8273,97 @@ fn emit_fn_impl(
             MirInst::Call { callee, .. } => {
                 matches!(
                     callee.as_str(),
-                    "arr_get" | "vec_get" | "buf_get" | "__obj_get"
+                    "arr_get"
+                        | "vec_get"
+                        | "buf_get"
+                        | "__obj_get"
+                        | "arr_len"
+                        | "vec_len"
+                        | "buf_len"
+                        | "arr_raw_ptr"
+                        | "arr_ptr"
+                        | "buf_ptr"
+                        | "ptr_get"
+                        | "ptr_get_i64"
+                        | "ptr_get_u8"
+                        | "ptr_get_f64"
+                        | "mem_load_u8"
+                        | "mem_load_u16"
+                        | "mem_load_u32"
+                        | "mem_load_i32"
+                        | "mem_load_i64"
+                        | "mem_load_f32"
+                        | "mem_load_f64"
                 )
             }
             _ => false,
         };
+        let check_loop_header =
+            |hdr: tektite_mir::BlockId,
+             visited_g: &BTreeSet<tektite_mir::BlockId>|
+             -> Option<(tektite_mir::BlockId, Option<tektite_mir::BlockId>)> {
+                let hdr_preds = tv_preds.get(&hdr)?;
+                let direct_arm_jumps = hdr_preds
+                    .iter()
+                    .filter(|&&p| {
+                        !visited_g.contains(&p)
+                            && p.0 != 0
+                            && tv_bid_to_idx.get(&p).is_some_and(|&pi| {
+                                matches!(
+                                    f.blocks[pi].term,
+                                    Terminator::Jump(t) if t == hdr
+                                ) || matches!(
+                                    f.blocks[pi].term,
+                                    Terminator::Branch { then_bb, else_bb, .. }
+                                        if (then_bb == hdr) ^ (else_bb == hdr)
+                                )
+                            })
+                    })
+                    .count();
+                if direct_arm_jumps >= 8 {
+                    return Some((hdr, None));
+                }
+                for &cand in hdr_preds {
+                    if visited_g.contains(&cand) {
+                        continue;
+                    }
+                    let Some(&cidx) = tv_bid_to_idx.get(&cand) else {
+                        continue;
+                    };
+                    let cbb = &f.blocks[cidx];
+                    if !matches!(cbb.term, Terminator::Jump(t) if t == hdr) {
+                        continue;
+                    }
+                    if cbb.insts.len() > 16 || !cbb.insts.iter().all(is_pure_latch_inst) {
+                        continue;
+                    }
+                    let arm_jumps = tv_preds
+                        .get(&cand)
+                        .map(|ps| {
+                            ps.iter()
+                                .filter(|&&p| {
+                                    p != cand
+                                        && !visited_g.contains(&p)
+                                        && tv_bid_to_idx.get(&p).is_some_and(|&pi| {
+                                            matches!(
+                                                f.blocks[pi].term,
+                                                Terminator::Jump(t) if t == cand
+                                            ) || matches!(
+                                                f.blocks[pi].term,
+                                                Terminator::Branch { then_bb, else_bb, .. }
+                                                    if (then_bb == cand) ^ (else_bb == cand)
+                                            )
+                                        })
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    if arm_jumps >= 8 {
+                        return Some((cand, Some(cand)));
+                    }
+                }
+                None
+            };
         for disp_bb in &f.blocks {
             let Terminator::SwitchInt {
                 targets, otherwise, ..
@@ -7762,143 +8383,122 @@ fn emit_fn_impl(
             }
             let min_v = uniq_c.iter().map(|(v, _)| *v).min().unwrap_or(0);
             let max_v = uniq_c.iter().map(|(v, _)| *v).max().unwrap_or(0);
-            let Some(span) = max_v.checked_sub(min_v).filter(|&s| (0..=255).contains(&s)) else {
+            let Some(span) = max_v.checked_sub(min_v).filter(|&s| (0..=511).contains(&s)) else {
                 continue;
             };
-            let max_disp_insts = if f.codegen_hints.threaded_dispatch {
-                64
+            let max_disp_insts = if f.codegen_hints.threaded_dispatch || f.codegen_hints.hot {
+                160
             } else {
-                48
+                96
             };
             if disp_bb.insts.len() > max_disp_insts || !disp_bb.insts.iter().all(is_pure_disp_inst)
             {
                 continue;
             }
-            // Walk backward up to 6 pure guard blocks from `disp_bb` to find the loop header `hdr_id`.
-            let mut rev_guards: Vec<ThreadedVmGuard> = Vec::new();
+            // Walk backward up to 12 pure guard/pass blocks from `disp_bb` to find the loop header.
+            // Also check `disp_bb` itself first for zero-guard `while true { ... match op { ... } }` loops!
+            let mut rev_steps: Vec<ThreadedVmStep> = Vec::new();
             let mut visited_g: BTreeSet<tektite_mir::BlockId> = BTreeSet::new();
             visited_g.insert(disp_bb.id);
             let mut cur = disp_bb.id;
             let mut found_target: Option<(tektite_mir::BlockId, Option<tektite_mir::BlockId>)> =
-                None;
-            for _hop in 0..6 {
+                if !fstr_loop_marks.values().any(|&h| h == cur)
+                    && !fstr_loop_resets.values().any(|&h| h == cur)
+                {
+                    check_loop_header(cur, &visited_g)
+                } else {
+                    None
+                };
+            for _hop in 0..12 {
+                if found_target.is_some() {
+                    break;
+                }
                 let Some(preds) = tv_preds.get(&cur) else {
                     break;
                 };
-                // Pick the unique hot guard Branch predecessor of `cur` (allowing 1 extra cold-if merge Jump).
+                // Pick the unique hot guard Branch predecessor of `cur` (allowing 1 extra cold-if merge),
+                // or a unique straight-line pure Jump predecessor on the decode spine.
                 let mut branch_preds: Vec<tektite_mir::BlockId> = Vec::new();
+                let mut jump_preds: Vec<tektite_mir::BlockId> = Vec::new();
                 for &p in preds {
                     if visited_g.contains(&p) {
                         continue;
                     }
-                    if let Some(&pidx) = tv_bid_to_idx.get(&p)
-                        && matches!(f.blocks[pidx].term, Terminator::Branch { .. })
+                    if let Some(&pidx) = tv_bid_to_idx.get(&p) {
+                        match f.blocks[pidx].term {
+                            Terminator::Branch { .. } => branch_preds.push(p),
+                            Terminator::Jump(t) if t == cur => jump_preds.push(p),
+                            _ => {}
+                        }
+                    }
+                }
+                if branch_preds.len() == 1 && preds.len() <= 2 {
+                    let hot_pred = branch_preds[0];
+                    if fstr_loop_marks.values().any(|&h| h == hot_pred)
+                        || fstr_loop_resets.values().any(|&h| h == hot_pred)
                     {
-                        branch_preds.push(p);
+                        break;
                     }
-                }
-                let hot_pred = if branch_preds.len() == 1 && preds.len() <= 2 {
-                    branch_preds[0]
+                    let Some(&hidx) = tv_bid_to_idx.get(&hot_pred) else {
+                        break;
+                    };
+                    let gbb = &f.blocks[hidx];
+                    if gbb.insts.len() > 32 || !gbb.insts.iter().all(is_pure_guard_inst) {
+                        break;
+                    }
+                    let Terminator::Branch {
+                        cond,
+                        then_bb,
+                        else_bb,
+                    } = gbb.term
+                    else {
+                        break;
+                    };
+                    let (hot_on_then, cold_id) = if then_bb == cur && else_bb != cur {
+                        (true, else_bb)
+                    } else if else_bb == cur && then_bb != cur {
+                        (false, then_bb)
+                    } else {
+                        break;
+                    };
+                    visited_g.insert(hot_pred);
+                    rev_steps.push(ThreadedVmStep::Guard(ThreadedVmGuard {
+                        bb_id: hot_pred,
+                        cond_vreg: cond,
+                        hot_on_then,
+                        cold_id,
+                    }));
+                    cur = hot_pred;
+                } else if branch_preds.is_empty() && jump_preds.len() == 1 && preds.len() == 1 {
+                    let pass_pred = jump_preds[0];
+                    if fstr_loop_marks.values().any(|&h| h == pass_pred)
+                        || fstr_loop_resets.values().any(|&h| h == pass_pred)
+                    {
+                        break;
+                    }
+                    let Some(&pidx) = tv_bid_to_idx.get(&pass_pred) else {
+                        break;
+                    };
+                    let pbb = &f.blocks[pidx];
+                    if pbb.insts.len() > 32 || !pbb.insts.iter().all(is_pure_disp_inst) {
+                        break;
+                    }
+                    visited_g.insert(pass_pred);
+                    rev_steps.push(ThreadedVmStep::Pass(pass_pred));
+                    cur = pass_pred;
                 } else {
                     break;
-                };
-                if fstr_loop_marks.values().any(|&h| h == hot_pred)
-                    || fstr_loop_resets.values().any(|&h| h == hot_pred)
-                {
-                    break;
                 }
-                let Some(&hidx) = tv_bid_to_idx.get(&hot_pred) else {
-                    break;
-                };
-                let gbb = &f.blocks[hidx];
-                if gbb.insts.len() > 16 || !gbb.insts.iter().all(is_pure_guard_inst) {
-                    break;
-                }
-                let Terminator::Branch {
-                    cond,
-                    then_bb,
-                    else_bb,
-                } = gbb.term
-                else {
-                    break;
-                };
-                let (hot_on_then, cold_id) = if then_bb == cur && else_bb != cur {
-                    (true, else_bb)
-                } else if else_bb == cur && then_bb != cur {
-                    (false, then_bb)
-                } else {
-                    break;
-                };
-                visited_g.insert(hot_pred);
-                rev_guards.push(ThreadedVmGuard {
-                    bb_id: hot_pred,
-                    cond_vreg: cond,
-                    hot_on_then,
-                    cold_id,
-                });
-                cur = hot_pred;
 
-                // Check if `cur` is already the loop header (either via direct `continue` jumps
-                // from >= 8 arm blocks, OR via a shared latch block with >= 8 arm predecessors).
-                if let Some(hdr_preds) = tv_preds.get(&cur) {
-                    let direct_arm_jumps = hdr_preds
-                        .iter()
-                        .filter(|&&p| {
-                            !visited_g.contains(&p)
-                                && p.0 != 0
-                                && tv_bid_to_idx.get(&p).is_some_and(|&pi| {
-                                    matches!(f.blocks[pi].term, Terminator::Jump(t) if t == cur)
-                                })
-                        })
-                        .count();
-                    if direct_arm_jumps >= 8 {
-                        found_target = Some((cur, None));
-                        break;
-                    }
-                    let mut found_latch: Option<tektite_mir::BlockId> = None;
-                    for &cand in hdr_preds {
-                        if visited_g.contains(&cand) {
-                            continue;
-                        }
-                        let Some(&cidx) = tv_bid_to_idx.get(&cand) else {
-                            continue;
-                        };
-                        let cbb = &f.blocks[cidx];
-                        if !matches!(cbb.term, Terminator::Jump(t) if t == cur) {
-                            continue;
-                        }
-                        if cbb.insts.len() > 12 || !cbb.insts.iter().all(is_pure_latch_inst) {
-                            continue;
-                        }
-                        let arm_jumps = tv_preds
-                            .get(&cand)
-                            .map(|ps| {
-                                ps.iter()
-                                    .filter(|&&p| {
-                                        p != cand
-                                            && !visited_g.contains(&p)
-                                            && tv_bid_to_idx.get(&p).is_some_and(|&pi| {
-                                                matches!(f.blocks[pi].term, Terminator::Jump(t) if t == cand)
-                                            })
-                                    })
-                                    .count()
-                            })
-                            .unwrap_or(0);
-                        if arm_jumps >= 8 {
-                            found_latch = Some(cand);
-                            break;
-                        }
-                    }
-                    if let Some(lid) = found_latch {
-                        found_target = Some((lid, Some(lid)));
-                        break;
-                    }
+                if let Some(hit) = check_loop_header(cur, &visited_g) {
+                    found_target = Some(hit);
+                    break;
                 }
             }
             let Some((target_id, latch_id)) = found_target else {
                 continue;
             };
-            rev_guards.reverse();
+            rev_steps.reverse();
             // Hoist the computed-goto table to function scope so every arm can jump through it!
             let table_len = (span + 1) as usize;
             let mut slots = vec![otherwise.0; table_len];
@@ -7922,16 +8522,25 @@ fn emit_fn_impl(
             }
             out.push_str("\n    };\n#endif\n");
             hoisted_jt_blocks.insert(disp_bb.id);
+            let is_giant_vm = f.blocks.len() > 300;
             threaded_vm_loops.push(ThreadedVmLoop {
                 target_id,
                 latch_id,
-                guards: rev_guards,
+                steps: rev_steps,
                 disp_id: disp_bb.id,
-                max_splice_sites: if f.codegen_hints.threaded_dispatch {
-                    512
+                max_splice_sites: if is_giant_vm {
+                    if f.codegen_hints.threaded_dispatch || f.codegen_hints.hot {
+                        96
+                    } else {
+                        48
+                    }
+                } else if f.codegen_hints.threaded_dispatch || f.codegen_hints.hot {
+                    192
                 } else {
-                    256
+                    128
                 },
+                allow_branch_splice: !is_giant_vm,
+                giant_fn: is_giant_vm,
             });
         }
     }
@@ -11039,6 +11648,9 @@ fn emit_fn_impl(
                                         | "lz4_compress_buf"
                                         | "lz4_decompress_buf"
                                         | "df_to_arrow_ipc_buf"
+                                        | "arr_filter_mask_f64"
+                                        | "gpu_buf_read_to_buf"
+                                        | "gpu_buf_download"
                                         | "buf_from_bytes"
                                         | "ws_recv_buf"
                                         | "web_ws_recv_buf"
@@ -11082,6 +11694,17 @@ fn emit_fn_impl(
                                         | "regex_captures_bounds_buf"
                                         | "regex_captures_bounds_anchored_buf"
                                         | "net_poll_wait"
+                                        | "buf_find_all_byte"
+                                        | "arr_sort_f64"
+                                        | "arr_argsort_f64"
+                                        | "arr_take_f64"
+                                        | "arr_cmp_f64"
+                                        | "arr_cmp_scalar_f64"
+                                        | "gpu_buf_read_to_arr_f32"
+                                        | "gpu_buf_read_to_arr_f64"
+                                        | "gpu_buf_read_to_arr_u64"
+                                        | "df_col_to_arr_i64"
+                                        | "df_col_to_arr_f64"
                                         | "__drop_handle"
                                 );
                             let may_touch_arr_slots = (is_user_fn
@@ -11656,7 +12279,7 @@ fn emit_fn_impl(
                         let max_v = unique_cases.iter().map(|(v, _)| *v).max().unwrap_or(0);
                         max_v
                             .checked_sub(min_v)
-                            .filter(|&span| (0..=255).contains(&span))
+                            .filter(|&span| (0..=511).contains(&span))
                             .map(|span| (min_v, (span + 1) as usize))
                     } else {
                         None
@@ -11762,7 +12385,7 @@ fn emit_fn_impl(
     // Assemble emitted blocks, splicing direct-threaded dispatch tails into VM switch arms!
     let mut latch_threaded_tail: BTreeMap<
         tektite_mir::BlockId,
-        (BTreeSet<tektite_mir::BlockId>, String, usize),
+        (BTreeSet<tektite_mir::BlockId>, String, usize, bool, bool),
     > = BTreeMap::new();
     for tv in &threaded_vm_loops {
         let latch_body = match tv.latch_id {
@@ -11775,37 +12398,42 @@ fn emit_fn_impl(
         let disp_entry = emitted_blocks
             .iter()
             .find(|(id, _, _, _)| *id == tv.disp_id);
-        let mut guard_bodies: Vec<(&str, &ThreadedVmGuard)> = Vec::with_capacity(tv.guards.len());
-        let mut all_guards_ok = true;
-        for g in &tv.guards {
-            if let Some((_, gb, _, _)) = emitted_blocks.iter().find(|(id, _, _, _)| *id == g.bb_id)
-            {
-                guard_bodies.push((gb.as_str(), g));
+        let mut step_bodies: Vec<(&str, &ThreadedVmStep)> = Vec::with_capacity(tv.steps.len());
+        let mut all_steps_ok = true;
+        for step in &tv.steps {
+            let sid = match step {
+                ThreadedVmStep::Guard(g) => g.bb_id,
+                ThreadedVmStep::Pass(id) => *id,
+            };
+            if let Some((_, sb, _, _)) = emitted_blocks.iter().find(|(id, _, _, _)| *id == sid) {
+                step_bodies.push((sb.as_str(), step));
             } else {
-                all_guards_ok = false;
+                all_steps_ok = false;
                 break;
             }
         }
-        if all_guards_ok && let (Some(lb), Some((_, db, _, Some(cg)))) = (latch_body, disp_entry) {
+        if all_steps_ok && let (Some(lb), Some((_, db, _, Some(cg)))) = (latch_body, disp_entry) {
             let mut tail = String::new();
             tail.push_str(
                 "#if defined(__GNUC__) && !defined(__STRICT_ANSI__) && !defined(__wasm__)\n    {\n",
             );
             tail.push_str(lb);
-            for (gb, g) in &guard_bodies {
-                tail.push_str(gb);
-                if g.hot_on_then {
-                    let _ = writeln!(
-                        tail,
-                        "    if (__builtin_expect(!v_{}, 0)) goto bb_{};",
-                        g.cond_vreg.0, g.cold_id.0
-                    );
-                } else {
-                    let _ = writeln!(
-                        tail,
-                        "    if (__builtin_expect(v_{}, 0)) goto bb_{};",
-                        g.cond_vreg.0, g.cold_id.0
-                    );
+            for (sb, step) in &step_bodies {
+                tail.push_str(sb);
+                if let ThreadedVmStep::Guard(g) = step {
+                    if g.hot_on_then {
+                        let _ = writeln!(
+                            tail,
+                            "    if (__builtin_expect(!v_{}, 0)) goto bb_{};",
+                            g.cond_vreg.0, g.cold_id.0
+                        );
+                    } else {
+                        let _ = writeln!(
+                            tail,
+                            "    if (__builtin_expect(v_{}, 0)) goto bb_{};",
+                            g.cond_vreg.0, g.cold_id.0
+                        );
+                    }
                 }
             }
             tail.push_str(db);
@@ -11818,31 +12446,267 @@ fn emit_fn_impl(
             if let Some(lid) = tv.latch_id {
                 excl.insert(lid);
             }
-            for g in &tv.guards {
-                excl.insert(g.bb_id);
+            for step in &tv.steps {
+                match step {
+                    ThreadedVmStep::Guard(g) => {
+                        excl.insert(g.bb_id);
+                    }
+                    ThreadedVmStep::Pass(id) => {
+                        excl.insert(*id);
+                    }
+                }
             }
             excl.insert(tv.disp_id);
-            latch_threaded_tail.insert(tv.target_id, (excl, tail, tv.max_splice_sites));
+            let eff_max_sites = if tv.giant_fn {
+                let tail_lines = tail.lines().count().max(1);
+                tv.max_splice_sites.min((2048 / tail_lines).clamp(24, 96))
+            } else {
+                tv.max_splice_sites
+            };
+            latch_threaded_tail.insert(
+                tv.target_id,
+                (
+                    excl,
+                    tail,
+                    eff_max_sites,
+                    tv.allow_branch_splice,
+                    tv.giant_fn,
+                ),
+            );
         }
     }
+    // Compute exact emitted-C single-BB VReg coloring + prune unused VReg decls.
+    let mut skip_color_bids: BTreeSet<tektite_mir::BlockId> = BTreeSet::new();
+    for tv in &threaded_vm_loops {
+        for step in &tv.steps {
+            match step {
+                ThreadedVmStep::Guard(g) => {
+                    skip_color_bids.insert(g.bb_id);
+                }
+                ThreadedVmStep::Pass(id) => {
+                    skip_color_bids.insert(*id);
+                }
+            }
+        }
+        skip_color_bids.insert(tv.disp_id);
+    }
+    let (vreg_color, used_vregs, max_tv_i64, max_tv_f64) =
+        compute_emitted_vreg_colors(&emitted_blocks, &f.blocks, &vtypes, &skip_color_bids);
+    let mut vreg_decls = String::new();
+    for slot in 0..max_tv_i64 {
+        let _ = writeln!(vreg_decls, "    int64_t _tv_i64_{slot} = 0;");
+    }
+    for slot in 0..max_tv_f64 {
+        let _ = writeln!(vreg_decls, "    double _tv_f64_{slot} = 0.0;");
+    }
+    for (vr, (ty, is_ptr)) in &vtypes {
+        if *ty == MirType::Void {
+            continue;
+        }
+        let idx = vr.0 as usize;
+        if idx >= used_vregs.len() || !used_vregs[idx] {
+            continue;
+        }
+        if vreg_color.get(idx).is_some_and(|c| c.is_some()) {
+            continue;
+        }
+        let is_val_struct = !*is_ptr
+            && is_exp
+            && matches!(ty, MirType::Struct(sn) if is_repr_c_value_struct(sn, structs));
+        let init = if is_val_struct {
+            "{0}"
+        } else if *is_ptr || matches!(ty, MirType::BitStruct(_) | MirType::Ptr) {
+            "NULL"
+        } else if matches!(ty, MirType::Slice(_)) {
+            "{NULL, 0}"
+        } else if *ty == MirType::F64 || *ty == MirType::F32 {
+            "0.0"
+        } else if *ty == MirType::F64x2 {
+            "{0.0, 0.0}"
+        } else if *ty == MirType::I64x2 {
+            "{0, 0}"
+        } else {
+            "0"
+        };
+        let _ = writeln!(
+            vreg_decls,
+            "    {} v_{} = {init};",
+            c_ty_for_fn(ty, *is_ptr, is_exp, structs),
+            vr.0
+        );
+    }
+    out.insert_str(vreg_decl_pos, &vreg_decls);
+
     let mut spliced_counts: BTreeMap<tektite_mir::BlockId, usize> = BTreeMap::new();
+    let has_vreg_colors = max_tv_i64 > 0 || max_tv_f64 > 0;
+    let push_c_frag = |frag: &str, dst: &mut String| {
+        if has_vreg_colors {
+            rewrite_colored_vregs(frag, &vreg_color, dst);
+        } else {
+            dst.push_str(frag);
+        }
+    };
     for (bi, (bid, body, term, _)) in emitted_blocks.into_iter().enumerate() {
         let _ = writeln!(out, "bb_{}:;", bid.0);
-        out.push_str(&body);
-        if let Terminator::Jump(t) = f.blocks[bi].term
-            && !fstr_loop_resets.contains_key(&(bid, t))
-            && let Some((excl, tail, max_sites)) = latch_threaded_tail.get(&t)
-            && !excl.contains(&bid)
-        {
-            let cnt = spliced_counts.entry(t).or_insert(0);
-            if *cnt < *max_sites {
-                *cnt += 1;
-                out.push_str(tail);
-            } else {
-                out.push_str(&term);
+        push_c_frag(&body, out);
+        match f.blocks[bi].term {
+            Terminator::Jump(t)
+                if !fstr_loop_resets.contains_key(&(bid, t))
+                    && latch_threaded_tail
+                        .get(&t)
+                        .is_some_and(|(excl, _, _, _, _)| !excl.contains(&bid)) =>
+            {
+                let (_, tail, max_sites, _, giant_fn) = &latch_threaded_tail[&t];
+                // In giant dispatchers (>300 BBs), only splice compact hot-path opcode
+                // exits without out-of-line function calls so code size stays L1i/L2-friendly
+                // and GCC keeps per-arm indirect jumps without spilling into a trampoline.
+                let is_hot_compact_exit = !*giant_fn
+                    || (f.blocks[bi].insts.len() <= 64
+                        && !f.blocks[bi].insts.iter().any(|inst| match inst {
+                            MirInst::Call { callee, .. } => {
+                                let c = callee.as_str();
+                                !(c.starts_with("ptr_")
+                                    || c.starts_with("arr_get")
+                                    || c.starts_with("arr_set")
+                                    || c == "arr_len"
+                                    || c == "arr_raw_ptr"
+                                    || c.starts_with("buf_get")
+                                    || c.starts_with("buf_set")
+                                    || c == "buf_len"
+                                    || c.starts_with("f64_")
+                                    || c.starts_with("i64_"))
+                            }
+                            _ => false,
+                        }));
+                let cnt = spliced_counts.entry(t).or_insert(0);
+                if is_hot_compact_exit && *cnt < *max_sites {
+                    *cnt += 1;
+                    let site_id = *cnt;
+                    let uniq_tail = tail.replace(
+                        "__asm__ volatile(\"\"",
+                        &format!("__asm__ volatile(\"# tk_td_{site_id}\""),
+                    );
+                    push_c_frag(&uniq_tail, out);
+                } else {
+                    push_c_frag(&term, out);
+                }
             }
-        } else {
-            out.push_str(&term);
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } if then_bb != else_bb => {
+                let can_splice_then = !fstr_loop_resets.contains_key(&(bid, then_bb))
+                    && latch_threaded_tail
+                        .get(&then_bb)
+                        .is_some_and(|(excl, _, _, allow_br, _)| *allow_br && !excl.contains(&bid));
+                let can_splice_else = !fstr_loop_resets.contains_key(&(bid, else_bb))
+                    && latch_threaded_tail
+                        .get(&else_bb)
+                        .is_some_and(|(excl, _, _, allow_br, _)| *allow_br && !excl.contains(&bid));
+                if can_splice_then && !can_splice_else {
+                    let (_, tail, max_sites, _, _) = &latch_threaded_tail[&then_bb];
+                    let cnt = spliced_counts.entry(then_bb).or_insert(0);
+                    if *cnt < *max_sites {
+                        *cnt += 1;
+                        let site_id = *cnt;
+                        let uniq_tail = tail.replace(
+                            "__asm__ volatile(\"\"",
+                            &format!("__asm__ volatile(\"# tk_td_{site_id}\""),
+                        );
+                        let cond_s = vreg_color.get(cond.0 as usize).and_then(|c| c.as_deref());
+                        if let Some(cs) = cond_s {
+                            let _ = writeln!(out, "    if ({cs}) {{");
+                        } else {
+                            let _ = writeln!(out, "    if (v_{}) {{", cond.0);
+                        }
+                        push_c_frag(&uniq_tail, out);
+                        let _ = writeln!(out, "    }} else goto bb_{};", else_bb.0);
+                    } else {
+                        push_c_frag(&term, out);
+                    }
+                } else if can_splice_else && !can_splice_then {
+                    let (_, tail, max_sites, _, _) = &latch_threaded_tail[&else_bb];
+                    let cnt = spliced_counts.entry(else_bb).or_insert(0);
+                    if *cnt < *max_sites {
+                        *cnt += 1;
+                        let site_id = *cnt;
+                        let uniq_tail = tail.replace(
+                            "__asm__ volatile(\"\"",
+                            &format!("__asm__ volatile(\"# tk_td_{site_id}\""),
+                        );
+                        let cond_s = vreg_color.get(cond.0 as usize).and_then(|c| c.as_deref());
+                        if let Some(cs) = cond_s {
+                            let _ = writeln!(out, "    if (!{cs}) {{");
+                        } else {
+                            let _ = writeln!(out, "    if (!v_{}) {{", cond.0);
+                        }
+                        push_c_frag(&uniq_tail, out);
+                        let _ = writeln!(out, "    }} else goto bb_{};", then_bb.0);
+                    } else {
+                        push_c_frag(&term, out);
+                    }
+                } else {
+                    push_c_frag(&term, out);
+                }
+            }
+            _ => {
+                push_c_frag(&term, out);
+            }
+        }
+    }
+    // Hoist thread-local array/buffer handle tables once per function prologue whenever a
+    // function performs >= 4 table lookups (eliminates hundreds/thousands of repeated `%fs:`
+    // TLS loads inside large VM dispatchers like `vm_run_until` and shrinks code size).
+    {
+        const ARR_SITES: [(&str, &str); 8] = [
+            ("tk_arr_lookup(", "tk_arr_lookup_c(_tk_atc, "),
+            ("tk_arr_get(", "tk_arr_get_c(_tk_atc, "),
+            ("tk_arr_set(", "tk_arr_set_c(_tk_atc, "),
+            ("tk_arr_len(", "tk_arr_len_c(_tk_atc, "),
+            ("tk_arr_push(", "tk_arr_push_c(_tk_atc, "),
+            ("tk_arr_push4(", "tk_arr_push4_c(_tk_atc, "),
+            ("tk_arr_push5(", "tk_arr_push5_c(_tk_atc, "),
+            ("tk_arr_raw_ptr(", "tk_arr_raw_ptr_c(_tk_atc, "),
+        ];
+        const BUF_SITES: [(&str, &str); 5] = [
+            ("tk_buf_lookup(", "tk_buf_lookup_c(_tk_btc, "),
+            ("tk_buf_get(", "tk_buf_get_c(_tk_btc, "),
+            ("tk_buf_set(", "tk_buf_set_c(_tk_btc, "),
+            ("tk_buf_len(", "tk_buf_len_c(_tk_btc, "),
+            ("tk_buf_push(", "tk_buf_push_c(_tk_btc, "),
+        ];
+        let body_slice = &out[vreg_decl_pos..];
+        let arr_hits: usize = ARR_SITES
+            .iter()
+            .map(|(pat, _)| body_slice.matches(pat).count())
+            .sum();
+        let buf_hits: usize = BUF_SITES
+            .iter()
+            .map(|(pat, _)| body_slice.matches(pat).count())
+            .sum();
+        if arr_hits >= 4 || buf_hits >= 4 {
+            let mut rewritten = body_slice.to_string();
+            let mut prologue = String::new();
+            if arr_hits >= 4 {
+                prologue.push_str("    const TkArrTblCache _tk_atc = tk_arr_tbl_cache_load();\n");
+                for (pat, rep) in ARR_SITES {
+                    if rewritten.contains(pat) {
+                        rewritten = rewritten.replace(pat, rep);
+                    }
+                }
+            }
+            if buf_hits >= 4 {
+                prologue.push_str("    const TkBufTblCache _tk_btc = tk_buf_tbl_cache_load();\n");
+                for (pat, rep) in BUF_SITES {
+                    if rewritten.contains(pat) {
+                        rewritten = rewritten.replace(pat, rep);
+                    }
+                }
+            }
+            out.truncate(vreg_decl_pos);
+            out.push_str(&prologue);
+            out.push_str(&rewritten);
         }
     }
     out.push_str("}\n\n");
@@ -12008,11 +12872,303 @@ fn mir_inst_uses_vreg(inst: &MirInst, target: VReg) -> bool {
 
 const NATIVE_BUF_ARR_C11_PREAMBLE: &str = include_str!("c_runtime/buf_arr.h");
 
+fn scan_vreg_tokens_by_line(
+    src: &str,
+    start_line: usize,
+    mut on_vreg: impl FnMut(usize, usize),
+) -> usize {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut line = start_line;
+    let mut in_str = false;
+    while i < n {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            if b == b'\n' {
+                line += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'v'
+            && i + 2 < n
+            && bytes[i + 1] == b'_'
+            && bytes[i + 2].is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut j = i + 2;
+            let mut num = 0usize;
+            while j < n && bytes[j].is_ascii_digit() {
+                num = num
+                    .saturating_mul(10)
+                    .saturating_add((bytes[j] - b'0') as usize);
+                j += 1;
+            }
+            if j == n || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                on_vreg(num, line);
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    line + 1
+}
+
+fn compute_emitted_vreg_colors<T>(
+    emitted_blocks: &[(tektite_mir::BlockId, String, String, T)],
+    mir_blocks: &[tektite_mir::BasicBlock],
+    vtypes: &BTreeMap<VReg, (MirType, bool)>,
+    skip_color_bids: &BTreeSet<tektite_mir::BlockId>,
+) -> (Vec<Option<String>>, Vec<bool>, usize, usize) {
+    let max_vr = vtypes
+        .keys()
+        .map(|v| v.0 as usize)
+        .max()
+        .map_or(0, |m| m + 1);
+    let mut used = vec![false; max_vr];
+    let mut seen_bb = vec![usize::MAX; max_vr]; // MAX = unseen, usize::MAX-1 = multi-BB
+    let mut first_line = vec![usize::MAX; max_vr];
+    let mut last_line = vec![0usize; max_vr];
+    const MULTI_BB: usize = usize::MAX - 1;
+
+    for (bi, (_, body, term, _)) in emitted_blocks.iter().enumerate() {
+        let mut mark = |num: usize, ln: usize| {
+            if num >= max_vr {
+                return;
+            }
+            used[num] = true;
+            if seen_bb[num] == usize::MAX {
+                seen_bb[num] = bi;
+                first_line[num] = ln;
+                last_line[num] = ln;
+            } else if seen_bb[num] == bi {
+                first_line[num] = first_line[num].min(ln);
+                last_line[num] = last_line[num].max(ln);
+            } else {
+                seen_bb[num] = MULTI_BB;
+            }
+        };
+        let next_ln = scan_vreg_tokens_by_line(body, 0, &mut mark);
+        let after_term = scan_vreg_tokens_by_line(term, next_ln, &mut mark);
+        if let Terminator::Branch { cond, .. } = mir_blocks[bi].term {
+            mark(cond.0 as usize, after_term);
+        }
+    }
+
+    if vtypes.len() <= 24 {
+        return (Vec::new(), used, 0, 0);
+    }
+
+    let mut per_bb_i64: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); emitted_blocks.len()];
+    let mut per_bb_f64: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); emitted_blocks.len()];
+    for (&vr, (ty, is_ptr)) in vtypes {
+        if *is_ptr {
+            continue;
+        }
+        let idx = vr.0 as usize;
+        let bi = seen_bb[idx];
+        if bi >= emitted_blocks.len() || skip_color_bids.contains(&emitted_blocks[bi].0) {
+            continue;
+        }
+        match ty {
+            MirType::I64
+            | MirType::U64
+            | MirType::Bool
+            | MirType::Str
+            | MirType::Vec
+            | MirType::Map
+            | MirType::StrMap
+            | MirType::StrVec
+            | MirType::Bytes
+            | MirType::ByteBuf
+            | MirType::IntArr => {
+                per_bb_i64[bi].push((first_line[idx], last_line[idx], idx));
+            }
+            MirType::F64 => {
+                per_bb_f64[bi].push((first_line[idx], last_line[idx], idx));
+            }
+            _ => {}
+        }
+    }
+
+    let mut colors: Vec<Option<String>> = vec![None; max_vr];
+    let mut max_i64 = 0usize;
+    let mut max_f64 = 0usize;
+
+    let mut color_group =
+        |groups: Vec<Vec<(usize, usize, usize)>>, prefix: &str, max_slot: &mut usize| {
+            for mut ivs in groups {
+                if ivs.is_empty() {
+                    continue;
+                }
+                ivs.sort_unstable_by_key(|&(s, e, idx)| (s, e, idx));
+                let mut slot_free_at: Vec<usize> = Vec::new();
+                for (s, e, idx) in ivs {
+                    let mut chosen = None;
+                    for (si, free_at) in slot_free_at.iter_mut().enumerate() {
+                        if *free_at <= s {
+                            *free_at = e + 1;
+                            chosen = Some(si);
+                            break;
+                        }
+                    }
+                    let si = match chosen {
+                        Some(si) => si,
+                        None => {
+                            let si = slot_free_at.len();
+                            slot_free_at.push(e + 1);
+                            si
+                        }
+                    };
+                    *max_slot = (*max_slot).max(si + 1);
+                    colors[idx] = Some(format!("{prefix}{si}"));
+                }
+            }
+        };
+
+    color_group(per_bb_i64, "_tv_i64_", &mut max_i64);
+    color_group(per_bb_f64, "_tv_f64_", &mut max_f64);
+    (colors, used, max_i64, max_f64)
+}
+
+fn rewrite_colored_vregs(src: &str, colors: &[Option<String>], out: &mut String) {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut last_flush = 0usize;
+    let mut in_str = false;
+    while i < n {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'v'
+            && i + 2 < n
+            && bytes[i + 1] == b'_'
+            && bytes[i + 2].is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut j = i + 2;
+            let mut num = 0usize;
+            while j < n && bytes[j].is_ascii_digit() {
+                num = num
+                    .saturating_mul(10)
+                    .saturating_add((bytes[j] - b'0') as usize);
+                j += 1;
+            }
+            if j == n || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                if let Some(Some(repl)) = colors.get(num) {
+                    out.push_str(&src[last_flush..i]);
+                    out.push_str(repl);
+                    last_flush = j;
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&src[last_flush..]);
+}
+
+const NATIVE_NET_POLL_C11_PREAMBLE: &str = include_str!("c_runtime/net_poll.h");
+
+const NATIVE_NET_POLL_EXTERN_DECLS: &str = "\
+TK_FN_VIS int64_t tk_net_tcp_set_timeout(int64_t fd, int64_t timeout_ms);\n\
+TK_FN_VIS int64_t tk_net_unix_connect(int64_t path_id, int64_t timeout_ms);\n\
+TK_FN_VIS int64_t tk_net_tcp_connect(int64_t host_id, int64_t port, int64_t timeout_ms);\n\
+TK_FN_VIS int64_t tk_net_tcp_listen(int64_t host_id, int64_t port, int64_t backlog);\n\
+TK_FN_VIS int64_t tk_net_tcp_accept(int64_t listen_fd, int64_t timeout_ms);\n\
+TK_FN_VIS int64_t tk_net_read_buf(int64_t fd, int64_t buf_h, int64_t max_bytes);\n\
+TK_FN_VIS int64_t tk_net_write_buf(int64_t fd, int64_t buf_h, int64_t off, int64_t len);\n\
+TK_FN_VIS int64_t tk_net_close(int64_t fd);\n\
+TK_FN_VIS int64_t tk_net_shutdown_write(int64_t fd);\n\
+TK_FN_VIS int64_t tk_net_udp_socket(int64_t ipv6);\n\
+TK_FN_VIS int64_t tk_net_udp_bind(int64_t host_id, int64_t port);\n\
+TK_FN_VIS int64_t tk_net_udp_send_to(int64_t fd, int64_t host_id, int64_t port, int64_t buf_h, int64_t off, int64_t len);\n\
+TK_FN_VIS int64_t tk_net_udp_recv(int64_t fd, int64_t buf_h, int64_t max_bytes, int64_t timeout_ms);\n\
+TK_FN_VIS int64_t tk_net_poll2(int64_t fd1, int64_t fd2, int64_t timeout_ms);\n\
+TK_FN_VIS int64_t tk_net_peer_ip(int64_t fd);\n\
+TK_FN_VIS int64_t tk_net_socket_fd(int64_t fd);\n\
+TK_FN_VIS int64_t tk_net_tcp_port(int64_t fd);\n\
+TK_FN_VIS int64_t tk_net_tcp_listen_reuseport(int64_t host_id, int64_t port, int64_t backlog);\n\
+TK_FN_VIS int64_t tk_net_set_nonblock(int64_t fd, int64_t nonblock);\n\
+TK_FN_VIS int64_t tk_net_tcp_accept_nb(int64_t listen_fd);\n\
+TK_FN_VIS int64_t tk_net_read_buf_nb(int64_t fd, int64_t buf_h, int64_t max_bytes);\n\
+TK_FN_VIS int64_t tk_net_write_buf_nb(int64_t fd, int64_t buf_h, int64_t off, int64_t len);\n\
+TK_FN_VIS int64_t tk_net_poll_new(void);\n\
+TK_FN_VIS int64_t tk_net_poll_add(int64_t poller, int64_t fd, int64_t token, int64_t events);\n\
+TK_FN_VIS int64_t tk_net_poll_mod(int64_t poller, int64_t fd, int64_t token, int64_t events);\n\
+TK_FN_VIS int64_t tk_net_poll_del(int64_t poller, int64_t fd);\n\
+TK_FN_VIS int64_t tk_net_poll_wait(int64_t poller, int64_t out_tokens_h, int64_t out_events_h, int64_t max_events, int64_t timeout_ms);\n\
+TK_FN_VIS int64_t tk_net_poll_free(int64_t poller);\n";
+
 const NATIVE_COMPOSITE_C11_PREAMBLE: &str = include_str!("c_runtime/composite.h");
 
 const NATIVE_SYNC_C11_PREAMBLE: &str = include_str!("c_runtime/sync_closures.h");
 
 const NATIVE_CRYPTO_TLS_C11_PREAMBLE: &str = include_str!("c_runtime/crypto_tls.h");
+
+const NATIVE_CRYPTO_TLS_EXTERN_DECLS: &str = "\
+TK_FN_VIS int64_t tk_crypto_random_buf(int64_t out_h, int64_t nbytes);\n\
+TK_FN_VIS int64_t tk_crypto_ct_eq_buf(int64_t a_h, int64_t b_h);\n\
+TK_FN_VIS int64_t tk_crypto_sha256_buf(int64_t in_h, int64_t out_h);\n\
+TK_FN_VIS int64_t tk_crypto_sha256_range(int64_t in_h, int64_t off, int64_t len, int64_t out_h);\n\
+TK_FN_VIS int64_t tk_buf_sha256_hex_range(int64_t in_h, int64_t off, int64_t len, int64_t out_h);\n\
+TK_FN_VIS int64_t tk_crypto_hmac_sha256_range_raw_to_buf(const uint8_t* kp, int64_t kblen, int64_t koff, int64_t klen, const uint8_t* mp, int64_t mblen, int64_t moff, int64_t mlen, int64_t out_h);\n\
+TK_FN_VIS int64_t tk_crypto_hmac_sha256_range(int64_t key_h, int64_t koff, int64_t klen, int64_t msg_h, int64_t moff, int64_t mlen, int64_t out_h);\n\
+TK_FN_VIS int64_t tk_crypto_sha512_buf(int64_t in_h, int64_t out_h);\n\
+TK_FN_VIS int64_t tk_crypto_sha3_256_buf(int64_t in_h, int64_t out_h);\n\
+TK_FN_VIS int64_t tk_crypto_hmac_sha256_buf(int64_t key_h, int64_t msg_h, int64_t out_h);\n\
+TK_FN_VIS int64_t tk_crypto_x25519_keygen(int64_t sk_h, int64_t pk_h);\n\
+TK_FN_VIS int64_t tk_crypto_x25519_public(int64_t sk_h, int64_t pk_h);\n\
+TK_FN_VIS int64_t tk_crypto_x25519_dh(int64_t sk_h, int64_t peer_pk_h, int64_t ss_h);\n\
+TK_FN_VIS int64_t tk_crypto_mlkem768_keygen(int64_t dk_h, int64_t ek_h);\n\
+TK_FN_VIS int64_t tk_crypto_mlkem768_encaps(int64_t ek_h, int64_t ct_h, int64_t ss_h);\n\
+TK_FN_VIS int64_t tk_crypto_mlkem768_decaps(int64_t dk_h, int64_t ct_h, int64_t ss_h);\n\
+TK_FN_VIS int64_t tk_crypto_ed25519_keygen(int64_t seed_h, int64_t pk_h);\n\
+TK_FN_VIS int64_t tk_crypto_ed25519_public(int64_t seed_h, int64_t pk_h);\n\
+TK_FN_VIS int64_t tk_crypto_ed25519_sign(int64_t seed_h, int64_t msg_h, int64_t sig_h);\n\
+TK_FN_VIS int64_t tk_crypto_ed25519_verify(int64_t pk_h, int64_t msg_h, int64_t sig_h);\n\
+TK_FN_VIS int64_t tk_crypto_p256_verify(int64_t pk_h, int64_t msg_h, int64_t sig_h);\n\
+TK_FN_VIS int64_t tk_crypto_aead_seal(int64_t alg, int64_t key_h, int64_t nonce_h, int64_t aad_h, int64_t pt_h, int64_t ct_h);\n\
+TK_FN_VIS int64_t tk_crypto_aead_open(int64_t alg, int64_t key_h, int64_t nonce_h, int64_t aad_h, int64_t ct_h, int64_t pt_h);\n\
+TK_FN_VIS int64_t tk_crypto_chacha20_xor(int64_t key_h, int64_t nonce_h, int64_t counter, int64_t in_h, int64_t out_h);\n\
+TK_FN_VIS int64_t tk_crypto_poly1305_mac(int64_t key_h, int64_t msg_h, int64_t tag_h);\n\
+TK_FN_VIS int64_t tk_tls_write_buf(int64_t handle, int64_t buf_h, int64_t off, int64_t len);\n\
+TK_FN_VIS int64_t tk_tls_read_buf(int64_t handle, int64_t buf_h, int64_t max_bytes);\n";
 
 /// Zero-dependency pure-C11 inline bump-arena string runtime (`RuntimeTier::None`).
 /// Keeps string-using CLI/compute binaries at ~18 KB with 2-instruction `str_len` &

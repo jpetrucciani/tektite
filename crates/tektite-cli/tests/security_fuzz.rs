@@ -1034,7 +1034,7 @@ fn main() -> i64 needs { Stdout } {
         "expected static .rodata const array in C11"
     );
     assert!(
-        c_src.contains("switch (v_"),
+        c_src.contains("switch (v_") || c_src.contains("switch (_tv_"),
         "expected C11 switch statement for match lowering"
     );
 

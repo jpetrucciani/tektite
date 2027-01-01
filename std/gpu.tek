@@ -1,0 +1,223 @@
+// Tektite Standard Library: std::gpu
+//
+// Generic zero-dependency GPU compute adapter:
+// - Native: dynamically loads Vulkan 1.1+ (`libvulkan.so.1` / `libvulkan.1.dylib` / `vulkan-1.dll`)
+//   with built-in SPIR-V 1.3 compute shader codegen & structured WGSL compute compiler
+//   (supporting `var`/`let`, `if`/`else`, `for`/`while`, uniforms `u[k]`/`ui[k]`, up to 8 bindings, 3D grids).
+// - Headless / No-GPU: automatic multi-threaded Rayon + AVX-512/AVX2/NEON CPU SIMD fallback.
+// - Browser WASM: `navigator.gpu` WebGPU bridge in `boot.js` accepting the same WGSL shaders.
+
+// Elementwise op codes for `gpu::ewise_f64`
+pub const EWISE_ADD: i64 = 0
+pub const EWISE_SUB: i64 = 1
+pub const EWISE_MUL: i64 = 2
+pub const EWISE_DIV: i64 = 3
+pub const EWISE_EXP: i64 = 4
+pub const EWISE_LOG: i64 = 5
+pub const EWISE_SIN: i64 = 6
+pub const EWISE_COS: i64 = 7
+pub const EWISE_SQRT: i64 = 8
+pub const EWISE_RELU: i64 = 9
+pub const EWISE_FMA: i64 = 10
+
+// Reduction op codes for `gpu::reduce_f64`
+pub const REDUCE_SUM: i64 = 0
+pub const REDUCE_MIN: i64 = 1
+pub const REDUCE_MAX: i64 = 2
+pub const REDUCE_DOT: i64 = 3
+
+/// Returns `1` when a compute backend (Vulkan hardware GPU or multi-threaded CPU SIMD) is available.
+pub fn available() -> i64 {
+    return gpu_available()
+}
+
+/// Initialize the best available compute device (`Vulkan` hardware GPU or multi-threaded `CPU SIMD`).
+/// Override with `TEKTITE_GPU_BACKEND=vulkan|cpu`.
+pub fn init() -> i64 {
+    return gpu_init()
+}
+
+/// Wait for all queued compute work on `dev` to complete.
+pub fn sync(dev: i64) -> i64 {
+    return gpu_sync(dev)
+}
+
+pub fn free_device(dev: i64) -> i64 {
+    return gpu_free(dev)
+}
+
+/// Human-readable device name (e.g. `"NVIDIA RTX ... (Vulkan)"` or `"CPU SIMD (48T Rayon)"`).
+pub fn device_name(dev: i64) -> Str {
+    return gpu_device_name(dev)
+}
+
+/// Active backend identifier (`"vulkan"` or `"cpu_simd"`).
+pub fn backend_name(dev: i64) -> Str {
+    return gpu_backend_name(dev)
+}
+
+/// Returns `1` if backed by a hardware GPU (Discrete/Integrated/Virtual Vulkan), `0` otherwise.
+pub fn is_hardware(dev: i64) -> i64 {
+    return gpu_is_hardware(dev)
+}
+
+/// Allocate a zero-initialized GPU storage buffer of `byte_len` bytes.
+pub fn alloc(dev: i64, byte_len: i64) -> i64 {
+    return gpu_buf_new(dev, byte_len)
+}
+
+/// Upload `len` `f64` values from `IntArr` `arr[off..off+len]` as packed `f32` elements.
+pub fn upload_arr_f32(dev: i64, arr: i64, off: i64, len: i64) -> i64 {
+    return gpu_buf_from_arr_f32(dev, arr, off, len)
+}
+
+/// Zero-copy upload of `len` raw `f64` elements directly from `IntArr` `arr[off..off+len]` into a GPU buffer.
+pub fn upload_arr_f64(dev: i64, arr: i64, off: i64, len: i64) -> i64 {
+    return gpu_buf_from_arr_f64(dev, arr, off, len)
+}
+
+/// Zero-copy upload of `len` raw `u64`/`i64` elements directly from `IntArr` `arr[off..off+len]` into a GPU buffer.
+pub fn upload_arr_u64(dev: i64, arr: i64, off: i64, len: i64) -> i64 {
+    return gpu_buf_from_arr_u64(dev, arr, off, len)
+}
+
+/// Upload raw bytes from `ByteBuf` `buf[off..off+len]` into a newly allocated GPU buffer.
+pub fn upload_buf(dev: i64, buf: i64, off: i64, len: i64) -> i64 {
+    return gpu_buf_from_buf(dev, buf, off, len)
+}
+
+/// In-place upload of `nbytes` from `host_buf[host_off..]` into an existing GPU buffer `gbuf`.
+pub fn upload_into(dev: i64, gbuf: i64, host_buf: i64, host_off: i64, nbytes: i64) -> i64 {
+    return gpu_buf_upload(dev, gbuf, host_buf, host_off, nbytes)
+}
+
+/// Download `len` packed `f32` elements into `IntArr` `dst_arr[off..off+len]` as `f64` values.
+pub fn download_arr_f32(dev: i64, gbuf: i64, dst_arr: i64, off: i64, len: i64) -> i64 {
+    return gpu_buf_read_to_arr_f32(dev, gbuf, dst_arr, off, len)
+}
+
+/// Zero-copy download of `len` raw `f64` elements from `gbuf` directly into `IntArr` `dst_arr[off..off+len]`.
+pub fn download_arr_f64(dev: i64, gbuf: i64, dst_arr: i64, off: i64, len: i64) -> i64 {
+    return gpu_buf_read_to_arr_f64(dev, gbuf, dst_arr, off, len)
+}
+
+/// Zero-copy download of `len` raw `u64`/`i64` elements from `gbuf` directly into `IntArr` `dst_arr[off..off+len]`.
+pub fn download_arr_u64(dev: i64, gbuf: i64, dst_arr: i64, off: i64, len: i64) -> i64 {
+    return gpu_buf_read_to_arr_u64(dev, gbuf, dst_arr, off, len)
+}
+
+/// Append raw GPU buffer bytes into `ByteBuf` `dst_buf`.
+pub fn download_buf(dev: i64, gbuf: i64, dst_buf: i64) -> i64 {
+    return gpu_buf_read_to_buf(dev, gbuf, dst_buf)
+}
+
+/// In-place download of `nbytes` from `gbuf` into `host_buf[host_off..]` (growing `host_buf` if needed).
+pub fn download_into(dev: i64, host_buf: i64, host_off: i64, gbuf: i64, nbytes: i64) -> i64 {
+    return gpu_buf_download(dev, host_buf, host_off, gbuf, nbytes)
+}
+
+pub fn free_buf(gbuf: i64) -> i64 {
+    return gpu_buf_free(gbuf)
+}
+
+/// Compute dense matrix multiply `c[m x n] = a[m x k] * b[k x n]` (`f32` GPU buffers).
+pub fn matmul_f32(dev: i64, c_buf: i64, a_buf: i64, b_buf: i64, m: i64, k: i64, n: i64) -> i64 {
+    return gpu_matmul_f32(dev, c_buf, a_buf, b_buf, m, k, n)
+}
+
+/// General BLAS SGEMM `c[m x n] = alpha * a[m x k] * b[k x n] + beta * c[m x n]` (`f32` GPU buffers).
+pub fn gemm_f32(
+    dev: i64,
+    c_buf: i64,
+    a_buf: i64,
+    b_buf: i64,
+    m: i64,
+    n: i64,
+    k: i64,
+    alpha: f64,
+    beta: f64,
+) -> i64 {
+    return gpu_gemm_f32(dev, c_buf, a_buf, b_buf, m, n, k, alpha, beta)
+}
+
+/// General BLAS DGEMM `c[m x n] = alpha * a[m x k] * b[k x n] + beta * c[m x n]` (`f64` GPU buffers).
+pub fn gemm_f64(
+    dev: i64,
+    c_buf: i64,
+    a_buf: i64,
+    b_buf: i64,
+    m: i64,
+    n: i64,
+    k: i64,
+    alpha: f64,
+    beta: f64,
+) -> i64 {
+    return gpu_gemm_f64(dev, c_buf, a_buf, b_buf, m, n, k, alpha, beta)
+}
+
+/// Compute batch vector dot products `out[q * n_v + v] = dot(queries[q], db[v])` (`f32` GPU buffers).
+pub fn dot_batch_f32(dev: i64, out_buf: i64, q_buf: i64, db_buf: i64, n_q: i64, n_v: i64, dim: i64) -> i64 {
+    return gpu_dot_batch_f32(dev, out_buf, q_buf, db_buf, n_q, n_v, dim)
+}
+
+/// In-place `y[i] += alpha * x[i]` on `f32` GPU buffers.
+pub fn axpy_f32(dev: i64, y_buf: i64, alpha: f64, x_buf: i64, n: i64) -> i64 {
+    return gpu_axpy_f32(dev, y_buf, alpha, x_buf, n)
+}
+
+/// Elementwise `f32` kernel (`0=add, 1=sub, 2=mul, 3=relu, 4=fma, 5=div, 6=exp, 7=log, 8=sin, 9=cos, 10=sqrt`).
+pub fn elementwise_f32(dev: i64, out_buf: i64, a_buf: i64, b_buf: i64, op: i64, n: i64) -> i64 {
+    return gpu_elementwise_f32(dev, out_buf, a_buf, b_buf, op, n)
+}
+
+/// Elementwise `f64` kernel (`EWISE_ADD..EWISE_FMA`).
+pub fn ewise_f64(dev: i64, out_buf: i64, a_buf: i64, b_buf: i64, n: i64, op: i64) -> i64 {
+    return gpu_ewise_f64(dev, out_buf, a_buf, b_buf, n, op)
+}
+
+/// Parallel sum reduction of `n` `f32` elements in `gbuf`, returned as `f64`.
+pub fn reduce_sum_f32(dev: i64, gbuf: i64, n: i64) -> f64 {
+    return gpu_reduce_sum_f32(dev, gbuf, n)
+}
+
+/// Parallel `f64` reduction (`REDUCE_SUM`, `REDUCE_MIN`, `REDUCE_MAX`, `REDUCE_DOT`).
+pub fn reduce_f64(dev: i64, a_buf: i64, b_buf: i64, n: i64, op: i64) -> f64 {
+    return gpu_reduce_f64(dev, a_buf, b_buf, n, op)
+}
+
+/// Parallel radix-2 FFT (`inverse == 0`) or IFFT (`inverse != 0`) on `n` complex `f64` pairs (`16*n` bytes).
+pub fn fft_f64(dev: i64, out_buf: i64, in_buf: i64, n: i64, inverse: i64) -> i64 {
+    return gpu_fft_f64(dev, out_buf, in_buf, n, inverse)
+}
+
+/// LSD radix sort on `n` `u64` keys (and optional co-sorted `vals_buf` when `vals_buf > 0`).
+pub fn radix_sort_u64(dev: i64, keys_buf: i64, vals_buf: i64, n: i64) -> i64 {
+    return gpu_radix_sort_u64(dev, keys_buf, vals_buf, n)
+}
+
+/// Compile a custom WGSL `@compute` kernel to native SPIR-V 1.3 (Vulkan) / CPU SIMD / WebGPU.
+pub fn kernel_wgsl(dev: i64, wgsl_src: Str, entry: Str) -> i64 {
+    return gpu_kernel_wgsl(dev, wgsl_src, entry)
+}
+
+/// Shorthand 1D dispatch of a compiled WGSL kernel across `n_elems` with 3 storage buffers.
+pub fn dispatch3(dev: i64, kernel: i64, b0: i64, b1: i64, b2: i64, n_elems: i64) -> i64 {
+    return gpu_dispatch3(dev, kernel, b0, b1, b2, n_elems)
+}
+
+/// Full N-buffer (up to 8 `@binding(0..7)`), 128-byte uniform (`u[k]`/`ui[k]`), 3D workgroup grid dispatch.
+pub fn dispatch(
+    dev: i64,
+    kernel: i64,
+    bindings_arr: i64,
+    uniform_buf: i64,
+    gx: i64,
+    gy: i64,
+    gz: i64,
+) -> i64 {
+    return gpu_dispatch(dev, kernel, bindings_arr, uniform_buf, gx, gy, gz)
+}
+
+pub fn free_kernel(kernel: i64) -> i64 {
+    return gpu_kernel_free(kernel)
+}

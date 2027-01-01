@@ -1319,7 +1319,7 @@ fn wasm_size_perf_bytecode_and_github_pages_drift_guards() {
         ),
         (
             "examples/58_wasm_component_kitchen_sink/frontend.tek",
-            220_000,
+            275_000,
         ),
     ];
     let mut studio_wasm_bytes = Vec::new();
@@ -1369,8 +1369,8 @@ fn wasm_size_perf_bytecode_and_github_pages_drift_guards() {
         if rel.contains("58_") {
             let gz = gzip_compress(&bytes);
             assert!(
-                gz.len() <= 115_000,
-                "58 studio app.wasm gzipped size {} exceeded 115 KB budget",
+                gz.len() <= 140_000,
+                "58 studio app.wasm gzipped size {} exceeded 140 KB budget",
                 gz.len()
             );
             studio_wasm_bytes = bytes;

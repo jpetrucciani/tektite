@@ -82,3 +82,38 @@ pub fn col_f64(tbl: i64, col: Str, row: i64) -> f64 {
 pub fn col_str(tbl: i64, col: Str, row: i64) -> Str {
     return df_col_str(tbl, col, row)
 }
+
+/// Create a new empty `ColumnarTable` for zero-copy bulk column assembly.
+pub fn new_empty() -> i64 {
+    return df_new_empty()
+}
+
+/// Bulk-copy `len` `i64` elements from `IntArr` `arr[off..off+len]` into column `name`.
+pub fn add_col_i64_arr(tbl: i64, name: Str, arr: i64, off: i64, len: i64) -> i64 {
+    return df_add_col_i64_arr(tbl, name, arr, off, len)
+}
+
+/// Bulk-copy `len` IEEE-754 `f64` elements from `IntArr` `arr[off..off+len]` into column `name`.
+pub fn add_col_f64_arr(tbl: i64, name: Str, arr: i64, off: i64, len: i64) -> i64 {
+    return df_add_col_f64_arr(tbl, name, arr, off, len)
+}
+
+/// Bulk-append a `Str` column from an `svec` handle into `tbl`.
+pub fn add_col_str_svec(tbl: i64, name: Str, svec: i64) -> i64 {
+    return df_add_col_str_svec(tbl, name, svec)
+}
+
+/// Return 0-based column index for `name`, or `-1` if not found.
+pub fn col_idx(tbl: i64, name: Str) -> i64 {
+    return df_col_idx(tbl, name)
+}
+
+/// Bulk-extract column `col_idx` as `i64` words directly into `dst_arr` (resizing `dst_arr`).
+pub fn col_to_arr_i64(tbl: i64, col_idx: i64, dst_arr: i64) -> i64 {
+    return df_col_to_arr_i64(tbl, col_idx, dst_arr)
+}
+
+/// Bulk-extract column `col_idx` as IEEE-754 `f64` bit-words directly into `dst_arr` (resizing `dst_arr`).
+pub fn col_to_arr_f64(tbl: i64, col_idx: i64, dst_arr: i64) -> i64 {
+    return df_col_to_arr_f64(tbl, col_idx, dst_arr)
+}

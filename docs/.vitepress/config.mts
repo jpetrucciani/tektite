@@ -16,8 +16,9 @@ tektiteGrammar.aliases = ['tek'];
 export default defineConfig({
   lang: 'en-US',
   title: 'tektite',
+  appearance: 'dark',
   description:
-    'A zero-GC, memory-safe systems language with scripting ergonomics, decidable refinements, Plan 9 namespaces, and native DataFrames',
+    'A zero-GC, memory-safe systems language with Mutable Value Semantics, decidable contracts, 14.1 KB standalone binaries, portable SIMD & GPU compute, Plan 9 namespaces, and ~1.6 ms checks.',
   base: process.env.VITEPRESS_BASE ?? '/',
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/tektite.svg' }],
@@ -27,7 +28,7 @@ export default defineConfig({
       {
         property: 'og:description',
         content:
-          'Zero-GC Mutable Value Semantics, decidable refinements, Plan 9 9P2000 & rfork, native Arrow/Parquet/SQLite, and sub-50ms incremental checks.',
+          'Zero-GC Mutable Value Semantics, decidable contracts, 14.1 KB standalone ELFs, portable SIMD & zero-dep GPU compute, Plan 9 9P2000, and ~1.6 ms incremental checks.',
       },
     ],
     ['meta', { property: 'og:image', content: 'https://tektite.gemologic.dev/tektite.png' }],
@@ -35,46 +36,94 @@ export default defineConfig({
   themeConfig: {
     logo: '/tektite.svg',
     nav: [
-      { text: 'Home', link: '/' },
-      { text: 'Full-Stack WASM', link: '/fullstack-wasm' },
-      { text: 'Live WASM Studio', link: '/studio/index.html', target: '_self' },
-      { text: 'Getting Started', link: '/getting-started' },
-      { text: 'App Platform', link: '/app-platform' },
+      { text: 'Get Started', link: '/getting-started' },
+      {
+        text: 'Guides',
+        items: [
+          {
+            text: 'Core Language',
+            items: [
+              { text: 'Language Reference', link: '/LANGUAGE' },
+              { text: 'Standard Library (66 modules)', link: '/STDLIB' },
+              { text: 'Formal Verification (TLA+)', link: '/VERIFICATION' },
+            ],
+          },
+          {
+            text: 'Compute & Systems',
+            items: [
+              { text: 'SIMD & GPU Compute', link: '/simd-and-gpu' },
+              { text: 'Plan 9 & Unix Primitives', link: '/plan9-and-unix' },
+              { text: 'Python Libraries (abi3)', link: '/python-libraries' },
+            ],
+          },
+          {
+            text: 'Apps & Tooling',
+            items: [
+              { text: 'Full-Stack WASM Guide', link: '/fullstack-wasm' },
+              { text: 'App Platform (Web, TUI, DB, MCP)', link: '/app-platform' },
+              { text: 'Unit & E2E Testing', link: '/testing' },
+              { text: 'CLI, LSP & Editor Setup', link: '/tooling-and-lsp' },
+            ],
+          },
+        ],
+      },
       { text: 'Examples', link: '/examples' },
       { text: 'Benchmarks', link: '/BENCHMARKS' },
-      { text: 'Verification', link: '/VERIFICATION' },
+      {
+        text: 'Live Studio',
+        link: '/studio/index.html',
+        target: '_blank',
+        rel: 'noopener',
+      },
     ],
     sidebar: [
       {
-        text: 'Introduction',
+        text: 'Start',
         items: [
           { text: 'Getting Started', link: '/getting-started' },
-          { text: 'Full-Stack WASM Guide', link: '/fullstack-wasm' },
-          { text: 'Live WASM Component Studio', link: '/studio/index.html', target: '_self' },
-          { text: 'Python Libraries (abi3)', link: '/python-libraries' },
-          { text: 'App Platform (Web, TUI, DB, MCP)', link: '/app-platform' },
           { text: 'Examples Gallery (01–65)', link: '/examples' },
           { text: 'Benchmarks', link: '/BENCHMARKS' },
         ],
       },
       {
-        text: 'Language & Standard Library',
+        text: 'Core Language',
         items: [
           { text: 'Language Reference', link: '/LANGUAGE' },
           { text: 'Standard Library', link: '/STDLIB' },
-          { text: 'Plan 9 & Unix Primitives', link: '/plan9-and-unix' },
-        ],
-      },
-      {
-        text: 'Tooling, Editor DX & Safety',
-        items: [
-          { text: 'Unit & E2E Testing', link: '/testing' },
-          { text: 'CLI, LSP & Editor Setup', link: '/tooling-and-lsp' },
           { text: 'Formal Verification (TLA+)', link: '/VERIFICATION' },
         ],
       },
       {
+        text: 'Compute & Systems',
+        items: [
+          { text: 'SIMD & GPU Compute', link: '/simd-and-gpu' },
+          { text: 'Plan 9 & Unix Primitives', link: '/plan9-and-unix' },
+          { text: 'Python Libraries (abi3)', link: '/python-libraries' },
+        ],
+      },
+      {
+        text: 'Apps & Interfaces',
+        items: [
+          { text: 'Full-Stack WASM Guide', link: '/fullstack-wasm' },
+          { text: 'App Platform (Web, TUI, DB, MCP)', link: '/app-platform' },
+          {
+            text: 'Live WASM Studio',
+            link: '/studio/index.html',
+            target: '_blank',
+            rel: 'noopener',
+          },
+        ],
+      },
+      {
+        text: 'Tooling & Testing',
+        items: [
+          { text: 'Unit & E2E Testing', link: '/testing' },
+          { text: 'CLI, LSP & Editor Setup', link: '/tooling-and-lsp' },
+        ],
+      },
+      {
         text: 'Architecture & Design Specs',
+        collapsed: true,
         items: [
           { text: '01 · Language Spec', link: '/01-language-spec' },
           { text: '02 · Compiler Architecture', link: '/02-compiler-architecture' },
@@ -94,8 +143,16 @@ export default defineConfig({
       pattern: 'https://github.com/jpetrucciani/tektite/edit/main/docs/:path',
       text: 'Edit this page on GitHub',
     },
+    footer: {
+      message: 'Released under the MIT License · Tektite v0.5.0',
+      copyright: 'Zero-GC Mutable Value Semantics · Built in Rust',
+    },
   },
   markdown: {
+    theme: {
+      light: 'github-light-high-contrast',
+      dark: 'github-dark-default',
+    },
     languages: [tektiteGrammar],
     config: (md) => {
       // Rewrite relative `../<repo-file>` links (used in docs/*.md on GitHub) to GitHub blob URLs

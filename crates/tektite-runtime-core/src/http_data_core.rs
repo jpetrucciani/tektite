@@ -984,40 +984,22 @@ pub fn http_request_detailed_bytes(
     } else {
         String::new()
     };
-    let req_head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: tektite-http/0.1\r\nAccept: */*\r\n{cl_hdr}{hdr_block}Connection: close\r\n\r\n"
-    );
-    let mut stream = TcpStream::connect(&addr)?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-
-    const MAX_RESP_BYTES: u64 = 16 * 1024 * 1024;
-    let mut raw = Vec::new();
+    const MAX_RESP_BYTES: usize = 16 * 1024 * 1024;
     if is_https {
+        let req_head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: tektite-http/0.1\r\nAccept: */*\r\n{cl_hdr}{hdr_block}Connection: close\r\n\r\n"
+        );
+        let stream = TcpStream::connect(&addr)?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let mut raw: Vec<u8> = Vec::new();
         #[cfg(feature = "tls")]
         {
-            let mut roots = rustls::RootCertStore::empty();
-            let _ = roots.add_parsable_certificates(
-                webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),
-            );
-            if let Ok(ca_path) = std::env::var("TEKTITE_TLS_CA_FILE")
-                && let Ok(ca_bytes) = std::fs::read(&ca_path)
-            {
-                use rustls_pki_types::pem::PemObject as _;
-                for cert in rustls_pki_types::CertificateDer::pem_slice_iter(&ca_bytes).flatten() {
-                    let _ = roots.add(cert);
-                }
-            }
-            #[allow(deprecated)]
-            let provider = rustls::crypto::ring::default_provider();
-            let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-                .with_safe_default_protocol_versions()
-                .map_err(|e| io::Error::other(e.to_string()))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let cfg = cached_http_tls_config()?;
             let server_name = rustls_pki_types::ServerName::try_from(host_only.to_string())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-            let conn = rustls::ClientConnection::new(Arc::new(cfg), server_name)
+            let conn = rustls::ClientConnection::new(cfg, server_name)
                 .map_err(|e| io::Error::other(e.to_string()))?;
             let mut tls_stream = rustls::StreamOwned::new(conn, stream);
             tls_stream.write_all(req_head.as_bytes())?;
@@ -1025,30 +1007,147 @@ pub fn http_request_detailed_bytes(
                 tls_stream.write_all(body)?;
             }
             tls_stream.flush()?;
-            let _ = tls_stream.take(MAX_RESP_BYTES).read_to_end(&mut raw);
+            let _ = tls_stream.take(MAX_RESP_BYTES as u64).read_to_end(&mut raw);
+            let text = String::from_utf8_lossy(&raw);
+            let (head, body_raw) = text
+                .split_once("\r\n\r\n")
+                .or_else(|| text.split_once("\n\n"))
+                .unwrap_or(("", text.as_ref()));
+            return Ok(parse_http_client_response_parts(head, body_raw, false));
         }
         #[cfg(not(feature = "tls"))]
         {
-            let _ = (host_only, req_head, body, MAX_RESP_BYTES);
+            let _ = (host_only, req_head, body, &stream, &mut raw);
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "https:// requires tektite-runtime-core built with `--features tls`",
             ));
         }
-    } else {
-        stream.write_all(req_head.as_bytes())?;
-        if !body.is_empty() {
-            stream.write_all(body)?;
-        }
-        stream.flush()?;
-        let _ = stream.take(MAX_RESP_BYTES).read_to_end(&mut raw);
     }
 
-    let text = String::from_utf8_lossy(&raw);
-    let (head, body_raw) = text
-        .split_once("\r\n\r\n")
-        .or_else(|| text.split_once("\n\n"))
-        .unwrap_or(("", text.as_ref()));
+    // Plain HTTP: reuse persistent HTTP/1.1 keep-alive connections via a thread-local pool
+    // (max 8 idle sockets, 30s TTL) with automatic single retry on stale-socket EOF.
+    let req_head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: tektite-http/0.1\r\nAccept: */*\r\n{cl_hdr}{hdr_block}Connection: keep-alive\r\n\r\n"
+    );
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+    thread_local! {
+        static TL_HTTP_CLIENT_POOL: std::cell::RefCell<Vec<(String, TcpStream, std::time::Instant)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let pop_pooled = |key: &str| -> Option<TcpStream> {
+        TL_HTTP_CLIENT_POOL.with(|cell| {
+            let mut pool = cell.borrow_mut();
+            let now = std::time::Instant::now();
+            pool.retain(|(_, _, ts)| now.duration_since(*ts) < Duration::from_secs(30));
+            pool.iter()
+                .rposition(|(k, _, _)| k == key)
+                .map(|pos| pool.swap_remove(pos).1)
+        })
+    };
+    let put_pooled = |key: String, s: TcpStream| {
+        TL_HTTP_CLIENT_POOL.with(|cell| {
+            let mut pool = cell.borrow_mut();
+            if pool.len() >= 8 {
+                pool.remove(0);
+            }
+            pool.push((key, s, std::time::Instant::now()));
+        });
+    };
+
+    for attempt in 0..2 {
+        let (mut stream, from_pool) = match pop_pooled(&addr) {
+            Some(s) => (s, true),
+            None => {
+                let s = TcpStream::connect(&addr)?;
+                let _ = s.set_nodelay(true);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
+                (s, false)
+            }
+        };
+        let write_res = stream.write_all(req_head.as_bytes()).and_then(|()| {
+            if !body.is_empty() {
+                stream.write_all(body)?;
+            }
+            stream.flush()
+        });
+        if let Err(e) = write_res {
+            if from_pool && attempt == 0 {
+                continue;
+            }
+            return Err(e);
+        }
+        match read_http1_client_response(&mut stream, is_head, MAX_RESP_BYTES) {
+            Ok((head_bytes, body_bytes, already_dechunked, keep_alive)) => {
+                if keep_alive {
+                    put_pooled(addr, stream);
+                }
+                let head = String::from_utf8_lossy(&head_bytes);
+                let body_raw = String::from_utf8_lossy(&body_bytes);
+                return Ok(parse_http_client_response_parts(
+                    &head,
+                    &body_raw,
+                    already_dechunked,
+                ));
+            }
+            Err(_) if from_pool && attempt == 0 => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "http client read failed",
+    ))
+}
+
+#[cfg(all(feature = "web", feature = "tls"))]
+fn cached_http_tls_config() -> io::Result<Arc<rustls::ClientConfig>> {
+    // Respect per-call `TEKTITE_TLS_CA_FILE` overrides when set (e.g. local self-signed tests)
+    if let Ok(ca_path) = std::env::var("TEKTITE_TLS_CA_FILE")
+        && !ca_path.is_empty()
+    {
+        let mut roots = rustls::RootCertStore::empty();
+        let _ = roots
+            .add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+        if let Ok(ca_bytes) = std::fs::read(&ca_path) {
+            use rustls_pki_types::pem::PemObject as _;
+            for cert in rustls_pki_types::CertificateDer::pem_slice_iter(&ca_bytes).flatten() {
+                let _ = roots.add(cert);
+            }
+        }
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        return Ok(Arc::new(cfg));
+    }
+    static DEFAULT_TLS_CFG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    let res = DEFAULT_TLS_CFG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        let _ = roots
+            .add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map(|b| Arc::new(b.with_root_certificates(roots).with_no_client_auth()))
+            .map_err(|e| e.to_string())
+    });
+    res.as_ref()
+        .map(Arc::clone)
+        .map_err(|e| io::Error::other(e.clone()))
+}
+
+#[cfg(feature = "web")]
+fn parse_http_client_response_parts(
+    head: &str,
+    body_raw: &str,
+    already_dechunked: bool,
+) -> (u16, String, Vec<(String, String)>, String) {
     let status: u16 = head
         .lines()
         .next()
@@ -1079,12 +1178,176 @@ pub fn http_request_detailed_bytes(
             is_chunked = true;
         }
     }
-    let body_out = if is_chunked {
+    let body_out = if is_chunked && !already_dechunked {
         decode_chunked_body(body_raw)
     } else {
         body_raw.to_string()
     };
-    Ok((status, fmt, resp_headers, body_out))
+    (status, fmt, resp_headers, body_out)
+}
+
+#[cfg(feature = "web")]
+fn read_http1_client_response(
+    stream: &mut TcpStream,
+    is_head: bool,
+    max_bytes: usize,
+) -> io::Result<(Vec<u8>, Vec<u8>, bool, bool)> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let head_end;
+    let sep_len;
+    loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            head_end = p;
+            sep_len = 4;
+            break;
+        }
+        if let Some(p) = buf.windows(2).position(|w| w == b"\n\n") {
+            head_end = p;
+            sep_len = 2;
+            break;
+        }
+        if buf.len() >= 65536 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "http response headers too large",
+            ));
+        }
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "eof before response headers",
+                ));
+            }
+            head_end = buf.len();
+            sep_len = 0;
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let head_bytes = buf[..head_end].to_vec();
+    let head_str = String::from_utf8_lossy(&head_bytes);
+    let mut lines = head_str.lines();
+    let status_line = lines.next().unwrap_or("");
+    let is_http10 = status_line.starts_with("HTTP/1.0");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut conn_close = is_http10;
+    let mut conn_keep_alive = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.eq_ignore_ascii_case("content-length") {
+                if let Ok(n) = vt.parse::<usize>() {
+                    content_len = Some(n.min(max_bytes));
+                }
+            } else if kt.eq_ignore_ascii_case("transfer-encoding")
+                && vt.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if kt.eq_ignore_ascii_case("connection") {
+                let low = vt.to_ascii_lowercase();
+                if low.contains("close") {
+                    conn_close = true;
+                } else if low.contains("keep-alive") {
+                    conn_keep_alive = true;
+                }
+            }
+        }
+    }
+    let mut body = buf[head_end + sep_len..].to_vec();
+    if is_head || status == 204 || status == 304 || (100..200).contains(&status) {
+        let can_ka = !conn_close && (!is_http10 || conn_keep_alive) && body.is_empty();
+        return Ok((head_bytes, Vec::new(), true, can_ka));
+    }
+    if is_chunked {
+        let mut cursor = 0usize;
+        let mut decoded = Vec::new();
+        let mut clean_eof = false;
+        loop {
+            while !body[cursor..].windows(2).any(|w| w == b"\r\n") {
+                let n = stream.read(&mut tmp)?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&tmp[..n]);
+                if body.len() > max_bytes {
+                    return Ok((head_bytes, decoded, true, false));
+                }
+            }
+            let Some(rel) = body[cursor..].windows(2).position(|w| w == b"\r\n") else {
+                break;
+            };
+            let sz_line = String::from_utf8_lossy(&body[cursor..cursor + rel]);
+            let sz_hex = sz_line.split(';').next().unwrap_or("").trim();
+            let Ok(sz) = usize::from_str_radix(sz_hex, 16) else {
+                break;
+            };
+            cursor += rel + 2;
+            if sz == 0 {
+                while body.len() < cursor + 2 {
+                    let n = stream.read(&mut tmp)?;
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                if body.len() == cursor + 2 && &body[cursor..cursor + 2] == b"\r\n" {
+                    clean_eof = true;
+                }
+                break;
+            }
+            let need = cursor + sz + 2;
+            while body.len() < need {
+                let n = stream.read(&mut tmp)?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&tmp[..n]);
+                if body.len() > max_bytes {
+                    break;
+                }
+            }
+            if body.len() < cursor + sz {
+                break;
+            }
+            let take_end = (cursor + sz).min(body.len());
+            decoded.extend_from_slice(&body[cursor..take_end]);
+            cursor = (cursor + sz + 2).min(body.len());
+        }
+        let can_ka = clean_eof && !conn_close && (!is_http10 || conn_keep_alive);
+        return Ok((head_bytes, decoded, true, can_ka));
+    }
+    if let Some(cl) = content_len {
+        if body.len() < cl {
+            body.reserve(cl - body.len());
+            while body.len() < cl {
+                let want = (cl - body.len()).min(tmp.len());
+                let n = stream.read(&mut tmp[..want])?;
+                if n == 0 {
+                    return Ok((head_bytes, body, false, false));
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+        }
+        let exact = body.len() == cl;
+        if body.len() > cl {
+            body.truncate(cl);
+        }
+        let can_ka = exact && !conn_close && (!is_http10 || conn_keep_alive);
+        return Ok((head_bytes, body, false, can_ka));
+    }
+    let rem_cap = max_bytes.saturating_sub(body.len()) as u64;
+    let _ = stream.take(rem_cap).read_to_end(&mut body);
+    Ok((head_bytes, body, false, false))
 }
 
 #[cfg(feature = "web")]
@@ -1247,7 +1510,7 @@ impl HttpStreamConn {
             return None;
         }
         if !self.chunked {
-            let mut raw = Vec::new();
+            let mut raw: Vec<u8> = Vec::new();
             match self.transport.read_line_bytes(&mut raw) {
                 Ok(0) | Err(_) => {
                     self.eof = true;
@@ -1453,23 +1716,14 @@ pub fn http_stream_open(
     let mut transport = if is_https {
         #[cfg(feature = "tls")]
         {
-            let mut roots = rustls::RootCertStore::empty();
-            let _ = roots.add_parsable_certificates(
-                webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),
-            );
-            #[allow(deprecated)]
-            let provider = rustls::crypto::ring::default_provider();
-            let Ok(cfg_b) = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-                .with_safe_default_protocol_versions()
-            else {
+            let Ok(cfg) = cached_http_tls_config() else {
                 return -1;
             };
-            let cfg = cfg_b.with_root_certificates(roots).with_no_client_auth();
             let Ok(server_name) = rustls_pki_types::ServerName::try_from(host_only.to_string())
             else {
                 return -1;
             };
-            let Ok(conn) = rustls::ClientConnection::new(Arc::new(cfg), server_name) else {
+            let Ok(conn) = rustls::ClientConnection::new(cfg, server_name) else {
                 return -1;
             };
             let mut tls_stream = rustls::StreamOwned::new(conn, stream);

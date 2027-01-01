@@ -1402,6 +1402,13 @@ details.tk-chat-tool>summary{list-style:none;cursor:pointer;padding:7px 11px;dis
 .tk-search{max-width:100%;width:100%}
 .tk-dropdown{right:12px;left:12px;width:auto}
 }
+.tk-layout-stage{border:1px solid var(--tk-border);border-radius:10px;background:var(--tk-bg);overflow:hidden;padding:12px}
+.tk-layout-stage .tk-topbar{position:static;height:42px;padding:0 12px}
+.tk-layout-stage .tk-layout{min-height:210px}
+.tk-layout-stage .tk-sidebar{width:152px;padding:10px}
+.tk-layout-stage .tk-main{padding:12px}
+.tk-layout-stage .tk-shell-chat{height:240px;min-height:240px}
+.tk-chat-demo-feed{max-height:460px;overflow-y:auto;padding:8px 4px;display:flex;flex-direction:column;gap:16px}
 @media(max-width:520px){
 #net-badge{display:none}
 .tk-seg-btn{padding:0 8px;font-size:11.5px}

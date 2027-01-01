@@ -44,7 +44,7 @@ static TK_NOINLINE int64_t tk_buf_append_checked(int64_t h, const uint8_t* src, 
     return 1;
 }
 
-static TK_NOINLINE int64_t tk_crypto_random_buf(int64_t out_h, int64_t nbytes) {
+TK_COLD_RT_DEF int64_t tk_crypto_random_buf(int64_t out_h, int64_t nbytes) {
     TkBuf* ob = tk_buf_lookup(out_h);
     if (!ob || nbytes < 0 || nbytes > (64LL << 20)) return 0;
     if (nbytes == 0) return 1;
@@ -55,7 +55,7 @@ static TK_NOINLINE int64_t tk_crypto_random_buf(int64_t out_h, int64_t nbytes) {
     return ok;
 }
 
-static TK_NOINLINE int64_t tk_crypto_ct_eq_buf(int64_t a_h, int64_t b_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_ct_eq_buf(int64_t a_h, int64_t b_h) {
     TkBuf* a = tk_buf_lookup(a_h);
     TkBuf* b = tk_buf_lookup(b_h);
     if (!a || !b) return 0;
@@ -64,7 +64,16 @@ static TK_NOINLINE int64_t tk_crypto_ct_eq_buf(int64_t a_h, int64_t b_h) {
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <cpuid.h>
-#include <immintrin.h>
+#include <smmintrin.h>
+#ifndef _mm_sha256rnds2_epu32
+#define _mm_sha256rnds2_epu32(a, b, c) ((__m128i)__builtin_ia32_sha256rnds2((__v4si)(a), (__v4si)(b), (__v4si)(c)))
+#endif
+#ifndef _mm_sha256msg1_epu32
+#define _mm_sha256msg1_epu32(a, b) ((__m128i)__builtin_ia32_sha256msg1((__v4si)(a), (__v4si)(b)))
+#endif
+#ifndef _mm_sha256msg2_epu32
+#define _mm_sha256msg2_epu32(a, b) ((__m128i)__builtin_ia32_sha256msg2((__v4si)(a), (__v4si)(b)))
+#endif
 
 static int tk_cpu_has_shani(void) {
     static int cached = -1;
@@ -269,7 +278,7 @@ typedef struct {
     uint32_t opad_s0[4];
     uint32_t opad_s1[4];
 } TkHmacKeyCache;
-TK_GLOBAL_NOINIT(TK_TLS TkHmacKeyCache tk_tls_hmac_cache);
+static TK_TLS TkHmacKeyCache tk_tls_hmac_cache;
 
 static __attribute__((target("sha,sse4.1"))) void tk_hmac_sha256_shani_run(
     const uint8_t* key, int64_t klen, const uint8_t* msg, int64_t mlen, uint8_t out[32]
@@ -417,7 +426,7 @@ static inline int64_t tk_fast_hmac_sha256_raw(
 }
 #endif
 
-static TK_NOINLINE int64_t tk_crypto_sha256_buf(int64_t in_h, int64_t out_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_sha256_buf(int64_t in_h, int64_t out_h) {
     TkBuf* ib = tk_buf_lookup(in_h);
     if (!ib || !tk_buf_lookup(out_h)) return 0;
     uint8_t digest[32];
@@ -428,7 +437,7 @@ static TK_NOINLINE int64_t tk_crypto_sha256_buf(int64_t in_h, int64_t out_h) {
     return ok == 1 ? 32 : 0;
 }
 
-static TK_NOINLINE int64_t tk_crypto_sha256_range(int64_t in_h, int64_t off, int64_t len, int64_t out_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_sha256_range(int64_t in_h, int64_t off, int64_t len, int64_t out_h) {
     if (off < 0 || len < 0) return 0;
     TkBuf* ib = tk_buf_lookup(in_h);
     if (!ib || !tk_buf_lookup(out_h)) return 0;
@@ -443,7 +452,7 @@ static TK_NOINLINE int64_t tk_crypto_sha256_range(int64_t in_h, int64_t off, int
     return ok == 1 ? 32 : 0;
 }
 
-static TK_NOINLINE int64_t tk_buf_sha256_hex_range(int64_t in_h, int64_t off, int64_t len, int64_t out_h) {
+TK_COLD_RT_DEF int64_t tk_buf_sha256_hex_range(int64_t in_h, int64_t off, int64_t len, int64_t out_h) {
     if (off < 0 || len < 0) return 0;
     TkBuf* ib = tk_buf_lookup(in_h);
     if (!ib || !tk_buf_lookup(out_h)) return 0;
@@ -466,7 +475,7 @@ static TK_NOINLINE int64_t tk_buf_sha256_hex_range(int64_t in_h, int64_t off, in
     return ok == 1 ? 64 : 0;
 }
 
-static inline int64_t tk_crypto_hmac_sha256_range_raw_to_buf(
+TK_COLD_RT_DEF int64_t tk_crypto_hmac_sha256_range_raw_to_buf(
     const uint8_t* kp, int64_t kblen, int64_t koff, int64_t klen,
     const uint8_t* mp, int64_t mblen, int64_t moff, int64_t mlen,
     int64_t out_h
@@ -490,7 +499,7 @@ static inline int64_t tk_crypto_hmac_sha256_range_raw_to_buf(
     return 0;
 }
 
-static inline int64_t tk_crypto_hmac_sha256_range(
+TK_COLD_RT_DEF int64_t tk_crypto_hmac_sha256_range(
     int64_t key_h, int64_t koff, int64_t klen,
     int64_t msg_h, int64_t moff, int64_t mlen,
     int64_t out_h
@@ -527,7 +536,7 @@ static inline int64_t tk_crypto_hmac_sha256_range(
     return ok == 1 ? 32 : 0;
 }
 
-static TK_NOINLINE int64_t tk_crypto_sha512_buf(int64_t in_h, int64_t out_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_sha512_buf(int64_t in_h, int64_t out_h) {
     TkBuf* ib = tk_buf_lookup(in_h);
     if (!ib || !tk_buf_lookup(out_h)) return 0;
     uint8_t digest[64];
@@ -538,7 +547,7 @@ static TK_NOINLINE int64_t tk_crypto_sha512_buf(int64_t in_h, int64_t out_h) {
     return ok == 1 ? 64 : 0;
 }
 
-static TK_NOINLINE int64_t tk_crypto_sha3_256_buf(int64_t in_h, int64_t out_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_sha3_256_buf(int64_t in_h, int64_t out_h) {
     TkBuf* ib = tk_buf_lookup(in_h);
     if (!ib || !tk_buf_lookup(out_h)) return 0;
     uint8_t digest[32];
@@ -549,7 +558,7 @@ static TK_NOINLINE int64_t tk_crypto_sha3_256_buf(int64_t in_h, int64_t out_h) {
     return ok == 1 ? 32 : 0;
 }
 
-static TK_NOINLINE int64_t tk_crypto_hmac_sha256_buf(int64_t key_h, int64_t msg_h, int64_t out_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_hmac_sha256_buf(int64_t key_h, int64_t msg_h, int64_t out_h) {
     TkBuf* kb = tk_buf_lookup(key_h);
     TkBuf* mb = tk_buf_lookup(msg_h);
     if (!kb || !mb || !tk_buf_lookup(out_h)) return 0;
@@ -561,7 +570,7 @@ static TK_NOINLINE int64_t tk_crypto_hmac_sha256_buf(int64_t key_h, int64_t msg_
     return ok == 1 ? 32 : 0;
 }
 
-static TK_NOINLINE int64_t tk_crypto_x25519_keygen(int64_t sk_h, int64_t pk_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_x25519_keygen(int64_t sk_h, int64_t pk_h) {
     if (!tk_buf_lookup(sk_h) || !tk_buf_lookup(pk_h)) return 0;
     uint8_t sk[32], pk[32];
     int64_t ok = 0;
@@ -574,7 +583,7 @@ static TK_NOINLINE int64_t tk_crypto_x25519_keygen(int64_t sk_h, int64_t pk_h) {
     return ok;
 }
 
-static TK_NOINLINE int64_t tk_crypto_x25519_public(int64_t sk_h, int64_t pk_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_x25519_public(int64_t sk_h, int64_t pk_h) {
     TkBuf* sb = tk_buf_lookup(sk_h);
     if (!sb || !tk_buf_lookup(pk_h)) return 0;
     uint8_t pk[32];
@@ -582,7 +591,7 @@ static TK_NOINLINE int64_t tk_crypto_x25519_public(int64_t sk_h, int64_t pk_h) {
     return tk_buf_append_checked(pk_h, pk, 32);
 }
 
-static TK_NOINLINE int64_t tk_crypto_x25519_dh(int64_t sk_h, int64_t peer_pk_h, int64_t ss_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_x25519_dh(int64_t sk_h, int64_t peer_pk_h, int64_t ss_h) {
     TkBuf* sb = tk_buf_lookup(sk_h);
     TkBuf* pb = tk_buf_lookup(peer_pk_h);
     if (!sb || !pb || !tk_buf_lookup(ss_h)) return 0;
@@ -594,7 +603,7 @@ static TK_NOINLINE int64_t tk_crypto_x25519_dh(int64_t sk_h, int64_t peer_pk_h, 
     return ok;
 }
 
-static TK_NOINLINE int64_t tk_crypto_mlkem768_keygen(int64_t dk_h, int64_t ek_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_mlkem768_keygen(int64_t dk_h, int64_t ek_h) {
     if (!tk_buf_lookup(dk_h) || !tk_buf_lookup(ek_h)) return 0;
     uint8_t dk[2400];
     uint8_t ek[1184];
@@ -608,7 +617,7 @@ static TK_NOINLINE int64_t tk_crypto_mlkem768_keygen(int64_t dk_h, int64_t ek_h)
     return ok;
 }
 
-static TK_NOINLINE int64_t tk_crypto_mlkem768_encaps(int64_t ek_h, int64_t ct_h, int64_t ss_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_mlkem768_encaps(int64_t ek_h, int64_t ct_h, int64_t ss_h) {
     TkBuf* eb = tk_buf_lookup(ek_h);
     if (!eb || !tk_buf_lookup(ct_h) || !tk_buf_lookup(ss_h)) return 0;
     uint8_t ct[1088];
@@ -623,7 +632,7 @@ static TK_NOINLINE int64_t tk_crypto_mlkem768_encaps(int64_t ek_h, int64_t ct_h,
     return ok;
 }
 
-static TK_NOINLINE int64_t tk_crypto_mlkem768_decaps(int64_t dk_h, int64_t ct_h, int64_t ss_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_mlkem768_decaps(int64_t dk_h, int64_t ct_h, int64_t ss_h) {
     TkBuf* db = tk_buf_lookup(dk_h);
     TkBuf* cb = tk_buf_lookup(ct_h);
     if (!db || !cb || !tk_buf_lookup(ss_h)) return 0;
@@ -635,7 +644,7 @@ static TK_NOINLINE int64_t tk_crypto_mlkem768_decaps(int64_t dk_h, int64_t ct_h,
     return ok;
 }
 
-static TK_NOINLINE int64_t tk_crypto_ed25519_keygen(int64_t seed_h, int64_t pk_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_ed25519_keygen(int64_t seed_h, int64_t pk_h) {
     if (!tk_buf_lookup(seed_h) || !tk_buf_lookup(pk_h)) return 0;
     uint8_t seed[32], pk[32];
     int64_t ok = 0;
@@ -648,7 +657,7 @@ static TK_NOINLINE int64_t tk_crypto_ed25519_keygen(int64_t seed_h, int64_t pk_h
     return ok;
 }
 
-static TK_NOINLINE int64_t tk_crypto_ed25519_public(int64_t seed_h, int64_t pk_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_ed25519_public(int64_t seed_h, int64_t pk_h) {
     TkBuf* sb = tk_buf_lookup(seed_h);
     if (!sb || !tk_buf_lookup(pk_h)) return 0;
     uint8_t pk[32];
@@ -656,7 +665,7 @@ static TK_NOINLINE int64_t tk_crypto_ed25519_public(int64_t seed_h, int64_t pk_h
     return tk_buf_append_checked(pk_h, pk, 32);
 }
 
-static TK_NOINLINE int64_t tk_crypto_ed25519_sign(int64_t seed_h, int64_t msg_h, int64_t sig_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_ed25519_sign(int64_t seed_h, int64_t msg_h, int64_t sig_h) {
     TkBuf* sb = tk_buf_lookup(seed_h);
     TkBuf* mb = tk_buf_lookup(msg_h);
     if (!sb || !mb || !tk_buf_lookup(sig_h)) return 0;
@@ -665,7 +674,7 @@ static TK_NOINLINE int64_t tk_crypto_ed25519_sign(int64_t seed_h, int64_t msg_h,
     return tk_buf_append_checked(sig_h, sig, 64);
 }
 
-static TK_NOINLINE int64_t tk_crypto_ed25519_verify(int64_t pk_h, int64_t msg_h, int64_t sig_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_ed25519_verify(int64_t pk_h, int64_t msg_h, int64_t sig_h) {
     TkBuf* pb = tk_buf_lookup(pk_h);
     TkBuf* mb = tk_buf_lookup(msg_h);
     TkBuf* sg = tk_buf_lookup(sig_h);
@@ -673,7 +682,7 @@ static TK_NOINLINE int64_t tk_crypto_ed25519_verify(int64_t pk_h, int64_t msg_h,
     return tk_rt_crypto_ed25519_verify_raw(pb->ptr, pb->len, mb->ptr, mb->len, sg->ptr, sg->len);
 }
 
-static TK_NOINLINE int64_t tk_crypto_p256_verify(int64_t pk_h, int64_t msg_h, int64_t sig_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_p256_verify(int64_t pk_h, int64_t msg_h, int64_t sig_h) {
     TkBuf* pb = tk_buf_lookup(pk_h);
     TkBuf* mb = tk_buf_lookup(msg_h);
     TkBuf* sg = tk_buf_lookup(sig_h);
@@ -681,7 +690,7 @@ static TK_NOINLINE int64_t tk_crypto_p256_verify(int64_t pk_h, int64_t msg_h, in
     return tk_rt_crypto_p256_verify_raw(pb->ptr, pb->len, mb->ptr, mb->len, sg->ptr, sg->len);
 }
 
-static TK_NOINLINE int64_t tk_crypto_aead_seal(int64_t alg, int64_t key_h, int64_t nonce_h, int64_t aad_h, int64_t pt_h, int64_t ct_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_aead_seal(int64_t alg, int64_t key_h, int64_t nonce_h, int64_t aad_h, int64_t pt_h, int64_t ct_h) {
     TkBuf* kb = tk_buf_lookup(key_h);
     TkBuf* nb = tk_buf_lookup(nonce_h);
     TkBuf* ab = tk_buf_lookup(aad_h);
@@ -698,7 +707,7 @@ static TK_NOINLINE int64_t tk_crypto_aead_seal(int64_t alg, int64_t key_h, int64
     return ok;
 }
 
-static TK_NOINLINE int64_t tk_crypto_aead_open(int64_t alg, int64_t key_h, int64_t nonce_h, int64_t aad_h, int64_t ct_h, int64_t pt_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_aead_open(int64_t alg, int64_t key_h, int64_t nonce_h, int64_t aad_h, int64_t ct_h, int64_t pt_h) {
     TkBuf* kb = tk_buf_lookup(key_h);
     TkBuf* nb = tk_buf_lookup(nonce_h);
     TkBuf* ab = tk_buf_lookup(aad_h);
@@ -714,7 +723,7 @@ static TK_NOINLINE int64_t tk_crypto_aead_open(int64_t alg, int64_t key_h, int64
     return ok;
 }
 
-static TK_NOINLINE int64_t tk_crypto_chacha20_xor(int64_t key_h, int64_t nonce_h, int64_t counter, int64_t in_h, int64_t out_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_chacha20_xor(int64_t key_h, int64_t nonce_h, int64_t counter, int64_t in_h, int64_t out_h) {
     TkBuf* kb = tk_buf_lookup(key_h);
     TkBuf* nb = tk_buf_lookup(nonce_h);
     TkBuf* ib = tk_buf_lookup(in_h);
@@ -729,7 +738,7 @@ static TK_NOINLINE int64_t tk_crypto_chacha20_xor(int64_t key_h, int64_t nonce_h
     return ok;
 }
 
-static TK_NOINLINE int64_t tk_crypto_poly1305_mac(int64_t key_h, int64_t msg_h, int64_t tag_h) {
+TK_COLD_RT_DEF int64_t tk_crypto_poly1305_mac(int64_t key_h, int64_t msg_h, int64_t tag_h) {
     TkBuf* kb = tk_buf_lookup(key_h);
     TkBuf* mb = tk_buf_lookup(msg_h);
     if (!kb || !mb || !tk_buf_lookup(tag_h)) return 0;
@@ -741,14 +750,14 @@ static TK_NOINLINE int64_t tk_crypto_poly1305_mac(int64_t key_h, int64_t msg_h, 
     return ok;
 }
 
-static TK_NOINLINE int64_t tk_tls_write_buf(int64_t handle, int64_t buf_h, int64_t off, int64_t len) {
+TK_COLD_RT_DEF int64_t tk_tls_write_buf(int64_t handle, int64_t buf_h, int64_t off, int64_t len) {
     TkBuf* b = tk_buf_lookup(buf_h);
     if (!b || off < 0 || len < 0 || off > b->len || len > b->len - off) return -1;
     if (len == 0) return 0;
     return tk_rt_tls_write_raw(handle, b->ptr + off, len);
 }
 
-static TK_NOINLINE int64_t tk_tls_read_buf(int64_t handle, int64_t buf_h, int64_t max_bytes) {
+TK_COLD_RT_DEF int64_t tk_tls_read_buf(int64_t handle, int64_t buf_h, int64_t max_bytes) {
     TkBuf* b = tk_buf_lookup(buf_h);
     if (!b || max_bytes <= 0) return -1;
     int64_t cap = max_bytes > (16LL << 20) ? (16LL << 20) : max_bytes;

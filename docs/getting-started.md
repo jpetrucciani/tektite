@@ -11,8 +11,10 @@ Tagged releases publish prebuilt binaries (`tektite-x86_64-linux`, `tektite-aarc
 ```bash
 # Linux x86_64 static musl binary
 mkdir -p ~/.local/bin
-curl -fsSL https://github.com/jpetrucciani/tektite/releases/latest/download/tektite-x86_64-linux \
+curl -fsSL \
+  https://github.com/jpetrucciani/tektite/releases/latest/download/tektite-x86_64-linux \
   -o ~/.local/bin/tektite && chmod +x ~/.local/bin/tektite
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
 ### Build from Source
@@ -33,8 +35,6 @@ The repository includes a `nixup`-managed `default.nix` and `.envrc`:
 direnv allow
 cargo test --workspace --locked
 ```
-
----
 
 ## Your First Project
 
@@ -72,8 +72,6 @@ tektite test src/main.tek
 tektite dev src/main.tek
 ```
 
----
-
 ## Standalone Native & WebAssembly Builds
 
 Tektite compiles `.tek` sources into three standalone tiers automatically:
@@ -82,7 +80,7 @@ Tektite compiles `.tek` sources into three standalone tiers automatically:
 # Zero-dependency pure-Rust Cranelift + direct native linker (zero cc/ld/zig/libc across all 5 targets: linux-x86_64, linux-arm64, macos-arm64, windows-x86_64, windows-arm64; also used automatically when no host `cc` is installed)
 tektite build --standalone --release examples/49_verified_contracts.tek -o contracts_standalone
 
-# Zero-runtime optimizing C11 ELF (~15.5 KB, ~50–65 ms build)
+# Zero-runtime optimizing C11 ELF (14.1 KB standalone / ~15.5 KB C11, ~50–65 ms build)
 tektite build --release examples/15_network_packet_parser.tek -o pkt_parser
 
 # Pure .tek app linking libtektite_runtime.a (SQLite, 9P2000, HTTP, Parquet)
@@ -95,11 +93,9 @@ tektite build --target wasm32-wasip2 examples/27_grpc_vec_cluster_verify.tek -o 
 tektite build --emit=staticlib examples/03_ffi_and_python.tek -o libcompute.a
 ```
 
----
-
 ## Single-File Shebang Scripts
 
-Any `.tek` file can be run directly as a BLAKE3-cached native script (**~1.60 ms** warm execution):
+Any `.tek` file can be run directly as a BLAKE3-cached native script (**2.78 ms** warm execution):
 
 ```tek
 #!/usr/bin/env -S tektite run
@@ -115,8 +111,6 @@ chmod +x hello.tek
 ./hello.tek
 ```
 
----
-
 ## Structured Diagnostics & Coding-Agent Skill
 
 Every compiler stage emits machine-readable JSON conforming to [`spec/diagnostics.schema.json`](https://github.com/jpetrucciani/tektite/blob/main/spec/diagnostics.schema.json):
@@ -125,19 +119,18 @@ Every compiler stage emits machine-readable JSON conforming to [`spec/diagnostic
 tektite check --error-format=json src/main.tek
 ```
 
-To teach AI coding agents idiomatic Tektite (MVS, decidable contracts, builtins, 41 `std::*` modules, `--standalone` vs `--release`, and the JSON verification loop), install the bundled skill from `skills/tektite/`:
+To teach AI coding agents idiomatic Tektite (MVS, decidable contracts, builtins, 66 `std::*` modules, `--standalone` vs `--release`, and the JSON verification loop), install the bundled skill from `skills/tektite/`:
 
 ```bash
 mkdir -p ~/.agents/skills
 cp -r skills/tektite ~/.agents/skills/tektite
 ```
 
----
-
 ## Next Steps
 
-- [Language Reference](/LANGUAGE) — syntax, MVS, closures, `?` / `catch`, `enum` / `match`, `defer`, refinements, effects
-- [Standard Library](/STDLIB) — all 41 built-in `std::*` modules
-- [Plan 9 & Unix Primitives](/plan9-and-unix) — `ns`, 9P2000, `rfork`, `pipe`, `dial`, `plumb`
-- [CLI, LSP & Editor Setup](/tooling-and-lsp) — VS Code, Neovim, Vim, Helix, `fmt`, `lint`, `repl`, `top`
-- [Benchmarks](/BENCHMARKS) — full comparisons vs Rust, Go, and Python
+- [Language Reference](/LANGUAGE): syntax, MVS, closures, `?` / `catch`, `enum` / `match`, `defer`, refinements, effects
+- [Standard Library](/STDLIB): all 66 built-in `std::*` modules
+- [SIMD & GPU Compute](/simd-and-gpu): 24 portable SIMD kernels and zero-crate Vulkan/SPIR-V/WGSL compute
+- [Plan 9 & Unix Primitives](/plan9-and-unix): `ns`, 9P2000, `rfork`, `pipe`, `dial`, `plumb`
+- [CLI, LSP & Editor Setup](/tooling-and-lsp): VS Code, Neovim, Vim, Helix, `fmt`, `lint`, `repl`, `top`
+- [Benchmarks](/BENCHMARKS): full comparisons vs Rust, Go, Blood, and Python

@@ -1405,3 +1405,1816 @@ fn v046_hot_fn_inline_reloads_and_pgo_lto_giant_dispatcher_guards() {
         "PGO/LTO giant_vm_helper must retain hot handle shadows"
     );
 }
+
+#[test]
+fn v0411_vm_threaded_dispatch_and_pinned_arr_raw_ptr_jit_release_wasm() {
+    use tektite_codegen_clif::c_release::try_emit_c11_executable_sharded_with_opts;
+
+    // 1. Verify C11 codegen emits hoisted `tk_jt_*`, `no-gcse`, `tk_arr_raw_ptr`, `tk_ptr_get/set`,
+    //    AND splices direct-threaded `goto *_tk_jt_tgt_` into BOTH:
+    //    (a) a zero-guard `while true` VM loop, and
+    //    (b) a multi-guard + conditional-branch-arm VM loop (snek `vm_run_until` shape).
+    let src = r#"
+#[hot]
+#[threaded_dispatch]
+fn run_vm_zero_guard(code: i64, regs: i64, clen: i64) -> i64 {
+    let cp = arr_raw_ptr(code)
+    let rp = arr_raw_ptr(regs)
+    var pc: i64 = 0
+    while true {
+        if pc >= clen { break }
+        let inst = ptr_get(cp, pc)
+        let op = inst & 255
+        let a = (inst >> 8) & 15
+        let b = (inst >> 16) & 15
+        let c = (inst >> 24) & 15
+        pc = pc + 1
+        match op {
+            0 => { ptr_set(rp, a, ptr_get(rp, b) + ptr_get(rp, c)) }
+            1 => { ptr_set(rp, a, ptr_get(rp, b) - ptr_get(rp, c)) }
+            2 => { ptr_set(rp, a, ptr_get(rp, b) * ptr_get(rp, c)) }
+            3 => { ptr_set(rp, a, ptr_get(rp, b) ^ ptr_get(rp, c)) }
+            4 => { ptr_set(rp, a, ptr_get(rp, b) + c) }
+            5 => { ptr_set(rp, a, ptr_get(rp, b) - c) }
+            6 => {
+                if ptr_get(rp, a) < ptr_get(rp, b) {
+                    pc = c
+                }
+            }
+            7 => {
+                if ptr_get(rp, a) > 0 {
+                    pc = c
+                }
+            }
+            8 => { ptr_set(rp, a, ptr_get(rp, b) & 1023) }
+            9 => { ptr_set(rp, a, ptr_get(rp, b) | c) }
+            10 => { ptr_set(rp, a, ptr_get(rp, b) << 1) }
+            11 => { break }
+            _ => { break }
+        }
+    }
+    return ptr_get(rp, 0)
+}
+
+#[hot]
+#[threaded_dispatch]
+fn run_vm_pure_while_true(code: i64, regs: i64) -> i64 {
+    let cp = arr_raw_ptr(code)
+    let rp = arr_raw_ptr(regs)
+    var pc: i64 = 0
+    while true {
+        let inst = ptr_get(cp, pc)
+        let op = inst & 255
+        let a = (inst >> 8) & 15
+        let b = (inst >> 16) & 15
+        let c = (inst >> 24) & 15
+        pc = pc + 1
+        match op {
+            0 => { ptr_set(rp, a, ptr_get(rp, b) + ptr_get(rp, c)) }
+            1 => { ptr_set(rp, a, ptr_get(rp, b) - ptr_get(rp, c)) }
+            2 => { ptr_set(rp, a, ptr_get(rp, b) + c) }
+            3 => { ptr_set(rp, a, ptr_get(rp, b) - c) }
+            4 => { ptr_set(rp, a, ptr_get(rp, b) ^ c) }
+            5 => { ptr_set(rp, a, ptr_get(rp, b) & 65535) }
+            6 => { ptr_set(rp, a, ptr_get(rp, b) | c) }
+            7 => {
+                if ptr_get(rp, a) < ptr_get(rp, b) {
+                    pc = c
+                }
+            }
+            8 => { break }
+            _ => { break }
+        }
+    }
+    return ptr_get(rp, 0)
+}
+
+pub fn main() -> i64 {
+    let code = arr_new(16)
+    let regs = arr_new(16)
+    var i: i64 = 0
+    while i < 16 {
+        let _ = arr_push(regs, 0)
+        i = i + 1
+    }
+    let rp = arr_raw_ptr(regs)
+    let _ = ptr_set(rp, 0, 0)      // acc
+    let _ = ptr_set(rp, 1, 0)      // i
+    let _ = ptr_set(rp, 2, 100000) // N
+    let _ = ptr_set(rp, 3, 1)      // 1
+
+    // Program: while r1 < r2 { r0 = r0 + r1; r1 = r1 + 1; r4 = r0 ^ r1; } halt
+    // inst = op | (a<<8) | (b<<16) | (c<<24)
+    let _ = arr_push(code, 0 | (0 << 8) | (0 << 16) | (1 << 24)) // pc=0: r0 = r0 + r1
+    let _ = arr_push(code, 4 | (1 << 8) | (1 << 16) | (1 << 24)) // pc=1: r1 = r1 + 1
+    let _ = arr_push(code, 3 | (4 << 8) | (0 << 16) | (1 << 24)) // pc=2: r4 = r0 ^ r1
+    let _ = arr_push(code, 6 | (1 << 8) | (2 << 16) | (0 << 24)) // pc=3: if r1 < r2 { pc = 0 }
+    let _ = arr_push(code, 11)                                   // pc=4: halt
+
+    let r1 = run_vm_zero_guard(code, regs, arr_len(code))
+
+    // Also test pure `while true` (no outer guard) + u8/f64 raw ptr accessors
+    let code2 = arr_new(16)
+    let _ = ptr_set(rp, 0, 0)
+    let _ = ptr_set(rp, 1, 0)
+    let _ = ptr_set(rp, 2, 1000)
+    let _ = arr_push(code2, 0 | (0 << 8) | (0 << 16) | (1 << 24)) // r0 += r1
+    let _ = arr_push(code2, 2 | (1 << 8) | (1 << 16) | (1 << 24)) // r1 += 1
+    let _ = arr_push(code2, 7 | (1 << 8) | (2 << 16) | (0 << 24)) // if r1 < r2 { pc = 0 }
+    let _ = arr_push(code2, 8)                                    // halt
+    let r2 = run_vm_pure_while_true(code2, regs)
+
+    // Test ptr_get_u8 / ptr_set_u8 on ByteBuf + ptr_get_f64 / ptr_set_f64 on IntArr
+    let bb = buf_new(16)
+    let _ = buf_resize(bb, 8)
+    let bp = buf_ptr(bb)
+    let _ = ptr_set_u8(bp, 3, 222)
+    let u8_v = ptr_get_u8(bp, 3)
+
+    let fp = arr_raw_ptr(regs)
+    let _ = ptr_set_f64(fp, 8, 42.5)
+    let f64_v = ptr_get_f64(fp, 8)
+
+    let _ = arr_free(code)
+    let _ = arr_free(code2)
+    let _ = arr_free(regs)
+    let _ = buf_free(bb)
+
+    if r1 != 4999950000 { return 1 }
+    if r2 != 499500 { return 2 }
+    if u8_v != 222 { return 3 }
+    if f64_v != 42.5 { return 4 }
+    let _ = stdout_write("VM_TIER2_OK\n")
+    return 0
+}
+"#;
+
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("vm_tier2.tek".to_string(), src.to_string());
+    let mut diags = DiagBag::new();
+    let ast = parse(fid, &sm.get(fid).unwrap().source, &mut diags);
+    assert!(!diags.has_errors(), "parse errors: {:?}", diags.items());
+    let hir = lower("vm_tier2", &ast, &mut diags);
+    assert!(!diags.has_errors(), "hir errors: {:?}", diags.items());
+    let (env, rep) = check_module(&hir, &CapabilityPolicy::default(), &mut diags);
+    assert!(!diags.has_errors(), "type errors: {:?}", diags.items());
+    let mir = lower_to_mir(&hir, &env, &rep);
+
+    let emitted = try_emit_c11_executable_sharded_with_opts(&mir, 1, false).expect("c11 emit");
+    let full_c = &emitted.c_source;
+
+    assert!(
+        full_c.contains(r#"optimize("no-crossjumping", "no-tree-tail-merge")"#)
+            && !full_c.contains(r#""no-gcse""#),
+        "expected no-crossjumping + no-tree-tail-merge (without no-gcse) on TK_THREADED_DISPATCH_FN"
+    );
+    assert!(
+        full_c.contains("# tk_td_1"),
+        "expected per-site inline-asm barrier on spliced computed goto"
+    );
+    assert!(
+        full_c.contains("tk_arr_raw_ptr")
+            && full_c.contains("tk_ptr_get(")
+            && full_c.contains("tk_ptr_set("),
+        "expected tk_arr_raw_ptr / tk_ptr_get / tk_ptr_set in C11 output"
+    );
+    let extract_fn = |c_src: &str, name: &str| -> String {
+        let needle = format!("{name}(");
+        let mut pos = 0;
+        while let Some(rel) = c_src[pos..].find(&needle) {
+            let abs = pos + rel;
+            let line_end = c_src[abs..].find('\n').map_or(c_src.len(), |d| abs + d);
+            if c_src[abs..line_end].ends_with(") {") {
+                let body_end = c_src[line_end..]
+                    .find("\n}\n")
+                    .map_or(c_src.len(), |d| line_end + d + 3);
+                return c_src[abs..body_end].to_string();
+            }
+            pos = line_end;
+        }
+        panic!("definition for {name} not found in emitted C");
+    };
+    let f1 = extract_fn(full_c, "tk_fn_run_vm_zero_guard");
+    let f2 = extract_fn(full_c, "tk_fn_run_vm_pure_while_true");
+    let f1_gotos = f1.matches("goto *_tk_jt_tgt_").count();
+    let f2_gotos = f2.matches("goto *_tk_jt_tgt_").count();
+    assert!(
+        f1_gotos >= 8,
+        "expected >= 8 spliced computed-goto sites in run_vm_zero_guard, got {f1_gotos}"
+    );
+    assert!(
+        f2_gotos >= 8,
+        "expected >= 8 spliced computed-goto sites in run_vm_pure_while_true (zero-guard while true!), got {f2_gotos}"
+    );
+
+    // 2. End-to-end execution parity across Cranelift JIT (`tektite run`) AND C11 `--release`
+    let td = tempfile::tempdir().expect("tempdir");
+    let src_path = td.path().join("vm_tier2.tek");
+    std::fs::write(&src_path, src).expect("write vm_tier2.tek");
+    let tektite = repo_root().join("target/release/tektite");
+
+    let jit = Command::new(&tektite)
+        .args(["run", "--no-cache", src_path.to_str().unwrap()])
+        .output()
+        .expect("run vm_tier2 JIT");
+    assert!(
+        jit.status.success() && String::from_utf8_lossy(&jit.stdout).trim() == "VM_TIER2_OK",
+        "vm_tier2 JIT failed (code={:?}):\nstdout={}\nstderr={}",
+        jit.status.code(),
+        String::from_utf8_lossy(&jit.stdout),
+        String::from_utf8_lossy(&jit.stderr)
+    );
+
+    let bin = td.path().join("vm_tier2_rel");
+    let bld = Command::new(&tektite)
+        .args([
+            "build",
+            "--release",
+            src_path.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build vm_tier2 --release");
+    assert!(
+        bld.status.success(),
+        "vm_tier2 --release build failed:\nstderr={}",
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let rel = Command::new(&bin).output().expect("exec vm_tier2_rel");
+    assert!(
+        rel.status.success() && String::from_utf8_lossy(&rel.stdout).trim() == "VM_TIER2_OK",
+        "vm_tier2 --release failed (code={:?}):\nstdout={}\nstderr={}",
+        rel.status.code(),
+        String::from_utf8_lossy(&rel.stdout),
+        String::from_utf8_lossy(&rel.stderr)
+    );
+
+    // 3. Verify `--target=wasm32-c11` compiles & runs identically in Node.js (when zig + node exist)
+    if Command::new("zig")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        && Command::new("node")
+            .arg("-v")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    {
+        let wasm_out = td.path().join("vm_tier2.wasm");
+        let wb = Command::new(&tektite)
+            .args([
+                "build",
+                "--target=wasm32-c11",
+                src_path.to_str().unwrap(),
+                "-o",
+                wasm_out.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build vm_tier2.wasm");
+        assert!(
+            wb.status.success(),
+            "vm_tier2 wasm32-c11 build failed:\nstderr={}",
+            String::from_utf8_lossy(&wb.stderr)
+        );
+        let js_out = td.path().join("vm_tier2.js");
+        let runner = td.path().join("run_vm_tier2.mjs");
+        std::fs::write(
+            &runner,
+            format!(
+                r#"import {{ loadTektiteWasm }} from {js};
+const app = await loadTektiteWasm({wasm});
+const r = app.runMain([]);
+process.stdout.write(r.stdout);
+process.exit(r.exitCode === 0 && r.stdout.trim() === 'VM_TIER2_OK' ? 0 : 1);
+"#,
+                js = serde_json::to_string(js_out.to_str().unwrap()).unwrap(),
+                wasm = serde_json::to_string(wasm_out.to_str().unwrap()).unwrap(),
+            ),
+        )
+        .expect("write run_vm_tier2.mjs");
+        let node = Command::new("node")
+            .arg(&runner)
+            .output()
+            .expect("run vm_tier2.wasm in Node");
+        assert!(
+            node.status.success(),
+            "vm_tier2 wasm32-c11 failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&node.stdout),
+            String::from_utf8_lossy(&node.stderr)
+        );
+    }
+}
+
+#[test]
+fn v050_simd_kernels_and_gpu_compute_vulkan_cpu_jit_release() {
+    let tektite = tektite_bin();
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1. SIMD Pack (`std::simd`) — JIT + C11 --release + wasm32-c11 (-msimd128)
+    let simd_src = r#"
+import std::simd
+
+fn abs_d(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn main() -> i64 {
+    // Byte transforms across >64B SIMD lanes + tail
+    let b = buf_new(256)
+    let _ = buf_push_str(b, "Hello, World! 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz --- END_TAIL_XYZ!")
+    let n = buf_len(b)
+    if simd::is_ascii(b, 0, n) != 1 { return 1 }
+    if simd::is_utf8(b, 0, n) != 1 { return 2 }
+
+    let changed_lo = simd::buf_lower(b, 0, n)
+    if changed_lo <= 0 { return 3 }
+    let s_lo = buf_to_str(b, 0, buf_len(b))
+    if str_contains(s_lo, "hello, world!") == 0 || str_contains(s_lo, "end_tail_xyz!") == 0 { return 4 }
+
+    let changed_up = simd::buf_upper(b, 0, n)
+    if changed_up <= 0 { return 5 }
+    let s_up = buf_to_str(b, 0, buf_len(b))
+    if str_contains(s_up, "HELLO, WORLD!") == 0 || str_contains(s_up, "END_TAIL_XYZ!") == 0 { return 6 }
+
+    // XOR mask round-trip
+    let snap = buf_to_str(b, 0, buf_len(b))
+    let _ = simd::buf_xor(b, 0, n, 0x5A)
+    if buf_to_str(b, 0, buf_len(b)) == snap { return 7 }
+    let _ = simd::buf_xor(b, 0, n, 0x5A)
+    if buf_to_str(b, 0, buf_len(b)) != snap { return 8 }
+
+    // UTF-8 validation: valid multibyte vs invalid sequences
+    let u = buf_new(64)
+    let _ = buf_push_str(u, "0123456789abcdef0123456789abcdef café 🚀")
+    if simd::is_ascii(u, 0, buf_len(u)) != 0 { return 9 }
+    if simd::is_utf8(u, 0, buf_len(u)) != 1 { return 10 }
+    let _ = buf_push(u, 0xFF)
+    if simd::is_utf8(u, 0, buf_len(u)) != 0 { return 11 }
+    let _ = buf_free(u)
+    let _ = buf_free(b)
+
+    // Bulk integer reductions across 137 elements (SIMD vectors + tail)
+    let ai = arr_new(137)
+    var exp_sum = 0
+    var exp_min = 999999
+    var exp_max = -999999
+    var i = 0
+    while i < 137 {
+        let v = (i * 17) - 500
+        let _ = arr_push(ai, v)
+        exp_sum = exp_sum + v
+        if v < exp_min { exp_min = v }
+        if v > exp_max { exp_max = v }
+        i = i + 1
+    }
+    if simd::sum_i64(ai, 0, 137) != exp_sum { return 12 }
+    if simd::min_i64(ai, 0, 137) != exp_min { return 13 }
+    if simd::max_i64(ai, 0, 137) != exp_max { return 14 }
+    let _ = arr_free(ai)
+
+    // Bulk f64 kernels: sum, axpy, add, mul
+    let fx = arr_new(137)
+    let fy = arr_new(137)
+    let fz = arr_new(137)
+    var exp_fsum = 0.0
+    i = 0
+    while i < 137 {
+        let x = f64(i) * 0.25 + 1.0
+        let y = f64(i) * 0.5 - 3.0
+        let _ = arr_push(fx, f64_to_bits(x))
+        let _ = arr_push(fy, f64_to_bits(y))
+        let _ = arr_push(fz, 0)
+        exp_fsum = exp_fsum + x
+        i = i + 1
+    }
+    let got_fsum = simd::sum_f64(fx, 0, 137)
+    if abs_d(got_fsum - exp_fsum) > 1.0e-6 { return 15 }
+
+    let _ = simd::add_f64(fz, 0, fx, 0, fy, 0, 137)
+    let z10 = f64_from_bits(arr_get(fz, 10))
+    if abs_d(z10 - ((10.0 * 0.25 + 1.0) + (10.0 * 0.5 - 3.0))) > 1.0e-9 { return 16 }
+
+    let _ = simd::mul_f64(fz, 0, fx, 0, fy, 0, 137)
+    let m10 = f64_from_bits(arr_get(fz, 10))
+    if abs_d(m10 - ((10.0 * 0.25 + 1.0) * (10.0 * 0.5 - 3.0))) > 1.0e-9 { return 17 }
+
+    let _ = simd::axpy_f64(fy, 0, 2.5, fx, 0, 137)
+    let y10 = f64_from_bits(arr_get(fy, 10))
+    let exp_y10 = (10.0 * 0.5 - 3.0) + 2.5 * (10.0 * 0.25 + 1.0)
+    if abs_d(y10 - exp_y10) > 1.0e-9 { return 18 }
+    let _ = arr_free(fx)
+    let _ = arr_free(fy)
+    let _ = arr_free(fz)
+
+    // Blocked SIMD f64 matmul (17 x 19 * 19 x 13)
+    let mm = 17
+    let mk = 19
+    let mn = 13
+    let ma = arr_new(mm * mk)
+    let mb = arr_new(mk * mn)
+    let mc = arr_new(mm * mn)
+    i = 0
+    while i < mm * mk {
+        let _ = arr_push(ma, f64_to_bits(f64((i % 7) - 3) * 0.5))
+        i = i + 1
+    }
+    i = 0
+    while i < mk * mn {
+        let _ = arr_push(mb, f64_to_bits(f64((i % 5) - 2) * 0.25))
+        i = i + 1
+    }
+    i = 0
+    while i < mm * mn {
+        let _ = arr_push(mc, 0)
+        i = i + 1
+    }
+    if simd::matmul_f64(mc, ma, mb, mm, mk, mn) != mm * mn { return 19 }
+    var r = 0
+    while r < mm {
+        var c = 0
+        while c < mn {
+            var acc = 0.0
+            var p = 0
+            while p < mk {
+                acc = acc + f64_from_bits(arr_get(ma, r * mk + p)) * f64_from_bits(arr_get(mb, p * mn + c))
+                p = p + 1
+            }
+            let got = f64_from_bits(arr_get(mc, r * mn + c))
+            if abs_d(got - acc) > 1.0e-9 { return 20 }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    let _ = arr_free(ma)
+    let _ = arr_free(mb)
+    let _ = arr_free(mc)
+
+    // Extended SIMD Layer A: find_all_byte (CSV/TSV memchr_all)
+    let csv = buf_new(256)
+    let _ = buf_push_str(csv, "col0,col1,col2,col3,col4,col5,col6,col7,col8,col9,col10,col11,col12,col13,col14,col15,col16,col17,col18,col19\n10,20,30,40,50,60,70,80,90,100,110,120,130,140,150,160,170,180,190,200\n")
+    let hits = arr_new(64)
+    let n_commas = simd::find_all_byte(hits, csv, 0, buf_len(csv), 44)
+    if n_commas != 38 || arr_len(hits) != 38 || arr_get(hits, 0) != 4 { return 21 }
+    let n_nl = simd::find_all_byte(hits, csv, 0, buf_len(csv), 10)
+    if n_nl != 2 || arr_get(hits, 1) != buf_len(csv) - 1 { return 22 }
+    let _ = arr_free(hits)
+    let _ = buf_free(csv)
+
+    // Extended f64 ops: sub, div, fma, scale, add_scalar, min, max, unary, filter_mask, gemm
+    let ea = arr_new(73)
+    let eb = arr_new(73)
+    let ec = arr_new(73)
+    let ed = arr_new(73)
+    i = 0
+    while i < 73 {
+        let _ = arr_push(ea, f64_to_bits(f64(i + 1) * 0.5))
+        let _ = arr_push(eb, f64_to_bits(2.0))
+        let _ = arr_push(ec, f64_to_bits(1.25))
+        let _ = arr_push(ed, 0)
+        i = i + 1
+    }
+    if abs_d(simd::min_f64(ea, 0, 73) - 0.5) > 1.0e-9 { return 23 }
+    if abs_d(simd::max_f64(ea, 0, 73) - 36.5) > 1.0e-9 { return 24 }
+    let _ = simd::sub_f64(ed, 0, ea, 0, eb, 0, 73)
+    if abs_d(f64_from_bits(arr_get(ed, 10)) - (5.5 - 2.0)) > 1.0e-9 { return 25 }
+    let _ = simd::div_f64(ed, 0, ea, 0, eb, 0, 73)
+    if abs_d(f64_from_bits(arr_get(ed, 10)) - 2.75) > 1.0e-9 { return 26 }
+    let _ = simd::fma_f64(ed, 0, ea, 0, eb, 0, ec, 0, 73)
+    if abs_d(f64_from_bits(arr_get(ed, 10)) - (5.5 * 2.0 + 1.25)) > 1.0e-9 { return 27 }
+    let _ = simd::scale_f64(ed, 0, ea, 0, 3.0, 73)
+    if abs_d(f64_from_bits(arr_get(ed, 10)) - 16.5) > 1.0e-9 { return 28 }
+    let _ = simd::add_scalar_f64(ed, 0, ea, 0, 10.0, 73)
+    if abs_d(f64_from_bits(arr_get(ed, 10)) - 15.5) > 1.0e-9 { return 29 }
+    let _ = simd::unary_f64(ed, 0, ea, 0, 73, 0) // sqrt: ea[7] = 4.0 -> 2.0
+    if abs_d(f64_from_bits(arr_get(ed, 7)) - 2.0) > 1.0e-9 { return 30 }
+    let _ = simd::unary_f64(ed, 0, ea, 0, 73, 2) // exp
+    let _ = simd::unary_f64(ed, 0, ed, 0, 73, 3) // log(exp(x)) == x
+    if abs_d(f64_from_bits(arr_get(ed, 5)) - 3.0) > 1.0e-9 { return 31 }
+    let mbuf = buf_new(73)
+    let gt_cnt = simd::filter_mask_f64(mbuf, ea, 0, 73, 4, 20.0) // > 20.0: i=40..72 -> 33 items
+    if gt_cnt != 33 || buf_len(mbuf) != 73 || buf_get(mbuf, 39) != 0 || buf_get(mbuf, 40) != 1 { return 32 }
+    let _ = buf_free(mbuf)
+    let _ = arr_free(ea)
+    let _ = arr_free(eb)
+    let _ = arr_free(ec)
+    let _ = arr_free(ed)
+
+    // BLAS DGEMM with alpha=2.0, beta=0.5 on 11x13 * 13x9
+    let gm = 11
+    let gk = 13
+    let gn = 9
+    let ga = arr_new(gm * gk)
+    let gb = arr_new(gk * gn)
+    let gc = arr_new(gm * gn)
+    i = 0
+    while i < gm * gk { let _ = arr_push(ga, f64_to_bits(f64((i % 5) - 2))); i = i + 1 }
+    i = 0
+    while i < gk * gn { let _ = arr_push(gb, f64_to_bits(f64((i % 3) - 1))); i = i + 1 }
+    i = 0
+    while i < gm * gn { let _ = arr_push(gc, f64_to_bits(4.0)); i = i + 1 }
+    if simd::gemm_f64(gc, ga, gb, gm, gk, gn, 2.0, 0.5) != gm * gn { return 33 }
+    var gr = 0
+    while gr < gm {
+        var gcol = 0
+        while gcol < gn {
+            var acc = 0.0
+            var gp = 0
+            while gp < gk {
+                acc = acc + f64_from_bits(arr_get(ga, gr * gk + gp)) * f64_from_bits(arr_get(gb, gp * gn + gcol))
+                gp = gp + 1
+            }
+            let exp_g = 2.0 * acc + 0.5 * 4.0
+            if abs_d(f64_from_bits(arr_get(gc, gr * gn + gcol)) - exp_g) > 1.0e-9 { return 34 }
+            gcol = gcol + 1
+        }
+        gr = gr + 1
+    }
+    let _ = arr_free(ga)
+    let _ = arr_free(gb)
+    let _ = arr_free(gc)
+    let _ = stdout_write("SIMD_PACK_OK\n")
+    return 0
+}
+"#;
+    let simd_path = td.path().join("simd_pack.tek");
+    std::fs::write(&simd_path, simd_src).expect("write simd_pack.tek");
+
+    // SIMD JIT
+    let simd_jit = Command::new(&tektite)
+        .args(["run", simd_path.to_str().unwrap()])
+        .output()
+        .expect("run simd_pack JIT");
+    assert!(
+        simd_jit.status.success()
+            && String::from_utf8_lossy(&simd_jit.stdout).contains("SIMD_PACK_OK"),
+        "simd_pack JIT failed (code={:?}):\nstdout={}\nstderr={}",
+        simd_jit.status.code(),
+        String::from_utf8_lossy(&simd_jit.stdout),
+        String::from_utf8_lossy(&simd_jit.stderr)
+    );
+
+    // SIMD C11 --release
+    let simd_bin = td.path().join("simd_pack_rel");
+    let simd_build = Command::new(&tektite)
+        .args([
+            "build",
+            "--release",
+            simd_path.to_str().unwrap(),
+            "-o",
+            simd_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build simd_pack --release");
+    assert!(
+        simd_build.status.success(),
+        "simd_pack --release build failed:\nstderr={}",
+        String::from_utf8_lossy(&simd_build.stderr)
+    );
+    let simd_rel = Command::new(&simd_bin)
+        .output()
+        .expect("exec simd_pack_rel");
+    assert!(
+        simd_rel.status.success()
+            && String::from_utf8_lossy(&simd_rel.stdout).contains("SIMD_PACK_OK"),
+        "simd_pack --release failed (code={:?}):\nstdout={}\nstderr={}",
+        simd_rel.status.code(),
+        String::from_utf8_lossy(&simd_rel.stdout),
+        String::from_utf8_lossy(&simd_rel.stderr)
+    );
+
+    // SIMD wasm32-c11 (-msimd128)
+    if Command::new("zig")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        && Command::new("node")
+            .arg("-v")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    {
+        let wasm_out = td.path().join("simd_pack.wasm");
+        let wb = Command::new(&tektite)
+            .args([
+                "build",
+                "--target=wasm32-c11",
+                simd_path.to_str().unwrap(),
+                "-o",
+                wasm_out.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build simd_pack.wasm");
+        assert!(
+            wb.status.success(),
+            "simd_pack wasm32-c11 build failed:\nstderr={}",
+            String::from_utf8_lossy(&wb.stderr)
+        );
+        let js_out = td.path().join("simd_pack.js");
+        let runner = td.path().join("run_simd_pack.mjs");
+        std::fs::write(
+            &runner,
+            format!(
+                r#"import {{ loadTektiteWasm }} from {js};
+const app = await loadTektiteWasm({wasm});
+const r = app.runMain([]);
+process.stdout.write(r.stdout);
+process.exit(r.exitCode === 0 && r.stdout.trim() === 'SIMD_PACK_OK' ? 0 : 1);
+"#,
+                js = serde_json::to_string(js_out.to_str().unwrap()).unwrap(),
+                wasm = serde_json::to_string(wasm_out.to_str().unwrap()).unwrap(),
+            ),
+        )
+        .expect("write run_simd_pack.mjs");
+        let node = Command::new("node")
+            .arg(&runner)
+            .output()
+            .expect("run simd_pack.wasm");
+        assert!(
+            node.status.success(),
+            "simd_pack wasm32-c11 failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&node.stdout),
+            String::from_utf8_lossy(&node.stderr)
+        );
+    }
+
+    // 2. Generic GPU Compute Adapter (`std::gpu`) — JIT + C11 --release (CPU SIMD + Vulkan Compute)
+    let gpu_src = r#"
+import std::gpu
+
+fn abs_d(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn main() -> i64 {
+    let dev = gpu::init()
+    if dev <= 0 { return 1 }
+    let dname = gpu::device_name(dev)
+    let bname = gpu::backend_name(dev)
+    if str_len(dname) == 0 || str_len(bname) == 0 { return 2 }
+
+    // Raw ByteBuf upload/download round-trip
+    let raw_in = buf_new(64)
+    let _ = buf_push_str(raw_in, "tektite-gpu-binary-payload-12345")
+    let g_raw = gpu::upload_buf(dev, raw_in, 0, buf_len(raw_in))
+    if g_raw <= 0 { return 3 }
+    let raw_out = buf_new(64)
+    let rd_n = gpu::download_buf(dev, g_raw, raw_out)
+    if rd_n != buf_len(raw_in) || buf_to_str(raw_out, 0, buf_len(raw_out)) != "tektite-gpu-binary-payload-12345" { return 4 }
+    let _ = gpu::free_buf(g_raw)
+    let _ = buf_free(raw_in)
+    let _ = buf_free(raw_out)
+
+    // Dense SGEMM: C[37 x 23] = A[37 x 29] * B[29 x 23]
+    let m = 37
+    let k = 29
+    let n = 23
+    let ha = arr_new(m * k)
+    let hb = arr_new(k * n)
+    let hc = arr_new(m * n)
+    var i = 0
+    while i < m * k {
+        let _ = arr_push(ha, f64_to_bits(f64((i % 7) - 3) * 0.5))
+        i = i + 1
+    }
+    i = 0
+    while i < k * n {
+        let _ = arr_push(hb, f64_to_bits(f64((i % 5) - 2) * 0.25))
+        i = i + 1
+    }
+    let ga = gpu::upload_arr_f32(dev, ha, 0, m * k)
+    let gb = gpu::upload_arr_f32(dev, hb, 0, k * n)
+    let gc = gpu::alloc(dev, m * n * 4)
+    if gpu::matmul_f32(dev, gc, ga, gb, m, k, n) != m * n { return 5 }
+    if gpu::download_arr_f32(dev, gc, hc, 0, m * n) != m * n { return 6 }
+    var r = 0
+    while r < m {
+        var c = 0
+        while c < n {
+            var acc = 0.0
+            var p = 0
+            while p < k {
+                acc = acc + f64_from_bits(arr_get(ha, r * k + p)) * f64_from_bits(arr_get(hb, p * n + c))
+                p = p + 1
+            }
+            let got = f64_from_bits(arr_get(hc, r * n + c))
+            if abs_d(got - acc) > 1.0e-3 { return 7 }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    let _ = gpu::free_buf(ga)
+    let _ = gpu::free_buf(gb)
+    let _ = gpu::free_buf(gc)
+    let _ = arr_free(ha)
+    let _ = arr_free(hb)
+    let _ = arr_free(hc)
+
+    // Batch vector dot products: 5 queries x 17 vectors x 19 dims
+    let nq = 5
+    let nv = 17
+    let dim = 19
+    let hq = arr_new(nq * dim)
+    let hdb = arr_new(nv * dim)
+    let ho = arr_new(nq * nv)
+    i = 0
+    while i < nq * dim {
+        let _ = arr_push(hq, f64_to_bits(f64((i % 9) - 4) * 0.25))
+        i = i + 1
+    }
+    i = 0
+    while i < nv * dim {
+        let _ = arr_push(hdb, f64_to_bits(f64((i % 11) - 5) * 0.125))
+        i = i + 1
+    }
+    let gq = gpu::upload_arr_f32(dev, hq, 0, nq * dim)
+    let gdb = gpu::upload_arr_f32(dev, hdb, 0, nv * dim)
+    let go = gpu::alloc(dev, nq * nv * 4)
+    if gpu::dot_batch_f32(dev, go, gq, gdb, nq, nv, dim) != nq * nv { return 8 }
+    if gpu::download_arr_f32(dev, go, ho, 0, nq * nv) != nq * nv { return 9 }
+    var qi = 0
+    while qi < nq {
+        var vi = 0
+        while vi < nv {
+            var acc = 0.0
+            var d = 0
+            while d < dim {
+                acc = acc + f64_from_bits(arr_get(hq, qi * dim + d)) * f64_from_bits(arr_get(hdb, vi * dim + d))
+                d = d + 1
+            }
+            if abs_d(f64_from_bits(arr_get(ho, qi * nv + vi)) - acc) > 1.0e-3 { return 10 }
+            vi = vi + 1
+        }
+        qi = qi + 1
+    }
+    let _ = gpu::free_buf(gq)
+    let _ = gpu::free_buf(gdb)
+    let _ = gpu::free_buf(go)
+    let _ = arr_free(hq)
+    let _ = arr_free(hdb)
+    let _ = arr_free(ho)
+
+    // AXPY, Elementwise (add/mul/relu), reduce_sum, and custom WGSL compute shader!
+    let vn = 257
+    let vx = arr_new(vn)
+    let vy = arr_new(vn)
+    let vo = arr_new(vn)
+    i = 0
+    while i < vn {
+        let _ = arr_push(vx, f64_to_bits(f64((i % 13) - 6) * 0.5))
+        let _ = arr_push(vy, f64_to_bits(f64((i % 7) - 3) * 0.25))
+        i = i + 1
+    }
+    let gx = gpu::upload_arr_f32(dev, vx, 0, vn)
+    let gy = gpu::upload_arr_f32(dev, vy, 0, vn)
+    let gout = gpu::alloc(dev, vn * 4)
+
+    // Elementwise add: gout = gx + gy
+    if gpu::elementwise_f32(dev, gout, gx, gy, 0, vn) != vn { return 11 }
+    let _ = gpu::download_arr_f32(dev, gout, vo, 0, vn)
+    let exp_add5 = f64_from_bits(arr_get(vx, 5)) + f64_from_bits(arr_get(vy, 5))
+    if abs_d(f64_from_bits(arr_get(vo, 5)) - exp_add5) > 1.0e-4 { return 12 }
+
+    // AXPY: gy += 2.5 * gx
+    if gpu::axpy_f32(dev, gy, 2.5, gx, vn) != vn { return 13 }
+    let _ = gpu::download_arr_f32(dev, gy, vo, 0, vn)
+    let exp_axpy5 = f64_from_bits(arr_get(vy, 5)) + 2.5 * f64_from_bits(arr_get(vx, 5))
+    if abs_d(f64_from_bits(arr_get(vo, 5)) - exp_axpy5) > 1.0e-4 { return 14 }
+
+    // Reduce sum
+    var exp_sum = 0.0
+    i = 0
+    while i < vn {
+        exp_sum = exp_sum + f64_from_bits(arr_get(vo, i))
+        i = i + 1
+    }
+    let got_sum = gpu::reduce_sum_f32(dev, gy, vn)
+    if abs_d(got_sum - exp_sum) > 1.0e-2 { return 15 }
+
+    // Custom WGSL @compute shader -> SPIR-V 1.3 (Vulkan) / CPU SIMD!
+    let wgsl = "@group(0) @binding(0) var<storage, read_write> out: array<f32>;\n@group(0) @binding(1) var<storage, read> a: array<f32>;\n@group(0) @binding(2) var<storage, read> b: array<f32>;\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n  let i = gid.x;\n  let v = a[i] * 2.0 + b[i] - 1.5;\n  out[i] = max(v, 0.0);\n}\n"
+    let kern = gpu::kernel_wgsl(dev, wgsl, "main")
+    if kern <= 0 { return 16 }
+    if gpu::dispatch3(dev, kern, gout, gx, gy, vn) != vn { return 17 }
+    let _ = gpu::download_arr_f32(dev, gout, vo, 0, vn)
+    var wi = 0
+    while wi < vn {
+        let av = f64_from_bits(arr_get(vx, wi))
+        let bv = f64_from_bits(arr_get(vy, wi)) + 2.5 * av
+        var ev = av * 2.0 + bv - 1.5
+        if ev < 0.0 { ev = 0.0 }
+        let gv = f64_from_bits(arr_get(vo, wi))
+        if abs_d(gv - ev) > 1.0e-3 { return 18 }
+        wi = wi + 1
+    }
+
+    let _ = gpu::free_kernel(kern)
+    let _ = gpu::free_buf(gx)
+    let _ = gpu::free_buf(gy)
+    let _ = gpu::free_buf(gout)
+    let _ = arr_free(vx)
+    let _ = arr_free(vy)
+    let _ = arr_free(vo)
+
+    // 2b. Extended GPU API: available, sync, upload_into/download_into, gemm_f64, ewise_f64, reduce_f64, fft_f64, radix_sort_u64
+    if gpu::available() != 1 { return 19 }
+    let g_in = gpu::alloc(dev, 64)
+    let hb_up = buf_new(64)
+    let _ = buf_push_str(hb_up, "in-place-upload-download-v050!")
+    if gpu::upload_into(dev, g_in, hb_up, 0, buf_len(hb_up)) != buf_len(hb_up) { return 20 }
+    let hb_dn = buf_new(64)
+    if gpu::download_into(dev, hb_dn, 0, g_in, buf_len(hb_up)) != buf_len(hb_up) { return 21 }
+    if buf_to_str(hb_dn, 0, buf_len(hb_up)) != "in-place-upload-download-v050!" { return 22 }
+    let _ = gpu::free_buf(g_in)
+    let _ = buf_free(hb_up)
+    let _ = buf_free(hb_dn)
+
+    // f64 GPU DGEMM (13x11 * 11x7, alpha=1.5, beta=0.25) + ewise_f64 + reduce_f64
+    let fm = 13
+    let fk = 11
+    let fn_ = 7
+    let fba = buf_new(fm * fk * 8)
+    let fbb = buf_new(fk * fn_ * 8)
+    let fbc = buf_new(fm * fn_ * 8)
+    let _ = buf_resize(fba, fm * fk * 8)
+    let _ = buf_resize(fbb, fk * fn_ * 8)
+    let _ = buf_resize(fbc, fm * fn_ * 8)
+    i = 0
+    while i < fm * fk { let _ = buf_write_u64_le(fba, i * 8, f64_to_bits(f64((i % 5) - 2))); i = i + 1 }
+    i = 0
+    while i < fk * fn_ { let _ = buf_write_u64_le(fbb, i * 8, f64_to_bits(f64((i % 4) - 1))); i = i + 1 }
+    i = 0
+    while i < fm * fn_ { let _ = buf_write_u64_le(fbc, i * 8, f64_to_bits(8.0)); i = i + 1 }
+    let gfa = gpu::upload_buf(dev, fba, 0, buf_len(fba))
+    let gfb = gpu::upload_buf(dev, fbb, 0, buf_len(fbb))
+    let gfc = gpu::upload_buf(dev, fbc, 0, buf_len(fbc))
+    if gpu::gemm_f64(dev, gfc, gfa, gfb, fm, fn_, fk, 1.5, 0.25) != fm * fn_ { return 23 }
+    let fb_out = buf_new(fm * fn_ * 8)
+    let _ = gpu::download_into(dev, fb_out, 0, gfc, fm * fn_ * 8)
+    // Check element (2, 3)
+    var ref23 = 0.0
+    var fp = 0
+    while fp < fk {
+        let av = f64(((2 * fk + fp) % 5) - 2)
+        let bv = f64(((fp * fn_ + 3) % 4) - 1)
+        ref23 = ref23 + av * bv
+        fp = fp + 1
+    }
+    let got23 = f64_from_bits(buf_read_u64_le(fb_out, (2 * fn_ + 3) * 8))
+    if abs_d(got23 - (1.5 * ref23 + 0.25 * 8.0)) > 1.0e-9 { return 24 }
+    let rsum = gpu::reduce_f64(dev, gfc, 0, fm * fn_, 0)
+    let rmin = gpu::reduce_f64(dev, gfc, 0, fm * fn_, 1)
+    let rmax = gpu::reduce_f64(dev, gfc, 0, fm * fn_, 2)
+    if rmax < rmin || abs_d(rsum) > 1.0e9 { return 25 }
+    // ewise_f64: exp then log round-trip on positive values
+    let gf_pos = gpu::alloc(dev, 64 * 8)
+    let gf_tmp = gpu::alloc(dev, 64 * 8)
+    let bpos = buf_new(64 * 8)
+    let _ = buf_resize(bpos, 64 * 8)
+    i = 0
+    while i < 64 { let _ = buf_write_u64_le(bpos, i * 8, f64_to_bits(f64(i + 1) * 0.1)); i = i + 1 }
+    let _ = gpu::upload_into(dev, gf_pos, bpos, 0, 64 * 8)
+    if gpu::ewise_f64(dev, gf_tmp, gf_pos, 0, 64, 4) != 64 { return 26 } // exp
+    if gpu::ewise_f64(dev, gf_tmp, gf_tmp, 0, 64, 5) != 64 { return 27 } // log
+    let _ = gpu::download_into(dev, bpos, 0, gf_tmp, 64 * 8)
+    if abs_d(f64_from_bits(buf_read_u64_le(bpos, 10 * 8)) - 1.1) > 1.0e-9 { return 28 }
+    let _ = gpu::free_buf(gfa)
+    let _ = gpu::free_buf(gfb)
+    let _ = gpu::free_buf(gfc)
+    let _ = gpu::free_buf(gf_pos)
+    let _ = gpu::free_buf(gf_tmp)
+    let _ = buf_free(fba)
+    let _ = buf_free(fbb)
+    let _ = buf_free(fbc)
+    let _ = buf_free(fb_out)
+    let _ = buf_free(bpos)
+
+    // FFT + IFFT round-trip on 128 complex f64 samples
+    let fft_n = 128
+    let bfft = buf_new(fft_n * 16)
+    let _ = buf_resize(bfft, fft_n * 16)
+    i = 0
+    while i < fft_n {
+        let _ = buf_write_u64_le(bfft, i * 16, f64_to_bits(f64((i % 7) - 3) * 0.5))
+        let _ = buf_write_u64_le(bfft, i * 16 + 8, f64_to_bits(f64((i % 5) - 2) * 0.25))
+        i = i + 1
+    }
+    let g_fft_in = gpu::upload_buf(dev, bfft, 0, fft_n * 16)
+    let g_fft_f = gpu::alloc(dev, fft_n * 16)
+    let g_fft_b = gpu::alloc(dev, fft_n * 16)
+    if gpu::fft_f64(dev, g_fft_f, g_fft_in, fft_n, 0) != fft_n { return 29 }
+    if gpu::fft_f64(dev, g_fft_b, g_fft_f, fft_n, 1) != fft_n { return 30 }
+    let bfft_out = buf_new(fft_n * 16)
+    let _ = gpu::download_into(dev, bfft_out, 0, g_fft_b, fft_n * 16)
+    if abs_d(f64_from_bits(buf_read_u64_le(bfft_out, 17 * 16)) - f64((17 % 7) - 3) * 0.5) > 1.0e-9 { return 31 }
+    let _ = gpu::free_buf(g_fft_in)
+    let _ = gpu::free_buf(g_fft_f)
+    let _ = gpu::free_buf(g_fft_b)
+    let _ = buf_free(bfft)
+    let _ = buf_free(bfft_out)
+
+    // Radix sort on 257 u64 keys + co-sorted payload values
+    let sn = 257
+    let bkeys = buf_new(sn * 8)
+    let bvals = buf_new(sn * 8)
+    let _ = buf_resize(bkeys, sn * 8)
+    let _ = buf_resize(bvals, sn * 8)
+    i = 0
+    while i < sn {
+        let k_val = ((i * 73 + 19) % 1000) * 100000 + (sn - i)
+        let _ = buf_write_u64_le(bkeys, i * 8, k_val)
+        let _ = buf_write_u64_le(bvals, i * 8, k_val ^ 1234567)
+        i = i + 1
+    }
+    let gk_buf = gpu::upload_buf(dev, bkeys, 0, sn * 8)
+    let gv_buf = gpu::upload_buf(dev, bvals, 0, sn * 8)
+    if gpu::radix_sort_u64(dev, gk_buf, gv_buf, sn) != sn { return 32 }
+    let _ = gpu::download_into(dev, bkeys, 0, gk_buf, sn * 8)
+    let _ = gpu::download_into(dev, bvals, 0, gv_buf, sn * 8)
+    i = 0
+    var prev_k = -1
+    while i < sn {
+        let kv = buf_read_u64_le(bkeys, i * 8)
+        let vv = buf_read_u64_le(bvals, i * 8)
+        if kv < prev_k || vv != (kv ^ 1234567) { return 33 }
+        prev_k = kv
+        i = i + 1
+    }
+    let _ = gpu::free_buf(gk_buf)
+    let _ = gpu::free_buf(gv_buf)
+    let _ = buf_free(bkeys)
+    let _ = buf_free(bvals)
+
+    // 2c. Full looping + branching + uniform-parameterized WGSL quant sweep shader via gpu::dispatch!
+    let n_ticks = 64
+    let n_cfg = 130
+    let h_px = arr_new(n_ticks)
+    let h_th = arr_new(n_cfg)
+    let h_eq = arr_new(n_cfg)
+    i = 0
+    while i < n_ticks { let _ = arr_push(h_px, f64_to_bits(100.0 + f64((i * 11) % 20) - 10.0)); i = i + 1 }
+    i = 0
+    while i < n_cfg { let _ = arr_push(h_th, f64_to_bits(92.0 + f64(i % 17))); i = i + 1 }
+    let g_px = gpu::upload_arr_f32(dev, h_px, 0, n_ticks)
+    let g_th = gpu::upload_arr_f32(dev, h_th, 0, n_cfg)
+    let g_eq = gpu::alloc(dev, n_cfg * 4)
+
+    // Pack 3 f32 uniforms: u[0] = n_ticks, u[1] = n_cfg, u[2] = step (0.05)
+    let u_arr = arr_new(3)
+    let _ = arr_push(u_arr, f64_to_bits(f64(n_ticks)))
+    let _ = arr_push(u_arr, f64_to_bits(f64(n_cfg)))
+    let _ = arr_push(u_arr, f64_to_bits(0.05))
+    let g_u_tmp = gpu::upload_arr_f32(dev, u_arr, 0, 3)
+    let u_buf = buf_new(16)
+    let _ = gpu::download_buf(dev, g_u_tmp, u_buf)
+    let _ = gpu::free_buf(g_u_tmp)
+    let _ = arr_free(u_arr)
+
+    let q_wgsl = "@group(0) @binding(0) var<storage, read_write> out: array<f32>;\n@group(0) @binding(1) var<storage, read> prices: array<f32>;\n@group(0) @binding(2) var<storage, read> thresh: array<f32>;\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n  let idx = gid.x;\n  let n_ticks = u[0];\n  let n_cfg = u[1];\n  let step = u[2];\n  if (idx >= n_cfg) { return; }\n  var equity = 1.0;\n  let th = thresh[idx];\n  for (var t = 0; t < n_ticks; t = t + 1) {\n    let px = prices[t];\n    if (px > th) {\n      equity = equity + step;\n    } else {\n      equity = equity - step * 0.5;\n    }\n  }\n  out[idx] = max(equity, 0.0);\n}\n"
+    let q_kern = gpu::kernel_wgsl(dev, q_wgsl, "main")
+    if q_kern <= 0 { return 34 }
+    let binds = arr_new(3)
+    let _ = arr_push(binds, g_eq)
+    let _ = arr_push(binds, g_px)
+    let _ = arr_push(binds, g_th)
+    let gx = (n_cfg + 63) / 64
+    if gpu::dispatch(dev, q_kern, binds, u_buf, gx, 1, 1) <= 0 { return 35 }
+    if gpu::sync(dev) != 1 { return 36 }
+    let _ = gpu::download_arr_f32(dev, g_eq, h_eq, 0, n_cfg)
+    var ci = 0
+    while ci < n_cfg {
+        var eq = 1.0
+        let th = f64_from_bits(arr_get(h_th, ci))
+        var ti = 0
+        while ti < n_ticks {
+            let px = f64_from_bits(arr_get(h_px, ti))
+            if px > th { eq = eq + 0.05 } else { eq = eq - 0.025 }
+            ti = ti + 1
+        }
+        if eq < 0.0 { eq = 0.0 }
+        let got_eq = f64_from_bits(arr_get(h_eq, ci))
+        if abs_d(got_eq - eq) > 1.0e-3 { return 37 }
+        ci = ci + 1
+    }
+    let _ = gpu::free_kernel(q_kern)
+    let _ = gpu::free_buf(g_px)
+    let _ = gpu::free_buf(g_th)
+    let _ = gpu::free_buf(g_eq)
+    let _ = arr_free(binds)
+    let _ = buf_free(u_buf)
+    let _ = arr_free(h_px)
+    let _ = arr_free(h_th)
+    let _ = arr_free(h_eq)
+    let _ = gpu::free_device(dev)
+    let _ = stdout_write(f"GPU_OK backend={bname} device={dname}\n")
+    return 0
+}
+"#;
+    let gpu_path = td.path().join("gpu_compute_e2e.tek");
+    std::fs::write(&gpu_path, gpu_src).expect("write gpu_compute_e2e.tek");
+
+    // GPU JIT (default CPU SIMD)
+    let gpu_jit = Command::new(&tektite)
+        .args(["run", gpu_path.to_str().unwrap()])
+        .output()
+        .expect("run gpu_compute_e2e JIT");
+    assert!(
+        gpu_jit.status.success() && String::from_utf8_lossy(&gpu_jit.stdout).contains("GPU_OK"),
+        "gpu_compute_e2e JIT failed (code={:?}):\nstdout={}\nstderr={}",
+        gpu_jit.status.code(),
+        String::from_utf8_lossy(&gpu_jit.stdout),
+        String::from_utf8_lossy(&gpu_jit.stderr)
+    );
+    eprintln!("JIT: {}", String::from_utf8_lossy(&gpu_jit.stdout).trim());
+
+    // GPU C11 --release (CPU SIMD)
+    let gpu_bin = td.path().join("gpu_compute_rel");
+    let gpu_build = Command::new(&tektite)
+        .args([
+            "build",
+            "--release",
+            gpu_path.to_str().unwrap(),
+            "-o",
+            gpu_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build gpu_compute_e2e --release");
+    assert!(
+        gpu_build.status.success(),
+        "gpu_compute_e2e --release build failed:\nstderr={}",
+        String::from_utf8_lossy(&gpu_build.stderr)
+    );
+    let gpu_cpu = Command::new(&gpu_bin)
+        .env("TEKTITE_GPU_BACKEND", "cpu")
+        .output()
+        .expect("exec gpu_compute_rel cpu");
+    assert!(
+        gpu_cpu.status.success()
+            && String::from_utf8_lossy(&gpu_cpu.stdout).contains("GPU_OK backend=cpu_simd"),
+        "gpu_compute_e2e --release cpu failed (code={:?}):\nstdout={}\nstderr={}",
+        gpu_cpu.status.code(),
+        String::from_utf8_lossy(&gpu_cpu.stdout),
+        String::from_utf8_lossy(&gpu_cpu.stderr)
+    );
+    eprintln!(
+        "REL-CPU: {}",
+        String::from_utf8_lossy(&gpu_cpu.stdout).trim()
+    );
+
+    // GPU C11 --release (real Vulkan Compute + SPIR-V 1.3 via TEKTITE_GPU_BACKEND=vulkan)
+    let gpu_vk = Command::new(&gpu_bin)
+        .env("TEKTITE_GPU_BACKEND", "vulkan")
+        .output()
+        .expect("exec gpu_compute_rel vulkan");
+    assert!(
+        gpu_vk.status.success() && String::from_utf8_lossy(&gpu_vk.stdout).contains("GPU_OK"),
+        "gpu_compute_e2e --release vulkan failed (code={:?}):\nstdout={}\nstderr={}",
+        gpu_vk.status.code(),
+        String::from_utf8_lossy(&gpu_vk.stdout),
+        String::from_utf8_lossy(&gpu_vk.stderr)
+    );
+    eprintln!("REL-VK: {}", String::from_utf8_lossy(&gpu_vk.stdout).trim());
+}
+
+#[test]
+fn v050_giant_threaded_vm_emits_per_arm_indirect_jumps_and_gpu_wasm32_links() {
+    let tektite = tektite_bin();
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1. Giant (>350 BB) #[threaded_dispatch] VM with 64 opcodes, 16 live locals, and slow calls
+    let mut vm_src = String::from(
+        "#[inline(never)]\n\
+         pub fn slow_op(a: i64, b: i64, c: i64, d: i64) -> i64 { return (a ^ b) + (c * 3) - d }\n\
+         \n\
+         #[inline(never)]\n\
+         #[threaded_dispatch]\n\
+         pub fn vm_big(code: i64, regs: i64, heap: i64, steps: i64) -> i64 {\n\
+             let cp = arr_raw_ptr(code)\n\
+             let rp = arr_raw_ptr(regs)\n\
+             let hp = arr_raw_ptr(heap)\n\
+             var pc = 0\n\
+             var sp = 0\n\
+             var acc = 0\n\
+             var fuel = steps\n\
+             var s0 = 1; var s1 = 2; var s2 = 3; var s3 = 4;\n\
+             var s4 = 5; var s5 = 6; var s6 = 7; var s7 = 8;\n\
+             var s8 = 9; var s9 = 10; var s10 = 11; var s11 = 12;\n\
+             var s12 = 13; var s13 = 14; var s14 = 15; var s15 = 16;\n\
+             while fuel > 0 {\n\
+                 fuel = fuel - 1\n\
+                 if pc >= 64 { pc = 0 }\n\
+                 let op = ptr_get(cp, pc)\n\
+                 pc = pc + 1\n\
+                 match op {\n",
+    );
+    for i in 0..64 {
+        let a = format!("s{}", i % 16);
+        let b = format!("s{}", (i + 5) % 16);
+        let c = format!("s{}", (i + 11) % 16);
+        if i % 4 == 0 {
+            vm_src.push_str(&format!(
+                "            {i} => {{ let x = ptr_get(rp, (sp + {i}) & 31); if x == {} {{ {a} = slow_op(acc, {b}, {c}, pc) }} else {{ {a} = (x + {b}) ^ ({c} + {i}) }}; acc = acc + {a}; let _ = ptr_set(rp, sp & 31, {a}); sp = (sp + 1) & 31 }}\n",
+                i + 999
+            ));
+        } else if i % 4 == 1 {
+            vm_src.push_str(&format!(
+                "            {i} => {{ let x = ptr_get(hp, ({a} + {i}) & 31); let y = ptr_get(rp, ({b} + {i}) & 31); {c} = (x * 3) + y - pc; if {c} < 0 {{ {c} = -{c} }}; acc = acc ^ {c}; let _ = ptr_set(hp, sp & 31, {c}) }}\n"
+            ));
+        } else if i % 4 == 2 {
+            vm_src.push_str(&format!(
+                "            {i} => {{ {a} = slow_op({a}, {b}, {c}, acc); acc = acc + {a} }}\n"
+            ));
+        } else {
+            vm_src.push_str(&format!(
+                "            {i} => {{ let v = ptr_get(rp, {}) + {b} - {c}; {a} = v ^ ({i} * 17); acc = acc + {a}; let _ = ptr_set(rp, {}, {a}) }}\n",
+                i % 32,
+                i % 32
+            ));
+        }
+    }
+    vm_src.push_str(
+        "            _ => { acc = acc + 1 }\n\
+                 }\n\
+             }\n\
+             return acc + s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + s10 + s11 + s12 + s13 + s14 + s15\n\
+         }\n\
+         pub fn main() -> i64 {\n\
+             let code = arr_new(64)\n\
+             var i = 0\n\
+             while i < 64 { let _ = arr_push(code, i); i = i + 1 }\n\
+             let regs = arr_new(32)\n\
+             let heap = arr_new(32)\n\
+             i = 0\n\
+             while i < 32 { let _ = arr_push(regs, i + 1); let _ = arr_push(heap, i * 3); i = i + 1 }\n\
+             let r = vm_big(code, regs, heap, 4096)\n\
+             let _ = str_print(f\"VM_BIG_OK r={r}\")\n\
+             return 0\n\
+         }\n",
+    );
+    let vm_path = td.path().join("vm_big.tek");
+    let vm_bin = td.path().join("vm_big");
+    std::fs::write(&vm_path, &vm_src).expect("write vm_big.tek");
+    let build = Command::new(&tektite)
+        .args([
+            "build",
+            "--release",
+            "--debug",
+            vm_path.to_str().unwrap(),
+            "-o",
+            vm_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build vm_big");
+    assert!(
+        build.status.success(),
+        "vm_big build failed:\nstderr={}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&vm_bin).output().expect("run vm_big");
+    assert!(
+        run.status.success() && String::from_utf8_lossy(&run.stdout).contains("VM_BIG_OK r="),
+        "vm_big run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        if let Ok(od) = Command::new("objdump")
+            .args(["-d", vm_bin.to_str().unwrap()])
+            .output()
+            && od.status.success()
+        {
+            let asm = String::from_utf8_lossy(&od.stdout);
+            let mut in_fn = false;
+            let mut ind_jmps = 0usize;
+            for line in asm.lines() {
+                if line.contains("<tk_fn_vm_big") && line.ends_with(">:") {
+                    in_fn = true;
+                } else if in_fn && line.is_empty() {
+                    in_fn = false;
+                } else if in_fn && line.contains("\tjmp") && line.contains('*') {
+                    ind_jmps += 1;
+                }
+            }
+            assert!(
+                ind_jmps >= 16,
+                "expected >= 16 per-arm indirect jumps in giant #[threaded_dispatch] tk_fn_vm_big, got {ind_jmps}"
+            );
+        }
+    }
+
+    // 2. Verify all std::gpu symbols link cleanly under --target wasm32-c11 (when clang+wasm-ld exist)
+    let has_wasm_ld = Command::new("wasm-ld")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if has_wasm_ld {
+        let gpu_w_src = "\
+import std::gpu
+pub fn main() -> i64 {
+    let a = gpu_available()
+    let d = gpu_init()
+    let g0 = gpu_buf_new(d, 32)
+    let b = buf_new(32)
+    let _ = buf_push_str(b, \"01234567\")
+    let g1 = gpu_buf_from_buf(d, b, 0, 8)
+    let _ = gpu_buf_upload(d, g0, b, 0, 8)
+    let _ = gpu_buf_download(d, b, 0, g0, 8)
+    let _ = gpu_gemm_f64(d, g0, g1, g0, 1, 1, 1, 1.0, 0.0)
+    let _ = gpu_gemm_f32(d, g0, g1, g0, 1, 1, 1, 1.0, 0.0)
+    let _ = gpu_ewise_f64(d, g0, g1, g0, 1, 0)
+    let s = gpu_reduce_f64(d, g0, g1, 1, 0)
+    let _ = gpu_fft_f64(d, g0, g1, 2, 0)
+    let _ = gpu_radix_sort_u64(d, g0, g1, 1)
+    let k = gpu_kernel_wgsl(d, \"\", \"main\")
+    let arr = arr_new(2)
+    let _ = arr_push(arr, g0)
+    let _ = gpu_dispatch(d, k, arr, b, 1, 1, 1)
+    let _ = gpu_kernel_free(k)
+    let _ = gpu_buf_free(g1)
+    let _ = gpu_buf_free(g0)
+    let _ = gpu_free(d)
+    return a + (if s == 0.0 { 0 } else { 1 })
+}
+";
+        let gpu_w_path = td.path().join("gpu_w32.tek");
+        let gpu_w_out = td.path().join("gpu_w32.wasm");
+        std::fs::write(&gpu_w_path, gpu_w_src).expect("write gpu_w32.tek");
+        let wbuild = Command::new(&tektite)
+            .args([
+                "build",
+                "--target",
+                "wasm32-c11",
+                gpu_w_path.to_str().unwrap(),
+                "-o",
+                gpu_w_out.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build gpu_w32 wasm32-c11");
+        assert!(
+            wbuild.status.success(),
+            "gpu wasm32-c11 build failed:\nstderr={}",
+            String::from_utf8_lossy(&wbuild.stderr)
+        );
+    }
+}
+
+#[test]
+fn v050_tier3_simd_cpuid_and_zero_copy_gpu_arr_f64_u64() {
+    let tektite = tektite_bin();
+    let td = tempfile::tempdir().expect("tempdir");
+    let src = r#"
+import std::simd
+import std::gpu
+
+pub fn main() -> i64 {
+    // 1. Layer-A SIMD: sort_f64 (small <=48 + large >48), argsort_f64, take_f64, cmp_f64, cmp_scalar_f64
+    let a = arr_new(8)
+    let _ = arr_push(a, f64_to_bits(3.5))
+    let _ = arr_push(a, f64_to_bits(-2.0))
+    let _ = arr_push(a, f64_to_bits(0.0))
+    let _ = arr_push(a, f64_to_bits(10.25))
+    let _ = arr_push(a, f64_to_bits(-9.5))
+    let _ = arr_push(a, f64_to_bits(1.0))
+
+    let idx = arr_new(6)
+    let an = simd::argsort_f64(idx, a, 0, 6, 1)
+    assert(an == 6)
+    assert(arr_get(idx, 0) == 4)
+    assert(arr_get(idx, 1) == 1)
+    assert(arr_get(idx, 5) == 3)
+
+    let gathered = arr_new(6)
+    let gn = simd::take_f64(gathered, a, idx, 6)
+    assert(gn == 6)
+    assert(f64_from_bits(arr_get(gathered, 0)) == -9.5)
+    assert(f64_from_bits(arr_get(gathered, 5)) == 10.25)
+
+    // Large radix sort (>48 elements, ascending then descending)
+    let big = arr_new(128)
+    var i = 0
+    while i < 128 {
+        let v = f64((i * 73 + 19) % 128) - 64.5
+        let _ = arr_push(big, f64_to_bits(v))
+        i = i + 1
+    }
+    let sn = simd::sort_f64(big, 0, 128, 1)
+    assert(sn == 128)
+    var ok_asc = 1
+    i = 1
+    while i < 128 {
+        if f64_from_bits(arr_get(big, i - 1)) > f64_from_bits(arr_get(big, i)) {
+            ok_asc = 0
+        }
+        i = i + 1
+    }
+    assert(ok_asc == 1)
+    let _ = simd::sort_f64(big, 0, 128, 0)
+    assert(f64_from_bits(arr_get(big, 0)) == 62.5)
+    assert(f64_from_bits(arr_get(big, 127)) == -64.5)
+
+    // Elementwise & scalar comparisons writing 1.0/0.0 f64 bits
+    let cmp_out = arr_new(128)
+    let gt0 = simd::cmp_scalar_f64(cmp_out, big, 0.0, 128, simd::CMP_GT)
+    assert(gt0 == 63)
+    assert(f64_from_bits(arr_get(cmp_out, 0)) == 1.0)
+    assert(f64_from_bits(arr_get(cmp_out, 127)) == 0.0)
+    let eq_cnt = simd::cmp_f64(cmp_out, big, big, 128, simd::CMP_EQ)
+    assert(eq_cnt == 128)
+
+    // 2. Zero-copy IntArr <-> GpuBuf f64 + u64 transfers (no ByteBuf intermediate!)
+    let dev = gpu::init()
+    assert(dev > 0)
+    let ma = arr_new(4)
+    let mb = arr_new(4)
+    let mc = arr_new(4)
+    let _ = arr_push(ma, f64_to_bits(1.0))
+    let _ = arr_push(ma, f64_to_bits(2.0))
+    let _ = arr_push(ma, f64_to_bits(3.0))
+    let _ = arr_push(ma, f64_to_bits(4.0))
+    let _ = arr_push(mb, f64_to_bits(5.0))
+    let _ = arr_push(mb, f64_to_bits(6.0))
+    let _ = arr_push(mb, f64_to_bits(7.0))
+    let _ = arr_push(mb, f64_to_bits(8.0))
+    let ga = gpu::upload_arr_f64(dev, ma, 0, 4)
+    let gb = gpu::upload_arr_f64(dev, mb, 0, 4)
+    let gc = gpu::alloc(dev, 32)
+    let _ = gpu::gemm_f64(dev, gc, ga, gb, 2, 2, 2, 1.0, 0.0)
+    let got_f64 = gpu::download_arr_f64(dev, gc, mc, 0, 4)
+    assert(got_f64 == 4)
+    // [[1,2],[3,4]] @ [[5,6],[7,8]] = [[19,22],[43,50]]
+    assert(f64_from_bits(arr_get(mc, 0)) == 19.0)
+    assert(f64_from_bits(arr_get(mc, 1)) == 22.0)
+    assert(f64_from_bits(arr_get(mc, 2)) == 43.0)
+    assert(f64_from_bits(arr_get(mc, 3)) == 50.0)
+    let _ = gpu::free_buf(ga)
+    let _ = gpu::free_buf(gb)
+    let _ = gpu::free_buf(gc)
+
+    // Zero-copy u64 radix sort via IntArr <-> GpuBuf
+    let uk = arr_new(6)
+    let _ = arr_push(uk, 420)
+    let _ = arr_push(uk, 7)
+    let _ = arr_push(uk, 9999)
+    let _ = arr_push(uk, 1)
+    let _ = arr_push(uk, 128)
+    let _ = arr_push(uk, 55)
+    let gk = gpu::upload_arr_u64(dev, uk, 0, 6)
+    let _ = gpu::radix_sort_u64(dev, gk, 0, 6)
+    let uk_out = arr_new(6)
+    let got_u64 = gpu::download_arr_u64(dev, gk, uk_out, 0, 6)
+    assert(got_u64 == 6)
+    assert(arr_get(uk_out, 0) == 1)
+    assert(arr_get(uk_out, 1) == 7)
+    assert(arr_get(uk_out, 2) == 55)
+    assert(arr_get(uk_out, 5) == 9999)
+    let _ = gpu::free_buf(gk)
+    let _ = gpu::free_device(dev)
+
+    // 3. Exercise SIMD matmul for runtime CPUID AVX2/AVX-512 path
+    let m1 = arr_new(64)
+    let m2 = arr_new(64)
+    let m3 = arr_new(64)
+    let _ = arr_resize(m1, 64)
+    let _ = arr_resize(m2, 64)
+    let _ = arr_resize(m3, 64)
+    i = 0
+    while i < 64 {
+        let _ = arr_set(m1, i, f64_to_bits(1.0))
+        let _ = arr_set(m2, i, f64_to_bits(2.0))
+        i = i + 1
+    }
+    let _ = simd::matmul_f64(m3, m1, m2, 8, 8, 8)
+    assert(f64_from_bits(arr_get(m3, 0)) == 16.0)
+    return 0
+}
+"#;
+    let tek_path = td.path().join("simd_gpu_v050.tek");
+    let bin_path = td.path().join("simd_gpu_v050");
+    std::fs::write(&tek_path, src).expect("write simd_gpu_v050.tek");
+
+    // Cranelift JIT parity
+    let jit_run = Command::new(&tektite)
+        .args(["run", tek_path.to_str().unwrap()])
+        .output()
+        .expect("tektite run simd_gpu_v050");
+    assert!(
+        jit_run.status.success(),
+        "JIT run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&jit_run.stdout),
+        String::from_utf8_lossy(&jit_run.stderr)
+    );
+
+    // C11 --release parity + keep C to verify TkArrTblCache hoisting
+    let build = Command::new(&tektite)
+        .env("TEKTITE_KEEP_C", "1")
+        .args([
+            "build",
+            "--release",
+            tek_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("tektite build --release simd_gpu_v050");
+    assert!(
+        build.status.success(),
+        "C11 release build failed:\nstderr={}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let c_src = std::fs::read_to_string(bin_path.with_extension("rel.c")).expect("read rel.c");
+    assert!(
+        c_src.contains("const TkArrTblCache _tk_atc = tk_arr_tbl_cache_load();"),
+        "expected per-function TLS array table hoisting in emitted C11"
+    );
+    let run = Command::new(&bin_path).output().expect("run simd_gpu_v050");
+    assert!(
+        run.status.success(),
+        "C11 release run failed:\nstderr={}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn v050_df_zero_copy_arr_bridges_and_wasm32_gpu_simd128() {
+    let tektite = tektite_bin();
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1. Native zero-copy IntArr <-> ColumnarTable DataFrame bridge (JIT + C11 --release)
+    let df_src = r#"
+import std::df
+
+pub fn main() -> i64 {
+    let tbl = df::new_empty()
+    assert(tbl > 0)
+
+    let ids = arr_new(4)
+    let _ = arr_push(ids, 10)
+    let _ = arr_push(ids, 20)
+    let _ = arr_push(ids, 30)
+    let _ = arr_push(ids, 40)
+
+    let vals = arr_new(4)
+    let _ = arr_push(vals, f64_to_bits(1.5))
+    let _ = arr_push(vals, f64_to_bits(2.5))
+    let _ = arr_push(vals, f64_to_bits(3.5))
+    let _ = arr_push(vals, f64_to_bits(4.5))
+
+    let grp = svec_new()
+    let _ = svec_push(grp, "a")
+    let _ = svec_push(grp, "b")
+    let _ = svec_push(grp, "a")
+    let _ = svec_push(grp, "b")
+
+    assert(df::add_col_i64_arr(tbl, "id", ids, 0, 4) == 4)
+    assert(df::add_col_f64_arr(tbl, "val", vals, 0, 4) == 4)
+    assert(df::add_col_str_svec(tbl, "grp", grp) == 4)
+    assert(df::row_count(tbl) == 4)
+    assert(df::col_count(tbl) == 3)
+    assert(df::col_idx(tbl, "id") == 0)
+    assert(df::col_idx(tbl, "val") == 1)
+    assert(df::col_idx(tbl, "grp") == 2)
+    assert(df::col_idx(tbl, "missing") == -1)
+
+    let filt = df::filter_cmp(tbl, "val", ">", "2.0")
+    assert(df::row_count(filt) == 3)
+    let out_ids = arr_new(4)
+    let out_vals = arr_new(4)
+    assert(df::col_to_arr_i64(filt, df::col_idx(filt, "id"), out_ids) == 3)
+    assert(df::col_to_arr_f64(filt, df::col_idx(filt, "val"), out_vals) == 3)
+    assert(arr_get(out_ids, 0) == 20)
+    assert(arr_get(out_ids, 2) == 40)
+    assert(f64_from_bits(arr_get(out_vals, 0)) == 2.5)
+    assert(f64_from_bits(arr_get(out_vals, 2)) == 4.5)
+
+    let agg = df::group_agg(tbl, "grp", "sum:val:s")
+    let sorted = df::sort(agg, "grp:asc")
+    let s_col = arr_new(2)
+    assert(df::col_to_arr_f64(sorted, df::col_idx(sorted, "s"), s_col) == 2)
+    // grp "a": 1.5 + 3.5 = 5.0; grp "b": 2.5 + 4.5 = 7.0
+    assert(f64_from_bits(arr_get(s_col, 0)) == 5.0)
+    assert(f64_from_bits(arr_get(s_col, 1)) == 7.0)
+
+    let _ = df::free(sorted)
+    let _ = df::free(agg)
+    let _ = df::free(filt)
+    let _ = df::free(tbl)
+    return 0
+}
+"#;
+    let df_path = td.path().join("df_bridge.tek");
+    let df_bin = td.path().join("df_bridge");
+    std::fs::write(&df_path, df_src).expect("write df_bridge.tek");
+
+    let jit_run = Command::new(&tektite)
+        .args(["run", df_path.to_str().unwrap()])
+        .output()
+        .expect("tektite run df_bridge");
+    assert!(
+        jit_run.status.success(),
+        "df bridge JIT run failed:\nstderr={}",
+        String::from_utf8_lossy(&jit_run.stderr)
+    );
+
+    let build = Command::new(&tektite)
+        .args([
+            "build",
+            "--release",
+            df_path.to_str().unwrap(),
+            "-o",
+            df_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build df_bridge");
+    assert!(
+        build.status.success(),
+        "df bridge C11 build failed:\nstderr={}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&df_bin).output().expect("run df_bridge");
+    assert!(
+        run.status.success(),
+        "df bridge C11 run failed:\nstderr={}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // 2. WASM32-C11 build + live Node.js execution verifying:
+    //    - Real WASM SIMD128 `std::gpu` compute (`gemm_f64`, `radix_sort_u64`, `fft_f64`, `reduce_f64`)
+    //    - Clean linking of `std::df` and `std::jit` stubs on wasm32
+    let has_wasm_cc = Command::new("zig")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        || Command::new("wasm-ld")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if has_wasm_cc {
+        let wasm_src = r#"
+import std::gpu
+import std::df
+import std::jit
+
+pub fn main() -> i64 {
+    // Verify df + jit stubs link and safely report unavailable on wasm32
+    assert(jit::available() == 0)
+    let _ = df::new_empty()
+
+    // Verify real WASM SIMD128 GPU compute engine
+    assert(gpu::available() == 1)
+    let dev = gpu::init()
+    assert(dev > 0)
+    assert(gpu::is_hardware(dev) == 0)
+    assert(gpu::backend_name(dev) == "wasm-simd128")
+
+    // 2x2 f64 GEMM via zero-copy IntArr <-> GpuBuf
+    let a = arr_new(4)
+    let b = arr_new(4)
+    let c = arr_new(4)
+    let _ = arr_push(a, f64_to_bits(1.0))
+    let _ = arr_push(a, f64_to_bits(2.0))
+    let _ = arr_push(a, f64_to_bits(3.0))
+    let _ = arr_push(a, f64_to_bits(4.0))
+    let _ = arr_push(b, f64_to_bits(5.0))
+    let _ = arr_push(b, f64_to_bits(6.0))
+    let _ = arr_push(b, f64_to_bits(7.0))
+    let _ = arr_push(b, f64_to_bits(8.0))
+    let ga = gpu::upload_arr_f64(dev, a, 0, 4)
+    let gb = gpu::upload_arr_f64(dev, b, 0, 4)
+    let gc = gpu::alloc(dev, 32)
+    let _ = gpu::gemm_f64(dev, gc, ga, gb, 2, 2, 2, 1.0, 0.0)
+    let _ = gpu::download_arr_f64(dev, gc, c, 0, 4)
+    assert(f64_from_bits(arr_get(c, 0)) == 19.0)
+    assert(f64_from_bits(arr_get(c, 3)) == 50.0)
+    let dot = gpu::reduce_f64(dev, ga, gb, 4, gpu::REDUCE_DOT)
+    assert(dot == 70.0)
+
+    // Radix sort u64 on WASM
+    let uk = arr_new(4)
+    let _ = arr_push(uk, 300)
+    let _ = arr_push(uk, 10)
+    let _ = arr_push(uk, 200)
+    let _ = arr_push(uk, 50)
+    let gk = gpu::upload_arr_u64(dev, uk, 0, 4)
+    let _ = gpu::radix_sort_u64(dev, gk, 0, 4)
+    let _ = gpu::download_arr_u64(dev, gk, uk, 0, 4)
+    assert(arr_get(uk, 0) == 10)
+    assert(arr_get(uk, 3) == 300)
+
+    let _ = gpu::free_buf(gk)
+    let _ = gpu::free_buf(ga)
+    let _ = gpu::free_buf(gb)
+    let _ = gpu::free_buf(gc)
+    let _ = gpu::free_device(dev)
+    return 42
+}
+"#;
+        let wpath = td.path().join("wgpu_all.tek");
+        let wout = td.path().join("wgpu_all.wasm");
+        std::fs::write(&wpath, wasm_src).expect("write wgpu_all.tek");
+        let wb = Command::new(&tektite)
+            .args([
+                "build",
+                "--target",
+                "wasm32-c11",
+                wpath.to_str().unwrap(),
+                "-o",
+                wout.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build wgpu_all wasm32-c11");
+        assert!(
+            wb.status.success(),
+            "wgpu_all wasm32-c11 build failed:\nstderr={}",
+            String::from_utf8_lossy(&wb.stderr)
+        );
+        let has_node = Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if has_node {
+            let js_loader = wout.with_extension("js");
+            let runner = td.path().join("run_wgpu.mjs");
+            std::fs::write(
+                &runner,
+                format!(
+                    "import {{ readFileSync }} from 'node:fs';\nimport {{ loadTektiteWasm }} from '{}';\nconst mod = await loadTektiteWasm(readFileSync('{}'));\nconst res = mod.runMain();\nif (res.exitCode !== 42) {{ console.error('bad res', res); process.exit(1); }}\n",
+                    js_loader.display(),
+                    wout.display()
+                ),
+            )
+            .expect("write run_wgpu.mjs");
+            let nrun = Command::new("node")
+                .arg(&runner)
+                .output()
+                .expect("run node wgpu_all");
+            assert!(
+                nrun.status.success(),
+                "node WASM SIMD128 std::gpu run failed:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&nrun.stdout),
+                String::from_utf8_lossy(&nrun.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn v050_embeddable_cranelift_jit_end_to_end_and_zero_bloat() {
+    let tektite = tektite_bin();
+    let td = tempfile::tempdir().expect("tempdir");
+
+    let jit_src = r#"
+import std::jit
+
+fn host_mul_add(a: i64, b: i64) -> i64 {
+    return a * 10 + b
+}
+
+pub fn main() -> i64 {
+    assert(jit::available() == 1)
+    let ctx = jit::ctx_new(1)
+    assert(ctx > 0)
+
+    // 1. Tight i64 loop via SSA variables + CFG (`sum_{i=0..n-1} i`)
+    assert(jit::fn_begin(ctx, 1, jit::TY_I64) == 1)
+    let p_n = jit::param(ctx, 0)
+    let v_i = jit::var_new(ctx, jit::TY_I64)
+    let v_sum = jit::var_new(ctx, jit::TY_I64)
+    let c0 = jit::iconst(ctx, 0)
+    let c1 = jit::iconst(ctx, 1)
+    let _ = jit::var_def(ctx, v_i, c0)
+    let _ = jit::var_def(ctx, v_sum, c0)
+    let bb_hdr = jit::block_new(ctx)
+    let bb_body = jit::block_new(ctx)
+    let bb_exit = jit::block_new(ctx)
+    let _ = jit::jump(ctx, bb_hdr)
+
+    let _ = jit::block_switch(ctx, bb_hdr)
+    let cur_i = jit::var_use(ctx, v_i)
+    let cond = jit::icmp(ctx, jit::CC_SLT, cur_i, p_n)
+    let _ = jit::brif(ctx, cond, bb_body, bb_exit)
+
+    let _ = jit::block_switch(ctx, bb_body)
+    let bi = jit::var_use(ctx, v_i)
+    let bs = jit::var_use(ctx, v_sum)
+    let ns = jit::ibinop(ctx, jit::IBIN_ADD, bs, bi)
+    let ni = jit::ibinop(ctx, jit::IBIN_ADD, bi, c1)
+    let _ = jit::var_def(ctx, v_sum, ns)
+    let _ = jit::var_def(ctx, v_i, ni)
+    let _ = jit::jump(ctx, bb_hdr)
+
+    let _ = jit::block_switch(ctx, bb_exit)
+    let final_sum = jit::var_use(ctx, v_sum)
+    let _ = jit::ret(ctx, final_sum)
+    let _ = jit::seal_all(ctx)
+
+    let fn_sum = jit::fn_finalize(ctx)
+    assert(fn_sum > 0)
+    assert(jit::fn_addr(ctx, fn_sum) != 0)
+    assert(jit::call1(ctx, fn_sum, 100000) == 4999950000)
+
+    // 2. Direct pointer load/store mutating a Tektite IntArr in place + host helper callback
+    assert(jit::fn_begin(ctx, 2, jit::TY_I64) == 1)
+    let p_base = jit::param(ctx, 0)
+    let p_delta = jit::param(ctx, 1)
+    let x0 = jit::load(ctx, jit::MEM_I64, p_base, 0)
+    let x1 = jit::load(ctx, jit::MEM_I64, p_base, 8)
+    let helper_ptr = host_mul_add
+    let mixed = jit::call_helper2(ctx, helper_ptr, jit::TY_I64, x0, x1)
+    let updated = jit::ibinop(ctx, jit::IBIN_ADD, mixed, p_delta)
+    let _ = jit::store(ctx, jit::MEM_I64, p_base, 16, updated)
+    let _ = jit::ret(ctx, updated)
+    let fn_mem = jit::fn_finalize(ctx)
+    assert(fn_mem > 0)
+
+    let arr = arr_new(4)
+    let _ = arr_push(arr, 7)
+    let _ = arr_push(arr, 3)
+    let _ = arr_push(arr, 0)
+    let ptr = arr_raw_ptr(arr)
+    let res = jit::call2(ctx, fn_mem, ptr, 5)
+    // host_mul_add(7, 3) + 5 = 73 + 5 = 78
+    assert(res == 78)
+    assert(arr_get(arr, 2) == 78)
+
+    // 3. Mixed f64 signature `(f64, f64) -> f64` computing `sqrt(a*a + b*b)`
+    // 2-bit packed types: param0 = TY_F64 (2), param1 = TY_F64 (2) -> (2 << 2) | 2 = 10
+    assert(jit::fn_begin_sig(ctx, 10, 2, jit::TY_F64) == 1)
+    let fa = jit::param(ctx, 0)
+    let fb = jit::param(ctx, 1)
+    let aa = jit::fbinop(ctx, jit::FBIN_MUL, fa, fa)
+    let bb = jit::fbinop(ctx, jit::FBIN_MUL, fb, fb)
+    let ss = jit::fbinop(ctx, jit::FBIN_ADD, aa, bb)
+    let hyp = jit::funary(ctx, jit::FUNARY_SQRT, ss)
+    let _ = jit::ret(ctx, hyp)
+    let fn_hyp = jit::fn_finalize(ctx)
+    assert(fn_hyp > 0)
+    let h5 = jit::call_f64_2(ctx, fn_hyp, 3.0, 4.0)
+    assert(h5 == 5.0)
+
+    assert(jit::last_error(ctx) == "")
+    assert(jit::ctx_free(ctx) == 1)
+    return 0
+}
+"#;
+    let tek_path = td.path().join("embed_jit.tek");
+    let bin_path = td.path().join("embed_jit");
+    std::fs::write(&tek_path, jit_src).expect("write embed_jit.tek");
+
+    // 1. Cranelift JIT (`tektite run`) parity
+    let jit_run = Command::new(&tektite)
+        .args(["run", tek_path.to_str().unwrap()])
+        .output()
+        .expect("tektite run embed_jit");
+    assert!(
+        jit_run.status.success(),
+        "std::jit under `tektite run` failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&jit_run.stdout),
+        String::from_utf8_lossy(&jit_run.stderr)
+    );
+
+    // 2. C11 --release parity (links opt-in `libtektite_jit_rt.a`)
+    let build = Command::new(&tektite)
+        .args([
+            "build",
+            "--release",
+            tek_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build embed_jit --release");
+    assert!(
+        build.status.success(),
+        "std::jit C11 --release build failed:\nstderr={}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&bin_path).output().expect("run embed_jit");
+    assert!(
+        run.status.success(),
+        "std::jit C11 --release run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // 3. Zero-bloat verification: a plain compute binary must NOT link libtektite_jit_rt.a (< 128 KB)
+    let tiny_path = td.path().join("no_jit.tek");
+    let tiny_bin = td.path().join("no_jit");
+    std::fs::write(&tiny_path, "pub fn main() -> i64 { return 0 }\n").expect("write no_jit.tek");
+    let tbuild = Command::new(&tektite)
+        .args([
+            "build",
+            "--release",
+            tiny_path.to_str().unwrap(),
+            "-o",
+            tiny_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build no_jit");
+    assert!(tbuild.status.success());
+    let tiny_size = std::fs::metadata(&tiny_bin).expect("stat no_jit").len();
+    assert!(
+        tiny_size < 128 * 1024,
+        "non-JIT binary unexpectedly bloated: {tiny_size} bytes"
+    );
+}

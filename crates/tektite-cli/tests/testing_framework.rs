@@ -3514,7 +3514,7 @@ fn main() -> i64 {
         .expect("read wave3_prims .rel.c");
     assert!(
         prim_c.contains("_dptr = ")
-            && prim_c.contains("__builtin_expect(v_")
+            && (prim_c.contains("__builtin_expect(v_") || prim_c.contains("__builtin_expect(_tv_"))
             && prim_c.contains("no-crossjumping")
             && prim_c.contains("_tk_jt_tgt_"),
         "expected flat _dptr promotion, cold-branch __builtin_expect, no-crossjumping, and _tk_jt_tgt_ asm barrier"
@@ -4237,8 +4237,13 @@ pub fn main() -> i64 {
     );
     let c_src = std::fs::read_to_string(bin.with_extension("rel.c")).expect("read wave6.rel.c");
     assert!(
-        c_src.contains("optimize(\"no-crossjumping\", \"no-tree-vectorize\")"),
-        "expected no-tree-vectorize on TK_THREADED_DISPATCH_FN"
+        c_src.contains("optimize(\"no-crossjumping\", \"no-tree-tail-merge\")")
+            && !c_src.contains("\"no-gcse\""),
+        "expected no-crossjumping + no-tree-tail-merge (without no-gcse) on TK_THREADED_DISPATCH_FN"
+    );
+    assert!(
+        c_src.contains("# tk_td_1"),
+        "expected per-site inline-asm barrier on spliced computed goto"
     );
     assert!(
         c_src.contains("TK_RT_CSTR_FAST_OK"),

@@ -59,7 +59,13 @@ impl Drop for ClifJit {
 }
 
 /// Build the Cranelift ISA flags shared by host JIT compilation and cross-arch relocation audits.
-pub(crate) fn jit_isa_flags(opt_speed: bool) -> Result<settings::Flags, CodegenError> {
+pub(crate) extern "C" fn tk_clif_jit_last_error(ctx: i64) -> i64 {
+    let msg = tektite_jit_rt::jit_last_error_string(ctx);
+    // SAFETY: `msg` bytes are valid for `msg.len()`.
+    unsafe { tektite_runtime::stdlib_abi::tk_rt_str_intern(msg.as_ptr(), msg.len()) }
+}
+
+fn jit_isa_flags(opt_speed: bool) -> Result<settings::Flags, CodegenError> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("opt_level", if opt_speed { "speed" } else { "none" })
@@ -618,6 +624,34 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_df_col_str",
             tektite_runtime::stdlib_abi::tk_rt_df_col_str as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_new_empty",
+            tektite_runtime::stdlib_abi::tk_rt_df_new_empty as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_add_col_i64_arr",
+            tektite_runtime::stdlib_abi::tk_rt_df_add_col_i64_arr as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_add_col_f64_arr",
+            tektite_runtime::stdlib_abi::tk_rt_df_add_col_f64_arr as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_add_col_str_svec",
+            tektite_runtime::stdlib_abi::tk_rt_df_add_col_str_svec as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_col_idx",
+            tektite_runtime::stdlib_abi::tk_rt_df_col_idx as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_col_to_arr_i64",
+            tektite_runtime::stdlib_abi::tk_rt_df_col_to_arr_i64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_df_col_to_arr_f64",
+            tektite_runtime::stdlib_abi::tk_rt_df_col_to_arr_f64 as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_web_ws_set_timeout",
@@ -2565,6 +2599,460 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_arr_ptr",
             tektite_runtime::stdlib_abi::tk_rt_arr_ptr as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ptr_get",
+            tektite_runtime::stdlib_abi::tk_rt_ptr_get as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ptr_set",
+            tektite_runtime::stdlib_abi::tk_rt_ptr_set as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ptr_get_u8",
+            tektite_runtime::stdlib_abi::tk_rt_ptr_get_u8 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ptr_set_u8",
+            tektite_runtime::stdlib_abi::tk_rt_ptr_set_u8 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ptr_get_f64",
+            tektite_runtime::stdlib_abi::tk_rt_ptr_get_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_ptr_set_f64",
+            tektite_runtime::stdlib_abi::tk_rt_ptr_set_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_buf_to_lower",
+            tektite_runtime::stdlib_abi::tk_rt_buf_to_lower as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_buf_to_upper",
+            tektite_runtime::stdlib_abi::tk_rt_buf_to_upper as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_buf_xor_mask",
+            tektite_runtime::stdlib_abi::tk_rt_buf_xor_mask as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_buf_is_ascii",
+            tektite_runtime::stdlib_abi::tk_rt_buf_is_ascii as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_buf_utf8_validate",
+            tektite_runtime::stdlib_abi::tk_rt_buf_utf8_validate as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_sum_i64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_sum_i64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_min_i64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_min_i64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_max_i64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_max_i64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_sum_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_sum_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_axpy_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_axpy_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_add_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_add_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_mul_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_mul_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_matmul_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_matmul_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_buf_find_all_byte",
+            tektite_runtime::stdlib_abi::tk_rt_buf_find_all_byte as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_sub_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_sub_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_div_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_div_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_fma_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_fma_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_scale_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_scale_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_add_scalar_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_add_scalar_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_min_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_min_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_max_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_max_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_unary_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_unary_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_filter_mask_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_filter_mask_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_gemm_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_gemm_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_sort_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_sort_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_argsort_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_argsort_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_take_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_take_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_cmp_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_cmp_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_arr_cmp_scalar_f64",
+            tektite_runtime::stdlib_abi::tk_rt_arr_cmp_scalar_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_init",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_init as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_free",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_free as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_device_name",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_device_name as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_backend_name",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_backend_name as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_is_hardware",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_is_hardware as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_buf_new",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_buf_new as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_buf_from_arr_f32",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_buf_from_arr_f32 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_buf_from_arr_f64",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_buf_from_arr_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_buf_from_arr_u64",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_buf_from_arr_u64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_buf_from_buf",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_buf_from_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_buf_read_to_arr_f32",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_buf_read_to_arr_f32 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_buf_read_to_arr_f64",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_buf_read_to_arr_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_buf_read_to_arr_u64",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_buf_read_to_arr_u64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_buf_read_to_buf",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_buf_read_to_buf as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_buf_free",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_buf_free as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_matmul_f32",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_matmul_f32 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_dot_batch_f32",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_dot_batch_f32 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_axpy_f32",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_axpy_f32 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_elementwise_f32",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_elementwise_f32 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_reduce_sum_f32",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_reduce_sum_f32 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_kernel_wgsl",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_kernel_wgsl as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_dispatch3",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_dispatch3 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_kernel_free",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_kernel_free as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_available",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_available as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_sync",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_sync as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_buf_upload",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_buf_upload as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_buf_download",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_buf_download as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_gemm_f64",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_gemm_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_gemm_f32",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_gemm_f32 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_ewise_f64",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_ewise_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_reduce_f64",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_reduce_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_available",
+            tektite_jit_rt::tk_rt_jit_available as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_ctx_new",
+            tektite_jit_rt::tk_rt_jit_ctx_new as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_ctx_free",
+            tektite_jit_rt::tk_rt_jit_ctx_free as *const u8,
+        );
+        jit_builder.symbol("tk_rt_jit_last_error", tk_clif_jit_last_error as *const u8);
+        jit_builder.symbol(
+            "tk_rt_jit_fn_begin",
+            tektite_jit_rt::tk_rt_jit_fn_begin as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_fn_begin_sig",
+            tektite_jit_rt::tk_rt_jit_fn_begin_sig as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_fn_finalize",
+            tektite_jit_rt::tk_rt_jit_fn_finalize as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_fn_addr",
+            tektite_jit_rt::tk_rt_jit_fn_addr as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_block_new",
+            tektite_jit_rt::tk_rt_jit_block_new as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_block_switch",
+            tektite_jit_rt::tk_rt_jit_block_switch as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_block_seal",
+            tektite_jit_rt::tk_rt_jit_block_seal as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_seal_all",
+            tektite_jit_rt::tk_rt_jit_seal_all as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_param",
+            tektite_jit_rt::tk_rt_jit_param as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_var_new",
+            tektite_jit_rt::tk_rt_jit_var_new as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_var_def",
+            tektite_jit_rt::tk_rt_jit_var_def as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_var_use",
+            tektite_jit_rt::tk_rt_jit_var_use as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_iconst",
+            tektite_jit_rt::tk_rt_jit_iconst as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_fconst",
+            tektite_jit_rt::tk_rt_jit_fconst as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_ibinop",
+            tektite_jit_rt::tk_rt_jit_ibinop as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_fbinop",
+            tektite_jit_rt::tk_rt_jit_fbinop as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_funary",
+            tektite_jit_rt::tk_rt_jit_funary as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_icmp",
+            tektite_jit_rt::tk_rt_jit_icmp as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_fcmp",
+            tektite_jit_rt::tk_rt_jit_fcmp as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_cast",
+            tektite_jit_rt::tk_rt_jit_cast as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_select",
+            tektite_jit_rt::tk_rt_jit_select as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_load",
+            tektite_jit_rt::tk_rt_jit_load as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_store",
+            tektite_jit_rt::tk_rt_jit_store as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_jump",
+            tektite_jit_rt::tk_rt_jit_jump as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_brif",
+            tektite_jit_rt::tk_rt_jit_brif as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_helper0",
+            tektite_jit_rt::tk_rt_jit_call_helper0 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_helper1",
+            tektite_jit_rt::tk_rt_jit_call_helper1 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_helper2",
+            tektite_jit_rt::tk_rt_jit_call_helper2 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_helper3",
+            tektite_jit_rt::tk_rt_jit_call_helper3 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_helper4",
+            tektite_jit_rt::tk_rt_jit_call_helper4 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_helper6",
+            tektite_jit_rt::tk_rt_jit_call_helper6 as *const u8,
+        );
+        jit_builder.symbol("tk_rt_jit_ret", tektite_jit_rt::tk_rt_jit_ret as *const u8);
+        jit_builder.symbol(
+            "tk_rt_jit_ret_void",
+            tektite_jit_rt::tk_rt_jit_ret_void as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call0",
+            tektite_jit_rt::tk_rt_jit_call0 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call1",
+            tektite_jit_rt::tk_rt_jit_call1 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call2",
+            tektite_jit_rt::tk_rt_jit_call2 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call3",
+            tektite_jit_rt::tk_rt_jit_call3 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call4",
+            tektite_jit_rt::tk_rt_jit_call4 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call6",
+            tektite_jit_rt::tk_rt_jit_call6 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_f64_1",
+            tektite_jit_rt::tk_rt_jit_call_f64_1 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_f64_2",
+            tektite_jit_rt::tk_rt_jit_call_f64_2 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_ptr",
+            tektite_jit_rt::tk_rt_jit_call_ptr as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_fft_f64",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_fft_f64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_radix_sort_u64",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_radix_sort_u64 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_gpu_dispatch",
+            tektite_runtime::stdlib_abi::tk_rt_gpu_dispatch as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_arr_get",
@@ -4973,6 +5461,33 @@ impl ClifJit {
                 "tk_rt_df_col_str",
                 &[types::I64, types::I64, types::I64],
             ),
+            ("df_new_empty", "tk_rt_df_new_empty", &[]),
+            (
+                "df_add_col_i64_arr",
+                "tk_rt_df_add_col_i64_arr",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "df_add_col_f64_arr",
+                "tk_rt_df_add_col_f64_arr",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "df_add_col_str_svec",
+                "tk_rt_df_add_col_str_svec",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("df_col_idx", "tk_rt_df_col_idx", &[types::I64, types::I64]),
+            (
+                "df_col_to_arr_i64",
+                "tk_rt_df_col_to_arr_i64",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "df_col_to_arr_f64",
+                "tk_rt_df_col_to_arr_f64",
+                &[types::I64, types::I64, types::I64],
+            ),
             (
                 "web_ws_set_timeout",
                 "tk_rt_web_ws_set_timeout",
@@ -6415,6 +6930,647 @@ impl ClifJit {
             ("arr_free", "tk_rt_arr_free", &[types::I64]),
             ("arr_len", "tk_rt_arr_len", &[types::I64]),
             ("arr_ptr", "tk_rt_arr_ptr", &[types::I64]),
+            ("arr_raw_ptr", "tk_rt_arr_ptr", &[types::I64]),
+            ("ptr_get", "tk_rt_ptr_get", &[types::I64, types::I64]),
+            ("ptr_get_i64", "tk_rt_ptr_get", &[types::I64, types::I64]),
+            (
+                "ptr_set",
+                "tk_rt_ptr_set",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "ptr_set_i64",
+                "tk_rt_ptr_set",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("ptr_get_u8", "tk_rt_ptr_get_u8", &[types::I64, types::I64]),
+            (
+                "ptr_set_u8",
+                "tk_rt_ptr_set_u8",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "ptr_set_f64",
+                "tk_rt_ptr_set_f64",
+                &[types::I64, types::I64, types::F64],
+            ),
+            (
+                "buf_to_lower",
+                "tk_rt_buf_to_lower",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "buf_to_upper",
+                "tk_rt_buf_to_upper",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "buf_xor_mask",
+                "tk_rt_buf_xor_mask",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "buf_is_ascii",
+                "tk_rt_buf_is_ascii",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "buf_utf8_validate",
+                "tk_rt_buf_utf8_validate",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "arr_sum_i64",
+                "tk_rt_arr_sum_i64",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "arr_min_i64",
+                "tk_rt_arr_min_i64",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "arr_max_i64",
+                "tk_rt_arr_max_i64",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "arr_axpy_f64",
+                "tk_rt_arr_axpy_f64",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::F64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "arr_add_f64",
+                "tk_rt_arr_add_f64",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "arr_mul_f64",
+                "tk_rt_arr_mul_f64",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "arr_matmul_f64",
+                "tk_rt_arr_matmul_f64",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "buf_find_all_byte",
+                "tk_rt_buf_find_all_byte",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "arr_sub_f64",
+                "tk_rt_arr_sub_f64",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "arr_div_f64",
+                "tk_rt_arr_div_f64",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "arr_fma_f64",
+                "tk_rt_arr_fma_f64",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "arr_scale_f64",
+                "tk_rt_arr_scale_f64",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::F64,
+                    types::I64,
+                ],
+            ),
+            (
+                "arr_add_scalar_f64",
+                "tk_rt_arr_add_scalar_f64",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::F64,
+                    types::I64,
+                ],
+            ),
+            (
+                "arr_unary_f64",
+                "tk_rt_arr_unary_f64",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "arr_filter_mask_f64",
+                "tk_rt_arr_filter_mask_f64",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::F64,
+                ],
+            ),
+            (
+                "arr_gemm_f64",
+                "tk_rt_arr_gemm_f64",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::F64,
+                    types::F64,
+                ],
+            ),
+            (
+                "arr_sort_f64",
+                "tk_rt_arr_sort_f64",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "arr_argsort_f64",
+                "tk_rt_arr_argsort_f64",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "arr_take_f64",
+                "tk_rt_arr_take_f64",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "arr_cmp_f64",
+                "tk_rt_arr_cmp_f64",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "arr_cmp_scalar_f64",
+                "tk_rt_arr_cmp_scalar_f64",
+                &[types::I64, types::I64, types::F64, types::I64, types::I64],
+            ),
+            ("gpu_init", "tk_rt_gpu_init", &[]),
+            ("gpu_free", "tk_rt_gpu_free", &[types::I64]),
+            ("gpu_device_name", "tk_rt_gpu_device_name", &[types::I64]),
+            ("jit_available", "tk_rt_jit_available", &[]),
+            ("jit_ctx_new", "tk_rt_jit_ctx_new", &[types::I64]),
+            ("jit_ctx_free", "tk_rt_jit_ctx_free", &[types::I64]),
+            ("jit_last_error", "tk_rt_jit_last_error", &[types::I64]),
+            (
+                "jit_fn_begin",
+                "tk_rt_jit_fn_begin",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_fn_begin_sig",
+                "tk_rt_jit_fn_begin_sig",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("jit_fn_finalize", "tk_rt_jit_fn_finalize", &[types::I64]),
+            (
+                "jit_fn_addr",
+                "tk_rt_jit_fn_addr",
+                &[types::I64, types::I64],
+            ),
+            ("jit_block_new", "tk_rt_jit_block_new", &[types::I64]),
+            (
+                "jit_block_switch",
+                "tk_rt_jit_block_switch",
+                &[types::I64, types::I64],
+            ),
+            (
+                "jit_block_seal",
+                "tk_rt_jit_block_seal",
+                &[types::I64, types::I64],
+            ),
+            ("jit_seal_all", "tk_rt_jit_seal_all", &[types::I64]),
+            ("jit_param", "tk_rt_jit_param", &[types::I64, types::I64]),
+            (
+                "jit_var_new",
+                "tk_rt_jit_var_new",
+                &[types::I64, types::I64],
+            ),
+            (
+                "jit_var_def",
+                "tk_rt_jit_var_def",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_var_use",
+                "tk_rt_jit_var_use",
+                &[types::I64, types::I64],
+            ),
+            ("jit_iconst", "tk_rt_jit_iconst", &[types::I64, types::I64]),
+            ("jit_fconst", "tk_rt_jit_fconst", &[types::I64, types::F64]),
+            (
+                "jit_ibinop",
+                "tk_rt_jit_ibinop",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_fbinop",
+                "tk_rt_jit_fbinop",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_funary",
+                "tk_rt_jit_funary",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_icmp",
+                "tk_rt_jit_icmp",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_fcmp",
+                "tk_rt_jit_fcmp",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_cast",
+                "tk_rt_jit_cast",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_select",
+                "tk_rt_jit_select",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_load",
+                "tk_rt_jit_load",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_store",
+                "tk_rt_jit_store",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            ("jit_jump", "tk_rt_jit_jump", &[types::I64, types::I64]),
+            (
+                "jit_brif",
+                "tk_rt_jit_brif",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call_helper0",
+                "tk_rt_jit_call_helper0",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call_helper1",
+                "tk_rt_jit_call_helper1",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call_helper2",
+                "tk_rt_jit_call_helper2",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call_helper3",
+                "tk_rt_jit_call_helper3",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "jit_call_helper4",
+                "tk_rt_jit_call_helper4",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "jit_call_helper6",
+                "tk_rt_jit_call_helper6",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            ("jit_ret", "tk_rt_jit_ret", &[types::I64, types::I64]),
+            ("jit_ret_void", "tk_rt_jit_ret_void", &[types::I64]),
+            ("jit_call0", "tk_rt_jit_call0", &[types::I64, types::I64]),
+            (
+                "jit_call1",
+                "tk_rt_jit_call1",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call2",
+                "tk_rt_jit_call2",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call3",
+                "tk_rt_jit_call3",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call4",
+                "tk_rt_jit_call4",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "jit_call6",
+                "tk_rt_jit_call6",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "jit_call_ptr",
+                "tk_rt_jit_call_ptr",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("gpu_backend_name", "tk_rt_gpu_backend_name", &[types::I64]),
+            ("gpu_is_hardware", "tk_rt_gpu_is_hardware", &[types::I64]),
+            (
+                "gpu_buf_new",
+                "tk_rt_gpu_buf_new",
+                &[types::I64, types::I64],
+            ),
+            (
+                "gpu_buf_from_arr_f32",
+                "tk_rt_gpu_buf_from_arr_f32",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "gpu_buf_from_arr_f64",
+                "tk_rt_gpu_buf_from_arr_f64",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "gpu_buf_from_arr_u64",
+                "tk_rt_gpu_buf_from_arr_u64",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "gpu_buf_from_buf",
+                "tk_rt_gpu_buf_from_buf",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "gpu_buf_read_to_arr_f32",
+                "tk_rt_gpu_buf_read_to_arr_f32",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "gpu_buf_read_to_arr_f64",
+                "tk_rt_gpu_buf_read_to_arr_f64",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "gpu_buf_read_to_arr_u64",
+                "tk_rt_gpu_buf_read_to_arr_u64",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "gpu_buf_read_to_buf",
+                "tk_rt_gpu_buf_read_to_buf",
+                &[types::I64, types::I64, types::I64],
+            ),
+            ("gpu_buf_free", "tk_rt_gpu_buf_free", &[types::I64]),
+            (
+                "gpu_matmul_f32",
+                "tk_rt_gpu_matmul_f32",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "gpu_dot_batch_f32",
+                "tk_rt_gpu_dot_batch_f32",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "gpu_axpy_f32",
+                "tk_rt_gpu_axpy_f32",
+                &[types::I64, types::I64, types::F64, types::I64, types::I64],
+            ),
+            (
+                "gpu_elementwise_f32",
+                "tk_rt_gpu_elementwise_f32",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "gpu_kernel_wgsl",
+                "tk_rt_gpu_kernel_wgsl",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "gpu_dispatch3",
+                "tk_rt_gpu_dispatch3",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            ("gpu_kernel_free", "tk_rt_gpu_kernel_free", &[types::I64]),
+            ("gpu_available", "tk_rt_gpu_available", &[]),
+            ("gpu_sync", "tk_rt_gpu_sync", &[types::I64]),
+            (
+                "gpu_buf_upload",
+                "tk_rt_gpu_buf_upload",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "gpu_buf_download",
+                "tk_rt_gpu_buf_download",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "gpu_gemm_f64",
+                "tk_rt_gpu_gemm_f64",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::F64,
+                    types::F64,
+                ],
+            ),
+            (
+                "gpu_gemm_f32",
+                "tk_rt_gpu_gemm_f32",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::F64,
+                    types::F64,
+                ],
+            ),
+            (
+                "gpu_ewise_f64",
+                "tk_rt_gpu_ewise_f64",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "gpu_fft_f64",
+                "tk_rt_gpu_fft_f64",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "gpu_radix_sort_u64",
+                "tk_rt_gpu_radix_sort_u64",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "gpu_dispatch",
+                "tk_rt_gpu_dispatch",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
             ("arr_get", "tk_rt_arr_get", &[types::I64, types::I64]),
             (
                 "arr_set",
@@ -8246,6 +9402,78 @@ impl ClifJit {
                 let fid = declare_rt_fn(&mut module, c_sym, params, &[types::I64])?;
                 funcs.insert(tek_name.to_string(), fid);
             }
+        }
+        if !funcs.contains_key("ptr_get_f64") {
+            let fid = declare_rt_fn(
+                &mut module,
+                "tk_rt_ptr_get_f64",
+                &[types::I64, types::I64],
+                &[types::F64],
+            )?;
+            funcs.insert("ptr_get_f64".to_string(), fid);
+        }
+        if !funcs.contains_key("arr_sum_f64") {
+            let fid = declare_rt_fn(
+                &mut module,
+                "tk_rt_arr_sum_f64",
+                &[types::I64, types::I64, types::I64],
+                &[types::F64],
+            )?;
+            funcs.insert("arr_sum_f64".to_string(), fid);
+        }
+        if !funcs.contains_key("arr_min_f64") {
+            let fid = declare_rt_fn(
+                &mut module,
+                "tk_rt_arr_min_f64",
+                &[types::I64, types::I64, types::I64],
+                &[types::F64],
+            )?;
+            funcs.insert("arr_min_f64".to_string(), fid);
+        }
+        if !funcs.contains_key("arr_max_f64") {
+            let fid = declare_rt_fn(
+                &mut module,
+                "tk_rt_arr_max_f64",
+                &[types::I64, types::I64, types::I64],
+                &[types::F64],
+            )?;
+            funcs.insert("arr_max_f64".to_string(), fid);
+        }
+        if !funcs.contains_key("gpu_reduce_sum_f32") {
+            let fid = declare_rt_fn(
+                &mut module,
+                "tk_rt_gpu_reduce_sum_f32",
+                &[types::I64, types::I64, types::I64],
+                &[types::F64],
+            )?;
+            funcs.insert("gpu_reduce_sum_f32".to_string(), fid);
+        }
+        if !funcs.contains_key("gpu_reduce_f64") {
+            let fid = declare_rt_fn(
+                &mut module,
+                "tk_rt_gpu_reduce_f64",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+                &[types::F64],
+            )?;
+            funcs.insert("gpu_reduce_f64".to_string(), fid);
+        }
+        if !funcs.contains_key("jit_call_f64_1") {
+            let fid = declare_rt_fn(
+                &mut module,
+                "tk_rt_jit_call_f64_1",
+                &[types::I64, types::I64, types::F64],
+                &[types::F64],
+            )?;
+            funcs.insert("jit_call_f64_1".to_string(), fid);
+        }
+        if !funcs.contains_key("jit_call_f64_2") {
+            let fid = declare_rt_fn(
+                &mut module,
+                "tk_rt_jit_call_f64_2",
+                &[types::I64, types::I64, types::F64, types::F64],
+                &[types::F64],
+            )?;
+            funcs.insert("jit_call_f64_2".to_string(), fid);
         }
 
         let mut buffers: Vec<Box<[u8]>> = Vec::new();

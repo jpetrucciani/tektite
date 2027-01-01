@@ -1199,6 +1199,25 @@ int main(int argc, char** argv) {{
                 .as_ref()
                 .map_or(c_src.as_str(), |s| s.common_header.as_str());
             let uses_threads = hdr_ref.contains("TK_USES_THREADS");
+            let uses_jit_rt = hdr_ref.contains("tk_rt_jit_") || c_src.contains("tk_rt_jit_");
+            let jit_rt_lib = if uses_jit_rt {
+                if is_cross_target {
+                    find_named_staticlib("libtektite_jit_rt.a", opt_speed, Some(eff_target))
+                } else if is_true_static_musl {
+                    find_named_staticlib("libtektite_jit_rt.a", opt_speed, Some(musl_target_triple))
+                        .or_else(|| find_named_staticlib("libtektite_jit_rt.a", opt_speed, None))
+                } else {
+                    find_named_staticlib("libtektite_jit_rt.a", opt_speed, None)
+                }
+            } else {
+                None
+            };
+            if uses_jit_rt && jit_rt_lib.is_none() {
+                return Err(CodegenError::Linker(
+                    "program uses `std::jit` which requires `libtektite_jit_rt.a`. Build it with `cargo build --release -p tektite-jit-rt`."
+                        .to_string(),
+                ));
+            }
 
             let mut used_zig = false;
             let (cc_prog, cc_base_args, link_mode_args): (
@@ -1322,6 +1341,12 @@ int main(int argc, char** argv) {{
                     compile_args.push(fl.clone());
                     lto_pgo_link_args.push(fl);
                 }
+                let is_gcc_cc =
+                    !used_zig && !target_is_macos && opt_speed && cc_is_gcc(cc_prog.as_os_str());
+                let any_threaded_shard = su.shards.iter().any(|s| s.contains("tk_jt_"));
+                if use_lto && is_gcc_cc && any_threaded_shard {
+                    lto_pgo_link_args.push("--param=max-goto-duplication-insns=128".to_string());
+                }
                 if sanitize_spec.is_none() {
                     if let Some(ref pgo_dir) = link_opts.pgo_gen {
                         let _ = std::fs::create_dir_all(pgo_dir);
@@ -1400,8 +1425,12 @@ int main(int argc, char** argv) {{
                                    shard_src: &str|
                  -> Result<(PathBuf, String), CodegenError> {
                     let ts0 = std::time::Instant::now();
+                    let shard_has_jt = is_gcc_cc && shard_src.contains("tk_jt_");
                     let mut sh = blake3::Hasher::new();
                     sh.update(base_key.as_bytes());
+                    if shard_has_jt {
+                        sh.update(b"\0mgdi=128");
+                    }
                     sh.update(b"\0SHARD\0");
                     sh.update(shard_src.as_bytes());
                     let obj_hex = sh.finalize().to_hex().to_string();
@@ -1427,6 +1456,9 @@ int main(int argc, char** argv) {{
                     let mut scmd = Command::new(&cc_prog);
                     scmd.args(&cc_base_args);
                     scmd.args(&compile_args);
+                    if shard_has_jt {
+                        scmd.arg("--param=max-goto-duplication-insns=128");
+                    }
                     scmd.arg("-I");
                     scmd.arg(&build_dir);
                     scmd.arg("-c");
@@ -1556,6 +1588,19 @@ int main(int argc, char** argv) {{
                         }
                     }
                 }
+                if let Some(ref jlib) = jit_rt_lib {
+                    lkh.update(b"\0JITRT:");
+                    lkh.update(jlib.to_string_lossy().as_bytes());
+                    if let Ok(meta) = std::fs::metadata(jlib) {
+                        lkh.update(&meta.len().to_le_bytes());
+                        if let Ok(mt) = meta.modified()
+                            && let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH)
+                        {
+                            lkh.update(&dur.as_secs().to_le_bytes());
+                            lkh.update(&dur.subsec_nanos().to_le_bytes());
+                        }
+                    }
+                }
                 for p in &link_opts.ffi_search_paths {
                     lkh.update(b"\0L:");
                     lkh.update(p.to_string_lossy().as_bytes());
@@ -1652,6 +1697,15 @@ int main(int argc, char** argv) {{
                 lcmd.arg(out_path);
                 for op in &obj_paths {
                     lcmd.arg(op);
+                }
+                if let Some(ref jlib) = jit_rt_lib {
+                    if rt_lib.is_none() && !target_is_macos {
+                        lcmd.arg("-Wl,--gc-sections");
+                    }
+                    lcmd.arg(jlib.display().to_string());
+                    if rt_lib.is_none() && target_is_linux && !is_true_static_musl {
+                        lcmd.args(["-lpthread", "-ldl"]);
+                    }
                 }
                 if let Some(ref lib) = rt_lib {
                     if !target_is_macos {
@@ -1758,7 +1812,7 @@ int main(int argc, char** argv) {{
             } else {
                 out_path.with_extension("rel.c")
             };
-            std::fs::write(&c_path, c_src)?;
+            std::fs::write(&c_path, &c_src)?;
 
             let mut cmd = Command::new(&cc_prog);
             cmd.args(&cc_base_args);
@@ -1787,6 +1841,13 @@ int main(int argc, char** argv) {{
                     // `new_len < 0 ? 0 : new_len`) can be wrongly constant-propagated to `C`
                     // across static callees (deleting the `while (cap < need)` loop in `tk_arr_grow`).
                     cmd.arg("-fno-ipa-cp");
+                }
+                if !used_zig
+                    && !target_is_macos
+                    && cc_is_gcc(cc_prog.as_os_str())
+                    && c_src.contains("tk_jt_")
+                {
+                    cmd.arg("--param=max-goto-duplication-insns=128");
                 }
                 if use_march_native {
                     cmd.arg("-march=native");
@@ -1862,6 +1923,15 @@ int main(int argc, char** argv) {{
                 &c_path.display().to_string(),
             ]);
 
+            if let Some(ref jlib) = jit_rt_lib {
+                if rt_lib.is_none() && !target_is_macos {
+                    cmd.arg("-Wl,--gc-sections");
+                }
+                cmd.arg(jlib.display().to_string());
+                if rt_lib.is_none() && target_is_linux && !is_true_static_musl {
+                    cmd.args(["-lpthread", "-ldl"]);
+                }
+            }
             if let Some(lib) = rt_lib {
                 if !target_is_macos {
                     cmd.arg("-Wl,--gc-sections");
@@ -2385,6 +2455,44 @@ fn host_cc_available() -> bool {
         return true;
     }
     Command::new("cc").arg("--version").output().is_ok()
+}
+
+/// Detect whether `cc_prog` is GNU GCC (not Clang/AppleClang/Zig). Cached in-process and on disk.
+fn cc_is_gcc(cc_prog: &std::ffi::OsStr) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<std::ffi::OsString, bool>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock()
+        && let Some(&cached) = guard.get(cc_prog)
+    {
+        return cached;
+    }
+    let disk_key = exe_fingerprint(cc_prog).map(|fp| format!("is_gcc:{fp}"));
+    if let Some(ref k) = disk_key
+        && let Some(cached) = probe_cache_get(k)
+    {
+        if let Ok(mut guard) = map.lock() {
+            guard.insert(cc_prog.to_os_string(), cached);
+        }
+        return cached;
+    }
+    let is_gcc = Command::new(cc_prog)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| {
+            let lower = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+            lower.contains("gcc") && !lower.contains("clang")
+        });
+    if let Some(ref k) = disk_key {
+        probe_cache_set(k, is_gcc);
+    }
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(cc_prog.to_os_string(), is_gcc);
+    }
+    is_gcc
 }
 
 /// Detect GCC 16.x compilers affected by the `-fipa-cp` `PASS THROUGH op max_expr`
@@ -3476,6 +3584,7 @@ pub fn build_wasm32_c11_executable(
             cmd.args([
                 "-std=c11",
                 shard_opt,
+                "-msimd128",
                 "-g0",
                 "-c",
                 "-Wno-everything",

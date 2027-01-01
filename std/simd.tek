@@ -1,0 +1,203 @@
+// Tektite Standard Library: std::simd
+//
+// Zero-header portable SIMD kernels lowered directly to AVX-512 / AVX2 / SSE2 /
+// Apple Silicon NEON / WASM SIMD128 (`-msimd128`) in C11 `--release` & `--target=wasm32-c11`,
+// with exact parity in Cranelift JIT (`tektite run`).
+
+// Unary op codes for `simd::unary_f64`
+pub const UNARY_SQRT: i64 = 0
+pub const UNARY_ABS: i64 = 1
+pub const UNARY_EXP: i64 = 2
+pub const UNARY_LOG: i64 = 3
+pub const UNARY_SIN: i64 = 4
+pub const UNARY_COS: i64 = 5
+pub const UNARY_NEG: i64 = 6
+
+// Comparison op codes for `simd::filter_mask_f64`
+pub const CMP_EQ: i64 = 0
+pub const CMP_NE: i64 = 1
+pub const CMP_LT: i64 = 2
+pub const CMP_LE: i64 = 3
+pub const CMP_GT: i64 = 4
+pub const CMP_GE: i64 = 5
+
+/// In-place SIMD ASCII lowercase (`A..Z` -> `a..z`) on `buf[off..off+len]`.
+pub fn buf_lower(buf: i64, off: i64, len: i64) -> i64 {
+    return buf_to_lower(buf, off, len)
+}
+
+/// In-place SIMD ASCII uppercase (`a..z` -> `A..Z`) on `buf[off..off+len]`.
+pub fn buf_upper(buf: i64, off: i64, len: i64) -> i64 {
+    return buf_to_upper(buf, off, len)
+}
+
+/// In-place SIMD 4-byte repeating XOR mask on `buf[off..off+len]` (WebSocket RFC 6455 / stream XOR).
+pub fn buf_xor(buf: i64, off: i64, len: i64, mask_u32: i64) -> i64 {
+    return buf_xor_mask(buf, off, len, mask_u32)
+}
+
+/// Returns `1` if every byte in `buf[off..off+len]` is 7-bit ASCII, else `0`.
+pub fn is_ascii(buf: i64, off: i64, len: i64) -> i64 {
+    return buf_is_ascii(buf, off, len)
+}
+
+/// Returns `1` if `buf[off..off+len]` is valid RFC 3629 UTF-8 (SIMD ASCII fast-path), else `0`.
+pub fn is_utf8(buf: i64, off: i64, len: i64) -> i64 {
+    return buf_utf8_validate(buf, off, len)
+}
+
+/// SIMD find-all byte offsets (`memchr_all`): writes every offset of `needle` in `buf[off..off+len]`
+/// into `out_arr` (clearing `out_arr` first) and returns match count. Ideal for CSV/TSV/splitlines.
+pub fn find_all_byte(out_arr: i64, buf: i64, off: i64, len: i64, needle: i64) -> i64 {
+    return buf_find_all_byte(out_arr, buf, off, len, needle)
+}
+
+/// SIMD wrapping sum of `i64` elements in `arr[off..off+len]`.
+pub fn sum_i64(arr: i64, off: i64, len: i64) -> i64 {
+    return arr_sum_i64(arr, off, len)
+}
+
+/// Unrolled minimum of `i64` elements in `arr[off..off+len]`.
+pub fn min_i64(arr: i64, off: i64, len: i64) -> i64 {
+    return arr_min_i64(arr, off, len)
+}
+
+/// Unrolled maximum of `i64` elements in `arr[off..off+len]`.
+pub fn max_i64(arr: i64, off: i64, len: i64) -> i64 {
+    return arr_max_i64(arr, off, len)
+}
+
+/// SIMD sum of IEEE-754 `f64` elements stored in `arr[off..off+len]`.
+pub fn sum_f64(arr: i64, off: i64, len: i64) -> f64 {
+    return arr_sum_f64(arr, off, len)
+}
+
+/// Unrolled minimum of IEEE-754 `f64` elements stored in `arr[off..off+len]`.
+pub fn min_f64(arr: i64, off: i64, len: i64) -> f64 {
+    return arr_min_f64(arr, off, len)
+}
+
+/// Unrolled maximum of IEEE-754 `f64` elements stored in `arr[off..off+len]`.
+pub fn max_f64(arr: i64, off: i64, len: i64) -> f64 {
+    return arr_max_f64(arr, off, len)
+}
+
+/// SIMD dot product of IEEE-754 `f64` slices `a[aoff..aoff+len] · b[boff..boff+len]`.
+pub fn dot_f64(a: i64, aoff: i64, b: i64, boff: i64, len: i64) -> f64 {
+    return arr_dot_f64_range(a, aoff, b, boff, len)
+}
+
+/// In-place SIMD AXPY (`y[yoff+i] += alpha * x[xoff+i]`) on IEEE-754 `f64` arrays.
+pub fn axpy_f64(y: i64, yoff: i64, alpha: f64, x: i64, xoff: i64, len: i64) -> i64 {
+    return arr_axpy_f64(y, yoff, alpha, x, xoff, len)
+}
+
+/// Elementwise SIMD `dst[doff+i] = a[aoff+i] + b[boff+i]` on IEEE-754 `f64` arrays.
+pub fn add_f64(dst: i64, doff: i64, a: i64, aoff: i64, b: i64, boff: i64, len: i64) -> i64 {
+    return arr_add_f64(dst, doff, a, aoff, b, boff, len)
+}
+
+/// Elementwise SIMD `dst[doff+i] = a[aoff+i] - b[boff+i]` on IEEE-754 `f64` arrays.
+pub fn sub_f64(dst: i64, doff: i64, a: i64, aoff: i64, b: i64, boff: i64, len: i64) -> i64 {
+    return arr_sub_f64(dst, doff, a, aoff, b, boff, len)
+}
+
+/// Elementwise SIMD `dst[doff+i] = a[aoff+i] * b[boff+i]` on IEEE-754 `f64` arrays.
+pub fn mul_f64(dst: i64, doff: i64, a: i64, aoff: i64, b: i64, boff: i64, len: i64) -> i64 {
+    return arr_mul_f64(dst, doff, a, aoff, b, boff, len)
+}
+
+/// Elementwise SIMD `dst[doff+i] = a[aoff+i] / b[boff+i]` on IEEE-754 `f64` arrays.
+pub fn div_f64(dst: i64, doff: i64, a: i64, aoff: i64, b: i64, boff: i64, len: i64) -> i64 {
+    return arr_div_f64(dst, doff, a, aoff, b, boff, len)
+}
+
+/// Elementwise SIMD fused multiply-add `dst[doff+i] = a[aoff+i] * b[boff+i] + c[coff+i]`.
+pub fn fma_f64(
+    dst: i64,
+    doff: i64,
+    a: i64,
+    aoff: i64,
+    b: i64,
+    boff: i64,
+    c: i64,
+    coff: i64,
+    len: i64,
+) -> i64 {
+    return arr_fma_f64(dst, doff, a, aoff, b, boff, c, coff, len)
+}
+
+/// Elementwise SIMD scalar multiply `dst[doff+i] = a[aoff+i] * s`.
+pub fn scale_f64(dst: i64, doff: i64, a: i64, aoff: i64, s: f64, len: i64) -> i64 {
+    return arr_scale_f64(dst, doff, a, aoff, s, len)
+}
+
+/// Elementwise SIMD scalar add `dst[doff+i] = a[aoff+i] + s`.
+pub fn add_scalar_f64(dst: i64, doff: i64, a: i64, aoff: i64, s: f64, len: i64) -> i64 {
+    return arr_add_scalar_f64(dst, doff, a, aoff, s, len)
+}
+
+/// Elementwise unary math on IEEE-754 `f64` array (`op`: `UNARY_SQRT..UNARY_NEG`).
+pub fn unary_f64(dst: i64, doff: i64, a: i64, aoff: i64, len: i64, op: i64) -> i64 {
+    return arr_unary_f64(dst, doff, a, aoff, len, op)
+}
+
+/// Vectorized predicate mask: writes `0`/`1` bytes into `mask_buf` for `arr[off+i] <cmp_op> thresh`,
+/// returning total match count.
+pub fn filter_mask_f64(
+    mask_buf: i64,
+    arr: i64,
+    off: i64,
+    len: i64,
+    cmp_op: i64,
+    thresh: f64,
+) -> i64 {
+    return arr_filter_mask_f64(mask_buf, arr, off, len, cmp_op, thresh)
+}
+
+/// Cache-blocked SIMD dense matrix multiply `c[m x n] = a[m x k] * b[k x n]` (`f64` arrays).
+pub fn matmul_f64(c: i64, a: i64, b: i64, m: i64, k: i64, n: i64) -> i64 {
+    return arr_matmul_f64(c, a, b, m, k, n)
+}
+
+/// Cache-blocked SIMD BLAS DGEMM `c[m x n] = alpha * a[m x k] * b[k x n] + beta * c[m x n]`.
+pub fn gemm_f64(
+    c: i64,
+    a: i64,
+    b: i64,
+    m: i64,
+    k: i64,
+    n: i64,
+    alpha: f64,
+    beta: f64,
+) -> i64 {
+    return arr_gemm_f64(c, a, b, m, k, n, alpha, beta)
+}
+
+/// In-place O(N) IEEE-754 order-preserving radix sort on `f64` slice `arr[off..off+len]`
+/// (`asc != 0` ascending, `asc == 0` descending). Returns sorted element count.
+pub fn sort_f64(arr: i64, off: i64, len: i64, asc: i64) -> i64 {
+    return arr_sort_f64(arr, off, len, asc)
+}
+
+/// O(N) IEEE-754 radix argsort: writes sorted `0..n-1` indices for `arr[off..off+len]` into `out_idx`.
+pub fn argsort_f64(out_idx: i64, arr: i64, off: i64, len: i64, asc: i64) -> i64 {
+    return arr_argsort_f64(out_idx, arr, off, len, asc)
+}
+
+/// Vectorized gather: copies `dst[i] = src[idx_arr[i]]` for `0..len` (resizing `dst` as needed).
+pub fn take_f64(dst: i64, src: i64, idx_arr: i64, len: i64) -> i64 {
+    return arr_take_f64(dst, src, idx_arr, len)
+}
+
+/// Elementwise `f64` comparison (`CMP_EQ..CMP_GE`): writes `1.0`/`0.0` bits into `dst[0..len]`
+/// and returns count of true elements.
+pub fn cmp_f64(dst: i64, a: i64, b: i64, len: i64, cmp_op: i64) -> i64 {
+    return arr_cmp_f64(dst, a, b, len, cmp_op)
+}
+
+/// Scalar `f64` comparison (`CMP_EQ..CMP_GE`): writes `1.0`/`0.0` bits into `dst[0..len]`
+/// for `a[i] <cmp_op> scalar` and returns count of true elements.
+pub fn cmp_scalar_f64(dst: i64, a: i64, scalar: f64, len: i64, cmp_op: i64) -> i64 {
+    return arr_cmp_scalar_f64(dst, a, scalar, len, cmp_op)
+}

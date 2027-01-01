@@ -1046,84 +1046,321 @@ fn proxy_forward_inner(
         return "403\nblocked ssrf destination".to_string();
     }
     let sock_addr = resolved[0];
-    let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3)) else {
-        return "502\nupstream connect refused".to_string();
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let req_path = if path.starts_with('/') {
         path.to_string()
     } else {
         format!("/{path}")
     };
-    let req = format!(
-        "{method} {req_path} HTTP/1.1\r\nHost: {host_only}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    const MAX_PROXY_RESP: u64 = 8 * 1024 * 1024;
-    let mut raw = Vec::new();
+    const MAX_PROXY_RESP: usize = 8 * 1024 * 1024;
     if is_https {
+        let Ok(stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3)) else {
+            return "502\nupstream connect refused".to_string();
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let req = format!(
+            "{method} {req_path} HTTP/1.1\r\nHost: {host_only}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut raw: Vec<u8> = Vec::new();
         #[cfg(feature = "tls")]
         {
-            let mut roots = rustls::RootCertStore::empty();
-            let _ = roots.add_parsable_certificates(
-                webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),
-            );
-            let provider = crate::tls_client::pq_crypto_provider();
-            let Ok(builder) = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
+            static TLS_PROXY_CFG: OnceLock<Option<Arc<rustls::ClientConfig>>> = OnceLock::new();
+            let Some(cfg) = TLS_PROXY_CFG
+                .get_or_init(|| {
+                    let mut roots = rustls::RootCertStore::empty();
+                    let _ = roots.add_parsable_certificates(
+                        webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),
+                    );
+                    let provider = crate::tls_client::pq_crypto_provider();
+                    let builder = rustls::ClientConfig::builder_with_provider(provider)
+                        .with_safe_default_protocol_versions()
+                        .ok()?;
+                    Some(Arc::new(
+                        builder.with_root_certificates(roots).with_no_client_auth(),
+                    ))
+                })
+                .as_ref()
             else {
                 return "502\ntls config error".to_string();
             };
-            let cfg = builder.with_root_certificates(roots).with_no_client_auth();
             let Ok(server_name) = rustls_pki_types::ServerName::try_from(host_name.to_string())
             else {
                 return "400\ninvalid tls server name".to_string();
             };
-            let Ok(conn) = rustls::ClientConnection::new(Arc::new(cfg), server_name) else {
+            let Ok(conn) = rustls::ClientConnection::new(Arc::clone(cfg), server_name) else {
                 return "502\ntls handshake init error".to_string();
             };
             let mut tls_stream = rustls::StreamOwned::new(conn, stream);
             if tls_stream.write_all(req.as_bytes()).is_err() || tls_stream.flush().is_err() {
                 return "502\nupstream tls write error".to_string();
             }
-            let _ = tls_stream.take(MAX_PROXY_RESP).read_to_end(&mut raw);
+            let _ = tls_stream.take(MAX_PROXY_RESP as u64).read_to_end(&mut raw);
+            let split = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| (p, p + 4))
+                .or_else(|| {
+                    raw.windows(2)
+                        .position(|w| w == b"\n\n")
+                        .map(|p| (p, p + 2))
+                });
+            let (head_b, body_b) = match split {
+                Some((h, b)) => (&raw[..h], &raw[b..]),
+                None => (&raw[..], &[][..]),
+            };
+            let head = String::from_utf8_lossy(head_b);
+            let status: u16 = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(502);
+            let resp_body = String::from_utf8_lossy(body_b);
+            return format!("{status}\n{resp_body}");
         }
         #[cfg(not(feature = "tls"))]
         {
-            let _ = host_name;
+            let _ = (host_name, req, &mut raw);
             return "501\nhttps upstream requires TLS client (refusing plaintext downgrade)"
                 .to_string();
         }
-    } else {
-        let _ = host_name;
+    }
+
+    let _ = host_name;
+    let req = format!(
+        "{method} {req_path} HTTP/1.1\r\nHost: {host_only}\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+
+    // Thread-local HTTP/1.1 keep-alive connection pool (max 8 idle sockets, 30s idle TTL).
+    // Eliminates per-request TCP 3-way handshake and TIME_WAIT port churn on proxy upstreams.
+    thread_local! {
+        static TL_PROXY_POOL: RefCell<Vec<(SocketAddr, TcpStream, Instant)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+    let pop_pooled = |sa: SocketAddr| -> Option<TcpStream> {
+        TL_PROXY_POOL.with(|cell| {
+            let mut pool = cell.borrow_mut();
+            let now = Instant::now();
+            pool.retain(|(_, _, ts)| now.duration_since(*ts) < Duration::from_secs(30));
+            pool.iter()
+                .rposition(|(a, _, _)| *a == sa)
+                .map(|pos| pool.swap_remove(pos).1)
+        })
+    };
+    let put_pooled = |sa: SocketAddr, s: TcpStream| {
+        TL_PROXY_POOL.with(|cell| {
+            let mut pool = cell.borrow_mut();
+            if pool.len() >= 8 {
+                pool.remove(0);
+            }
+            pool.push((sa, s, Instant::now()));
+        });
+    };
+
+    for attempt in 0..2 {
+        let (mut stream, from_pool) = match pop_pooled(sock_addr) {
+            Some(s) => (s, true),
+            None => {
+                let Ok(s) = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3)) else {
+                    return "502\nupstream connect refused".to_string();
+                };
+                let _ = s.set_nodelay(true);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                (s, false)
+            }
+        };
         if stream.write_all(req.as_bytes()).is_err() {
+            if from_pool && attempt == 0 {
+                continue;
+            }
             return "502\nupstream write error".to_string();
         }
-        let _ = stream.take(MAX_PROXY_RESP).read_to_end(&mut raw);
+        match read_http1_proxy_response(&mut stream, is_head, MAX_PROXY_RESP) {
+            Ok((status, body_bytes, keep_alive)) => {
+                if keep_alive {
+                    put_pooled(sock_addr, stream);
+                }
+                let resp_body = String::from_utf8_lossy(&body_bytes);
+                return format!("{status}\n{resp_body}");
+            }
+            Err(_) if from_pool && attempt == 0 => continue,
+            Err(_) => return "502\nupstream read error".to_string(),
+        }
     }
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| (p, p + 4))
-        .or_else(|| {
-            raw.windows(2)
-                .position(|w| w == b"\n\n")
-                .map(|p| (p, p + 2))
-        });
-    let (head_b, body_b) = match split {
-        Some((h, b)) => (&raw[..h], &raw[b..]),
-        None => (&raw[..], &[][..]),
-    };
-    let head = String::from_utf8_lossy(head_b);
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
+    "502\nupstream read error".to_string()
+}
+
+/// Read a single RFC 9112 HTTP/1.1 response cleanly without over-reading past message boundaries,
+/// returning `(status_code, body_bytes, can_reuse_keep_alive)`.
+fn read_http1_proxy_response(
+    stream: &mut TcpStream,
+    is_head: bool,
+    max_bytes: usize,
+) -> std::io::Result<(u16, Vec<u8>, bool)> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let head_end;
+    let sep_len;
+    loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            head_end = p;
+            sep_len = 4;
+            break;
+        }
+        if let Some(p) = buf.windows(2).position(|w| w == b"\n\n") {
+            head_end = p;
+            sep_len = 2;
+            break;
+        }
+        if buf.len() >= 65536 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "upstream headers too large",
+            ));
+        }
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "eof before response headers",
+                ));
+            }
+            head_end = buf.len();
+            sep_len = 0;
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let head = String::from_utf8_lossy(&buf[..head_end]);
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or("");
+    let is_http10 = status_line.starts_with("HTTP/1.0");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
         .and_then(|c| c.parse().ok())
         .unwrap_or(502);
-    let resp_body = String::from_utf8_lossy(body_b);
-    format!("{status}\n{resp_body}")
+    let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut conn_close = is_http10;
+    let mut conn_keep_alive = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.eq_ignore_ascii_case("content-length") {
+                if let Ok(n) = vt.parse::<usize>() {
+                    content_len = Some(n.min(max_bytes));
+                }
+            } else if kt.eq_ignore_ascii_case("transfer-encoding")
+                && vt.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if kt.eq_ignore_ascii_case("connection") {
+                let low = vt.to_ascii_lowercase();
+                if low.contains("close") {
+                    conn_close = true;
+                } else if low.contains("keep-alive") {
+                    conn_keep_alive = true;
+                }
+            }
+        }
+    }
+    let body_start = head_end + sep_len;
+    let mut body = buf[body_start..].to_vec();
+    if is_head || status == 204 || status == 304 || (100..200).contains(&status) {
+        let can_ka = !conn_close && (!is_http10 || conn_keep_alive) && body.is_empty();
+        return Ok((status, Vec::new(), can_ka));
+    }
+    if is_chunked {
+        // Read until terminating `0\r\n\r\n` chunk frame
+        let mut cursor = 0usize;
+        let mut decoded = Vec::new();
+        let mut clean_eof = false;
+        loop {
+            while !body[cursor..].windows(2).any(|w| w == b"\r\n") {
+                let n = stream.read(&mut tmp)?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&tmp[..n]);
+                if body.len() > max_bytes {
+                    return Ok((status, decoded, false));
+                }
+            }
+            let Some(rel) = body[cursor..].windows(2).position(|w| w == b"\r\n") else {
+                break;
+            };
+            let sz_line = String::from_utf8_lossy(&body[cursor..cursor + rel]);
+            let sz_hex = sz_line.split(';').next().unwrap_or("").trim();
+            let Ok(sz) = usize::from_str_radix(sz_hex, 16) else {
+                break;
+            };
+            cursor += rel + 2;
+            if sz == 0 {
+                // Consume trailing `\r\n` (or optional trailers ending with `\r\n\r\n`)
+                while body.len() < cursor + 2 {
+                    let n = stream.read(&mut tmp)?;
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                if body.len() == cursor + 2 && &body[cursor..cursor + 2] == b"\r\n" {
+                    clean_eof = true;
+                }
+                break;
+            }
+            let need = cursor + sz + 2;
+            while body.len() < need {
+                let n = stream.read(&mut tmp)?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&tmp[..n]);
+                if body.len() > max_bytes {
+                    break;
+                }
+            }
+            if body.len() < cursor + sz {
+                break;
+            }
+            let take_end = (cursor + sz).min(body.len());
+            decoded.extend_from_slice(&body[cursor..take_end]);
+            cursor = (cursor + sz + 2).min(body.len());
+        }
+        let can_ka = clean_eof && !conn_close && (!is_http10 || conn_keep_alive);
+        return Ok((status, decoded, can_ka));
+    }
+    if let Some(cl) = content_len {
+        if body.len() < cl {
+            body.reserve(cl - body.len());
+            while body.len() < cl {
+                let want = (cl - body.len()).min(tmp.len());
+                let n = stream.read(&mut tmp[..want])?;
+                if n == 0 {
+                    return Ok((status, body, false));
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+        }
+        let exact = body.len() == cl;
+        if body.len() > cl {
+            body.truncate(cl);
+        }
+        let can_ka = exact && !conn_close && (!is_http10 || conn_keep_alive);
+        return Ok((status, body, can_ka));
+    }
+    // Unframed HTTP/1.0-style close-delimited body: read until EOF, never reuse socket
+    let rem_cap = max_bytes.saturating_sub(body.len()) as u64;
+    let _ = stream.take(rem_cap).read_to_end(&mut body);
+    Ok((status, body, false))
 }
 
 /// Forward an HTTP/1.1 request to an upstream `http://host:port` server.

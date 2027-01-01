@@ -2,10 +2,7 @@
 //! multi-key Rayon sort, hash join, GROUP BY aggregations, column statistics,
 //! and zero-JSON Apache Arrow IPC Stream export for [`ColumnarTable`].
 
-use super::{
-    Column, ColumnarTable, DataFrameError, MORSEL_SIZE, NumericColumn, Utf8ViewColumn,
-    collect_batches_limited,
-};
+use super::{Column, ColumnarTable, DataFrameError, MORSEL_SIZE, NumericColumn, Utf8ViewColumn};
 use arrow_ipc::writer::StreamWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::statistics::Statistics;
@@ -714,62 +711,47 @@ impl AggState {
 
 impl ColumnarTable {
     /// Read Parquet from disk with optional column projection (`cols_csv`), row-group selection
-    /// (`rg_indices_csv`), and row cap (`max_rows`, `0` = all).
+    /// (`rg_indices_csv`), and row cap (`max_rows`, `0` = all). Decodes multi-row-group files
+    /// in parallel via Rayon when `max_rows == 0`.
     pub fn read_parquet_opts(
         path: &Path,
         cols_csv: &str,
         rg_indices_csv: Option<&str>,
         max_rows: usize,
     ) -> Result<Self, DataFrameError> {
-        let file = File::open(path)?;
-        let mut builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
-        let arrow_schema = builder.schema().clone();
-        if let Some(rg_csv) = rg_indices_csv {
+        let proj_owned: Option<Vec<String>> =
+            parse_cols_csv(cols_csv).map(|cs| cs.into_iter().map(str::to_string).collect());
+        let kept_rgs: Option<Vec<usize>> = if let Some(rg_csv) = rg_indices_csv {
+            let file = File::open(path)?;
+            let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
             let total_rgs = builder.metadata().num_row_groups();
-            let kept = parse_rg_indices_csv(rg_csv, total_rgs);
-            builder = builder.with_row_groups(kept);
-        }
-        if let Some(cols) = parse_cols_csv(cols_csv) {
-            let mut indices = Vec::new();
-            for c in cols {
-                if let Ok(idx) = arrow_schema.index_of(c) {
-                    indices.push(idx);
-                }
-            }
-            let mask = parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), indices);
-            builder = builder.with_projection(mask);
-        }
-        if max_rows > 0 {
-            builder = builder.with_limit(max_rows);
-        }
-        let reader = builder.build()?;
-        collect_batches_limited(reader, if max_rows > 0 { Some(max_rows) } else { None })
+            Some(parse_rg_indices_csv(rg_csv, total_rgs))
+        } else {
+            None
+        };
+        super::read_parquet_file_parallel(
+            path,
+            proj_owned.as_deref(),
+            kept_rgs.as_deref(),
+            max_rows,
+        )
     }
 
     /// Read Parquet directly from an in-memory byte slice (enables zero-temp-file S3/HTTP reads).
+    /// Decodes multi-row-group buffers in parallel via Rayon when `max_rows == 0`.
     pub fn read_parquet_bytes(
         raw: &[u8],
         cols_csv: &str,
         max_rows: usize,
     ) -> Result<Self, DataFrameError> {
-        let buf = bytes::Bytes::copy_from_slice(raw);
-        let mut builder = ParquetRecordBatchReaderBuilder::try_new(buf)?;
-        let arrow_schema = builder.schema().clone();
-        if let Some(cols) = parse_cols_csv(cols_csv) {
-            let mut indices = Vec::new();
-            for c in cols {
-                if let Ok(idx) = arrow_schema.index_of(c) {
-                    indices.push(idx);
-                }
-            }
-            let mask = parquet::arrow::ProjectionMask::roots(builder.parquet_schema(), indices);
-            builder = builder.with_projection(mask);
-        }
-        if max_rows > 0 {
-            builder = builder.with_limit(max_rows);
-        }
-        let reader = builder.build()?;
-        collect_batches_limited(reader, if max_rows > 0 { Some(max_rows) } else { None })
+        let proj_owned: Option<Vec<String>> =
+            parse_cols_csv(cols_csv).map(|cs| cs.into_iter().map(str::to_string).collect());
+        super::read_parquet_bytes_parallel(
+            bytes::Bytes::copy_from_slice(raw),
+            proj_owned.as_deref(),
+            None,
+            max_rows,
+        )
     }
 
     /// Read a CSV file with automatic Bool/I64/F64/Str column type inference and null handling.
@@ -1026,6 +1008,148 @@ impl ColumnarTable {
             "false" | "0" => Some(false),
             _ => None,
         };
+
+        // Fast hoisted SIMD-friendly morsel paths for non-null numeric columns (`I64`, `F64`, `I32`, `F32`):
+        // eliminates per-row enum dispatch, per-row validity checks, and per-row `CmpOp` branches.
+        let fast_morsel_filter =
+            |eval_slice: &(dyn Fn(usize, usize, &mut Vec<usize>) + Sync)| -> Vec<usize> {
+                if n >= MORSEL_SIZE * 4 {
+                    let num_morsels = n.div_ceil(MORSEL_SIZE);
+                    let chunks: Vec<Vec<usize>> = (0..num_morsels)
+                        .into_par_iter()
+                        .map(|m| {
+                            let start = m * MORSEL_SIZE;
+                            let end = (start + MORSEL_SIZE).min(n);
+                            let mut local = Vec::new();
+                            eval_slice(start, end, &mut local);
+                            local
+                        })
+                        .collect();
+                    let total: usize = chunks.iter().map(Vec::len).sum();
+                    let mut merged = Vec::with_capacity(total);
+                    for ch in chunks {
+                        merged.extend(ch);
+                    }
+                    merged
+                } else {
+                    let mut local = Vec::new();
+                    eval_slice(0, n, &mut local);
+                    local
+                }
+            };
+
+        if let (Column::I64(c) | Column::Timestamp(_, c), Some(ti)) = (col, target_i64)
+            && c.validity.is_none()
+            && matches!(
+                op,
+                CmpOp::Eq | CmpOp::Ne | CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge
+            )
+        {
+            let vals = c.values.as_slice();
+            let indices = match op {
+                CmpOp::Eq => fast_morsel_filter(&|s, e, out| {
+                    for (i, &v) in vals[s..e].iter().enumerate() {
+                        if v == ti {
+                            out.push(s + i);
+                        }
+                    }
+                }),
+                CmpOp::Ne => fast_morsel_filter(&|s, e, out| {
+                    for (i, &v) in vals[s..e].iter().enumerate() {
+                        if v != ti {
+                            out.push(s + i);
+                        }
+                    }
+                }),
+                CmpOp::Lt => fast_morsel_filter(&|s, e, out| {
+                    for (i, &v) in vals[s..e].iter().enumerate() {
+                        if v < ti {
+                            out.push(s + i);
+                        }
+                    }
+                }),
+                CmpOp::Le => fast_morsel_filter(&|s, e, out| {
+                    for (i, &v) in vals[s..e].iter().enumerate() {
+                        if v <= ti {
+                            out.push(s + i);
+                        }
+                    }
+                }),
+                CmpOp::Gt => fast_morsel_filter(&|s, e, out| {
+                    for (i, &v) in vals[s..e].iter().enumerate() {
+                        if v > ti {
+                            out.push(s + i);
+                        }
+                    }
+                }),
+                CmpOp::Ge => fast_morsel_filter(&|s, e, out| {
+                    for (i, &v) in vals[s..e].iter().enumerate() {
+                        if v >= ti {
+                            out.push(s + i);
+                        }
+                    }
+                }),
+                _ => unreachable!(),
+            };
+            return Ok(self.take_rows(&indices));
+        }
+
+        if let (Column::F64(c), Some(tf)) = (col, target_f64)
+            && c.validity.is_none()
+            && !tf.is_nan()
+            && matches!(
+                op,
+                CmpOp::Eq | CmpOp::Ne | CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge
+            )
+        {
+            let vals = c.values.as_slice();
+            let indices = match op {
+                CmpOp::Eq => fast_morsel_filter(&|s, e, out| {
+                    for (i, &v) in vals[s..e].iter().enumerate() {
+                        if v == tf {
+                            out.push(s + i);
+                        }
+                    }
+                }),
+                CmpOp::Ne => fast_morsel_filter(&|s, e, out| {
+                    for (i, &v) in vals[s..e].iter().enumerate() {
+                        if v != tf {
+                            out.push(s + i);
+                        }
+                    }
+                }),
+                CmpOp::Lt => fast_morsel_filter(&|s, e, out| {
+                    for (i, &v) in vals[s..e].iter().enumerate() {
+                        if v < tf {
+                            out.push(s + i);
+                        }
+                    }
+                }),
+                CmpOp::Le => fast_morsel_filter(&|s, e, out| {
+                    for (i, &v) in vals[s..e].iter().enumerate() {
+                        if v <= tf {
+                            out.push(s + i);
+                        }
+                    }
+                }),
+                CmpOp::Gt => fast_morsel_filter(&|s, e, out| {
+                    for (i, &v) in vals[s..e].iter().enumerate() {
+                        if v > tf {
+                            out.push(s + i);
+                        }
+                    }
+                }),
+                CmpOp::Ge => fast_morsel_filter(&|s, e, out| {
+                    for (i, &v) in vals[s..e].iter().enumerate() {
+                        if v >= tf {
+                            out.push(s + i);
+                        }
+                    }
+                }),
+                _ => unreachable!(),
+            };
+            return Ok(self.take_rows(&indices));
+        }
 
         let eval_row = |row: usize| -> bool {
             match op {

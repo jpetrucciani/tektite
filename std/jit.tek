@@ -1,0 +1,299 @@
+//! std::jit — Opt-In Embeddable Cranelift JIT Compiler Runtime.
+//!
+//! Lets Tektite interpreters, VMs, query engines, and DSLs compile hot loops and
+//! functions at runtime directly to native x86_64 / ARM64 machine code with
+//! W^X executable slabs, Braun-et-al. automatic SSA construction (`var_*`),
+//! direct pointer loads/stores, and 64-bit indirect calls to compiled Tektite
+//! helper functions.
+//!
+//! Zero bloat: `libtektite_jit_rt.a` is linked ONLY when a program uses `std::jit` / `jit_*`.
+
+// Value / return type codes
+pub const TY_VOID: i64 = 0
+pub const TY_I64: i64 = 1
+pub const TY_F64: i64 = 2
+
+// Integer binary op codes (`jit::ibinop`)
+pub const IBIN_ADD: i64 = 0
+pub const IBIN_SUB: i64 = 1
+pub const IBIN_MUL: i64 = 2
+pub const IBIN_SDIV: i64 = 3
+pub const IBIN_SREM: i64 = 4
+pub const IBIN_UDIV: i64 = 5
+pub const IBIN_UREM: i64 = 6
+pub const IBIN_AND: i64 = 7
+pub const IBIN_OR: i64 = 8
+pub const IBIN_XOR: i64 = 9
+pub const IBIN_SHL: i64 = 10
+pub const IBIN_SSHR: i64 = 11
+pub const IBIN_USHR: i64 = 12
+
+// Float binary op codes (`jit::fbinop`)
+pub const FBIN_ADD: i64 = 0
+pub const FBIN_SUB: i64 = 1
+pub const FBIN_MUL: i64 = 2
+pub const FBIN_DIV: i64 = 3
+pub const FBIN_MIN: i64 = 4
+pub const FBIN_MAX: i64 = 5
+
+// Float unary op codes (`jit::funary`)
+pub const FUNARY_NEG: i64 = 0
+pub const FUNARY_ABS: i64 = 1
+pub const FUNARY_SQRT: i64 = 2
+pub const FUNARY_FLOOR: i64 = 3
+pub const FUNARY_CEIL: i64 = 4
+pub const FUNARY_TRUNC: i64 = 5
+
+// Integer comparison codes (`jit::icmp`)
+pub const CC_EQ: i64 = 0
+pub const CC_NE: i64 = 1
+pub const CC_SLT: i64 = 2
+pub const CC_SLE: i64 = 3
+pub const CC_SGT: i64 = 4
+pub const CC_SGE: i64 = 5
+pub const CC_ULT: i64 = 6
+pub const CC_ULE: i64 = 7
+pub const CC_UGT: i64 = 8
+pub const CC_UGE: i64 = 9
+
+// Float comparison codes (`jit::fcmp`)
+pub const FCC_EQ: i64 = 0
+pub const FCC_NE: i64 = 1
+pub const FCC_LT: i64 = 2
+pub const FCC_LE: i64 = 3
+pub const FCC_GT: i64 = 4
+pub const FCC_GE: i64 = 5
+
+// Cast / bitcast op codes (`jit::cast`)
+pub const CAST_I64_TO_F64: i64 = 0
+pub const CAST_F64_TO_I64: i64 = 1
+pub const CAST_BITCAST_I64_TO_F64: i64 = 2
+pub const CAST_BITCAST_F64_TO_I64: i64 = 3
+
+// Memory load/store width codes (`jit::load` / `jit::store`)
+pub const MEM_I64: i64 = 0
+pub const MEM_F64: i64 = 1
+pub const MEM_I32: i64 = 2
+pub const MEM_U32: i64 = 3
+pub const MEM_U8: i64 = 4
+pub const MEM_I8: i64 = 5
+
+/// Returns `1` on native targets where Cranelift JIT is available, `0` on `wasm32`.
+pub fn available() -> i64 {
+    return jit_available()
+}
+
+/// Create a new JIT compilation context (`opt_speed != 0` enables Cranelift `speed` optimizations).
+pub fn ctx_new(opt_speed: i64) -> i64 {
+    return jit_ctx_new(opt_speed)
+}
+
+/// Free a JIT context and unmap all executable code slabs owned by it.
+pub fn ctx_free(ctx: i64) -> i64 {
+    return jit_ctx_free(ctx)
+}
+
+/// Return the last compilation error string on `ctx` (or `""`).
+pub fn last_error(ctx: i64) -> Str {
+    return jit_last_error(ctx)
+}
+
+/// Begin building a JIT function taking `nparams` (`0..=8`) `i64` parameters and returning `ret_ty`.
+pub fn fn_begin(ctx: i64, nparams: i64, ret_ty: i64) -> i64 {
+    return jit_fn_begin(ctx, nparams, ret_ty)
+}
+
+/// Begin building a JIT function with mixed `i64`/`f64` parameter types packed 2 bits per param
+/// (`(param_types_bits >> (i * 2)) & 3` where `1 = TY_I64`, `2 = TY_F64`).
+pub fn fn_begin_sig(ctx: i64, param_types_bits: i64, nparams: i64, ret_ty: i64) -> i64 {
+    return jit_fn_begin_sig(ctx, param_types_bits, nparams, ret_ty)
+}
+
+/// Compile and finalize the active function into an executable W^X slab, returning `fn_id > 0`.
+pub fn fn_finalize(ctx: i64) -> i64 {
+    return jit_fn_finalize(ctx)
+}
+
+/// Return the raw executable function pointer address for `fn_id`.
+pub fn fn_addr(ctx: i64, fn_id: i64) -> i64 {
+    return jit_fn_addr(ctx, fn_id)
+}
+
+pub fn block_new(ctx: i64) -> i64 {
+    return jit_block_new(ctx)
+}
+
+pub fn block_switch(ctx: i64, bb: i64) -> i64 {
+    return jit_block_switch(ctx, bb)
+}
+
+pub fn block_seal(ctx: i64, bb: i64) -> i64 {
+    return jit_block_seal(ctx, bb)
+}
+
+pub fn seal_all(ctx: i64) -> i64 {
+    return jit_seal_all(ctx)
+}
+
+pub fn param(ctx: i64, idx: i64) -> i64 {
+    return jit_param(ctx, idx)
+}
+
+pub fn var_new(ctx: i64, ty: i64) -> i64 {
+    return jit_var_new(ctx, ty)
+}
+
+pub fn var_def(ctx: i64, var_id: i64, val: i64) -> i64 {
+    return jit_var_def(ctx, var_id, val)
+}
+
+pub fn var_use(ctx: i64, var_id: i64) -> i64 {
+    return jit_var_use(ctx, var_id)
+}
+
+pub fn iconst(ctx: i64, imm: i64) -> i64 {
+    return jit_iconst(ctx, imm)
+}
+
+pub fn fconst(ctx: i64, imm: f64) -> i64 {
+    return jit_fconst(ctx, imm)
+}
+
+pub fn ibinop(ctx: i64, op: i64, lhs: i64, rhs: i64) -> i64 {
+    return jit_ibinop(ctx, op, lhs, rhs)
+}
+
+pub fn fbinop(ctx: i64, op: i64, lhs: i64, rhs: i64) -> i64 {
+    return jit_fbinop(ctx, op, lhs, rhs)
+}
+
+pub fn funary(ctx: i64, op: i64, x: i64) -> i64 {
+    return jit_funary(ctx, op, x)
+}
+
+pub fn icmp(ctx: i64, cc: i64, lhs: i64, rhs: i64) -> i64 {
+    return jit_icmp(ctx, cc, lhs, rhs)
+}
+
+pub fn fcmp(ctx: i64, fcc: i64, lhs: i64, rhs: i64) -> i64 {
+    return jit_fcmp(ctx, fcc, lhs, rhs)
+}
+
+pub fn cast(ctx: i64, op: i64, x: i64) -> i64 {
+    return jit_cast(ctx, op, x)
+}
+
+pub fn select(ctx: i64, cond: i64, tval: i64, fval: i64) -> i64 {
+    return jit_select(ctx, cond, tval, fval)
+}
+
+pub fn load(ctx: i64, mem_ty: i64, base_ptr: i64, offset: i64) -> i64 {
+    return jit_load(ctx, mem_ty, base_ptr, offset)
+}
+
+pub fn store(ctx: i64, mem_ty: i64, base_ptr: i64, offset: i64, val: i64) -> i64 {
+    return jit_store(ctx, mem_ty, base_ptr, offset, val)
+}
+
+pub fn jump(ctx: i64, target_bb: i64) -> i64 {
+    return jit_jump(ctx, target_bb)
+}
+
+pub fn brif(ctx: i64, cond: i64, then_bb: i64, else_bb: i64) -> i64 {
+    return jit_brif(ctx, cond, then_bb, else_bb)
+}
+
+pub fn call_helper0(ctx: i64, fn_addr: i64, ret_ty: i64) -> i64 {
+    return jit_call_helper0(ctx, fn_addr, ret_ty)
+}
+
+pub fn call_helper1(ctx: i64, fn_addr: i64, ret_ty: i64, a0: i64) -> i64 {
+    return jit_call_helper1(ctx, fn_addr, ret_ty, a0)
+}
+
+pub fn call_helper2(ctx: i64, fn_addr: i64, ret_ty: i64, a0: i64, a1: i64) -> i64 {
+    return jit_call_helper2(ctx, fn_addr, ret_ty, a0, a1)
+}
+
+pub fn call_helper3(ctx: i64, fn_addr: i64, ret_ty: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    return jit_call_helper3(ctx, fn_addr, ret_ty, a0, a1, a2)
+}
+
+pub fn call_helper4(
+    ctx: i64,
+    fn_addr: i64,
+    ret_ty: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+) -> i64 {
+    return jit_call_helper4(ctx, fn_addr, ret_ty, a0, a1, a2, a3)
+}
+
+pub fn call_helper6(
+    ctx: i64,
+    fn_addr: i64,
+    ret_ty: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+    a5: i64,
+) -> i64 {
+    return jit_call_helper6(ctx, fn_addr, ret_ty, a0, a1, a2, a3, a4, a5)
+}
+
+pub fn ret(ctx: i64, val: i64) -> i64 {
+    return jit_ret(ctx, val)
+}
+
+pub fn ret_void(ctx: i64) -> i64 {
+    return jit_ret_void(ctx)
+}
+
+pub fn call0(ctx: i64, fn_id: i64) -> i64 {
+    return jit_call0(ctx, fn_id)
+}
+
+pub fn call1(ctx: i64, fn_id: i64, a0: i64) -> i64 {
+    return jit_call1(ctx, fn_id, a0)
+}
+
+pub fn call2(ctx: i64, fn_id: i64, a0: i64, a1: i64) -> i64 {
+    return jit_call2(ctx, fn_id, a0, a1)
+}
+
+pub fn call3(ctx: i64, fn_id: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    return jit_call3(ctx, fn_id, a0, a1, a2)
+}
+
+pub fn call4(ctx: i64, fn_id: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    return jit_call4(ctx, fn_id, a0, a1, a2, a3)
+}
+
+pub fn call6(
+    ctx: i64,
+    fn_id: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+    a5: i64,
+) -> i64 {
+    return jit_call6(ctx, fn_id, a0, a1, a2, a3, a4, a5)
+}
+
+pub fn call_f64_1(ctx: i64, fn_id: i64, a0: f64) -> f64 {
+    return jit_call_f64_1(ctx, fn_id, a0)
+}
+
+pub fn call_f64_2(ctx: i64, fn_id: i64, a0: f64, a1: f64) -> f64 {
+    return jit_call_f64_2(ctx, fn_id, a0, a1)
+}
+
+pub fn call_ptr(ctx: i64, fn_id: i64, args_ptr: i64) -> i64 {
+    return jit_call_ptr(ctx, fn_id, args_ptr)
+}

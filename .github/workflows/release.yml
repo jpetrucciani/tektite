@@ -104,7 +104,7 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy -p tektite-runtime-core --features "c_abi,tls" --all-targets --locked -- -D warnings
-          cargo build --locked -p tektite-runtime
+          cargo build --locked -p tektite-runtime -p tektite-jit-rt
           cargo build --profile release-core --locked --features "c_abi,tls" -p tektite-runtime-core
           cargo nextest run --profile ci --workspace --locked
           npm install --no-save --prefix "${RUNNER_TEMP}/npm-global" everystate@0.4.12
@@ -273,7 +273,7 @@ jobs:
             EXTRA_FLAGS="-C target-feature=+crt-static"
           fi
           RUSTFLAGS="${EXTRA_FLAGS}" \
-            cargo build --profile dist --locked --target "${TARGET}" -p tektite-runtime -p tektite-cli
+            cargo build --profile dist --locked --target "${TARGET}" -p tektite-runtime -p tektite-jit-rt -p tektite-cli
           # Also build host `tektite-runtime-core` with `c_abi` (plus `tls` on Unix)
           CORE_FEATURES="c_abi,tls"
           if [[ "${IS_WINDOWS}" == "true" ]]; then
@@ -299,6 +299,7 @@ jobs:
           fi
           BIN="target/${TARGET}/dist/tektite${EXE_EXT}"
           RTLIB="target/${TARGET}/dist/libtektite_runtime.a"
+          JITLIB="target/${TARGET}/dist/libtektite_jit_rt.a"
           CORELIB="target/${TARGET}/dist/libtektite_runtime_core.a"
           ARCHIVE="tektite-${TAG}-${TARGET}"
           STAGE="dist/${ARCHIVE}"
@@ -319,6 +320,11 @@ jobs:
             cp "${RTLIB}" "${STAGE}/lib/libtektite_runtime.a"
           elif [[ -f "target/${TARGET}/dist/tektite_runtime.lib" ]]; then
             cp "target/${TARGET}/dist/tektite_runtime.lib" "${STAGE}/lib/tektite_runtime.lib"
+          fi
+          if [[ -f "${JITLIB}" ]]; then
+            cp "${JITLIB}" "${STAGE}/lib/libtektite_jit_rt.a"
+          elif [[ -f "target/${TARGET}/dist/tektite_jit_rt.lib" ]]; then
+            cp "target/${TARGET}/dist/tektite_jit_rt.lib" "${STAGE}/lib/tektite_jit_rt.lib"
           fi
           if [[ -f "${CORELIB}" ]]; then
             cp "${CORELIB}" "${STAGE}/lib/libtektite_runtime_core.a"

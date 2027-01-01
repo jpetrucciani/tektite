@@ -2750,6 +2750,327 @@ pub extern "C" fn tk_rt_df_col_str(tbl_id: i64, col_id: i64, row: i64) -> i64 {
     insert_str(s)
 }
 
+fn df_set_or_push_col(tbl_id: i64, name: String, col: crate::arrow_df::Column) -> i64 {
+    let n = col.len() as i64;
+    let Ok(mut map) = df_tables().write() else {
+        return -1;
+    };
+    let Some(arc) = map.get_mut(&tbl_id) else {
+        return -1;
+    };
+    let tbl = std::sync::Arc::make_mut(arc);
+    if let Some((_, existing)) = tbl.columns.iter_mut().find(|(cn, _)| *cn == name) {
+        *existing = col;
+    } else {
+        tbl.columns.push((name, col));
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_new_empty() -> i64 {
+    insert_df(crate::arrow_df::ColumnarTable::default())
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` readable `i64` elements when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_df_add_col_i64_raw(
+    tbl_id: i64,
+    name_id: i64,
+    ptr: *const i64,
+    len: i64,
+) -> i64 {
+    if len < 0 || (len > 0 && ptr.is_null()) {
+        return -1;
+    }
+    let name = get_str_cloned(name_id).unwrap_or_default();
+    let vals = if len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: Caller verified `ptr` has `len` readable `i64` words.
+        unsafe { std::slice::from_raw_parts(ptr, len as usize) }.to_vec()
+    };
+    df_set_or_push_col(
+        tbl_id,
+        name,
+        crate::arrow_df::Column::I64(crate::arrow_df::NumericColumn::from_non_null(vals)),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_add_col_i64_arr(
+    tbl_id: i64,
+    name_id: i64,
+    arr_h: i64,
+    off: i64,
+    len: i64,
+) -> i64 {
+    if off < 0 || len < 0 {
+        return -1;
+    }
+    let vals = {
+        let Ok(tbl) = arr_table().lock() else {
+            return -1;
+        };
+        let Some(v) = tbl.get(&arr_h) else {
+            return -1;
+        };
+        let start = (off as usize).min(v.len());
+        let n = (len as usize).min(v.len() - start);
+        v[start..start + n].to_vec()
+    };
+    let name = get_str_cloned(name_id).unwrap_or_default();
+    df_set_or_push_col(
+        tbl_id,
+        name,
+        crate::arrow_df::Column::I64(crate::arrow_df::NumericColumn::from_non_null(vals)),
+    )
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` readable `i64` IEEE-754 f64-bit words when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_df_add_col_f64_raw(
+    tbl_id: i64,
+    name_id: i64,
+    ptr: *const i64,
+    len: i64,
+) -> i64 {
+    if len < 0 || (len > 0 && ptr.is_null()) {
+        return -1;
+    }
+    let name = get_str_cloned(name_id).unwrap_or_default();
+    let vals = if len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: `i64` and `f64` have identical 8-byte size/alignment; caller verified `len`.
+        let raw = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+        let mut out = vec![0.0_f64; raw.len()];
+        unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr().cast::<f64>(), out.as_mut_ptr(), raw.len());
+        }
+        out
+    };
+    df_set_or_push_col(
+        tbl_id,
+        name,
+        crate::arrow_df::Column::F64(crate::arrow_df::NumericColumn::from_non_null(vals)),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_add_col_f64_arr(
+    tbl_id: i64,
+    name_id: i64,
+    arr_h: i64,
+    off: i64,
+    len: i64,
+) -> i64 {
+    if off < 0 || len < 0 {
+        return -1;
+    }
+    let vals: Vec<f64> = {
+        let Ok(tbl) = arr_table().lock() else {
+            return -1;
+        };
+        let Some(v) = tbl.get(&arr_h) else {
+            return -1;
+        };
+        let start = (off as usize).min(v.len());
+        let n = (len as usize).min(v.len() - start);
+        v[start..start + n]
+            .iter()
+            .map(|&bits| f64::from_bits(bits as u64))
+            .collect()
+    };
+    let name = get_str_cloned(name_id).unwrap_or_default();
+    df_set_or_push_col(
+        tbl_id,
+        name,
+        crate::arrow_df::Column::F64(crate::arrow_df::NumericColumn::from_non_null(vals)),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_add_col_str_svec(tbl_id: i64, name_id: i64, svec_id: i64) -> i64 {
+    let name = get_str_cloned(name_id).unwrap_or_default();
+    let items = svec_to_vec(svec_id);
+    let mut col = crate::arrow_df::Utf8ViewColumn::new(false);
+    col.views.reserve(items.len());
+    for s in &items {
+        col.push(s);
+    }
+    df_set_or_push_col(tbl_id, name, crate::arrow_df::Column::Str(col))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_col_idx(tbl_id: i64, name_id: i64) -> i64 {
+    let Some(tbl) = get_df(tbl_id) else {
+        return -1;
+    };
+    let name = get_str_cloned(name_id).unwrap_or_default();
+    tbl.columns
+        .iter()
+        .position(|(cn, _)| *cn == name)
+        .map_or(-1, |i| i as i64)
+}
+
+fn df_extract_col_i64_into(col: &crate::arrow_df::Column, dst: &mut [i64]) {
+    let n = dst.len();
+    match col {
+        crate::arrow_df::Column::I64(c) if c.validity.is_none() => {
+            dst.copy_from_slice(&c.values[..n]);
+        }
+        crate::arrow_df::Column::I32(c) if c.validity.is_none() => {
+            for (d, &v) in dst.iter_mut().zip(c.values[..n].iter()) {
+                *d = i64::from(v);
+            }
+        }
+        _ => {
+            for (i, d) in dst.iter_mut().enumerate() {
+                *d = col.get_i64(i).unwrap_or(0);
+            }
+        }
+    }
+}
+
+fn df_extract_col_f64_bits_into(col: &crate::arrow_df::Column, dst: &mut [i64]) {
+    let n = dst.len();
+    match col {
+        crate::arrow_df::Column::F64(c) if c.validity.is_none() => {
+            // SAFETY: `f64` and `i64` have identical size (8 bytes) and `c.values.len() >= n`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(c.values.as_ptr().cast::<i64>(), dst.as_mut_ptr(), n);
+            }
+        }
+        crate::arrow_df::Column::F32(c) if c.validity.is_none() => {
+            for (d, &v) in dst.iter_mut().zip(c.values[..n].iter()) {
+                *d = f64::from(v).to_bits() as i64;
+            }
+        }
+        crate::arrow_df::Column::I64(c) if c.validity.is_none() => {
+            for (d, &v) in dst.iter_mut().zip(c.values[..n].iter()) {
+                *d = (v as f64).to_bits() as i64;
+            }
+        }
+        _ => {
+            let nan_bits = f64::NAN.to_bits() as i64;
+            for (i, d) in dst.iter_mut().enumerate() {
+                *d = col.get_f64(i).map_or(nan_bits, |v| v.to_bits() as i64);
+            }
+        }
+    }
+}
+
+/// # Safety
+/// `dst_ptr` must be valid for `cap` writable `i64` elements when `cap > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_df_col_to_arr_i64_raw(
+    tbl_id: i64,
+    col_idx: i64,
+    dst_ptr: *mut i64,
+    cap: i64,
+) -> i64 {
+    if col_idx < 0 || cap < 0 {
+        return -1;
+    }
+    let Some(tbl) = get_df(tbl_id) else {
+        return -1;
+    };
+    let Some((_, col)) = tbl.columns.get(col_idx as usize) else {
+        return -1;
+    };
+    let n = col.len();
+    if n == 0 {
+        return 0;
+    }
+    if dst_ptr.is_null() || (cap as usize) < n {
+        return n as i64;
+    }
+    // SAFETY: Caller verified `dst_ptr` has capacity `>= n`.
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, n) };
+    df_extract_col_i64_into(col, dst);
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_col_to_arr_i64(tbl_id: i64, col_idx: i64, dst_arr: i64) -> i64 {
+    if col_idx < 0 {
+        return -1;
+    }
+    let Some(tbl) = get_df(tbl_id) else {
+        return -1;
+    };
+    let Some((_, col)) = tbl.columns.get(col_idx as usize) else {
+        return -1;
+    };
+    let n = col.len();
+    let Ok(mut at) = arr_table().lock() else {
+        return -1;
+    };
+    let Some(v) = at.get_mut(&dst_arr) else {
+        return -1;
+    };
+    v.resize(n, 0);
+    df_extract_col_i64_into(col, &mut v[..n]);
+    n as i64
+}
+
+/// # Safety
+/// `dst_ptr` must be valid for `cap` writable `i64` elements when `cap > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_df_col_to_arr_f64_raw(
+    tbl_id: i64,
+    col_idx: i64,
+    dst_ptr: *mut i64,
+    cap: i64,
+) -> i64 {
+    if col_idx < 0 || cap < 0 {
+        return -1;
+    }
+    let Some(tbl) = get_df(tbl_id) else {
+        return -1;
+    };
+    let Some((_, col)) = tbl.columns.get(col_idx as usize) else {
+        return -1;
+    };
+    let n = col.len();
+    if n == 0 {
+        return 0;
+    }
+    if dst_ptr.is_null() || (cap as usize) < n {
+        return n as i64;
+    }
+    // SAFETY: Caller verified `dst_ptr` has capacity `>= n`.
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, n) };
+    df_extract_col_f64_bits_into(col, dst);
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_df_col_to_arr_f64(tbl_id: i64, col_idx: i64, dst_arr: i64) -> i64 {
+    if col_idx < 0 {
+        return -1;
+    }
+    let Some(tbl) = get_df(tbl_id) else {
+        return -1;
+    };
+    let Some((_, col)) = tbl.columns.get(col_idx as usize) else {
+        return -1;
+    };
+    let n = col.len();
+    let Ok(mut at) = arr_table().lock() else {
+        return -1;
+    };
+    let Some(v) = at.get_mut(&dst_arr) else {
+        return -1;
+    };
+    v.resize(n, 0);
+    df_extract_col_f64_bits_into(col, &mut v[..n]);
+    n as i64
+}
+
 /// Serialize a key-value integer pair into compact JSON `{"<key>":<val>}` (`derive(Json)` helper).
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_json_kv_i64(key_id: i64, val: i64) -> i64 {
@@ -9540,6 +9861,1598 @@ pub extern "C" fn tk_rt_arr_ptr(h: i64) -> i64 {
         .ok()
         .and_then(|t| t.get(&h).map(|v| v.as_ptr() as i64))
         .unwrap_or(0)
+}
+
+/// # Safety
+/// Caller must guarantee `ptr` points to a valid live `i64` allocation with `idx` in bounds.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_ptr_get(ptr: i64, idx: i64) -> i64 {
+    unsafe { *(ptr as *const i64).offset(idx as isize) }
+}
+
+/// # Safety
+/// Caller must guarantee `ptr` points to a valid live writable `i64` allocation with `idx` in bounds.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_ptr_set(ptr: i64, idx: i64, val: i64) -> i64 {
+    unsafe { *(ptr as *mut i64).offset(idx as isize) = val };
+    0
+}
+
+/// # Safety
+/// Caller must guarantee `ptr` points to a valid live `u8` allocation with `idx` in bounds.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_ptr_get_u8(ptr: i64, idx: i64) -> i64 {
+    i64::from(unsafe { *(ptr as *const u8).offset(idx as isize) })
+}
+
+/// # Safety
+/// Caller must guarantee `ptr` points to a valid live writable `u8` allocation with `idx` in bounds.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_ptr_set_u8(ptr: i64, idx: i64, val: i64) -> i64 {
+    unsafe { *(ptr as *mut u8).offset(idx as isize) = val as u8 };
+    0
+}
+
+/// # Safety
+/// Caller must guarantee `ptr` points to a valid live `f64` allocation with `idx` in bounds.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_ptr_get_f64(ptr: i64, idx: i64) -> f64 {
+    unsafe { *(ptr as *const f64).offset(idx as isize) }
+}
+
+/// # Safety
+/// Caller must guarantee `ptr` points to a valid live writable `f64` allocation with `idx` in bounds.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_ptr_set_f64(ptr: i64, idx: i64, val: f64) -> i64 {
+    unsafe { *(ptr as *mut f64).offset(idx as isize) = val };
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_to_lower(h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = buf_table().lock() else {
+        return 0;
+    };
+    let Some(v) = tbl.get_mut(&h) else {
+        return 0;
+    };
+    let st = (off as usize).min(v.len());
+    let n = (len as usize).min(v.len() - st);
+    v[st..st + n].make_ascii_lowercase();
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_to_upper(h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = buf_table().lock() else {
+        return 0;
+    };
+    let Some(v) = tbl.get_mut(&h) else {
+        return 0;
+    };
+    let st = (off as usize).min(v.len());
+    let n = (len as usize).min(v.len() - st);
+    v[st..st + n].make_ascii_uppercase();
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_xor_mask(h: i64, off: i64, len: i64, mask_u32: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = buf_table().lock() else {
+        return 0;
+    };
+    let Some(v) = tbl.get_mut(&h) else {
+        return 0;
+    };
+    let st = (off as usize).min(v.len());
+    let n = (len as usize).min(v.len() - st);
+    let mb = (mask_u32 as u32).to_le_bytes();
+    for (i, b) in v[st..st + n].iter_mut().enumerate() {
+        *b ^= mb[i & 3];
+    }
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_is_ascii(h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len < 0 {
+        return 0;
+    }
+    let Ok(tbl) = buf_table().lock() else {
+        return 0;
+    };
+    let Some(v) = tbl.get(&h) else {
+        return 0;
+    };
+    if off as usize > v.len() {
+        return 0;
+    }
+    let st = off as usize;
+    let n = (len as usize).min(v.len() - st);
+    i64::from(v[st..st + n].is_ascii())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_utf8_validate(h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len < 0 {
+        return 0;
+    }
+    let Ok(tbl) = buf_table().lock() else {
+        return 0;
+    };
+    let Some(v) = tbl.get(&h) else {
+        return 0;
+    };
+    if off as usize > v.len() {
+        return 0;
+    }
+    let st = off as usize;
+    let n = (len as usize).min(v.len() - st);
+    i64::from(std::str::from_utf8(&v[st..st + n]).is_ok())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_sum_i64(h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let Some(v) = tbl.get(&h) else {
+        return 0;
+    };
+    let st = (off as usize).min(v.len());
+    let n = (len as usize).min(v.len() - st);
+    v[st..st + n]
+        .iter()
+        .fold(0i64, |acc, &x| acc.wrapping_add(x))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_min_i64(h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let Some(v) = tbl.get(&h) else {
+        return 0;
+    };
+    let st = (off as usize).min(v.len());
+    let n = (len as usize).min(v.len() - st);
+    v[st..st + n].iter().copied().min().unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_max_i64(h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let Some(v) = tbl.get(&h) else {
+        return 0;
+    };
+    let st = (off as usize).min(v.len());
+    let n = (len as usize).min(v.len() - st);
+    v[st..st + n].iter().copied().max().unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_sum_f64(h: i64, off: i64, len: i64) -> f64 {
+    if off < 0 || len <= 0 {
+        return 0.0;
+    }
+    let Ok(tbl) = arr_table().lock() else {
+        return 0.0;
+    };
+    let Some(v) = tbl.get(&h) else {
+        return 0.0;
+    };
+    let st = (off as usize).min(v.len());
+    let n = (len as usize).min(v.len() - st);
+    v[st..st + n]
+        .iter()
+        .map(|&bits| f64::from_bits(bits as u64))
+        .sum()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_axpy_f64(
+    yh: i64,
+    yoff: i64,
+    alpha: f64,
+    xh: i64,
+    xoff: i64,
+    len: i64,
+) -> i64 {
+    if yoff < 0 || xoff < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let Some(xv) = tbl.get(&xh).cloned() else {
+        return 0;
+    };
+    let Some(yv) = tbl.get_mut(&yh) else {
+        return 0;
+    };
+    let ys = (yoff as usize).min(yv.len());
+    let xs = (xoff as usize).min(xv.len());
+    let n = (len as usize).min(yv.len() - ys).min(xv.len() - xs);
+    for i in 0..n {
+        let y = f64::from_bits(yv[ys + i] as u64);
+        let x = f64::from_bits(xv[xs + i] as u64);
+        yv[ys + i] = (y + alpha * x).to_bits() as i64;
+    }
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_add_f64(
+    dh: i64,
+    doff: i64,
+    ah: i64,
+    aoff: i64,
+    bh: i64,
+    boff: i64,
+    len: i64,
+) -> i64 {
+    if doff < 0 || aoff < 0 || boff < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let (Some(av), Some(bv)) = (tbl.get(&ah).cloned(), tbl.get(&bh).cloned()) else {
+        return 0;
+    };
+    let Some(dv) = tbl.get_mut(&dh) else {
+        return 0;
+    };
+    let ds = (doff as usize).min(dv.len());
+    let as_ = (aoff as usize).min(av.len());
+    let bs = (boff as usize).min(bv.len());
+    let n = (len as usize)
+        .min(dv.len() - ds)
+        .min(av.len() - as_)
+        .min(bv.len() - bs);
+    for i in 0..n {
+        let r = f64::from_bits(av[as_ + i] as u64) + f64::from_bits(bv[bs + i] as u64);
+        dv[ds + i] = r.to_bits() as i64;
+    }
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_mul_f64(
+    dh: i64,
+    doff: i64,
+    ah: i64,
+    aoff: i64,
+    bh: i64,
+    boff: i64,
+    len: i64,
+) -> i64 {
+    if doff < 0 || aoff < 0 || boff < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let (Some(av), Some(bv)) = (tbl.get(&ah).cloned(), tbl.get(&bh).cloned()) else {
+        return 0;
+    };
+    let Some(dv) = tbl.get_mut(&dh) else {
+        return 0;
+    };
+    let ds = (doff as usize).min(dv.len());
+    let as_ = (aoff as usize).min(av.len());
+    let bs = (boff as usize).min(bv.len());
+    let n = (len as usize)
+        .min(dv.len() - ds)
+        .min(av.len() - as_)
+        .min(bv.len() - bs);
+    for i in 0..n {
+        let r = f64::from_bits(av[as_ + i] as u64) * f64::from_bits(bv[bs + i] as u64);
+        dv[ds + i] = r.to_bits() as i64;
+    }
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_matmul_f64(ch: i64, ah: i64, bh: i64, m: i64, k: i64, n: i64) -> i64 {
+    if m <= 0 || k <= 0 || n <= 0 {
+        return 0;
+    }
+    let (mu, ku, nu) = (m as usize, k as usize, n as usize);
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let (Some(av), Some(bv)) = (tbl.get(&ah).cloned(), tbl.get(&bh).cloned()) else {
+        return 0;
+    };
+    let Some(cv) = tbl.get_mut(&ch) else {
+        return 0;
+    };
+    if av.len() < mu * ku || bv.len() < ku * nu || cv.len() < mu * nu {
+        return 0;
+    }
+    let mut out = vec![0.0f64; mu * nu];
+    for i in 0..mu {
+        for p in 0..ku {
+            let aip = f64::from_bits(av[i * ku + p] as u64);
+            let b_row = &bv[p * nu..(p + 1) * nu];
+            let c_row = &mut out[i * nu..(i + 1) * nu];
+            for j in 0..nu {
+                c_row[j] += aip * f64::from_bits(b_row[j] as u64);
+            }
+        }
+    }
+    for (dst, &v) in cv.iter_mut().take(mu * nu).zip(out.iter()) {
+        *dst = v.to_bits() as i64;
+    }
+    (mu * nu) as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_buf_find_all_byte(
+    out_ah: i64,
+    bh: i64,
+    off: i64,
+    len: i64,
+    needle: i64,
+) -> i64 {
+    if off < 0 || len < 0 {
+        return 0;
+    }
+    let slice = {
+        let Ok(bt) = buf_table().lock() else {
+            return 0;
+        };
+        let Some(b) = bt.get(&bh) else {
+            return 0;
+        };
+        let start = (off as usize).min(b.len());
+        let end = (start + len as usize).min(b.len());
+        (start, b[start..end].to_vec())
+    };
+    let nd = needle as u8;
+    let mut hits = Vec::new();
+    for (idx, &byte) in slice.1.iter().enumerate() {
+        if byte == nd {
+            hits.push((slice.0 + idx) as i64);
+        }
+    }
+    let cnt = hits.len() as i64;
+    if let Ok(mut at) = arr_table().lock()
+        && let Some(out) = at.get_mut(&out_ah)
+    {
+        *out = hits;
+        return cnt;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_sub_f64(
+    dh: i64,
+    doff: i64,
+    ah: i64,
+    aoff: i64,
+    bh: i64,
+    boff: i64,
+    len: i64,
+) -> i64 {
+    if doff < 0 || aoff < 0 || boff < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let (Some(av), Some(bv)) = (tbl.get(&ah).cloned(), tbl.get(&bh).cloned()) else {
+        return 0;
+    };
+    let Some(dv) = tbl.get_mut(&dh) else {
+        return 0;
+    };
+    let (ds, as_, bs) = (
+        (doff as usize).min(dv.len()),
+        (aoff as usize).min(av.len()),
+        (boff as usize).min(bv.len()),
+    );
+    let n = (len as usize)
+        .min(dv.len() - ds)
+        .min(av.len() - as_)
+        .min(bv.len() - bs);
+    for i in 0..n {
+        let r = f64::from_bits(av[as_ + i] as u64) - f64::from_bits(bv[bs + i] as u64);
+        dv[ds + i] = r.to_bits() as i64;
+    }
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_div_f64(
+    dh: i64,
+    doff: i64,
+    ah: i64,
+    aoff: i64,
+    bh: i64,
+    boff: i64,
+    len: i64,
+) -> i64 {
+    if doff < 0 || aoff < 0 || boff < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let (Some(av), Some(bv)) = (tbl.get(&ah).cloned(), tbl.get(&bh).cloned()) else {
+        return 0;
+    };
+    let Some(dv) = tbl.get_mut(&dh) else {
+        return 0;
+    };
+    let (ds, as_, bs) = (
+        (doff as usize).min(dv.len()),
+        (aoff as usize).min(av.len()),
+        (boff as usize).min(bv.len()),
+    );
+    let n = (len as usize)
+        .min(dv.len() - ds)
+        .min(av.len() - as_)
+        .min(bv.len() - bs);
+    for i in 0..n {
+        let r = f64::from_bits(av[as_ + i] as u64) / f64::from_bits(bv[bs + i] as u64);
+        dv[ds + i] = r.to_bits() as i64;
+    }
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tk_rt_arr_fma_f64(
+    dh: i64,
+    doff: i64,
+    ah: i64,
+    aoff: i64,
+    bh: i64,
+    boff: i64,
+    ch: i64,
+    coff: i64,
+    len: i64,
+) -> i64 {
+    if doff < 0 || aoff < 0 || boff < 0 || coff < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let (Some(av), Some(bv), Some(cv)) = (
+        tbl.get(&ah).cloned(),
+        tbl.get(&bh).cloned(),
+        tbl.get(&ch).cloned(),
+    ) else {
+        return 0;
+    };
+    let Some(dv) = tbl.get_mut(&dh) else {
+        return 0;
+    };
+    let (ds, as_, bs, cs) = (
+        (doff as usize).min(dv.len()),
+        (aoff as usize).min(av.len()),
+        (boff as usize).min(bv.len()),
+        (coff as usize).min(cv.len()),
+    );
+    let n = (len as usize)
+        .min(dv.len() - ds)
+        .min(av.len() - as_)
+        .min(bv.len() - bs)
+        .min(cv.len() - cs);
+    for i in 0..n {
+        let r = f64::from_bits(av[as_ + i] as u64) * f64::from_bits(bv[bs + i] as u64)
+            + f64::from_bits(cv[cs + i] as u64);
+        dv[ds + i] = r.to_bits() as i64;
+    }
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_scale_f64(
+    dh: i64,
+    doff: i64,
+    ah: i64,
+    aoff: i64,
+    scalar: f64,
+    len: i64,
+) -> i64 {
+    if doff < 0 || aoff < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let Some(av) = tbl.get(&ah).cloned() else {
+        return 0;
+    };
+    let Some(dv) = tbl.get_mut(&dh) else {
+        return 0;
+    };
+    let (ds, as_) = ((doff as usize).min(dv.len()), (aoff as usize).min(av.len()));
+    let n = (len as usize).min(dv.len() - ds).min(av.len() - as_);
+    for i in 0..n {
+        let r = f64::from_bits(av[as_ + i] as u64) * scalar;
+        dv[ds + i] = r.to_bits() as i64;
+    }
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_add_scalar_f64(
+    dh: i64,
+    doff: i64,
+    ah: i64,
+    aoff: i64,
+    scalar: f64,
+    len: i64,
+) -> i64 {
+    if doff < 0 || aoff < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let Some(av) = tbl.get(&ah).cloned() else {
+        return 0;
+    };
+    let Some(dv) = tbl.get_mut(&dh) else {
+        return 0;
+    };
+    let (ds, as_) = ((doff as usize).min(dv.len()), (aoff as usize).min(av.len()));
+    let n = (len as usize).min(dv.len() - ds).min(av.len() - as_);
+    for i in 0..n {
+        let r = f64::from_bits(av[as_ + i] as u64) + scalar;
+        dv[ds + i] = r.to_bits() as i64;
+    }
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_min_f64(ah: i64, off: i64, len: i64) -> f64 {
+    if off < 0 || len <= 0 {
+        return 0.0;
+    }
+    let Ok(tbl) = arr_table().lock() else {
+        return 0.0;
+    };
+    let Some(av) = tbl.get(&ah) else {
+        return 0.0;
+    };
+    let start = (off as usize).min(av.len());
+    let n = (len as usize).min(av.len() - start);
+    if n == 0 {
+        return 0.0;
+    }
+    let mut best = f64::from_bits(av[start] as u64);
+    for &b in &av[start + 1..start + n] {
+        let v = f64::from_bits(b as u64);
+        if v < best {
+            best = v;
+        }
+    }
+    best
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_max_f64(ah: i64, off: i64, len: i64) -> f64 {
+    if off < 0 || len <= 0 {
+        return 0.0;
+    }
+    let Ok(tbl) = arr_table().lock() else {
+        return 0.0;
+    };
+    let Some(av) = tbl.get(&ah) else {
+        return 0.0;
+    };
+    let start = (off as usize).min(av.len());
+    let n = (len as usize).min(av.len() - start);
+    if n == 0 {
+        return 0.0;
+    }
+    let mut best = f64::from_bits(av[start] as u64);
+    for &b in &av[start + 1..start + n] {
+        let v = f64::from_bits(b as u64);
+        if v > best {
+            best = v;
+        }
+    }
+    best
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_unary_f64(
+    dh: i64,
+    doff: i64,
+    ah: i64,
+    aoff: i64,
+    len: i64,
+    op: i64,
+) -> i64 {
+    if doff < 0 || aoff < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let Some(av) = tbl.get(&ah).cloned() else {
+        return 0;
+    };
+    let Some(dv) = tbl.get_mut(&dh) else {
+        return 0;
+    };
+    let (ds, as_) = ((doff as usize).min(dv.len()), (aoff as usize).min(av.len()));
+    let n = (len as usize).min(dv.len() - ds).min(av.len() - as_);
+    for i in 0..n {
+        let x = f64::from_bits(av[as_ + i] as u64);
+        let r = match op {
+            0 => x.sqrt(),
+            1 => x.abs(),
+            2 => x.exp(),
+            3 => x.ln(),
+            4 => x.sin(),
+            5 => x.cos(),
+            6 => -x,
+            _ => return 0,
+        };
+        dv[ds + i] = r.to_bits() as i64;
+    }
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_filter_mask_f64(
+    mask_bh: i64,
+    ah: i64,
+    off: i64,
+    len: i64,
+    cmp_op: i64,
+    thresh: f64,
+) -> i64 {
+    if off < 0 || len < 0 {
+        return 0;
+    }
+    let vals = {
+        let Ok(at) = arr_table().lock() else {
+            return 0;
+        };
+        let Some(av) = at.get(&ah) else {
+            return 0;
+        };
+        let start = (off as usize).min(av.len());
+        let n = (len as usize).min(av.len() - start);
+        av[start..start + n].to_vec()
+    };
+    let mut mask = Vec::with_capacity(vals.len());
+    let mut cnt = 0i64;
+    for &b in &vals {
+        let v = f64::from_bits(b as u64);
+        let hit = match cmp_op {
+            0 => v == thresh,
+            1 => v != thresh,
+            2 => v < thresh,
+            3 => v <= thresh,
+            4 => v > thresh,
+            5 => v >= thresh,
+            _ => false,
+        };
+        let byte = u8::from(hit);
+        mask.push(byte);
+        cnt += i64::from(byte);
+    }
+    if let Ok(mut bt) = buf_table().lock()
+        && let Some(mb) = bt.get_mut(&mask_bh)
+    {
+        *mb = mask;
+        return cnt;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tk_rt_arr_gemm_f64(
+    ch: i64,
+    ah: i64,
+    bh: i64,
+    m: i64,
+    k: i64,
+    n: i64,
+    alpha: f64,
+    beta: f64,
+) -> i64 {
+    if m <= 0 || k <= 0 || n <= 0 {
+        return 0;
+    }
+    let (mu, ku, nu) = (m as usize, k as usize, n as usize);
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let (Some(av), Some(bv)) = (tbl.get(&ah).cloned(), tbl.get(&bh).cloned()) else {
+        return 0;
+    };
+    let Some(cv) = tbl.get_mut(&ch) else {
+        return 0;
+    };
+    if av.len() < mu * ku || bv.len() < ku * nu || cv.len() < mu * nu {
+        return 0;
+    }
+    let mut out: Vec<f64> = if beta == 0.0 {
+        vec![0.0; mu * nu]
+    } else {
+        cv.iter()
+            .take(mu * nu)
+            .map(|&b| f64::from_bits(b as u64) * beta)
+            .collect()
+    };
+    for i in 0..mu {
+        for p in 0..ku {
+            let aip = f64::from_bits(av[i * ku + p] as u64) * alpha;
+            let b_row = &bv[p * nu..(p + 1) * nu];
+            let c_row = &mut out[i * nu..(i + 1) * nu];
+            for j in 0..nu {
+                c_row[j] += aip * f64::from_bits(b_row[j] as u64);
+            }
+        }
+    }
+    for (dst, &v) in cv.iter_mut().take(mu * nu).zip(out.iter()) {
+        *dst = v.to_bits() as i64;
+    }
+    (mu * nu) as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_sort_f64(ah: i64, off: i64, len: i64, asc: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let Some(v) = tbl.get_mut(&ah) else {
+        return 0;
+    };
+    let start = (off as usize).min(v.len());
+    let n = (len as usize).min(v.len() - start);
+    if n <= 1 {
+        return n as i64;
+    }
+    let is_asc = asc != 0;
+    v[start..start + n].sort_by(|&a, &b| {
+        let ord = f64::from_bits(a as u64).total_cmp(&f64::from_bits(b as u64));
+        if is_asc { ord } else { ord.reverse() }
+    });
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_argsort_f64(out_ah: i64, ah: i64, off: i64, len: i64, asc: i64) -> i64 {
+    if off < 0 || len < 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let Some(av) = tbl.get(&ah).cloned() else {
+        return 0;
+    };
+    let start = (off as usize).min(av.len());
+    let n = (len as usize).min(av.len() - start);
+    let mut idx: Vec<i64> = (0..n as i64).collect();
+    let is_asc = asc != 0;
+    let slice = &av[start..start + n];
+    idx.sort_by(|&ia, &ib| {
+        let fa = f64::from_bits(slice[ia as usize] as u64);
+        let fb = f64::from_bits(slice[ib as usize] as u64);
+        let ord = fa.total_cmp(&fb);
+        if is_asc { ord } else { ord.reverse() }
+    });
+    if let Some(ov) = tbl.get_mut(&out_ah) {
+        *ov = idx;
+        return n as i64;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_take_f64(dst_ah: i64, src_ah: i64, idx_ah: i64, len: i64) -> i64 {
+    if len < 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let (Some(src), Some(idx)) = (tbl.get(&src_ah).cloned(), tbl.get(&idx_ah).cloned()) else {
+        return 0;
+    };
+    let n = (len as usize).min(idx.len());
+    let Some(dst) = tbl.get_mut(&dst_ah) else {
+        return 0;
+    };
+    if dst.len() < n {
+        dst.resize(n, 0);
+    }
+    for i in 0..n {
+        let j = idx[i];
+        dst[i] = if j >= 0 && (j as usize) < src.len() {
+            src[j as usize]
+        } else {
+            0
+        };
+    }
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_cmp_f64(dst_ah: i64, ah: i64, bh: i64, len: i64, cmp_op: i64) -> i64 {
+    if len < 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let (Some(av), Some(bv)) = (tbl.get(&ah).cloned(), tbl.get(&bh).cloned()) else {
+        return 0;
+    };
+    let n = (len as usize).min(av.len()).min(bv.len());
+    let Some(dst) = tbl.get_mut(&dst_ah) else {
+        return 0;
+    };
+    if dst.len() < n {
+        dst.resize(n, 0);
+    }
+    let one = 1.0_f64.to_bits() as i64;
+    let zero = 0.0_f64.to_bits() as i64;
+    let mut cnt = 0i64;
+    for i in 0..n {
+        let va = f64::from_bits(av[i] as u64);
+        let vb = f64::from_bits(bv[i] as u64);
+        let hit = match cmp_op {
+            0 => va == vb,
+            1 => va != vb,
+            2 => va < vb,
+            3 => va <= vb,
+            4 => va > vb,
+            5 => va >= vb,
+            _ => return 0,
+        };
+        dst[i] = if hit {
+            cnt += 1;
+            one
+        } else {
+            zero
+        };
+    }
+    cnt
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_arr_cmp_scalar_f64(
+    dst_ah: i64,
+    ah: i64,
+    scalar: f64,
+    len: i64,
+    cmp_op: i64,
+) -> i64 {
+    if len < 0 {
+        return 0;
+    }
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let Some(av) = tbl.get(&ah).cloned() else {
+        return 0;
+    };
+    let n = (len as usize).min(av.len());
+    let Some(dst) = tbl.get_mut(&dst_ah) else {
+        return 0;
+    };
+    if dst.len() < n {
+        dst.resize(n, 0);
+    }
+    let one = 1.0_f64.to_bits() as i64;
+    let zero = 0.0_f64.to_bits() as i64;
+    let mut cnt = 0i64;
+    for i in 0..n {
+        let va = f64::from_bits(av[i] as u64);
+        let hit = match cmp_op {
+            0 => va == scalar,
+            1 => va != scalar,
+            2 => va < scalar,
+            3 => va <= scalar,
+            4 => va > scalar,
+            5 => va >= scalar,
+            _ => return 0,
+        };
+        dst[i] = if hit {
+            cnt += 1;
+            one
+        } else {
+            zero
+        };
+    }
+    cnt
+}
+
+// ---------------------------------------------------------------------------
+// Generic GPU Compute Adapter (`std::gpu` — Vulkan 1.1+ / Rayon+SIMD CPU)
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_init() -> i64 {
+    crate::gpu_compute::gpu_init()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_free(dev: i64) -> i64 {
+    crate::gpu_compute::gpu_free(dev)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_device_name(dev: i64) -> i64 {
+    insert_str(crate::gpu_compute::gpu_device_name(dev))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_backend_name(dev: i64) -> i64 {
+    insert_str(crate::gpu_compute::gpu_backend_name(dev))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_is_hardware(dev: i64) -> i64 {
+    crate::gpu_compute::gpu_is_hardware(dev)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_buf_new(dev: i64, byte_len: i64) -> i64 {
+    if byte_len <= 0 {
+        return 0;
+    }
+    crate::gpu_compute::gpu_buf_new(dev, byte_len as usize)
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` readable `i64` elements when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_gpu_buf_from_arr_f32_raw(
+    dev: i64,
+    ptr: *const i64,
+    len: i64,
+) -> i64 {
+    if len <= 0 || ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller verified `ptr` and `len`.
+    let bits = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    crate::gpu_compute::gpu_buf_from_f64_bits_as_f32(dev, bits)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_buf_from_arr_f32(dev: i64, arr_h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return 0;
+    }
+    let slice = {
+        let Ok(tbl) = arr_table().lock() else {
+            return 0;
+        };
+        let Some(v) = tbl.get(&arr_h) else {
+            return 0;
+        };
+        let start = (off as usize).min(v.len());
+        let n = (len as usize).min(v.len() - start);
+        if n == 0 {
+            return 0;
+        }
+        v[start..start + n].to_vec()
+    };
+    crate::gpu_compute::gpu_buf_from_f64_bits_as_f32(dev, &slice)
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` readable bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_gpu_buf_from_bytes_raw(dev: i64, ptr: *const u8, len: i64) -> i64 {
+    if len <= 0 || ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller verified `ptr` and `len`.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    crate::gpu_compute::gpu_buf_from_bytes(dev, bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_buf_from_buf(dev: i64, buf_h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return 0;
+    }
+    let raw = {
+        let Ok(tbl) = buf_table().lock() else {
+            return 0;
+        };
+        let Some(b) = tbl.get(&buf_h) else {
+            return 0;
+        };
+        let start = (off as usize).min(b.len());
+        let n = (len as usize).min(b.len() - start);
+        if n == 0 {
+            return 0;
+        }
+        b[start..start + n].to_vec()
+    };
+    crate::gpu_compute::gpu_buf_from_bytes(dev, &raw)
+}
+
+/// # Safety
+/// `dst_ptr` must be valid for `len` writable `i64` elements when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_gpu_buf_read_to_arr_f32_raw(
+    _dev: i64,
+    gbuf: i64,
+    dst_ptr: *mut i64,
+    len: i64,
+) -> i64 {
+    if len <= 0 || dst_ptr.is_null() {
+        return 0;
+    }
+    let Some(bytes) = crate::gpu_compute::gpu_buf_read_bytes(gbuf) else {
+        return 0;
+    };
+    let n = (len as usize).min(bytes.len() / 4);
+    // SAFETY: Caller verified `dst_ptr` has capacity for `len >= n` `i64` elements.
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, n) };
+    for (i, slot) in dst.iter_mut().enumerate() {
+        let f = f32::from_ne_bytes([
+            bytes[i * 4],
+            bytes[i * 4 + 1],
+            bytes[i * 4 + 2],
+            bytes[i * 4 + 3],
+        ]);
+        *slot = f64::from(f).to_bits() as i64;
+    }
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_buf_read_to_arr_f32(
+    _dev: i64,
+    gbuf: i64,
+    dst_arr: i64,
+    off: i64,
+    len: i64,
+) -> i64 {
+    if off < 0 || len <= 0 {
+        return 0;
+    }
+    let Some(bytes) = crate::gpu_compute::gpu_buf_read_bytes(gbuf) else {
+        return 0;
+    };
+    let n = (len as usize).min(bytes.len() / 4);
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let Some(v) = tbl.get_mut(&dst_arr) else {
+        return 0;
+    };
+    let start = off as usize;
+    if v.len() < start + n {
+        v.resize(start + n, 0);
+    }
+    for i in 0..n {
+        let f = f32::from_ne_bytes([
+            bytes[i * 4],
+            bytes[i * 4 + 1],
+            bytes[i * 4 + 2],
+            bytes[i * 4 + 3],
+        ]);
+        v[start + i] = f64::from(f).to_bits() as i64;
+    }
+    n as i64
+}
+
+fn gpu_buf_from_arr_raw_words(dev: i64, arr_h: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return 0;
+    }
+    let raw: Vec<u8> = {
+        let Ok(tbl) = arr_table().lock() else {
+            return 0;
+        };
+        let Some(v) = tbl.get(&arr_h) else {
+            return 0;
+        };
+        let start = (off as usize).min(v.len());
+        let n = (len as usize).min(v.len() - start);
+        if n == 0 {
+            return 0;
+        }
+        let mut out = Vec::with_capacity(n * 8);
+        for &w in &v[start..start + n] {
+            out.extend_from_slice(&w.to_ne_bytes());
+        }
+        out
+    };
+    crate::gpu_compute::gpu_buf_from_bytes(dev, &raw)
+}
+
+fn gpu_buf_read_to_arr_raw_words(gbuf: i64, dst_arr: i64, off: i64, len: i64) -> i64 {
+    if off < 0 || len <= 0 {
+        return 0;
+    }
+    let Some(bytes) = crate::gpu_compute::gpu_buf_read_bytes(gbuf) else {
+        return 0;
+    };
+    let n = (len as usize).min(bytes.len() / 8);
+    let Ok(mut tbl) = arr_table().lock() else {
+        return 0;
+    };
+    let Some(v) = tbl.get_mut(&dst_arr) else {
+        return 0;
+    };
+    let start = off as usize;
+    if v.len() < start + n {
+        v.resize(start + n, 0);
+    }
+    for i in 0..n {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&bytes[i * 8..(i + 1) * 8]);
+        v[start + i] = i64::from_ne_bytes(b);
+    }
+    n as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_buf_from_arr_f64(dev: i64, arr_h: i64, off: i64, len: i64) -> i64 {
+    gpu_buf_from_arr_raw_words(dev, arr_h, off, len)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_buf_from_arr_u64(dev: i64, arr_h: i64, off: i64, len: i64) -> i64 {
+    gpu_buf_from_arr_raw_words(dev, arr_h, off, len)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_buf_read_to_arr_f64(
+    _dev: i64,
+    gbuf: i64,
+    dst_arr: i64,
+    off: i64,
+    len: i64,
+) -> i64 {
+    gpu_buf_read_to_arr_raw_words(gbuf, dst_arr, off, len)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_buf_read_to_arr_u64(
+    _dev: i64,
+    gbuf: i64,
+    dst_arr: i64,
+    off: i64,
+    len: i64,
+) -> i64 {
+    gpu_buf_read_to_arr_raw_words(gbuf, dst_arr, off, len)
+}
+
+/// # Safety
+/// If `dst_ptr` is non-null, it must be valid for `dst_cap` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_gpu_buf_read_raw(
+    _dev: i64,
+    gbuf: i64,
+    dst_ptr: *mut u8,
+    dst_cap: i64,
+) -> i64 {
+    let Some(bytes) = crate::gpu_compute::gpu_buf_read_bytes(gbuf) else {
+        return -1;
+    };
+    let need = bytes.len() as i64;
+    if !dst_ptr.is_null() && dst_cap >= need && need > 0 {
+        // SAFETY: Caller verified `dst_ptr` has capacity `dst_cap >= need`.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, bytes.len()) };
+    }
+    need
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_buf_read_to_buf(_dev: i64, gbuf: i64, dst_buf: i64) -> i64 {
+    let Some(bytes) = crate::gpu_compute::gpu_buf_read_bytes(gbuf) else {
+        return -1;
+    };
+    let Ok(mut tbl) = buf_table().lock() else {
+        return -1;
+    };
+    let Some(b) = tbl.get_mut(&dst_buf) else {
+        return -1;
+    };
+    b.extend_from_slice(&bytes);
+    bytes.len() as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_buf_free(gbuf: i64) -> i64 {
+    crate::gpu_compute::gpu_buf_free(gbuf)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_matmul_f32(
+    dev: i64,
+    c_buf: i64,
+    a_buf: i64,
+    b_buf: i64,
+    m: i64,
+    k: i64,
+    n: i64,
+) -> i64 {
+    if m <= 0 || k <= 0 || n <= 0 {
+        return 0;
+    }
+    crate::gpu_compute::gpu_matmul_f32(dev, c_buf, a_buf, b_buf, m as usize, k as usize, n as usize)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_dot_batch_f32(
+    dev: i64,
+    out_buf: i64,
+    q_buf: i64,
+    db_buf: i64,
+    n_q: i64,
+    n_v: i64,
+    dim: i64,
+) -> i64 {
+    if n_q <= 0 || n_v <= 0 || dim <= 0 {
+        return 0;
+    }
+    crate::gpu_compute::gpu_dot_batch_f32(
+        dev,
+        out_buf,
+        q_buf,
+        db_buf,
+        n_q as usize,
+        n_v as usize,
+        dim as usize,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_axpy_f32(dev: i64, y_buf: i64, alpha: f64, x_buf: i64, n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    crate::gpu_compute::gpu_axpy_f32(dev, y_buf, alpha as f32, x_buf, n as usize)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_elementwise_f32(
+    dev: i64,
+    out_buf: i64,
+    a_buf: i64,
+    b_buf: i64,
+    op: i64,
+    n: i64,
+) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    crate::gpu_compute::gpu_elementwise_f32(dev, out_buf, a_buf, b_buf, op, n as usize)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_reduce_sum_f32(_dev: i64, gbuf: i64, n: i64) -> f64 {
+    if n <= 0 {
+        return 0.0;
+    }
+    crate::gpu_compute::gpu_reduce_sum_f32(gbuf, n as usize)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_kernel_wgsl(dev: i64, wgsl_id: i64, _entry_id: i64) -> i64 {
+    let wgsl = get_str_cloned(wgsl_id).unwrap_or_default();
+    crate::gpu_compute::gpu_kernel_wgsl(dev, &wgsl)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_dispatch3(
+    dev: i64,
+    kernel: i64,
+    b0: i64,
+    b1: i64,
+    b2: i64,
+    n_elems: i64,
+) -> i64 {
+    if n_elems <= 0 {
+        return 0;
+    }
+    crate::gpu_compute::gpu_dispatch3(dev, kernel, b0, b1, b2, n_elems as usize)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_kernel_free(kernel: i64) -> i64 {
+    crate::gpu_compute::gpu_kernel_free(kernel)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_available() -> i64 {
+    crate::gpu_compute::gpu_available()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_sync(dev: i64) -> i64 {
+    crate::gpu_compute::gpu_sync(dev)
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` readable bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_gpu_buf_upload_raw(
+    _dev: i64,
+    gbuf: i64,
+    ptr: *const u8,
+    len: i64,
+) -> i64 {
+    if len <= 0 || ptr.is_null() {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    crate::gpu_compute::gpu_buf_upload_bytes(gbuf, bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_buf_upload(
+    _dev: i64,
+    gbuf: i64,
+    host_buf: i64,
+    host_off: i64,
+    nbytes: i64,
+) -> i64 {
+    if host_off < 0 || nbytes <= 0 {
+        return 0;
+    }
+    let slice = {
+        let Ok(bt) = buf_table().lock() else {
+            return 0;
+        };
+        let Some(b) = bt.get(&host_buf) else {
+            return 0;
+        };
+        let start = (host_off as usize).min(b.len());
+        let n = (nbytes as usize).min(b.len() - start);
+        if n == 0 {
+            return 0;
+        }
+        b[start..start + n].to_vec()
+    };
+    crate::gpu_compute::gpu_buf_upload_bytes(gbuf, &slice)
+}
+
+/// # Safety
+/// `dst_ptr` must be valid for `nbytes` writable bytes when `nbytes > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tk_rt_gpu_buf_download_raw(
+    _dev: i64,
+    gbuf: i64,
+    dst_ptr: *mut u8,
+    nbytes: i64,
+) -> i64 {
+    if nbytes <= 0 || dst_ptr.is_null() {
+        return 0;
+    }
+    let Some(bytes) = crate::gpu_compute::gpu_buf_read_bytes(gbuf) else {
+        return 0;
+    };
+    let take = (nbytes as usize).min(bytes.len());
+    if take > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, take) };
+    }
+    take as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_buf_download(
+    _dev: i64,
+    host_buf: i64,
+    host_off: i64,
+    gbuf: i64,
+    nbytes: i64,
+) -> i64 {
+    if host_off < 0 || nbytes <= 0 {
+        return 0;
+    }
+    let Some(bytes) = crate::gpu_compute::gpu_buf_read_bytes(gbuf) else {
+        return 0;
+    };
+    let take = (nbytes as usize).min(bytes.len());
+    let Ok(mut bt) = buf_table().lock() else {
+        return 0;
+    };
+    let Some(b) = bt.get_mut(&host_buf) else {
+        return 0;
+    };
+    let start = host_off as usize;
+    if b.len() < start + take {
+        b.resize(start + take, 0);
+    }
+    b[start..start + take].copy_from_slice(&bytes[..take]);
+    take as i64
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tk_rt_gpu_gemm_f64(
+    dev: i64,
+    c_gb: i64,
+    a_gb: i64,
+    b_gb: i64,
+    m: i64,
+    n: i64,
+    k: i64,
+    alpha: f64,
+    beta: f64,
+) -> i64 {
+    if m <= 0 || n <= 0 || k <= 0 {
+        return 0;
+    }
+    crate::gpu_compute::gpu_gemm_f64(
+        dev, c_gb, a_gb, b_gb, m as usize, n as usize, k as usize, alpha, beta,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tk_rt_gpu_gemm_f32(
+    dev: i64,
+    c_gb: i64,
+    a_gb: i64,
+    b_gb: i64,
+    m: i64,
+    n: i64,
+    k: i64,
+    alpha: f64,
+    beta: f64,
+) -> i64 {
+    if m <= 0 || n <= 0 || k <= 0 {
+        return 0;
+    }
+    crate::gpu_compute::gpu_gemm_f32(
+        dev,
+        c_gb,
+        a_gb,
+        b_gb,
+        m as usize,
+        n as usize,
+        k as usize,
+        alpha as f32,
+        beta as f32,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_ewise_f64(
+    dev: i64,
+    out_gb: i64,
+    a_gb: i64,
+    b_gb: i64,
+    n: i64,
+    op: i64,
+) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    crate::gpu_compute::gpu_ewise_f64(dev, out_gb, a_gb, b_gb, n as usize, op)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_reduce_f64(dev: i64, a_gb: i64, b_gb: i64, n: i64, op: i64) -> f64 {
+    if n <= 0 {
+        return 0.0;
+    }
+    crate::gpu_compute::gpu_reduce_f64(dev, a_gb, b_gb, n as usize, op)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_fft_f64(
+    dev: i64,
+    out_gb: i64,
+    in_gb: i64,
+    n: i64,
+    inverse: i64,
+) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    crate::gpu_compute::gpu_fft_f64(dev, out_gb, in_gb, n as usize, inverse != 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_gpu_radix_sort_u64(dev: i64, keys_gb: i64, vals_gb: i64, n: i64) -> i64 {
+    if n <= 0 {
+        return 0;
+    }
+    crate::gpu_compute::gpu_radix_sort_u64(dev, keys_gb, vals_gb, n as usize)
+}
+
+/// # Safety
+/// `bind_ptr` must be valid for `bind_len` readable `i64`s, and `uni_ptr` for `uni_len` readable bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tk_rt_gpu_dispatch_raw(
+    dev: i64,
+    kernel: i64,
+    bind_ptr: *const i64,
+    bind_len: i64,
+    uni_ptr: *const u8,
+    uni_len: i64,
+    gx: i64,
+    gy: i64,
+    gz: i64,
+) -> i64 {
+    if bind_len <= 0 || bind_ptr.is_null() || gx <= 0 || gy <= 0 || gz <= 0 {
+        return 0;
+    }
+    let binds = unsafe { std::slice::from_raw_parts(bind_ptr, bind_len as usize) };
+    let unis: &[u8] = if uni_len > 0 && !uni_ptr.is_null() {
+        unsafe { std::slice::from_raw_parts(uni_ptr, uni_len as usize) }
+    } else {
+        &[]
+    };
+    crate::gpu_compute::gpu_dispatch(dev, kernel, binds, unis, gx as u32, gy as u32, gz as u32)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tk_rt_gpu_dispatch(
+    dev: i64,
+    kernel: i64,
+    bindings_arr: i64,
+    uniform_buf: i64,
+    gx: i64,
+    gy: i64,
+    gz: i64,
+) -> i64 {
+    if gx <= 0 || gy <= 0 || gz <= 0 {
+        return 0;
+    }
+    let binds = {
+        let Ok(at) = arr_table().lock() else {
+            return 0;
+        };
+        let Some(v) = at.get(&bindings_arr) else {
+            return 0;
+        };
+        v.clone()
+    };
+    let unis = if uniform_buf > 0 {
+        buf_table()
+            .lock()
+            .ok()
+            .and_then(|bt| bt.get(&uniform_buf).cloned())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    crate::gpu_compute::gpu_dispatch(dev, kernel, &binds, &unis, gx as u32, gy as u32, gz as u32)
 }
 
 #[unsafe(no_mangle)]

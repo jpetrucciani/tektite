@@ -13,6 +13,7 @@ pub mod crypto;
 pub mod csv_ingest;
 pub mod dedup_hash;
 pub mod dial;
+pub mod gpu_compute;
 pub mod http_client;
 pub mod http_server;
 pub mod log_etl;

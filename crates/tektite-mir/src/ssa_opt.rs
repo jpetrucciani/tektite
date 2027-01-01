@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// Run the full SSA/CFG optimization pipeline on a single function.
 pub fn optimize_function_ssa(f: &mut MirFunction) {
     tail_call_optimize(f);
+    simplify_cfg(f);
     for _ in 0..2 {
         let mut changed = false;
         changed |= gvn_and_dse(f);
@@ -27,6 +28,9 @@ pub fn optimize_function_ssa(f: &mut MirFunction) {
             changed = true;
         }
         changed |= dce(f);
+        if simplify_cfg(f) {
+            changed = true;
+        }
         if !changed {
             break;
         }
@@ -35,8 +39,157 @@ pub fn optimize_function_ssa(f: &mut MirFunction) {
         sort_blocks_rpo(f);
         let _ = gvn_and_dse(f);
         let _ = dce(f);
+        let _ = simplify_cfg(f);
     }
     sort_blocks_rpo(f);
+}
+
+/// Collapse identical-target branches, thread empty `Jump` trampolines, and merge
+/// linear `A -> B` fallthrough blocks when `B` has a single incoming CFG edge.
+/// Keeps CFG lean for all backends (C11, Cranelift, LLVM, WASM) and exposes
+/// cross-block temp `StoreLocal`/`LoadLocal` chains to `gvn_and_dse`.
+fn simplify_cfg(f: &mut MirFunction) -> bool {
+    if f.blocks.len() <= 1 {
+        return false;
+    }
+    let entry_id = f.blocks[0].id;
+    let mut any_changed = false;
+    for _ in 0..8 {
+        let mut changed = false;
+
+        // 1. Collapse `Branch { then_bb, else_bb }` when `then_bb == else_bb`
+        for bb in &mut f.blocks {
+            if let Terminator::Branch {
+                then_bb, else_bb, ..
+            } = bb.term
+                && then_bb == else_bb
+            {
+                bb.term = Terminator::Jump(then_bb);
+                changed = true;
+            }
+        }
+
+        // 2. Thread empty `Jump(next)` trampolines (non-entry, non-self-loop)
+        let mut empty_jump: BTreeMap<BlockId, BlockId> = BTreeMap::new();
+        for bb in &f.blocks {
+            if bb.id != entry_id
+                && bb.insts.is_empty()
+                && let Terminator::Jump(t) = bb.term
+                && t != bb.id
+            {
+                empty_jump.insert(bb.id, t);
+            }
+        }
+        if !empty_jump.is_empty() {
+            let resolve = |mut id: BlockId| -> BlockId {
+                for _ in 0..16 {
+                    if let Some(&next) = empty_jump.get(&id) {
+                        if next == id {
+                            break;
+                        }
+                        id = next;
+                    } else {
+                        break;
+                    }
+                }
+                id
+            };
+            for bb in &mut f.blocks {
+                match &mut bb.term {
+                    Terminator::Jump(t) => {
+                        let r = resolve(*t);
+                        if r != *t {
+                            *t = r;
+                            changed = true;
+                        }
+                    }
+                    Terminator::Branch {
+                        then_bb, else_bb, ..
+                    } => {
+                        let rt = resolve(*then_bb);
+                        let re = resolve(*else_bb);
+                        if rt != *then_bb {
+                            *then_bb = rt;
+                            changed = true;
+                        }
+                        if re != *else_bb {
+                            *else_bb = re;
+                            changed = true;
+                        }
+                    }
+                    Terminator::SwitchInt {
+                        targets, otherwise, ..
+                    } => {
+                        for (_, t) in targets.iter_mut() {
+                            let r = resolve(*t);
+                            if r != *t {
+                                *t = r;
+                                changed = true;
+                            }
+                        }
+                        let ro = resolve(*otherwise);
+                        if ro != *otherwise {
+                            *otherwise = ro;
+                            changed = true;
+                        }
+                    }
+                    Terminator::Return(_) => {}
+                }
+            }
+        }
+
+        // 3. Merge single-predecessor fallthrough chains `A -> B` (`A.term == Jump(B)`, `pred_count[B] == 1`)
+        let mut pred_edges: BTreeMap<BlockId, usize> = BTreeMap::new();
+        let mut id_to_idx: BTreeMap<BlockId, usize> = BTreeMap::new();
+        for (i, bb) in f.blocks.iter().enumerate() {
+            id_to_idx.insert(bb.id, i);
+            for succ in term_successors(&bb.term) {
+                *pred_edges.entry(succ).or_insert(0) += 1;
+            }
+        }
+        let mut dead: Vec<bool> = vec![false; f.blocks.len()];
+        for i in 0..f.blocks.len() {
+            if dead[i] {
+                continue;
+            }
+            while let Terminator::Jump(succ_id) = f.blocks[i].term {
+                if succ_id == entry_id || succ_id == f.blocks[i].id {
+                    break;
+                }
+                if pred_edges.get(&succ_id).copied().unwrap_or(0) != 1 {
+                    break;
+                }
+                let Some(&si) = id_to_idx.get(&succ_id) else {
+                    break;
+                };
+                if si == i || dead[si] {
+                    break;
+                }
+                let mut succ_insts = std::mem::take(&mut f.blocks[si].insts);
+                let succ_term = std::mem::replace(&mut f.blocks[si].term, Terminator::Return(None));
+                f.blocks[i].insts.append(&mut succ_insts);
+                f.blocks[i].term = succ_term;
+                dead[si] = true;
+                changed = true;
+            }
+        }
+        if dead.iter().any(|&d| d) {
+            let mut idx = 0usize;
+            f.blocks.retain(|_| {
+                let keep = !dead[idx];
+                idx += 1;
+                keep
+            });
+        }
+        if !changed {
+            break;
+        }
+        any_changed = true;
+    }
+    if any_changed {
+        sort_blocks_rpo(f);
+    }
+    any_changed
 }
 
 /// Reorder `f.blocks` into Reverse Post-Order (RPO) starting at `f.blocks[0]`, pruning any

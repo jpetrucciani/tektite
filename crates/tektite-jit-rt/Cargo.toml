@@ -1,0 +1,15 @@
+[package]
+name = "tektite-jit-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Opt-in embeddable Cranelift JIT runtime staticlib for Tektite (`std::jit`)"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+cranelift-codegen = { workspace = true }
+cranelift-frontend = { workspace = true }
+cranelift-native = { workspace = true }
+memmap2 = { workspace = true }

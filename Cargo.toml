@@ -19,11 +19,12 @@ members = [
     "crates/tektite-pkg",
     "crates/tektite-runtime-core",
     "crates/tektite-runtime",
+    "crates/tektite-jit-rt",
     "crates/tektite-cli",
 ]
 
 [workspace.package]
-version = "0.4.10"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -45,6 +46,7 @@ tektite-ffi = { path = "crates/tektite-ffi" }
 tektite-pkg = { path = "crates/tektite-pkg" }
 tektite-runtime-core = { path = "crates/tektite-runtime-core", default-features = false }
 tektite-runtime = { path = "crates/tektite-runtime" }
+tektite-jit-rt = { path = "crates/tektite-jit-rt" }
 
 aho-corasick = "1.1"
 blake3 = "1.8"

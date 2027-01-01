@@ -46,7 +46,8 @@ pub(crate) fn builtin_return_mir_type(fname: &str) -> MirType {
         | "web_req_body_bytes"
         | "zip_finish"
         | "zip_read_bytes" => MirType::Bytes,
-        "mem_load_f32" | "mem_load_f64" => MirType::F64,
+        "mem_load_f32" | "mem_load_f64" | "ptr_get_f64" | "arr_sum_f64" | "arr_min_f64"
+        | "arr_max_f64" | "gpu_reduce_sum_f32" | "gpu_reduce_f64" => MirType::F64,
         "str_from_i64"
         | "str_from_f64"
         | "str_from_bool"
@@ -65,6 +66,8 @@ pub(crate) fn builtin_return_mir_type(fname: &str) -> MirType {
         | "df_schema_json"
         | "df_col_stats"
         | "df_col_str"
+        | "gpu_device_name"
+        | "gpu_backend_name"
         | "mem_str_slice"
         | "http_get_body"
         | "cli_arg"
