@@ -1611,7 +1611,7 @@ pub fn main() -> i64 {
     let td = tempfile::tempdir().expect("tempdir");
     let src_path = td.path().join("vm_tier2.tek");
     std::fs::write(&src_path, src).expect("write vm_tier2.tek");
-    let tektite = repo_root().join("target/release/tektite");
+    let tektite = tektite_bin();
 
     let jit = Command::new(&tektite)
         .args(["run", "--no-cache", src_path.to_str().unwrap()])
