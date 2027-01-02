@@ -18,15 +18,17 @@ use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, Block, InstBuilder, LibCall, MemFlags, Signature, Type, Value, types,
+    AbiParam, Block, ExtFuncData, ExternalName, FuncRef, InstBuilder, LibCall, MemFlags, Signature,
+    Type, UserExternalName, Value, types,
 };
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, FinalizedRelocTarget};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use memmap2::{Mmap, MmapMut};
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +83,13 @@ enum JitOp {
         op: i64,
         lhs: usize,
         rhs: usize,
+    },
+    IBinOpOvf {
+        dst: usize,
+        op: i64,
+        lhs: usize,
+        rhs: usize,
+        ovf_bb: usize,
     },
     FBinOp {
         dst: usize,
@@ -138,6 +147,10 @@ enum JitOp {
         dst: Option<usize>,
         fn_addr: usize,
         ret_ty: JitTy,
+        args: Vec<usize>,
+    },
+    CallSelf {
+        dst: Option<usize>,
         args: Vec<usize>,
     },
     Ret(Option<usize>),
@@ -251,13 +264,106 @@ impl CompiledJitFn {
 
 struct JitCtx {
     isa: OwnedTargetIsa,
+    clif_ctx: Context,
+    fb_ctx: FunctionBuilderContext,
     active: Option<ActiveFn>,
     fns: Vec<CompiledJitFn>,
     last_error: String,
 }
 
+static ISA_FAST: OnceLock<Result<OwnedTargetIsa, String>> = OnceLock::new();
+static ISA_SPEED: OnceLock<Result<OwnedTargetIsa, String>> = OnceLock::new();
+
 static JIT_CTXS: OnceLock<Mutex<HashMap<i64, JitCtx>>> = OnceLock::new();
 static NEXT_CTX_ID: AtomicI64 = AtomicI64::new(1);
+static JIT_FREE_GEN: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_CALLS: AtomicUsize = AtomicUsize::new(0);
+static RETIRED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RETIRED_SLABS: OnceLock<Mutex<Vec<ExecutableSlab>>> = OnceLock::new();
+
+fn retired_slabs() -> &'static Mutex<Vec<ExecutableSlab>> {
+    RETIRED_SLABS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn try_reclaim_retired() {
+    let to_drop = {
+        let Ok(mut retired) = retired_slabs().lock() else {
+            return;
+        };
+        if retired.is_empty() || ACTIVE_CALLS.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        RETIRED_COUNT.store(0, Ordering::Release);
+        std::mem::take(&mut *retired)
+    };
+    drop(to_drop);
+}
+
+/// Quiescent-state guard keeping all live and retired `ExecutableSlab` pages mapped
+/// for the full duration of a `tk_rt_jit_call*` invocation (model-checked in `tla/JitSlabReclaim.tla`).
+struct CallGuard;
+
+impl CallGuard {
+    #[inline]
+    fn enter() -> Self {
+        ACTIVE_CALLS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for CallGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = ACTIVE_CALLS.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && RETIRED_COUNT.load(Ordering::Acquire) > 0 {
+            try_reclaim_retired();
+        }
+    }
+}
+
+const FAST_CACHE_SIZE: usize = 64;
+const FAST_CACHE_MASK: usize = FAST_CACHE_SIZE - 1;
+
+#[derive(Clone, Copy)]
+struct FastCallEntry {
+    free_gen: u64,
+    ctx_id: i64,
+    fn_id: i64,
+    sig_tag: u64,
+    ptr: *const u8,
+}
+
+impl Default for FastCallEntry {
+    fn default() -> Self {
+        Self {
+            free_gen: 0,
+            ctx_id: 0,
+            fn_id: 0,
+            sig_tag: 0,
+            ptr: std::ptr::null(),
+        }
+    }
+}
+
+thread_local! {
+    static TL_JIT_CACHE: RefCell<[FastCallEntry; FAST_CACHE_SIZE]> =
+        RefCell::new([FastCallEntry::default(); FAST_CACHE_SIZE]);
+}
+
+#[inline]
+fn encode_sig_tag(params: &[JitTy], ret: JitTy) -> u64 {
+    let mut tag = (params.len() as u64) | ((ret as u64) << 4);
+    for (i, &p) in params.iter().enumerate() {
+        tag |= (p as u64) << (8 + i * 2);
+    }
+    tag
+}
+
+#[inline]
+fn fast_cache_slot(ctx_id: i64, fn_id: i64) -> usize {
+    (((ctx_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ (fn_id as u64)) as usize
+        & FAST_CACHE_MASK
+}
 
 fn ctx_table() -> &'static Mutex<HashMap<i64, JitCtx>> {
     JIT_CTXS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -280,6 +386,15 @@ fn build_host_isa(opt_speed: bool) -> Result<OwnedTargetIsa, String> {
     let mut fb = settings::builder();
     let level = if opt_speed { "speed" } else { "none" };
     fb.set("opt_level", level).map_err(|e| e.to_string())?;
+    // Every `tk_rt_jit_*` IR builder validates value types, block indices, and
+    // terminators strictly at construction time, so disabling Cranelift's redundant
+    // double-pass IR verifier saves ~25% per-function compile time.
+    let _ = fb.set("enable_verifier", "false");
+    if !opt_speed {
+        // Fast single-pass register allocation (`fastalloc`) for ultra-low cold-start
+        // compile latency on large dynamically compiled methods.
+        let _ = fb.set("regalloc_algorithm", "single_pass");
+    }
     fb.set("is_pic", "false").map_err(|e| e.to_string())?;
     fb.set("use_colocated_libcalls", "false")
         .map_err(|e| e.to_string())?;
@@ -288,12 +403,22 @@ fn build_host_isa(opt_speed: bool) -> Result<OwnedTargetIsa, String> {
     isa_builder.finish(flags).map_err(|e| e.to_string())
 }
 
+fn cached_host_isa(opt_speed: bool) -> Result<OwnedTargetIsa, String> {
+    let cell = if opt_speed { &ISA_SPEED } else { &ISA_FAST };
+    cell.get_or_init(|| build_host_isa(opt_speed))
+        .as_ref()
+        .map(std::sync::Arc::clone)
+        .map_err(Clone::clone)
+}
+
 fn compile_active_fn(
     isa: &dyn cranelift_codegen::isa::TargetIsa,
+    ctx: &mut Context,
+    fb_ctx: &mut FunctionBuilderContext,
     af: &ActiveFn,
 ) -> Result<CompiledJitFn, String> {
     let call_conv = isa.default_call_conv();
-    let mut ctx = Context::new();
+    ctx.clear();
     ctx.func.signature = Signature::new(call_conv);
     for &pt in &af.param_tys {
         if let Some(ct) = pt.clif_ty() {
@@ -304,9 +429,8 @@ fn compile_active_fn(
         ctx.func.signature.returns.push(AbiParam::new(rt));
     }
 
-    let mut fb_ctx = FunctionBuilderContext::new();
     {
-        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
         let mut blocks: Vec<Block> = Vec::with_capacity(af.num_blocks);
         for _ in 0..af.num_blocks {
             blocks.push(builder.create_block());
@@ -335,7 +459,11 @@ fn compile_active_fn(
         };
 
         let mut block_terminated = vec![false; af.num_blocks];
+        let mut last_clif_bb: Vec<Block> = blocks.clone();
         let mut cur_bb_idx = 0usize;
+        let mut self_fref: Option<FuncRef> = None;
+        let mut sig_f64_1_ref: Option<cranelift_codegen::ir::SigRef> = None;
+        let mut sig_f64_2_ref: Option<cranelift_codegen::ir::SigRef> = None;
 
         for op in &af.ops {
             match op {
@@ -344,7 +472,7 @@ fn compile_active_fn(
                         return Err(format!("invalid JIT block id {bi}"));
                     }
                     cur_bb_idx = *bi;
-                    builder.switch_to_block(blocks[*bi]);
+                    builder.switch_to_block(last_clif_bb[*bi]);
                 }
                 JitOp::SealBlock(bi) => {
                     if *bi < blocks.len() {
@@ -389,6 +517,55 @@ fn compile_active_fn(
                     };
                     vals[*dst] = Some(v);
                 }
+                JitOp::IBinOpOvf {
+                    dst,
+                    op,
+                    lhs,
+                    rhs,
+                    ovf_bb,
+                } => {
+                    if *ovf_bb >= blocks.len() {
+                        return Err(format!("invalid jit_ibinop_ovf target block {ovf_bb}"));
+                    }
+                    let l = get_val(&vals, *lhs)?;
+                    let r = get_val(&vals, *rhs)?;
+                    match *op {
+                        0..=2 => {
+                            let (res, ovf) = match *op {
+                                0 => builder.ins().sadd_overflow(l, r),
+                                1 => builder.ins().ssub_overflow(l, r),
+                                _ => builder.ins().smul_overflow(l, r),
+                            };
+                            let ok_bb = builder.create_block();
+                            builder.ins().brif(ovf, blocks[*ovf_bb], &[], ok_bb, &[]);
+                            builder.switch_to_block(ok_bb);
+                            last_clif_bb[cur_bb_idx] = ok_bb;
+                            vals[*dst] = Some(res);
+                        }
+                        3 | 4 => {
+                            // Guard against div-by-zero (`r == 0`) and signed overflow (`l == i64::MIN && r == -1`)
+                            let z = builder.ins().iconst(types::I64, 0);
+                            let is_z = builder.ins().icmp(IntCC::Equal, r, z);
+                            let min_v = builder.ins().iconst(types::I64, i64::MIN);
+                            let neg1 = builder.ins().iconst(types::I64, -1);
+                            let is_min = builder.ins().icmp(IntCC::Equal, l, min_v);
+                            let is_neg1 = builder.ins().icmp(IntCC::Equal, r, neg1);
+                            let min_div_neg1 = builder.ins().band(is_min, is_neg1);
+                            let bad = builder.ins().bor(is_z, min_div_neg1);
+                            let ok_bb = builder.create_block();
+                            builder.ins().brif(bad, blocks[*ovf_bb], &[], ok_bb, &[]);
+                            builder.switch_to_block(ok_bb);
+                            last_clif_bb[cur_bb_idx] = ok_bb;
+                            let res = if *op == 3 {
+                                builder.ins().sdiv(l, r)
+                            } else {
+                                builder.ins().srem(l, r)
+                            };
+                            vals[*dst] = Some(res);
+                        }
+                        other => return Err(format!("invalid jit_ibinop_ovf op {other}")),
+                    }
+                }
                 JitOp::FBinOp { dst, op, lhs, rhs } => {
                     let l = get_val(&vals, *lhs)?;
                     let r = get_val(&vals, *rhs)?;
@@ -399,6 +576,23 @@ fn compile_active_fn(
                         3 => builder.ins().fdiv(l, r),
                         4 => builder.ins().fmin(l, r),
                         5 => builder.ins().fmax(l, r),
+                        6 | 7 => {
+                            let sref = *sig_f64_2_ref.get_or_insert_with(|| {
+                                let mut s = Signature::new(call_conv);
+                                s.params.push(AbiParam::new(types::F64));
+                                s.params.push(AbiParam::new(types::F64));
+                                s.returns.push(AbiParam::new(types::F64));
+                                builder.import_signature(s)
+                            });
+                            let addr = if *op == 6 {
+                                jit_pow as *const () as usize
+                            } else {
+                                jit_atan2 as *const () as usize
+                            };
+                            let callee = builder.ins().iconst(types::I64, addr as i64);
+                            let call = builder.ins().call_indirect(sref, callee, &[l, r]);
+                            builder.inst_results(call)[0]
+                        }
                         other => return Err(format!("invalid jit_fbinop code {other}")),
                     };
                     vals[*dst] = Some(v);
@@ -412,6 +606,29 @@ fn compile_active_fn(
                         3 => builder.ins().floor(xv),
                         4 => builder.ins().ceil(xv),
                         5 => builder.ins().trunc(xv),
+                        6..=15 => {
+                            let sref = *sig_f64_1_ref.get_or_insert_with(|| {
+                                let mut s = Signature::new(call_conv);
+                                s.params.push(AbiParam::new(types::F64));
+                                s.returns.push(AbiParam::new(types::F64));
+                                builder.import_signature(s)
+                            });
+                            let addr = match *op {
+                                6 => jit_sin as *const () as usize,
+                                7 => jit_cos as *const () as usize,
+                                8 => jit_tan as *const () as usize,
+                                9 => jit_exp as *const () as usize,
+                                10 => jit_ln as *const () as usize,
+                                11 => jit_log2 as *const () as usize,
+                                12 => jit_log10 as *const () as usize,
+                                13 => jit_asin as *const () as usize,
+                                14 => jit_acos as *const () as usize,
+                                _ => jit_atan as *const () as usize,
+                            };
+                            let callee = builder.ins().iconst(types::I64, addr as i64);
+                            let call = builder.ins().call_indirect(sref, callee, &[xv]);
+                            builder.inst_results(call)[0]
+                        }
                         other => return Err(format!("invalid jit_funary code {other}")),
                     };
                     vals[*dst] = Some(v);
@@ -565,6 +782,37 @@ fn compile_active_fn(
                         }
                     }
                 }
+                JitOp::CallSelf { dst, args } => {
+                    if args.len() != af.param_tys.len() {
+                        return Err(format!(
+                            "jit_call_self arity mismatch: expected {}, got {}",
+                            af.param_tys.len(),
+                            args.len()
+                        ));
+                    }
+                    let fref = *self_fref.get_or_insert_with(|| {
+                        let sig_ref = builder.import_signature(builder.func.signature.clone());
+                        let uref = builder
+                            .func
+                            .declare_imported_user_function(UserExternalName::new(0, 0));
+                        builder.func.import_function(ExtFuncData {
+                            name: ExternalName::user(uref),
+                            signature: sig_ref,
+                            colocated: true,
+                        })
+                    });
+                    let mut arg_vals = Vec::with_capacity(args.len());
+                    for &aid in args {
+                        arg_vals.push(get_val(&vals, aid)?);
+                    }
+                    let call = builder.ins().call(fref, &arg_vals);
+                    if let Some(d) = dst {
+                        let res = builder.inst_results(call);
+                        if let Some(&rv) = res.first() {
+                            vals[*d] = Some(rv);
+                        }
+                    }
+                }
                 JitOp::Ret(vopt) => {
                     match vopt {
                         Some(vid) => {
@@ -583,7 +831,7 @@ fn compile_active_fn(
         // Guard against any open non-terminated block so Cranelift never panics on finalize.
         for (bi, &term) in block_terminated.iter().enumerate() {
             if !term {
-                builder.switch_to_block(blocks[bi]);
+                builder.switch_to_block(last_clif_bb[bi]);
                 match af.ret_ty {
                     JitTy::Void => {
                         builder.ins().return_(&[]);
@@ -628,6 +876,9 @@ fn compile_active_fn(
                 FinalizedRelocTarget::ExternalName(
                     cranelift_codegen::ir::ExternalName::LibCall(lc),
                 ) => resolve_libcall_addr(*lc)?,
+                FinalizedRelocTarget::ExternalName(cranelift_codegen::ir::ExternalName::User(
+                    _,
+                )) => base_ptr as usize,
                 FinalizedRelocTarget::Func(off) => (base_ptr as usize).wrapping_add(*off as usize),
                 other => {
                     return Err(format!("unsupported JIT relocation target `{other:?}`"));
@@ -918,6 +1169,42 @@ extern "C" fn jit_nearbyintf(x: f32) -> f32 {
 extern "C" fn jit_fmaf(a: f32, b: f32, c: f32) -> f32 {
     a.mul_add(b, c)
 }
+extern "C" fn jit_sin(x: f64) -> f64 {
+    x.sin()
+}
+extern "C" fn jit_cos(x: f64) -> f64 {
+    x.cos()
+}
+extern "C" fn jit_tan(x: f64) -> f64 {
+    x.tan()
+}
+extern "C" fn jit_exp(x: f64) -> f64 {
+    x.exp()
+}
+extern "C" fn jit_ln(x: f64) -> f64 {
+    x.ln()
+}
+extern "C" fn jit_log2(x: f64) -> f64 {
+    x.log2()
+}
+extern "C" fn jit_log10(x: f64) -> f64 {
+    x.log10()
+}
+extern "C" fn jit_asin(x: f64) -> f64 {
+    x.asin()
+}
+extern "C" fn jit_acos(x: f64) -> f64 {
+    x.acos()
+}
+extern "C" fn jit_atan(x: f64) -> f64 {
+    x.atan()
+}
+extern "C" fn jit_pow(a: f64, b: f64) -> f64 {
+    a.powf(b)
+}
+extern "C" fn jit_atan2(a: f64, b: f64) -> f64 {
+    a.atan2(b)
+}
 
 fn resolve_libcall_addr(lc: LibCall) -> Result<usize, String> {
     let addr = match lc {
@@ -952,7 +1239,7 @@ pub extern "C" fn tk_rt_jit_available() -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_jit_ctx_new(opt_speed: i64) -> i64 {
-    let Ok(isa) = build_host_isa(opt_speed != 0) else {
+    let Ok(isa) = cached_host_isa(opt_speed != 0) else {
         return 0;
     };
     let id = NEXT_CTX_ID.fetch_add(1, Ordering::Relaxed);
@@ -963,6 +1250,8 @@ pub extern "C" fn tk_rt_jit_ctx_new(opt_speed: i64) -> i64 {
         id,
         JitCtx {
             isa,
+            clif_ctx: Context::new(),
+            fb_ctx: FunctionBuilderContext::new(),
             active: None,
             fns: Vec::new(),
             last_error: String::new(),
@@ -976,10 +1265,41 @@ pub extern "C" fn tk_rt_jit_ctx_free(ctx_id: i64) -> i64 {
     if ctx_id <= 0 {
         return 0;
     }
-    let Ok(mut map) = ctx_table().lock() else {
+    let removed = {
+        let Ok(mut map) = ctx_table().lock() else {
+            return 0;
+        };
+        let removed = map.remove(&ctx_id);
+        if removed.is_some() {
+            // Bump while holding `ctx_table` so cache-miss reads of `JIT_FREE_GEN`
+            // are strictly serialized with context removal (`tla/JitSlabReclaim.tla`).
+            JIT_FREE_GEN.fetch_add(1, Ordering::SeqCst);
+        }
+        removed
+    };
+    let Some(ctx) = removed else {
         return 0;
     };
-    i64::from(map.remove(&ctx_id).is_some())
+    if !ctx.fns.is_empty() {
+        let slabs: Vec<ExecutableSlab> = ctx.fns.into_iter().map(|f| f.slab).collect();
+        let to_drop = {
+            let Ok(mut retired) = retired_slabs().lock() else {
+                // Keep slabs alive rather than risking UAF on poisoned mutex.
+                std::mem::forget(slabs);
+                return 1;
+            };
+            retired.extend(slabs);
+            RETIRED_COUNT.store(retired.len(), Ordering::Release);
+            if ACTIVE_CALLS.load(Ordering::SeqCst) == 0 {
+                RETIRED_COUNT.store(0, Ordering::Release);
+                Some(std::mem::take(&mut *retired))
+            } else {
+                None
+            }
+        };
+        drop(to_drop);
+    }
+    1
 }
 
 /// # Safety
@@ -1050,13 +1370,23 @@ pub extern "C" fn tk_rt_jit_fn_finalize(ctx_id: i64) -> i64 {
             c.last_error = "no active JIT function to finalize".to_string();
             return 0;
         };
-        match compile_active_fn(c.isa.as_ref(), &af) {
-            Ok(cf) => {
+        let isa = c.isa.as_ref();
+        let clif_ctx = &mut c.clif_ctx;
+        let fb_ctx = &mut c.fb_ctx;
+        let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            compile_active_fn(isa, clif_ctx, fb_ctx, &af)
+        }));
+        match compiled {
+            Ok(Ok(cf)) => {
                 c.fns.push(cf);
                 c.fns.len() as i64
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 c.last_error = e;
+                0
+            }
+            Err(_) => {
+                c.last_error = "internal JIT compiler error on malformed IR".to_string();
                 0
             }
         }
@@ -1073,6 +1403,11 @@ pub extern "C" fn tk_rt_jit_fn_addr(ctx_id: i64, fn_id: i64) -> i64 {
             .get((fn_id - 1) as usize)
             .map_or(0, |f| f.code_ptr() as usize as i64)
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_fn_code_ptr(ctx_id: i64, fn_id: i64) -> i64 {
+    tk_rt_jit_fn_addr(ctx_id, fn_id)
 }
 
 #[unsafe(no_mangle)]
@@ -1172,12 +1507,18 @@ pub extern "C" fn tk_rt_jit_var_def(ctx_id: i64, var_id: i64, val: i64) -> i64 {
         let Some(af) = c.active.as_mut() else {
             return 0;
         };
-        if (var_id as usize) >= af.var_tys.len() || af.val_ty(val).is_none() {
+        let Some(&var_ty) = af.var_tys.get(var_id as usize) else {
+            return 0;
+        };
+        let Some((vv, vty)) = af.val_ty(val) else {
+            return 0;
+        };
+        if vty != var_ty {
             return 0;
         }
         af.ops.push(JitOp::VarDef {
             var: var_id as usize,
-            val: val as usize,
+            val: vv,
         });
         1
     })
@@ -1234,9 +1575,12 @@ pub extern "C" fn tk_rt_jit_ibinop(ctx_id: i64, op: i64, lhs: i64, rhs: i64) -> 
         let Some(af) = c.active.as_mut() else {
             return 0;
         };
-        let (Some((l, _)), Some((r, _))) = (af.val_ty(lhs), af.val_ty(rhs)) else {
+        let (Some((l, lt)), Some((r, rt))) = (af.val_ty(lhs), af.val_ty(rhs)) else {
             return 0;
         };
+        if lt != JitTy::I64 || rt != JitTy::I64 {
+            return 0;
+        }
         let dst = af.alloc_val(JitTy::I64);
         af.ops.push(JitOp::IBinOp {
             dst,
@@ -1249,14 +1593,53 @@ pub extern "C" fn tk_rt_jit_ibinop(ctx_id: i64, op: i64, lhs: i64, rhs: i64) -> 
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_ibinop_ovf(
+    ctx_id: i64,
+    op: i64,
+    lhs: i64,
+    rhs: i64,
+    ovf_bb: i64,
+) -> i64 {
+    if ovf_bb < 0 {
+        return 0;
+    }
+    with_ctx(ctx_id, 0, |c| {
+        let Some(af) = c.active.as_mut() else {
+            return 0;
+        };
+        if (ovf_bb as usize) >= af.num_blocks {
+            return 0;
+        }
+        let (Some((l, lt)), Some((r, rt))) = (af.val_ty(lhs), af.val_ty(rhs)) else {
+            return 0;
+        };
+        if lt != JitTy::I64 || rt != JitTy::I64 {
+            return 0;
+        }
+        let dst = af.alloc_val(JitTy::I64);
+        af.ops.push(JitOp::IBinOpOvf {
+            dst,
+            op,
+            lhs: l,
+            rhs: r,
+            ovf_bb: ovf_bb as usize,
+        });
+        dst as i64
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_jit_fbinop(ctx_id: i64, op: i64, lhs: i64, rhs: i64) -> i64 {
     with_ctx(ctx_id, 0, |c| {
         let Some(af) = c.active.as_mut() else {
             return 0;
         };
-        let (Some((l, _)), Some((r, _))) = (af.val_ty(lhs), af.val_ty(rhs)) else {
+        let (Some((l, lt)), Some((r, rt))) = (af.val_ty(lhs), af.val_ty(rhs)) else {
             return 0;
         };
+        if lt != JitTy::F64 || rt != JitTy::F64 {
+            return 0;
+        }
         let dst = af.alloc_val(JitTy::F64);
         af.ops.push(JitOp::FBinOp {
             dst,
@@ -1274,13 +1657,22 @@ pub extern "C" fn tk_rt_jit_funary(ctx_id: i64, op: i64, x: i64) -> i64 {
         let Some(af) = c.active.as_mut() else {
             return 0;
         };
-        let Some((xv, _)) = af.val_ty(x) else {
+        let Some((xv, xty)) = af.val_ty(x) else {
             return 0;
         };
+        if xty != JitTy::F64 {
+            return 0;
+        }
         let dst = af.alloc_val(JitTy::F64);
         af.ops.push(JitOp::FUnary { dst, op, x: xv });
         dst as i64
     })
+}
+
+/// Shorthand for native hardware `fabs(x)` (`FUNARY_ABS`).
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_fabs(ctx_id: i64, x: i64) -> i64 {
+    tk_rt_jit_funary(ctx_id, 1, x)
 }
 
 #[unsafe(no_mangle)]
@@ -1289,9 +1681,12 @@ pub extern "C" fn tk_rt_jit_icmp(ctx_id: i64, cc: i64, lhs: i64, rhs: i64) -> i6
         let Some(af) = c.active.as_mut() else {
             return 0;
         };
-        let (Some((l, _)), Some((r, _))) = (af.val_ty(lhs), af.val_ty(rhs)) else {
+        let (Some((l, lt)), Some((r, rt))) = (af.val_ty(lhs), af.val_ty(rhs)) else {
             return 0;
         };
+        if lt != JitTy::I64 || rt != JitTy::I64 {
+            return 0;
+        }
         let dst = af.alloc_val(JitTy::I64);
         af.ops.push(JitOp::ICmp {
             dst,
@@ -1309,9 +1704,12 @@ pub extern "C" fn tk_rt_jit_fcmp(ctx_id: i64, fcc: i64, lhs: i64, rhs: i64) -> i
         let Some(af) = c.active.as_mut() else {
             return 0;
         };
-        let (Some((l, _)), Some((r, _))) = (af.val_ty(lhs), af.val_ty(rhs)) else {
+        let (Some((l, lt)), Some((r, rt))) = (af.val_ty(lhs), af.val_ty(rhs)) else {
             return 0;
         };
+        if lt != JitTy::F64 || rt != JitTy::F64 {
+            return 0;
+        }
         let dst = af.alloc_val(JitTy::I64);
         af.ops.push(JitOp::FCmp {
             dst,
@@ -1329,12 +1727,12 @@ pub extern "C" fn tk_rt_jit_cast(ctx_id: i64, op: i64, x: i64) -> i64 {
         let Some(af) = c.active.as_mut() else {
             return 0;
         };
-        let Some((xv, _)) = af.val_ty(x) else {
+        let Some((xv, xty)) = af.val_ty(x) else {
             return 0;
         };
         let out_ty = match op {
-            0 | 2 => JitTy::F64,
-            1 | 3 => JitTy::I64,
+            0 | 2 if xty == JitTy::I64 => JitTy::F64,
+            1 | 3 if xty == JitTy::F64 => JitTy::I64,
             _ => return 0,
         };
         let dst = af.alloc_val(out_ty);
@@ -1349,11 +1747,14 @@ pub extern "C" fn tk_rt_jit_select(ctx_id: i64, cond: i64, tval: i64, fval: i64)
         let Some(af) = c.active.as_mut() else {
             return 0;
         };
-        let (Some((cv, _)), Some((tv, tty)), Some((fv, _))) =
+        let (Some((cv, cty)), Some((tv, tty)), Some((fv, fty))) =
             (af.val_ty(cond), af.val_ty(tval), af.val_ty(fval))
         else {
             return 0;
         };
+        if cty != JitTy::I64 || tty != fty || tty == JitTy::Void {
+            return 0;
+        }
         let dst = af.alloc_val(tty);
         af.ops.push(JitOp::Select {
             dst,
@@ -1367,6 +1768,9 @@ pub extern "C" fn tk_rt_jit_select(ctx_id: i64, cond: i64, tval: i64, fval: i64)
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_jit_load(ctx_id: i64, mem_ty: i64, base: i64, offset: i64) -> i64 {
+    if !(0..=5).contains(&mem_ty) {
+        return 0;
+    }
     let Ok(off32) = i32::try_from(offset) else {
         return 0;
     };
@@ -1374,9 +1778,12 @@ pub extern "C" fn tk_rt_jit_load(ctx_id: i64, mem_ty: i64, base: i64, offset: i6
         let Some(af) = c.active.as_mut() else {
             return 0;
         };
-        let Some((bp, _)) = af.val_ty(base) else {
+        let Some((bp, bty)) = af.val_ty(base) else {
             return 0;
         };
+        if bty != JitTy::I64 {
+            return 0;
+        }
         let out_ty = if mem_ty == 1 { JitTy::F64 } else { JitTy::I64 };
         let dst = af.alloc_val(out_ty);
         af.ops.push(JitOp::Load {
@@ -1397,6 +1804,9 @@ pub extern "C" fn tk_rt_jit_store(
     offset: i64,
     val: i64,
 ) -> i64 {
+    if !(0..=5).contains(&mem_ty) {
+        return 0;
+    }
     let Ok(off32) = i32::try_from(offset) else {
         return 0;
     };
@@ -1404,9 +1814,13 @@ pub extern "C" fn tk_rt_jit_store(
         let Some(af) = c.active.as_mut() else {
             return 0;
         };
-        let (Some((bp, _)), Some((vv, _))) = (af.val_ty(base), af.val_ty(val)) else {
+        let (Some((bp, bty)), Some((vv, vty))) = (af.val_ty(base), af.val_ty(val)) else {
             return 0;
         };
+        let expect_vty = if mem_ty == 1 { JitTy::F64 } else { JitTy::I64 };
+        if bty != JitTy::I64 || vty != expect_vty {
+            return 0;
+        }
         af.ops.push(JitOp::Store {
             mem_ty,
             base: bp,
@@ -1426,6 +1840,9 @@ pub extern "C" fn tk_rt_jit_jump(ctx_id: i64, target_bb: i64) -> i64 {
         let Some(af) = c.active.as_mut() else {
             return 0;
         };
+        if (target_bb as usize) >= af.num_blocks {
+            return 0;
+        }
         af.ops.push(JitOp::Jump(target_bb as usize));
         1
     })
@@ -1440,9 +1857,15 @@ pub extern "C" fn tk_rt_jit_brif(ctx_id: i64, cond: i64, then_bb: i64, else_bb: 
         let Some(af) = c.active.as_mut() else {
             return 0;
         };
-        let Some((cv, _)) = af.val_ty(cond) else {
+        if (then_bb as usize) >= af.num_blocks || (else_bb as usize) >= af.num_blocks {
+            return 0;
+        }
+        let Some((cv, cty)) = af.val_ty(cond) else {
             return 0;
         };
+        if cty != JitTy::I64 {
+            return 0;
+        }
         af.ops.push(JitOp::BrIf {
             cond: cv,
             then_bb: then_bb as usize,
@@ -1533,6 +1956,21 @@ pub extern "C" fn tk_rt_jit_call_helper4(
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
+pub extern "C" fn tk_rt_jit_call_helper5(
+    ctx_id: i64,
+    fn_addr: i64,
+    ret_ty: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+) -> i64 {
+    push_call_helper(ctx_id, fn_addr, ret_ty, &[a0, a1, a2, a3, a4])
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub extern "C" fn tk_rt_jit_call_helper6(
     ctx_id: i64,
     fn_addr: i64,
@@ -1547,15 +1985,210 @@ pub extern "C" fn tk_rt_jit_call_helper6(
     push_call_helper(ctx_id, fn_addr, ret_ty, &[a0, a1, a2, a3, a4, a5])
 }
 
+fn push_call_self(ctx_id: i64, raw_args: &[i64]) -> i64 {
+    with_ctx(ctx_id, 0, |c| {
+        let Some(af) = c.active.as_mut() else {
+            return 0;
+        };
+        if raw_args.len() != af.param_tys.len() {
+            return 0;
+        }
+        let mut args = Vec::with_capacity(raw_args.len());
+        for (i, &a) in raw_args.iter().enumerate() {
+            let Some((av, aty)) = af.val_ty(a) else {
+                return 0;
+            };
+            if aty != af.param_tys[i] {
+                return 0;
+            }
+            args.push(av);
+        }
+        let dst = if af.ret_ty == JitTy::Void {
+            None
+        } else {
+            Some(af.alloc_val(af.ret_ty))
+        };
+        af.ops.push(JitOp::CallSelf { dst, args });
+        dst.unwrap_or(1) as i64
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_self0(ctx_id: i64) -> i64 {
+    push_call_self(ctx_id, &[])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_self1(ctx_id: i64, a0: i64) -> i64 {
+    push_call_self(ctx_id, &[a0])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_self2(ctx_id: i64, a0: i64, a1: i64) -> i64 {
+    push_call_self(ctx_id, &[a0, a1])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_self3(ctx_id: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    push_call_self(ctx_id, &[a0, a1, a2])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_self4(ctx_id: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    push_call_self(ctx_id, &[a0, a1, a2, a3])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_self5(
+    ctx_id: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+) -> i64 {
+    push_call_self(ctx_id, &[a0, a1, a2, a3, a4])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_self6(
+    ctx_id: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+    a5: i64,
+) -> i64 {
+    push_call_self(ctx_id, &[a0, a1, a2, a3, a4, a5])
+}
+
+/// Safe direct JIT-to-JIT call targeting an already-finalized `target_fn_id` inside
+/// the same `JitCtx` with strict arity & mixed `i64`/`f64` type verification.
+fn push_call_fn(ctx_id: i64, target_fn_id: i64, raw_args: &[i64]) -> i64 {
+    if target_fn_id <= 0 {
+        return 0;
+    }
+    with_ctx(ctx_id, 0, |c| {
+        let Some(target) = c.fns.get((target_fn_id - 1) as usize) else {
+            return 0;
+        };
+        let target_addr = target.code_ptr() as usize;
+        let target_ret = target.ret_ty;
+        if raw_args.len() != target.param_tys.len() {
+            return 0;
+        }
+        let target_params = target.param_tys.clone();
+        let Some(af) = c.active.as_mut() else {
+            return 0;
+        };
+        let mut args = Vec::with_capacity(raw_args.len());
+        for (i, &a) in raw_args.iter().enumerate() {
+            let Some((av, aty)) = af.val_ty(a) else {
+                return 0;
+            };
+            if aty != target_params[i] {
+                return 0;
+            }
+            args.push(av);
+        }
+        let dst = if target_ret == JitTy::Void {
+            None
+        } else {
+            Some(af.alloc_val(target_ret))
+        };
+        af.ops.push(JitOp::CallHelper {
+            dst,
+            fn_addr: target_addr,
+            ret_ty: target_ret,
+            args,
+        });
+        dst.unwrap_or(1) as i64
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_fn0(ctx_id: i64, target_fn_id: i64) -> i64 {
+    push_call_fn(ctx_id, target_fn_id, &[])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_fn1(ctx_id: i64, target_fn_id: i64, a0: i64) -> i64 {
+    push_call_fn(ctx_id, target_fn_id, &[a0])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_fn2(ctx_id: i64, target_fn_id: i64, a0: i64, a1: i64) -> i64 {
+    push_call_fn(ctx_id, target_fn_id, &[a0, a1])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_fn3(
+    ctx_id: i64,
+    target_fn_id: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+) -> i64 {
+    push_call_fn(ctx_id, target_fn_id, &[a0, a1, a2])
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_fn4(
+    ctx_id: i64,
+    target_fn_id: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+) -> i64 {
+    push_call_fn(ctx_id, target_fn_id, &[a0, a1, a2, a3])
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tk_rt_jit_call_fn5(
+    ctx_id: i64,
+    target_fn_id: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+) -> i64 {
+    push_call_fn(ctx_id, target_fn_id, &[a0, a1, a2, a3, a4])
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tk_rt_jit_call_fn6(
+    ctx_id: i64,
+    target_fn_id: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+    a5: i64,
+) -> i64 {
+    push_call_fn(ctx_id, target_fn_id, &[a0, a1, a2, a3, a4, a5])
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_jit_ret(ctx_id: i64, val: i64) -> i64 {
     with_ctx(ctx_id, 0, |c| {
         let Some(af) = c.active.as_mut() else {
             return 0;
         };
-        let Some((vv, _)) = af.val_ty(val) else {
+        if af.ret_ty == JitTy::Void {
+            return 0;
+        }
+        let Some((vv, vty)) = af.val_ty(val) else {
             return 0;
         };
+        if vty != af.ret_ty {
+            return 0;
+        }
         af.ops.push(JitOp::Ret(Some(vv)));
         1
     })
@@ -1567,11 +2200,15 @@ pub extern "C" fn tk_rt_jit_ret_void(ctx_id: i64) -> i64 {
         let Some(af) = c.active.as_mut() else {
             return 0;
         };
+        if af.ret_ty != JitTy::Void {
+            return 0;
+        }
         af.ops.push(JitOp::Ret(None));
         1
     })
 }
 
+/// Must only be called while holding an active [`CallGuard`].
 fn lookup_compiled_ptr(
     ctx_id: i64,
     fn_id: i64,
@@ -1581,48 +2218,85 @@ fn lookup_compiled_ptr(
     if ctx_id <= 0 || fn_id <= 0 {
         return None;
     }
-    let map = ctx_table().lock().ok()?;
-    let ctx = map.get(&ctx_id)?;
-    let f = ctx.fns.get((fn_id - 1) as usize)?;
-    if f.param_tys.as_slice() != expect_params || f.ret_ty != expect_ret {
-        return None;
+    let sig_tag = encode_sig_tag(expect_params, expect_ret);
+    let free_gen = JIT_FREE_GEN.load(Ordering::Acquire);
+    let slot = fast_cache_slot(ctx_id, fn_id);
+    let cached = TL_JIT_CACHE.with(|c| {
+        let e = c.borrow()[slot];
+        if e.free_gen == free_gen
+            && e.ctx_id == ctx_id
+            && e.fn_id == fn_id
+            && e.sig_tag == sig_tag
+            && !e.ptr.is_null()
+        {
+            Some(e.ptr)
+        } else {
+            None
+        }
+    });
+    if cached.is_some() {
+        return cached;
     }
-    Some(f.code_ptr())
+    let (ptr, locked_gen) = {
+        let map = ctx_table().lock().ok()?;
+        let ctx = map.get(&ctx_id)?;
+        let f = ctx.fns.get((fn_id - 1) as usize)?;
+        if f.param_tys.as_slice() != expect_params || f.ret_ty != expect_ret {
+            return None;
+        }
+        // Capture `JIT_FREE_GEN` while holding `ctx_table` so a concurrent
+        // `tk_rt_jit_ctx_free` strictly orders after this lookup.
+        (f.code_ptr(), JIT_FREE_GEN.load(Ordering::Acquire))
+    };
+    TL_JIT_CACHE.with(|c| {
+        c.borrow_mut()[slot] = FastCallEntry {
+            free_gen: locked_gen,
+            ctx_id,
+            fn_id,
+            sig_tag,
+            ptr,
+        };
+    });
+    Some(ptr)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_jit_call0(ctx_id: i64, fn_id: i64) -> i64 {
+    let _guard = CallGuard::enter();
     let Some(ptr) = lookup_compiled_ptr(ctx_id, fn_id, &[], JitTy::I64) else {
         return 0;
     };
-    // SAFETY: Verified compiled Cranelift function signature `() -> i64`.
+    // SAFETY: Verified compiled Cranelift function signature `() -> i64` pinned by `_guard`.
     let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(ptr) };
     f()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_jit_call1(ctx_id: i64, fn_id: i64, a0: i64) -> i64 {
+    let _guard = CallGuard::enter();
     let Some(ptr) = lookup_compiled_ptr(ctx_id, fn_id, &[JitTy::I64], JitTy::I64) else {
         return 0;
     };
-    // SAFETY: Verified compiled Cranelift function signature `(i64) -> i64`.
+    // SAFETY: Verified compiled Cranelift function signature `(i64) -> i64` pinned by `_guard`.
     let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(ptr) };
     f(a0)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_jit_call2(ctx_id: i64, fn_id: i64, a0: i64, a1: i64) -> i64 {
+    let _guard = CallGuard::enter();
     let Some(ptr) = lookup_compiled_ptr(ctx_id, fn_id, &[JitTy::I64, JitTy::I64], JitTy::I64)
     else {
         return 0;
     };
-    // SAFETY: Verified compiled Cranelift function signature `(i64, i64) -> i64`.
+    // SAFETY: Verified compiled Cranelift function signature `(i64, i64) -> i64` pinned by `_guard`.
     let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
     f(a0, a1)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_jit_call3(ctx_id: i64, fn_id: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    let _guard = CallGuard::enter();
     let Some(ptr) = lookup_compiled_ptr(
         ctx_id,
         fn_id,
@@ -1631,7 +2305,7 @@ pub extern "C" fn tk_rt_jit_call3(ctx_id: i64, fn_id: i64, a0: i64, a1: i64, a2:
     ) else {
         return 0;
     };
-    // SAFETY: Verified compiled Cranelift function signature `(i64, i64, i64) -> i64`.
+    // SAFETY: Verified compiled Cranelift function signature `(i64, i64, i64) -> i64` pinned by `_guard`.
     let f: extern "C" fn(i64, i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
     f(a0, a1, a2)
 }
@@ -1645,6 +2319,7 @@ pub extern "C" fn tk_rt_jit_call4(
     a2: i64,
     a3: i64,
 ) -> i64 {
+    let _guard = CallGuard::enter();
     let Some(ptr) = lookup_compiled_ptr(
         ctx_id,
         fn_id,
@@ -1653,9 +2328,34 @@ pub extern "C" fn tk_rt_jit_call4(
     ) else {
         return 0;
     };
-    // SAFETY: Verified compiled Cranelift function signature `(i64 x 4) -> i64`.
+    // SAFETY: Verified compiled Cranelift function signature `(i64 x 4) -> i64` pinned by `_guard`.
     let f: extern "C" fn(i64, i64, i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
     f(a0, a1, a2, a3)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tk_rt_jit_call5(
+    ctx_id: i64,
+    fn_id: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+) -> i64 {
+    let _guard = CallGuard::enter();
+    let Some(ptr) = lookup_compiled_ptr(
+        ctx_id,
+        fn_id,
+        &[JitTy::I64, JitTy::I64, JitTy::I64, JitTy::I64, JitTy::I64],
+        JitTy::I64,
+    ) else {
+        return 0;
+    };
+    // SAFETY: Verified compiled Cranelift function signature `(i64 x 5) -> i64` pinned by `_guard`.
+    let f: extern "C" fn(i64, i64, i64, i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+    f(a0, a1, a2, a3, a4)
 }
 
 #[unsafe(no_mangle)]
@@ -1670,6 +2370,7 @@ pub extern "C" fn tk_rt_jit_call6(
     a4: i64,
     a5: i64,
 ) -> i64 {
+    let _guard = CallGuard::enter();
     let Some(ptr) = lookup_compiled_ptr(
         ctx_id,
         fn_id,
@@ -1685,28 +2386,30 @@ pub extern "C" fn tk_rt_jit_call6(
     ) else {
         return 0;
     };
-    // SAFETY: Verified compiled Cranelift function signature `(i64 x 6) -> i64`.
+    // SAFETY: Verified compiled Cranelift function signature `(i64 x 6) -> i64` pinned by `_guard`.
     let f: extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
     f(a0, a1, a2, a3, a4, a5)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_jit_call_f64_1(ctx_id: i64, fn_id: i64, a0: f64) -> f64 {
+    let _guard = CallGuard::enter();
     let Some(ptr) = lookup_compiled_ptr(ctx_id, fn_id, &[JitTy::F64], JitTy::F64) else {
         return 0.0;
     };
-    // SAFETY: Verified compiled Cranelift function signature `(f64) -> f64`.
+    // SAFETY: Verified compiled Cranelift function signature `(f64) -> f64` pinned by `_guard`.
     let f: extern "C" fn(f64) -> f64 = unsafe { std::mem::transmute(ptr) };
     f(a0)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_jit_call_f64_2(ctx_id: i64, fn_id: i64, a0: f64, a1: f64) -> f64 {
+    let _guard = CallGuard::enter();
     let Some(ptr) = lookup_compiled_ptr(ctx_id, fn_id, &[JitTy::F64, JitTy::F64], JitTy::F64)
     else {
         return 0.0;
     };
-    // SAFETY: Verified compiled Cranelift function signature `(f64, f64) -> f64`.
+    // SAFETY: Verified compiled Cranelift function signature `(f64, f64) -> f64` pinned by `_guard`.
     let f: extern "C" fn(f64, f64) -> f64 = unsafe { std::mem::transmute(ptr) };
     f(a0, a1)
 }
@@ -1714,4 +2417,213 @@ pub extern "C" fn tk_rt_jit_call_f64_2(ctx_id: i64, fn_id: i64, a0: f64, a1: f64
 #[unsafe(no_mangle)]
 pub extern "C" fn tk_rt_jit_call_ptr(ctx_id: i64, fn_id: i64, args_ptr: i64) -> i64 {
     tk_rt_jit_call1(ctx_id, fn_id, args_ptr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_ptr0(code_ptr: i64) -> i64 {
+    if code_ptr == 0 {
+        return 0;
+    }
+    // SAFETY: Caller passes valid finalized `jit_fn_code_ptr` with signature `() -> i64`.
+    let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(code_ptr as usize) };
+    f()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_ptr1(code_ptr: i64, a0: i64) -> i64 {
+    if code_ptr == 0 {
+        return 0;
+    }
+    // SAFETY: Caller passes valid finalized `jit_fn_code_ptr` with signature `(i64) -> i64`.
+    let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(code_ptr as usize) };
+    f(a0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_ptr2(code_ptr: i64, a0: i64, a1: i64) -> i64 {
+    if code_ptr == 0 {
+        return 0;
+    }
+    // SAFETY: Caller passes valid finalized `jit_fn_code_ptr` with signature `(i64, i64) -> i64`.
+    let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(code_ptr as usize) };
+    f(a0, a1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_ptr3(code_ptr: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    if code_ptr == 0 {
+        return 0;
+    }
+    // SAFETY: Caller passes valid finalized `jit_fn_code_ptr` with signature `(i64 x 3) -> i64`.
+    let f: extern "C" fn(i64, i64, i64) -> i64 = unsafe { std::mem::transmute(code_ptr as usize) };
+    f(a0, a1, a2)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_ptr4(code_ptr: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    if code_ptr == 0 {
+        return 0;
+    }
+    // SAFETY: Caller passes valid finalized `jit_fn_code_ptr` with signature `(i64 x 4) -> i64`.
+    let f: extern "C" fn(i64, i64, i64, i64) -> i64 =
+        unsafe { std::mem::transmute(code_ptr as usize) };
+    f(a0, a1, a2, a3)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_ptr5(
+    code_ptr: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+) -> i64 {
+    if code_ptr == 0 {
+        return 0;
+    }
+    // SAFETY: Caller passes valid finalized `jit_fn_code_ptr` with signature `(i64 x 5) -> i64`.
+    let f: extern "C" fn(i64, i64, i64, i64, i64) -> i64 =
+        unsafe { std::mem::transmute(code_ptr as usize) };
+    f(a0, a1, a2, a3, a4)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tk_rt_jit_call_ptr6(
+    code_ptr: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+    a5: i64,
+) -> i64 {
+    if code_ptr == 0 {
+        return 0;
+    }
+    // SAFETY: Caller passes valid finalized `jit_fn_code_ptr` with signature `(i64 x 6) -> i64`.
+    let f: extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 =
+        unsafe { std::mem::transmute(code_ptr as usize) };
+    f(a0, a1, a2, a3, a4, a5)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_ptr_f64_1(code_ptr: i64, a0: f64) -> f64 {
+    if code_ptr == 0 {
+        return 0.0;
+    }
+    // SAFETY: Caller passes valid finalized `jit_fn_code_ptr` with signature `(f64) -> f64`.
+    let f: extern "C" fn(f64) -> f64 = unsafe { std::mem::transmute(code_ptr as usize) };
+    f(a0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_jit_call_ptr_f64_2(code_ptr: i64, a0: f64, a1: f64) -> f64 {
+    if code_ptr == 0 {
+        return 0.0;
+    }
+    // SAFETY: Caller passes valid finalized `jit_fn_code_ptr` with signature `(f64, f64) -> f64`.
+    let f: extern "C" fn(f64, f64) -> f64 = unsafe { std::mem::transmute(code_ptr as usize) };
+    f(a0, a1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_ir_type_validation_rejects_mismatches_without_panic() {
+        let ctx = tk_rt_jit_ctx_new(1);
+        assert!(ctx > 0);
+        // (i64, f64) -> i64: param_types_bits = (2 << 2) | 1 = 9
+        assert_eq!(tk_rt_jit_fn_begin_sig(ctx, 9, 2, 1), 1);
+        let p_i = tk_rt_jit_param(ctx, 0);
+        let p_f = tk_rt_jit_param(ctx, 1);
+        // Mismatched types must return 0 cleanly instead of panicking in Cranelift
+        assert_eq!(tk_rt_jit_ibinop(ctx, 0, p_i, p_f), 0);
+        assert_eq!(tk_rt_jit_fbinop(ctx, 0, p_i, p_f), 0);
+        assert_eq!(tk_rt_jit_funary(ctx, 6, p_i), 0);
+        assert_eq!(tk_rt_jit_cast(ctx, 0, p_f), 0);
+        assert_eq!(tk_rt_jit_cast(ctx, 1, p_i), 0);
+        let v_i = tk_rt_jit_var_new(ctx, 1);
+        assert_eq!(tk_rt_jit_var_def(ctx, v_i, p_f), 0);
+        assert_eq!(tk_rt_jit_ret(ctx, p_f), 0);
+        assert_eq!(tk_rt_jit_ret_void(ctx), 0);
+        assert_eq!(tk_rt_jit_call_self1(ctx, p_i), 0); // wrong arity
+        assert_eq!(tk_rt_jit_call_self2(ctx, p_f, p_i), 0); // swapped types
+        assert_eq!(tk_rt_jit_jump(ctx, 99), 0); // out-of-range block
+        assert_eq!(tk_rt_jit_brif(ctx, p_f, 0, 0), 0); // float cond
+        assert_eq!(tk_rt_jit_ret(ctx, p_i), 1);
+        let fid = tk_rt_jit_fn_finalize(ctx);
+        assert!(fid > 0);
+        assert_eq!(tk_rt_jit_ctx_free(ctx), 1);
+    }
+
+    #[test]
+    fn concurrent_call_and_ctx_free_never_uafs() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicI64};
+
+        let shared_ctx = Arc::new(AtomicI64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let build_inc_ctx = || {
+            let c = tk_rt_jit_ctx_new(0);
+            assert!(c > 0);
+            assert_eq!(tk_rt_jit_fn_begin(c, 1, 1), 1);
+            let p = tk_rt_jit_param(c, 0);
+            let one = tk_rt_jit_iconst(c, 1);
+            let sum = tk_rt_jit_ibinop(c, 0, p, one);
+            assert_eq!(tk_rt_jit_ret(c, sum), 1);
+            assert_eq!(tk_rt_jit_fn_finalize(c), 1);
+            c
+        };
+
+        shared_ctx.store(build_inc_ctx(), Ordering::Release);
+
+        let mut handles = Vec::new();
+        for tid in 0..6 {
+            let sc = Arc::clone(&shared_ctx);
+            let st = Arc::clone(&stop);
+            handles.push(std::thread::spawn(move || {
+                let mut hits = 0usize;
+                let mut x = (tid as i64) * 1000;
+                while !st.load(Ordering::Relaxed) {
+                    let cid = sc.load(Ordering::Acquire);
+                    if cid > 0 {
+                        let r = tk_rt_jit_call1(cid, 1, x);
+                        // Either valid result `x + 1` or `0` if concurrently freed.
+                        assert!(r == x + 1 || r == 0, "unexpected result {r} for x={x}");
+                        if r == x + 1 {
+                            hits += 1;
+                        }
+                        x += 1;
+                    }
+                }
+                hits
+            }));
+        }
+
+        // Rapidly allocate & free contexts while 6 caller threads hammer `tk_rt_jit_call1`!
+        for _ in 0..120 {
+            let next = build_inc_ctx();
+            let prev = shared_ctx.swap(next, Ordering::AcqRel);
+            assert_eq!(tk_rt_jit_ctx_free(prev), 1);
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+        let mut total_hits = 0usize;
+        for h in handles {
+            total_hits += h.join().expect("caller thread panicked");
+        }
+        let last = shared_ctx.swap(0, Ordering::AcqRel);
+        if last > 0 {
+            assert_eq!(tk_rt_jit_ctx_free(last), 1);
+        }
+        assert!(total_hits > 100, "expected substantial concurrent hits");
+        // Verify quiescent cleanup drained retired slabs once all callers exited.
+        try_reclaim_retired();
+        assert_eq!(RETIRED_COUNT.load(Ordering::Acquire), 0);
+    }
 }

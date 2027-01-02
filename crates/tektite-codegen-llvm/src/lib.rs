@@ -147,6 +147,7 @@ pub fn emit_llvm_ir(mir: &MirModule, target: LlvmTarget) -> String {
     let _ = writeln!(out, "declare void @llvm.assume(i1 noundef)");
     let _ = writeln!(out, "declare void @llvm.trap()");
     let _ = writeln!(out, "declare double @llvm.sqrt.f64(double)");
+    let _ = writeln!(out, "declare double @llvm.fabs.f64(double)");
     let _ = writeln!(out, "declare i64 @llvm.fptosi.sat.i64.f64(double)");
     let _ = writeln!(out, "declare i16 @llvm.bswap.i16(i16)");
     let _ = writeln!(out, "declare i32 @llvm.bswap.i32(i32)");
@@ -307,6 +308,7 @@ fn infer_llvm_vreg_types(
                 | MirInst::CastIntToFloat(d, _)
                 | MirInst::I64ToF64Bits(d, _)
                 | MirInst::Sqrt(d, _)
+                | MirInst::Fabs(d, _)
                 | MirInst::SimdReduceAddF64(d, _) => {
                     map.insert(*d, "double".to_string());
                 }
@@ -805,6 +807,13 @@ fn emit_function(
                     let _ = writeln!(
                         out,
                         "  %v{} = call double @llvm.sqrt.f64(double %v{})",
+                        dst.0, src.0
+                    );
+                }
+                MirInst::Fabs(dst, src) => {
+                    let _ = writeln!(
+                        out,
+                        "  %v{} = call double @llvm.fabs.f64(double %v{})",
                         dst.0, src.0
                     );
                 }

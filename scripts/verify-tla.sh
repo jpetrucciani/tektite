@@ -125,4 +125,8 @@ run_expect_fail 12 tla/NetPollReactorBrokenNoGenCheck.cfg tla/NetPollReactor.tla
 run_expect_fail 12 tla/NetPollReactorBrokenImmediateClose.cfg tla/NetPollReactor.tla
 run_expect_fail 12 tla/NetPollReactorBrokenNoClearOnDel.cfg tla/NetPollReactor.tla
 
-echo "All 25 TLA+ model checks and 43 mutation-kill checks passed."
+run_pass tla/JitSlabReclaim.tla tla/JitSlabReclaim.cfg
+run_expect_fail 12 tla/JitSlabReclaimBrokenNoDefer.cfg tla/JitSlabReclaim.tla
+run_expect_fail 12 tla/JitSlabReclaimBrokenNoGenBump.cfg tla/JitSlabReclaim.tla
+
+echo "All 26 TLA+ model checks and 45 mutation-kill checks passed."

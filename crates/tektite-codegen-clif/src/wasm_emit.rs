@@ -1192,7 +1192,8 @@ fn emit_wasm_fn_body(
                 MirInst::ConstFloat(d, _)
                 | MirInst::CastIntToFloat(d, _)
                 | MirInst::I64ToF64Bits(d, _)
-                | MirInst::Sqrt(d, _) => {
+                | MirInst::Sqrt(d, _)
+                | MirInst::Fabs(d, _) => {
                     vreg_types.insert(*d, WASM_F64);
                 }
                 MirInst::LoadLocal(d, lid) => {
@@ -1564,6 +1565,15 @@ fn emit_inst(
                 body.push(0x20);
                 push_uleb(body, ss as u64);
                 body.push(0x9F);
+                body.push(0x21);
+                push_uleb(body, sd as u64);
+            }
+        }
+        MirInst::Fabs(d, s) => {
+            if let (Some(&ss), Some(&sd)) = (vreg_map.get(s), vreg_map.get(d)) {
+                body.push(0x20);
+                push_uleb(body, ss as u64);
+                body.push(0x99); // f64.abs
                 body.push(0x21);
                 push_uleb(body, sd as u64);
             }

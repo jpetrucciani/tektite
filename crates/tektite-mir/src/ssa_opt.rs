@@ -304,6 +304,7 @@ fn rewrite_inst_uses(inst: &mut MirInst, repl: &BTreeMap<VReg, VReg>) {
         | MirInst::F64ToBits(_, s)
         | MirInst::I64ToF64Bits(_, s)
         | MirInst::Sqrt(_, s)
+        | MirInst::Fabs(_, s)
         | MirInst::SimdSplatF64(_, s)
         | MirInst::SimdSplatI64(_, s)
         | MirInst::SimdLoadF64x2 { idx: s, .. }
@@ -932,6 +933,7 @@ pub fn dce(f: &mut MirFunction) -> bool {
                     | MirInst::F64ToBits(d, _)
                     | MirInst::I64ToF64Bits(d, _)
                     | MirInst::Sqrt(d, _)
+                    | MirInst::Fabs(d, _)
                     | MirInst::SimdSplatF64(d, _)
                     | MirInst::SimdSplatI64(d, _)
                     | MirInst::SimdLoadF64x2 { dst: d, .. }
@@ -1287,6 +1289,7 @@ fn body_is_unrollable(
             | MirInst::F64ToBits(_, _)
             | MirInst::I64ToF64Bits(_, _)
             | MirInst::Sqrt(_, _)
+            | MirInst::Fabs(_, _)
             | MirInst::ConstArrayLoad { .. }
             | MirInst::SliceLen(_, _)
             | MirInst::SliceLoad { .. }
@@ -1389,6 +1392,7 @@ fn clone_inst_fresh_vregs(
         MirInst::F64ToBits(d, s) => MirInst::F64ToBits(rv(*d), rv(*s)),
         MirInst::I64ToF64Bits(d, s) => MirInst::I64ToF64Bits(rv(*d), rv(*s)),
         MirInst::Sqrt(d, s) => MirInst::Sqrt(rv(*d), rv(*s)),
+        MirInst::Fabs(d, s) => MirInst::Fabs(rv(*d), rv(*s)),
         MirInst::SliceLen(d, l) => MirInst::SliceLen(rv(*d), *l),
         MirInst::SliceLoad {
             dst,

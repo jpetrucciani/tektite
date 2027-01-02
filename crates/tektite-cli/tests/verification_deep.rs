@@ -698,7 +698,11 @@ pub fn main() -> i64 needs { Stdout } {
         let prog = parse(fid, kitchen_sink, &mut diags);
         assert!(!diags.has_errors());
         let hir = lower("kitchen_sink", &prog, &mut diags);
-        let (env, rep) = check_module(&hir, &CapabilityPolicy::default(), &mut diags);
+        let sys_policy = CapabilityPolicy {
+            allow_sys_raw: true,
+            ..CapabilityPolicy::default()
+        };
+        let (env, rep) = check_module(&hir, &sys_policy, &mut diags);
         assert!(!diags.has_errors());
         let mir = lower_to_mir(&hir, &env, &rep);
         let (c_src, _tier) = try_emit_c11_executable(&mir).expect("emit kitchen sink c11");
@@ -900,7 +904,11 @@ fn evolutionary_coverage_guided_compiler_fuzzer() {
         let prog = parse(fid, &s, &mut diags);
         let _ = tektite_syntax::format_program(&prog);
         let hir = lower("evo", &prog, &mut diags);
-        let (env, rep) = check_module(&hir, &CapabilityPolicy::default(), &mut diags);
+        let sys_policy = CapabilityPolicy {
+            allow_sys_raw: true,
+            ..CapabilityPolicy::default()
+        };
+        let (env, rep) = check_module(&hir, &sys_policy, &mut diags);
 
         let mut discovered = false;
         for d in diags.items() {
@@ -1028,7 +1036,11 @@ pub fn main() -> i64 {
         let ast = parse(fid, src, &mut diags);
         assert!(!diags.has_errors(), "parse error in {name}");
         let hir = lower(*name, &ast, &mut diags);
-        let (env, rep) = check_module(&hir, &CapabilityPolicy::default(), &mut diags);
+        let sys_policy = CapabilityPolicy {
+            allow_sys_raw: true,
+            ..CapabilityPolicy::default()
+        };
+        let (env, rep) = check_module(&hir, &sys_policy, &mut diags);
         assert!(
             !diags.has_errors(),
             "type error in {name}:\n{}",
@@ -1333,7 +1345,11 @@ fn v046_hot_fn_inline_reloads_and_pgo_lto_giant_dispatcher_guards() {
     assert!(!diags.has_errors(), "parse errors: {:?}", diags.items());
     let hir = lower("hot_pgo_guard", &ast, &mut diags);
     assert!(!diags.has_errors(), "hir errors: {:?}", diags.items());
-    let (env, rep) = check_module(&hir, &CapabilityPolicy::default(), &mut diags);
+    let sys_policy = CapabilityPolicy {
+        allow_sys_raw: true,
+        ..CapabilityPolicy::default()
+    };
+    let (env, rep) = check_module(&hir, &sys_policy, &mut diags);
     assert!(!diags.has_errors(), "type errors: {:?}", diags.items());
     let mir = lower_to_mir(&hir, &env, &rep);
 
@@ -1417,7 +1433,8 @@ fn v0411_vm_threaded_dispatch_and_pinned_arr_raw_ptr_jit_release_wasm() {
     let src = r#"
 #[hot]
 #[threaded_dispatch]
-fn run_vm_zero_guard(code: i64, regs: i64, clen: i64) -> i64 {
+fn run_vm_zero_guard(code: i64, regs: i64, clen: i64) -> i64 needs { SysRaw } {
+    trusted {
     let cp = arr_raw_ptr(code)
     let rp = arr_raw_ptr(regs)
     var pc: i64 = 0
@@ -1454,11 +1471,13 @@ fn run_vm_zero_guard(code: i64, regs: i64, clen: i64) -> i64 {
         }
     }
     return ptr_get(rp, 0)
+    }
 }
 
 #[hot]
 #[threaded_dispatch]
-fn run_vm_pure_while_true(code: i64, regs: i64) -> i64 {
+fn run_vm_pure_while_true(code: i64, regs: i64) -> i64 needs { SysRaw } {
+    trusted {
     let cp = arr_raw_ptr(code)
     let rp = arr_raw_ptr(regs)
     var pc: i64 = 0
@@ -1487,9 +1506,10 @@ fn run_vm_pure_while_true(code: i64, regs: i64) -> i64 {
         }
     }
     return ptr_get(rp, 0)
+    }
 }
 
-pub fn main() -> i64 {
+pub fn main() -> i64 needs { SysRaw } {
     let code = arr_new(16)
     let regs = arr_new(16)
     var i: i64 = 0
@@ -1497,11 +1517,14 @@ pub fn main() -> i64 {
         let _ = arr_push(regs, 0)
         i = i + 1
     }
-    let rp = arr_raw_ptr(regs)
-    let _ = ptr_set(rp, 0, 0)      // acc
-    let _ = ptr_set(rp, 1, 0)      // i
-    let _ = ptr_set(rp, 2, 100000) // N
-    let _ = ptr_set(rp, 3, 1)      // 1
+    var rp: i64 = 0
+    trusted {
+        rp = arr_raw_ptr(regs)
+        let _ = ptr_set(rp, 0, 0)      // acc
+        let _ = ptr_set(rp, 1, 0)      // i
+        let _ = ptr_set(rp, 2, 100000) // N
+        let _ = ptr_set(rp, 3, 1)      // 1
+    }
 
     // Program: while r1 < r2 { r0 = r0 + r1; r1 = r1 + 1; r4 = r0 ^ r1; } halt
     // inst = op | (a<<8) | (b<<16) | (c<<24)
@@ -1515,9 +1538,11 @@ pub fn main() -> i64 {
 
     // Also test pure `while true` (no outer guard) + u8/f64 raw ptr accessors
     let code2 = arr_new(16)
-    let _ = ptr_set(rp, 0, 0)
-    let _ = ptr_set(rp, 1, 0)
-    let _ = ptr_set(rp, 2, 1000)
+    trusted {
+        let _ = ptr_set(rp, 0, 0)
+        let _ = ptr_set(rp, 1, 0)
+        let _ = ptr_set(rp, 2, 1000)
+    }
     let _ = arr_push(code2, 0 | (0 << 8) | (0 << 16) | (1 << 24)) // r0 += r1
     let _ = arr_push(code2, 2 | (1 << 8) | (1 << 16) | (1 << 24)) // r1 += 1
     let _ = arr_push(code2, 7 | (1 << 8) | (2 << 16) | (0 << 24)) // if r1 < r2 { pc = 0 }
@@ -1527,13 +1552,17 @@ pub fn main() -> i64 {
     // Test ptr_get_u8 / ptr_set_u8 on ByteBuf + ptr_get_f64 / ptr_set_f64 on IntArr
     let bb = buf_new(16)
     let _ = buf_resize(bb, 8)
-    let bp = buf_ptr(bb)
-    let _ = ptr_set_u8(bp, 3, 222)
-    let u8_v = ptr_get_u8(bp, 3)
+    var u8_v: i64 = 0
+    var f64_v: f64 = 0.0
+    trusted {
+        let bp = buf_ptr(bb)
+        let _ = ptr_set_u8(bp, 3, 222)
+        u8_v = ptr_get_u8(bp, 3)
 
-    let fp = arr_raw_ptr(regs)
-    let _ = ptr_set_f64(fp, 8, 42.5)
-    let f64_v = ptr_get_f64(fp, 8)
+        let fp = arr_raw_ptr(regs)
+        let _ = ptr_set_f64(fp, 8, 42.5)
+        f64_v = ptr_get_f64(fp, 8)
+    }
 
     let _ = arr_free(code)
     let _ = arr_free(code2)
@@ -1556,7 +1585,11 @@ pub fn main() -> i64 {
     assert!(!diags.has_errors(), "parse errors: {:?}", diags.items());
     let hir = lower("vm_tier2", &ast, &mut diags);
     assert!(!diags.has_errors(), "hir errors: {:?}", diags.items());
-    let (env, rep) = check_module(&hir, &CapabilityPolicy::default(), &mut diags);
+    let sys_policy = CapabilityPolicy {
+        allow_sys_raw: true,
+        ..CapabilityPolicy::default()
+    };
+    let (env, rep) = check_module(&hir, &sys_policy, &mut diags);
     assert!(!diags.has_errors(), "type errors: {:?}", diags.items());
     let mir = lower_to_mir(&hir, &env, &rep);
 
@@ -1614,7 +1647,12 @@ pub fn main() -> i64 {
     let tektite = tektite_bin();
 
     let jit = Command::new(&tektite)
-        .args(["run", "--no-cache", src_path.to_str().unwrap()])
+        .args([
+            "run",
+            "--no-cache",
+            "--allow-sys-raw",
+            src_path.to_str().unwrap(),
+        ])
         .output()
         .expect("run vm_tier2 JIT");
     assert!(
@@ -1630,6 +1668,7 @@ pub fn main() -> i64 {
         .args([
             "build",
             "--release",
+            "--allow-sys-raw",
             src_path.to_str().unwrap(),
             "-o",
             bin.to_str().unwrap(),
@@ -1665,6 +1704,7 @@ pub fn main() -> i64 {
             .args([
                 "build",
                 "--target=wasm32-c11",
+                "--allow-sys-raw",
                 src_path.to_str().unwrap(),
                 "-o",
                 wasm_out.to_str().unwrap(),
@@ -2488,7 +2528,8 @@ fn v050_giant_threaded_vm_emits_per_arm_indirect_jumps_and_gpu_wasm32_links() {
          \n\
          #[inline(never)]\n\
          #[threaded_dispatch]\n\
-         pub fn vm_big(code: i64, regs: i64, heap: i64, steps: i64) -> i64 {\n\
+         pub fn vm_big(code: i64, regs: i64, heap: i64, steps: i64) -> i64 needs { SysRaw } {\n\
+             trusted {\n\
              let cp = arr_raw_ptr(code)\n\
              let rp = arr_raw_ptr(regs)\n\
              let hp = arr_raw_ptr(heap)\n\
@@ -2537,8 +2578,9 @@ fn v050_giant_threaded_vm_emits_per_arm_indirect_jumps_and_gpu_wasm32_links() {
                  }\n\
              }\n\
              return acc + s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + s10 + s11 + s12 + s13 + s14 + s15\n\
+             }\n\
          }\n\
-         pub fn main() -> i64 {\n\
+         pub fn main() -> i64 needs { SysRaw } {\n\
              let code = arr_new(64)\n\
              var i = 0\n\
              while i < 64 { let _ = arr_push(code, i); i = i + 1 }\n\
@@ -2559,6 +2601,7 @@ fn v050_giant_threaded_vm_emits_per_arm_indirect_jumps_and_gpu_wasm32_links() {
             "build",
             "--release",
             "--debug",
+            "--allow-sys-raw",
             vm_path.to_str().unwrap(),
             "-o",
             vm_bin.to_str().unwrap(),
@@ -3070,7 +3113,7 @@ fn host_mul_add(a: i64, b: i64) -> i64 {
     return a * 10 + b
 }
 
-pub fn main() -> i64 {
+pub fn main() -> i64 needs { SysRaw } {
     assert(jit::available() == 1)
     let ctx = jit::ctx_new(1)
     assert(ctx > 0)
@@ -3131,7 +3174,8 @@ pub fn main() -> i64 {
     let _ = arr_push(arr, 7)
     let _ = arr_push(arr, 3)
     let _ = arr_push(arr, 0)
-    let ptr = arr_raw_ptr(arr)
+    var ptr: i64 = 0
+    trusted { ptr = arr_raw_ptr(arr) }
     let res = jit::call2(ctx, fn_mem, ptr, 5)
     // host_mul_add(7, 3) + 5 = 73 + 5 = 78
     assert(res == 78)
@@ -3163,7 +3207,7 @@ pub fn main() -> i64 {
 
     // 1. Cranelift JIT (`tektite run`) parity
     let jit_run = Command::new(&tektite)
-        .args(["run", tek_path.to_str().unwrap()])
+        .args(["run", "--allow-sys-raw", tek_path.to_str().unwrap()])
         .output()
         .expect("tektite run embed_jit");
     assert!(
@@ -3178,6 +3222,7 @@ pub fn main() -> i64 {
         .args([
             "build",
             "--release",
+            "--allow-sys-raw",
             tek_path.to_str().unwrap(),
             "-o",
             bin_path.to_str().unwrap(),
@@ -3216,5 +3261,923 @@ pub fn main() -> i64 {
     assert!(
         tiny_size < 128 * 1024,
         "non-JIT binary unexpectedly bloated: {tiny_size} bytes"
+    );
+}
+
+#[test]
+fn v051_jit_v2_direct_dispatch_recursion_transcendentals_overflow_and_cross_mod_fn_addr() {
+    let tektite = tektite_bin();
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1. Multi-module project testing cross-module `fn_addr(helper::...)` + all v2 `std::jit` primitives
+    let proj = td.path().join("jit_v2_proj");
+    let src_dir = proj.join("src");
+    std::fs::create_dir_all(&src_dir).expect("mkdir src");
+    std::fs::write(
+        proj.join("tektite.toml"),
+        "[package]\nname = \"jit_v2_proj\"\nversion = \"0.1.0\"\ncapabilities = [\"sys_raw\"]\n",
+    )
+    .expect("write tektite.toml");
+
+    std::fs::write(
+        src_dir.join("helper.tek"),
+        r#"
+pub fn vm_helper2(a: i64, b: i64) -> i64 {
+    return a * 100 + b * 7
+}
+
+pub fn vm_helper5(a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 {
+    return a + b * 2 + c * 3 + d * 4 + e * 5
+}
+
+fn secret_private(x: i64) -> i64 {
+    return x + 1
+}
+"#,
+    )
+    .expect("write helper.tek");
+
+    let main_src = r#"
+import std::jit
+import helper
+
+fn abs_d(x: f64) -> f64 {
+    if x < 0.0 { return -x }
+    return x
+}
+
+pub fn main() -> i64 needs { SysRaw } {
+    assert(jit::available() == 1)
+    let ctx = jit::ctx_new(1)
+    assert(ctx > 0)
+
+    // --- Ask #1: Lock-free direct dispatch (`fn_code_ptr` + `call_ptr0..6` + `call_ptr_f64_{1,2}` + `call5`) ---
+    // 0-arg -> 42
+    assert(jit::fn_begin(ctx, 0, jit::TY_I64) == 1)
+    let _ = jit::ret(ctx, jit::iconst(ctx, 42))
+    let f0 = jit::fn_finalize(ctx)
+    let p0 = jit::fn_code_ptr(ctx, f0)
+    assert(p0 != 0)
+    assert(p0 == jit::fn_addr(ctx, f0))
+    assert(jit::call_ptr0(p0) == 42)
+
+    // 5-arg & 6-arg i64 direct dispatch + lock-free `call5`
+    assert(jit::fn_begin(ctx, 5, jit::TY_I64) == 1)
+    let s5_0 = jit::ibinop(ctx, jit::IBIN_ADD, jit::param(ctx, 0), jit::param(ctx, 1))
+    let s5_1 = jit::ibinop(ctx, jit::IBIN_ADD, s5_0, jit::param(ctx, 2))
+    let s5_2 = jit::ibinop(ctx, jit::IBIN_ADD, s5_1, jit::param(ctx, 3))
+    let s5_3 = jit::ibinop(ctx, jit::IBIN_ADD, s5_2, jit::param(ctx, 4))
+    let _ = jit::ret(ctx, s5_3)
+    let f5 = jit::fn_finalize(ctx)
+    let p5 = jit::fn_code_ptr(ctx, f5)
+    assert(jit::call5(ctx, f5, 1, 2, 3, 4, 5) == 15)
+    assert(jit::call_ptr5(p5, 10, 20, 30, 40, 50) == 150)
+
+    assert(jit::fn_begin(ctx, 6, jit::TY_I64) == 1)
+    let s6_0 = jit::ibinop(ctx, jit::IBIN_ADD, jit::param(ctx, 0), jit::param(ctx, 1))
+    let s6_1 = jit::ibinop(ctx, jit::IBIN_ADD, s6_0, jit::param(ctx, 2))
+    let s6_2 = jit::ibinop(ctx, jit::IBIN_ADD, s6_1, jit::param(ctx, 3))
+    let s6_3 = jit::ibinop(ctx, jit::IBIN_ADD, s6_2, jit::param(ctx, 4))
+    let s6_4 = jit::ibinop(ctx, jit::IBIN_ADD, s6_3, jit::param(ctx, 5))
+    let _ = jit::ret(ctx, s6_4)
+    let f6 = jit::fn_finalize(ctx)
+    let p6 = jit::fn_code_ptr(ctx, f6)
+    assert(jit::call_ptr6(p6, 1, 2, 3, 4, 5, 6) == 21)
+
+    // --- Ask #2: Direct self-recursion (`call_self1` fib + `call_self3` recursive sum) ---
+    // fib(n): if n < 2 { return n } else { return fib(n-1) + fib(n-2) }
+    assert(jit::fn_begin(ctx, 1, jit::TY_I64) == 1)
+    let pn = jit::param(ctx, 0)
+    let c1 = jit::iconst(ctx, 1)
+    let c2 = jit::iconst(ctx, 2)
+    let bb_base = jit::block_new(ctx)
+    let bb_rec = jit::block_new(ctx)
+    let is_base = jit::icmp(ctx, jit::CC_SLT, pn, c2)
+    let _ = jit::brif(ctx, is_base, bb_base, bb_rec)
+
+    let _ = jit::block_switch(ctx, bb_base)
+    let _ = jit::ret(ctx, pn)
+
+    let _ = jit::block_switch(ctx, bb_rec)
+    let nm1 = jit::ibinop(ctx, jit::IBIN_SUB, pn, c1)
+    let nm2 = jit::ibinop(ctx, jit::IBIN_SUB, pn, c2)
+    let r1 = jit::call_self1(ctx, nm1)
+    let r2 = jit::call_self1(ctx, nm2)
+    let rsum = jit::ibinop(ctx, jit::IBIN_ADD, r1, r2)
+    let _ = jit::ret(ctx, rsum)
+    let _ = jit::seal_all(ctx)
+    let fn_fib = jit::fn_finalize(ctx)
+    assert(fn_fib > 0)
+    let p_fib = jit::fn_code_ptr(ctx, fn_fib)
+    assert(jit::call_ptr1(p_fib, 20) == 6765)
+    assert(jit::call1(ctx, fn_fib, 10) == 55)
+
+    // 3-arg self-recursion: tail_sum(n, step, acc)
+    assert(jit::fn_begin(ctx, 3, jit::TY_I64) == 1)
+    let rn = jit::param(ctx, 0)
+    let rstep = jit::param(ctx, 1)
+    let racc = jit::param(ctx, 2)
+    let bb_done = jit::block_new(ctx)
+    let bb_more = jit::block_new(ctx)
+    let _ = jit::brif(ctx, jit::icmp(ctx, jit::CC_SLE, rn, jit::iconst(ctx, 0)), bb_done, bb_more)
+    let _ = jit::block_switch(ctx, bb_done)
+    let _ = jit::ret(ctx, racc)
+    let _ = jit::block_switch(ctx, bb_more)
+    let next_n = jit::ibinop(ctx, jit::IBIN_SUB, rn, jit::iconst(ctx, 1))
+    let next_acc = jit::ibinop(ctx, jit::IBIN_ADD, racc, rstep)
+    let tail_res = jit::call_self3(ctx, next_n, rstep, next_acc)
+    let _ = jit::ret(ctx, tail_res)
+    let _ = jit::seal_all(ctx)
+    let fn_r3 = jit::fn_finalize(ctx)
+    assert(jit::call_ptr3(jit::fn_code_ptr(ctx, fn_r3), 100, 3, 7) == 307)
+
+    // --- Ask #3a: Transcendental float ops (`SIN..ATAN`, `POW`, `ATAN2`) + `call_ptr_f64_{1,2}` ---
+    // (f64) -> f64: sin(x)^2 + cos(x)^2 + ln(exp(x)) - x  (should be == 1.0)
+    assert(jit::fn_begin_sig(ctx, 2, 1, jit::TY_F64) == 1)
+    let fx = jit::param(ctx, 0)
+    let sx = jit::funary(ctx, jit::FUNARY_SIN, fx)
+    let cx = jit::funary(ctx, jit::FUNARY_COS, fx)
+    let sx2 = jit::fbinop(ctx, jit::FBIN_MUL, sx, sx)
+    let cx2 = jit::fbinop(ctx, jit::FBIN_MUL, cx, cx)
+    let id1 = jit::fbinop(ctx, jit::FBIN_ADD, sx2, cx2)
+    let ex = jit::funary(ctx, jit::FUNARY_EXP, fx)
+    let lex = jit::funary(ctx, jit::FUNARY_LOG, ex)
+    let diff = jit::fbinop(ctx, jit::FBIN_SUB, lex, fx)
+    let out_f = jit::fbinop(ctx, jit::FBIN_ADD, id1, diff)
+    let _ = jit::ret(ctx, out_f)
+    let fn_trig = jit::fn_finalize(ctx)
+    assert(fn_trig > 0)
+    let p_trig = jit::fn_code_ptr(ctx, fn_trig)
+    assert(abs_d(jit::call_ptr_f64_1(p_trig, 1.23) - 1.0) < 1.0e-12)
+
+    // (f64, f64) -> f64: pow(a, b) + atan2(a, b) + log2(8.0) + log10(100.0) + tan(atan(0.5)) + sin(asin(0.25)) + cos(acos(0.75))
+    // For (2.0, 3.0): pow(2,3)=8 + atan2(2,3) + 3 + 2 + 0.5 + 0.25 + 0.75 = 14.5 + atan2(2,3)
+    assert(jit::fn_begin_sig(ctx, 10, 2, jit::TY_F64) == 1)
+    let fa = jit::param(ctx, 0)
+    let fb = jit::param(ctx, 1)
+    let v_pow = jit::fbinop(ctx, jit::FBIN_POW, fa, fb)
+    let v_at2 = jit::fbinop(ctx, jit::FBIN_ATAN2, fa, fb)
+    let v_l2 = jit::funary(ctx, jit::FUNARY_LOG2, jit::fconst(ctx, 8.0))
+    let v_l10 = jit::funary(ctx, jit::FUNARY_LOG10, jit::fconst(ctx, 100.0))
+    let v_ta = jit::funary(ctx, jit::FUNARY_TAN, jit::funary(ctx, jit::FUNARY_ATAN, jit::fconst(ctx, 0.5)))
+    let v_sa = jit::funary(ctx, jit::FUNARY_SIN, jit::funary(ctx, jit::FUNARY_ASIN, jit::fconst(ctx, 0.25)))
+    let v_ca = jit::funary(ctx, jit::FUNARY_COS, jit::funary(ctx, jit::FUNARY_ACOS, jit::fconst(ctx, 0.75)))
+    let acc1 = jit::fbinop(ctx, jit::FBIN_ADD, v_pow, v_at2)
+    let acc2 = jit::fbinop(ctx, jit::FBIN_ADD, acc1, v_l2)
+    let acc3 = jit::fbinop(ctx, jit::FBIN_ADD, acc2, v_l10)
+    let acc4 = jit::fbinop(ctx, jit::FBIN_ADD, acc3, v_ta)
+    let acc5 = jit::fbinop(ctx, jit::FBIN_ADD, acc4, v_sa)
+    let acc6 = jit::fbinop(ctx, jit::FBIN_ADD, acc5, v_ca)
+    let _ = jit::ret(ctx, acc6)
+    let fn_math = jit::fn_finalize(ctx)
+    assert(fn_math > 0)
+    let got_math = jit::call_ptr_f64_2(jit::fn_code_ptr(ctx, fn_math), 2.0, 3.0)
+    // atan2(2.0, 3.0) ~= 0.5880026035475675 -> total ~= 15.0880026035475675
+    assert(abs_d(got_math - 15.0880026035475675) < 1.0e-10)
+
+    // --- Ask #3b: Cross-module `fn_addr(helper::...)` + `call_helper2` + `call_helper5` ---
+    let h2_ptr = fn_addr(helper::vm_helper2)
+    let h5_ptr = fn_addr(helper::vm_helper5)
+    assert(h2_ptr != 0)
+    assert(h5_ptr != 0)
+    assert(jit::fn_begin(ctx, 2, jit::TY_I64) == 1)
+    let ha = jit::param(ctx, 0)
+    let hb = jit::param(ctx, 1)
+    let c_h2 = jit::call_helper2(ctx, h2_ptr, jit::TY_I64, ha, hb)
+    let c_h5 = jit::call_helper5(ctx, h5_ptr, jit::TY_I64, ha, hb, jit::iconst(ctx, 3), jit::iconst(ctx, 4), jit::iconst(ctx, 5))
+    let _ = jit::ret(ctx, jit::ibinop(ctx, jit::IBIN_ADD, c_h2, c_h5))
+    let fn_cross = jit::fn_finalize(ctx)
+    assert(fn_cross > 0)
+    // vm_helper2(4, 5) = 435; vm_helper5(4, 5, 3, 4, 5) = 4 + 10 + 9 + 16 + 25 = 64; sum = 499
+    assert(jit::call_ptr2(jit::fn_code_ptr(ctx, fn_cross), 4, 5) == 499)
+
+    // --- Ask #4: Hardware signed overflow (`jit::ibinop_ovf`) ---
+    // Test ADD, SUB, MUL, SDIV, SREM: returns -999 on overflow/div0
+    // Helper function: (a, b) -> (a + b) checked, then * 1 checked
+    assert(jit::fn_begin(ctx, 2, jit::TY_I64) == 1)
+    let oa = jit::param(ctx, 0)
+    let ob = jit::param(ctx, 1)
+    let bb_ovf_add = jit::block_new(ctx)
+    let add_ok = jit::ibinop_ovf(ctx, jit::IBIN_ADD, oa, ob, bb_ovf_add)
+    let _ = jit::ret(ctx, add_ok)
+    let _ = jit::block_switch(ctx, bb_ovf_add)
+    let _ = jit::ret(ctx, jit::iconst(ctx, -999))
+    let _ = jit::seal_all(ctx)
+    let fn_add_ovf = jit::fn_finalize(ctx)
+    let p_add_ovf = jit::fn_code_ptr(ctx, fn_add_ovf)
+    assert(jit::call_ptr2(p_add_ovf, 10, 20) == 30)
+    assert(jit::call_ptr2(p_add_ovf, 9223372036854775807, 1) == -999)
+    assert(jit::call_ptr2(p_add_ovf, -9223372036854775807 - 1, -1) == -999)
+
+    // SUB overflow
+    assert(jit::fn_begin(ctx, 2, jit::TY_I64) == 1)
+    let bb_ovf_sub = jit::block_new(ctx)
+    let sub_ok = jit::ibinop_ovf(ctx, jit::IBIN_SUB, jit::param(ctx, 0), jit::param(ctx, 1), bb_ovf_sub)
+    let _ = jit::ret(ctx, sub_ok)
+    let _ = jit::block_switch(ctx, bb_ovf_sub)
+    let _ = jit::ret(ctx, jit::iconst(ctx, -888))
+    let _ = jit::seal_all(ctx)
+    let fn_sub_ovf = jit::fn_finalize(ctx)
+    let p_sub_ovf = jit::fn_code_ptr(ctx, fn_sub_ovf)
+    assert(jit::call_ptr2(p_sub_ovf, 50, 8) == 42)
+    assert(jit::call_ptr2(p_sub_ovf, -9223372036854775807 - 1, 1) == -888)
+
+    // MUL overflow (including > 32-bit exact 64-bit product that must NOT deopt!)
+    assert(jit::fn_begin(ctx, 2, jit::TY_I64) == 1)
+    let bb_ovf_mul = jit::block_new(ctx)
+    let mul_ok = jit::ibinop_ovf(ctx, jit::IBIN_MUL, jit::param(ctx, 0), jit::param(ctx, 1), bb_ovf_mul)
+    let _ = jit::ret(ctx, mul_ok)
+    let _ = jit::block_switch(ctx, bb_ovf_mul)
+    let _ = jit::ret(ctx, jit::iconst(ctx, -777))
+    let _ = jit::seal_all(ctx)
+    let fn_mul_ovf = jit::fn_finalize(ctx)
+    let p_mul_ovf = jit::fn_code_ptr(ctx, fn_mul_ovf)
+    assert(jit::call_ptr2(p_mul_ovf, 3000000000, 3000000000) == 9000000000000000000)
+    assert(jit::call_ptr2(p_mul_ovf, 1000000000000, 1000000000000) == -777)
+
+    // SDIV / SREM trap-free overflow (div by 0 and MIN / -1)
+    assert(jit::fn_begin(ctx, 2, jit::TY_I64) == 1)
+    let bb_ovf_div = jit::block_new(ctx)
+    let div_ok = jit::ibinop_ovf(ctx, jit::IBIN_SDIV, jit::param(ctx, 0), jit::param(ctx, 1), bb_ovf_div)
+    let _ = jit::ret(ctx, div_ok)
+    let _ = jit::block_switch(ctx, bb_ovf_div)
+    let _ = jit::ret(ctx, jit::iconst(ctx, -666))
+    let _ = jit::seal_all(ctx)
+    let fn_div_ovf = jit::fn_finalize(ctx)
+    let p_div_ovf = jit::fn_code_ptr(ctx, fn_div_ovf)
+    assert(jit::call_ptr2(p_div_ovf, 100, 7) == 14)
+    assert(jit::call_ptr2(p_div_ovf, 100, 0) == -666)
+    assert(jit::call_ptr2(p_div_ovf, -9223372036854775807 - 1, -1) == -666)
+
+    // SREM trap-free overflow (mod by 0 and MIN % -1)
+    assert(jit::fn_begin(ctx, 2, jit::TY_I64) == 1)
+    let bb_ovf_rem = jit::block_new(ctx)
+    let rem_ok = jit::ibinop_ovf(ctx, jit::IBIN_SREM, jit::param(ctx, 0), jit::param(ctx, 1), bb_ovf_rem)
+    let _ = jit::ret(ctx, rem_ok)
+    let _ = jit::block_switch(ctx, bb_ovf_rem)
+    let _ = jit::ret(ctx, jit::iconst(ctx, -555))
+    let _ = jit::seal_all(ctx)
+    let fn_rem_ovf = jit::fn_finalize(ctx)
+    let p_rem_ovf = jit::fn_code_ptr(ctx, fn_rem_ovf)
+    assert(jit::call_ptr2(p_rem_ovf, 100, 7) == 2)
+    assert(jit::call_ptr2(p_rem_ovf, 100, 0) == -555)
+    assert(jit::call_ptr2(p_rem_ovf, -9223372036854775807 - 1, -1) == -555)
+
+    // Verify lock-free cache invalidation across ctx_free + fresh ctx_new
+    assert(jit::last_error(ctx) == "")
+    assert(jit::ctx_free(ctx) == 1)
+    let ctx2 = jit::ctx_new(1)
+    assert(jit::fn_begin(ctx2, 1, jit::TY_I64) == 1)
+    let _ = jit::ret(ctx2, jit::ibinop(ctx2, jit::IBIN_ADD, jit::param(ctx2, 0), jit::iconst(ctx2, 1000)))
+    let fn_new = jit::fn_finalize(ctx2)
+    assert(jit::call1(ctx2, fn_new, 23) == 1023)
+    assert(jit::ctx_free(ctx2) == 1)
+    return 0
+}
+"#;
+    std::fs::write(src_dir.join("main.tek"), main_src).expect("write main.tek");
+
+    // 1a. Cranelift JIT (`tektite run`) on multi-module project
+    let jit_run = Command::new(&tektite)
+        .current_dir(&proj)
+        .args(["run", "src/main.tek"])
+        .output()
+        .expect("tektite run jit_v2_proj");
+    assert!(
+        jit_run.status.success(),
+        "v0.5.1 JIT v2 `tektite run` failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&jit_run.stdout),
+        String::from_utf8_lossy(&jit_run.stderr)
+    );
+
+    // 1b. C11 --release on multi-module project + verify inline `tk_c11_jit_call_ptr` emission
+    let bin_path = proj.join("jit_v2_bin");
+    let build = Command::new(&tektite)
+        .current_dir(&proj)
+        .env("TEKTITE_KEEP_C", "1")
+        .args([
+            "build",
+            "--release",
+            "src/main.tek",
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build jit_v2_proj --release");
+    assert!(
+        build.status.success(),
+        "v0.5.1 JIT v2 C11 --release build failed:\nstderr={}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let c_src = std::fs::read_to_string(bin_path.with_extension("rel.c")).expect("read rel.c");
+    assert!(
+        c_src.contains("tk_c11_jit_call_ptr1") && c_src.contains("tk_c11_jit_call_ptr_f64_2"),
+        "expected inline direct function-pointer dispatch macros in C11 output"
+    );
+    let run = Command::new(&bin_path).output().expect("run jit_v2_bin");
+    assert!(
+        run.status.success(),
+        "v0.5.1 JIT v2 C11 --release run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // 1c. Sharded C11 --release (>40 reachable functions) + zero-string `RuntimeTier::None`
+    //     verifying cross-module `fn_addr(helper::vm_helper2)` across separate C11 shards
+    let shard_proj = td.path().join("jit_v2_sharded");
+    let shard_src = shard_proj.join("src");
+    std::fs::create_dir_all(&shard_src).expect("mkdir shard src");
+    std::fs::write(
+        shard_proj.join("tektite.toml"),
+        "[package]\nname = \"jit_v2_sharded\"\nversion = \"0.1.0\"\ncapabilities = [\"sys_raw\"]\n",
+    )
+    .expect("write shard toml");
+    let mut sh_helper = String::from(
+        "#[inline(never)]\npub fn vm_helper2(a: i64, b: i64) -> i64 { return a * 100 + b * 7 }\n",
+    );
+    let mut sh_calls = String::new();
+    for i in 0..45 {
+        sh_helper.push_str(&format!(
+            "#[inline(never)]\npub fn pad_{i}(x: i64) -> i64 {{ return x + {} }}\n",
+            i + 1
+        ));
+        sh_calls.push_str(&format!("    acc = acc + helper::pad_{i}(0)\n"));
+    }
+    std::fs::write(shard_src.join("helper.tek"), &sh_helper).expect("write shard helper");
+    std::fs::write(
+        shard_src.join("main.tek"),
+        format!(
+            "import std::jit\nimport helper\npub fn main() -> i64 needs {{ SysRaw }} {{\n    var acc = 0\n{sh_calls}    let ctx = jit::ctx_new(1)\n    let _ = jit::fn_begin(ctx, 2, jit::TY_I64)\n    let res = jit::call_helper2(ctx, fn_addr(helper::vm_helper2), jit::TY_I64, jit::param(ctx, 0), jit::param(ctx, 1))\n    let _ = jit::ret(ctx, res)\n    let fid = jit::fn_finalize(ctx)\n    let got = jit::call_ptr2(jit::fn_code_ptr(ctx, fid), 4, 5)\n    let _ = jit::ctx_free(ctx)\n    if got == 435 && acc == 1035 {{ return 0 }}\n    return 1\n}}\n"
+        ),
+    )
+    .expect("write shard main");
+    let shard_bin = shard_proj.join("jit_v2_sharded_bin");
+    let sbuild = Command::new(&tektite)
+        .current_dir(&shard_proj)
+        .args([
+            "build",
+            "--release",
+            "src/main.tek",
+            "-o",
+            shard_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build sharded jit_v2");
+    assert!(
+        sbuild.status.success(),
+        "sharded cross-mod fn_addr C11 build failed:\nstderr={}",
+        String::from_utf8_lossy(&sbuild.stderr)
+    );
+    let srun = Command::new(&shard_bin)
+        .output()
+        .expect("run sharded jit_v2");
+    assert!(
+        srun.status.success(),
+        "sharded cross-mod fn_addr C11 run failed (code={:?}):\nstderr={}",
+        srun.status.code(),
+        String::from_utf8_lossy(&srun.stderr)
+    );
+
+    // 2. Visibility enforcement: `fn_addr(helper::secret_private)` must fail with E0217
+    let priv_proj = td.path().join("jit_v2_priv");
+    let priv_src = priv_proj.join("src");
+    std::fs::create_dir_all(&priv_src).expect("mkdir priv src");
+    std::fs::write(
+        priv_proj.join("tektite.toml"),
+        "[package]\nname = \"jit_v2_priv\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write priv toml");
+    std::fs::write(
+        priv_src.join("helper.tek"),
+        "fn secret_private(x: i64) -> i64 { return x + 1 }\n",
+    )
+    .expect("write priv helper");
+    std::fs::write(
+        priv_src.join("main.tek"),
+        "import helper\npub fn main() -> i64 { return fn_addr(helper::secret_private) }\n",
+    )
+    .expect("write priv main");
+    let priv_chk = Command::new(&tektite)
+        .current_dir(&priv_proj)
+        .args(["check", "src/main.tek"])
+        .output()
+        .expect("check priv fn_addr");
+    assert!(
+        !priv_chk.status.success() && String::from_utf8_lossy(&priv_chk.stderr).contains("E0217"),
+        "expected E0217 private visibility error for fn_addr(helper::secret_private), got:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&priv_chk.stdout),
+        String::from_utf8_lossy(&priv_chk.stderr)
+    );
+
+    // 3. WASM32-C11 link parity for all new `std::jit` v2 symbols
+    let has_wasm_cc = Command::new("zig")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        || Command::new("wasm-ld")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if has_wasm_cc {
+        let wpath = td.path().join("jit_v2_w32.tek");
+        let wout = td.path().join("jit_v2_w32.wasm");
+        std::fs::write(
+            &wpath,
+            r#"
+import std::jit
+pub fn main() -> i64 needs { SysRaw } {
+    let ctx = jit::ctx_new(0)
+    let p = jit::fn_code_ptr(ctx, 1)
+    let _ = jit::ibinop_ovf(ctx, jit::IBIN_ADD, 0, 0, 0)
+    let _ = jit::call_helper5(ctx, 0, jit::TY_I64, 0, 0, 0, 0, 0)
+    let _ = jit::call_self0(ctx)
+    let _ = jit::call_self1(ctx, 0)
+    let _ = jit::call_self2(ctx, 0, 0)
+    let _ = jit::call_self3(ctx, 0, 0, 0)
+    let _ = jit::call_self4(ctx, 0, 0, 0, 0)
+    let _ = jit::call_self5(ctx, 0, 0, 0, 0, 0)
+    let _ = jit::call_self6(ctx, 0, 0, 0, 0, 0, 0)
+    let _ = jit::call5(ctx, 1, 0, 0, 0, 0, 0)
+    let _ = jit::call_ptr0(p)
+    let _ = jit::call_ptr1(p, 0)
+    let _ = jit::call_ptr2(p, 0, 0)
+    let _ = jit::call_ptr3(p, 0, 0, 0)
+    let _ = jit::call_ptr4(p, 0, 0, 0, 0)
+    let _ = jit::call_ptr5(p, 0, 0, 0, 0, 0)
+    let _ = jit::call_ptr6(p, 0, 0, 0, 0, 0, 0)
+    let _ = jit::call_ptr_f64_1(p, 1.0)
+    let _ = jit::call_ptr_f64_2(p, 1.0, 2.0)
+    return 0
+}
+"#,
+        )
+        .expect("write jit_v2_w32.tek");
+        let wb = Command::new(&tektite)
+            .args([
+                "build",
+                "--target",
+                "wasm32-c11",
+                "--allow-sys-raw",
+                wpath.to_str().unwrap(),
+                "-o",
+                wout.to_str().unwrap(),
+            ])
+            .output()
+            .expect("build jit_v2_w32");
+        assert!(
+            wb.status.success(),
+            "jit_v2 wasm32-c11 build failed:\nstderr={}",
+            String::from_utf8_lossy(&wb.stderr)
+        );
+    }
+}
+
+#[test]
+fn v051_sys_raw_gating_blocks_unprivileged_raw_ptrs_and_allows_safe_compute_jit() {
+    let tektite = tektite_bin();
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1. Safe compute `std::jit` (NO `SysRaw`, NO `trusted`, NO capabilities in `tektite.toml`)
+    //    must compile and run cleanly in both `tektite run` and `tektite build --release`!
+    let safe_proj = td.path().join("safe_jit_only");
+    std::fs::create_dir_all(safe_proj.join("src")).expect("mkdir safe src");
+    std::fs::write(
+        safe_proj.join("tektite.toml"),
+        "[package]\nname = \"safe_jit_only\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write safe toml");
+    std::fs::write(
+        safe_proj.join("src/main.tek"),
+        r#"
+import std::jit
+
+pub fn main() -> i64 {
+    let ctx = jit::ctx_new(1)
+    assert(jit::fn_begin(ctx, 1, jit::TY_I64) == 1)
+    let n = jit::param(ctx, 0)
+    let bb_base = jit::block_new(ctx)
+    let bb_rec = jit::block_new(ctx)
+    let bb_ovf = jit::block_new(ctx)
+    let _ = jit::brif(ctx, jit::icmp(ctx, jit::CC_SLT, n, jit::iconst(ctx, 2)), bb_base, bb_rec)
+    let _ = jit::block_switch(ctx, bb_base)
+    let _ = jit::ret(ctx, n)
+    let _ = jit::block_switch(ctx, bb_rec)
+    let a = jit::call_self1(ctx, jit::ibinop(ctx, jit::IBIN_SUB, n, jit::iconst(ctx, 1)))
+    let b = jit::call_self1(ctx, jit::ibinop(ctx, jit::IBIN_SUB, n, jit::iconst(ctx, 2)))
+    let s = jit::ibinop_ovf(ctx, jit::IBIN_ADD, a, b, bb_ovf)
+    let _ = jit::ret(ctx, s)
+    let _ = jit::block_switch(ctx, bb_ovf)
+    let _ = jit::ret(ctx, jit::iconst(ctx, -1))
+    let _ = jit::seal_all(ctx)
+    let fid = jit::fn_finalize(ctx)
+    assert(jit::call1(ctx, fid, 15) == 610)
+    assert(jit::ctx_free(ctx) == 1)
+    return 0
+}
+"#,
+    )
+    .expect("write safe main.tek");
+
+    let safe_run = Command::new(&tektite)
+        .current_dir(&safe_proj)
+        .args(["run", "src/main.tek"])
+        .output()
+        .expect("run safe_jit_only");
+    assert!(
+        safe_run.status.success(),
+        "safe compute std::jit should NOT require SysRaw:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&safe_run.stdout),
+        String::from_utf8_lossy(&safe_run.stderr)
+    );
+    let safe_bin = safe_proj.join("safe_jit_bin");
+    let safe_bld = Command::new(&tektite)
+        .current_dir(&safe_proj)
+        .args([
+            "build",
+            "--release",
+            "src/main.tek",
+            "-o",
+            safe_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build safe_jit_only");
+    assert!(
+        safe_bld.status.success(),
+        "safe compute std::jit C11 build failed:\nstderr={}",
+        String::from_utf8_lossy(&safe_bld.stderr)
+    );
+    assert!(
+        Command::new(&safe_bin)
+            .output()
+            .expect("exec safe")
+            .status
+            .success()
+    );
+
+    // 2. Unprivileged callers MUST be rejected with E0601 / E0602 on every unsafe raw-pointer & JIT op!
+    let unsafe_cases: &[(&str, &str, &str)] = &[
+        (
+            "arr_raw_ptr",
+            "pub fn main() -> i64 { let a = arr_new(4); return arr_raw_ptr(a) }\n",
+            "E0602",
+        ),
+        (
+            "ptr_get",
+            "pub fn main() -> i64 { return ptr_get(0, 0) }\n",
+            "E0602",
+        ),
+        (
+            "jit_load",
+            "import std::jit\npub fn main() -> i64 { let c = jit::ctx_new(0); return jit::load(c, 0, 0, 0) }\n",
+            "E0601",
+        ),
+        (
+            "jit_call_ptr1",
+            "import std::jit\npub fn main() -> i64 { return jit::call_ptr1(12345, 1) }\n",
+            "E0601",
+        ),
+        (
+            "jit_call_helper0",
+            "import std::jit\npub fn main() -> i64 { let c = jit::ctx_new(0); return jit::call_helper0(c, 12345, 1) }\n",
+            "E0601",
+        ),
+        (
+            "jit_fn_code_ptr",
+            "import std::jit\npub fn main() -> i64 { let c = jit::ctx_new(0); return jit::fn_code_ptr(c, 1) }\n",
+            "E0601",
+        ),
+        (
+            "jit_call_ptr_no_cap",
+            "import std::jit\npub fn main() -> i64 needs { SysRaw } { return jit::call_ptr1(12345, 1) }\n",
+            "E0601",
+        ),
+    ];
+    for (name, src, expect_code) in unsafe_cases {
+        let p = td.path().join(format!("deny_{name}.tek"));
+        std::fs::write(&p, src).expect("write deny case");
+        let out = Command::new(&tektite)
+            .args(["check", p.to_str().unwrap()])
+            .output()
+            .expect("check deny case");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(expect_code),
+            "expected `{expect_code}` for unprivileged `{name}`, got status={:?} stderr={stderr}",
+            out.status.code()
+        );
+    }
+
+    // 3. Even WITH `--allow-sys-raw` + `needs { SysRaw }`, raw intrinsic `jit_call_ptr1` outside `trusted { ... }` must fail with E0602!
+    let bare_raw = td.path().join("bare_raw_jit.tek");
+    std::fs::write(
+        &bare_raw,
+        "pub fn main() -> i64 needs { SysRaw } { return jit_call_ptr1(12345, 1) }\n",
+    )
+    .expect("write bare_raw_jit.tek");
+    let bare_chk = Command::new(&tektite)
+        .args(["check", "--allow-sys-raw", bare_raw.to_str().unwrap()])
+        .output()
+        .expect("check bare_raw_jit");
+    assert!(
+        !bare_chk.status.success() && String::from_utf8_lossy(&bare_chk.stderr).contains("E0602"),
+        "expected E0602 for bare jit_call_ptr1 outside trusted block, got:\n{}",
+        String::from_utf8_lossy(&bare_chk.stderr)
+    );
+
+    // 4. `tektite lint --deny-warnings` must NOT fail on informational `note[W006]` (SysRaw audit)
+    //    and `--allow W006` suppresses the note completely, while actual `warning[...]` still fails!
+    let lint_proj = td.path().join("sysraw_lint_proj");
+    std::fs::create_dir_all(lint_proj.join("src")).expect("mkdir lint src");
+    std::fs::write(
+        lint_proj.join("tektite.toml"),
+        "[package]\nname = \"sysraw_lint_proj\"\nversion = \"0.1.0\"\ncapabilities = [\"sys_raw\"]\n",
+    )
+    .expect("write lint toml");
+    std::fs::write(
+        lint_proj.join("src/main.tek"),
+        "pub fn main() -> i64 needs { SysRaw } {\n    let a = arr_new(2)\n    let _ = arr_push(a, 7)\n    var v: i64 = 0\n    trusted { v = ptr_get(arr_raw_ptr(a), 0) }\n    let _ = arr_free(a)\n    return v - 7\n}\n",
+    )
+    .expect("write lint main");
+    let lint_note = Command::new(&tektite)
+        .current_dir(&lint_proj)
+        .args(["lint", "--deny-warnings", "src/main.tek"])
+        .output()
+        .expect("lint --deny-warnings note[W006]");
+    assert!(
+        lint_note.status.success()
+            && String::from_utf8_lossy(&lint_note.stdout).contains("note[W006]"),
+        "expected lint --deny-warnings to pass on informational note[W006], got status={:?} stdout={} stderr={}",
+        lint_note.status.code(),
+        String::from_utf8_lossy(&lint_note.stdout),
+        String::from_utf8_lossy(&lint_note.stderr)
+    );
+    let lint_allow = Command::new(&tektite)
+        .current_dir(&lint_proj)
+        .args(["lint", "--deny-warnings", "--allow", "W006", "src/main.tek"])
+        .output()
+        .expect("lint --allow W006");
+    assert!(
+        lint_allow.status.success()
+            && !String::from_utf8_lossy(&lint_allow.stdout).contains("W006"),
+        "expected --allow W006 to suppress W006, got stdout={}",
+        String::from_utf8_lossy(&lint_allow.stdout)
+    );
+    // Real warning (`W001` unused var) MUST still fail `--deny-warnings`
+    let warn_file = td.path().join("warn_case.tek");
+    std::fs::write(
+        &warn_file,
+        "pub fn main() -> i64 { let unused_x = 42; return 0 }\n",
+    )
+    .expect("write warn_case.tek");
+    let lint_warn = Command::new(&tektite)
+        .args(["lint", "--deny-warnings", warn_file.to_str().unwrap()])
+        .output()
+        .expect("lint --deny-warnings real warning");
+    assert!(
+        !lint_warn.status.success()
+            && String::from_utf8_lossy(&lint_warn.stdout).contains("warning["),
+        "expected lint --deny-warnings to fail on actual warning, got status={:?} stdout={}",
+        lint_warn.status.code(),
+        String::from_utf8_lossy(&lint_warn.stdout)
+    );
+}
+
+#[test]
+fn v051_snek_dogfood_abs_jit_fast_call_fn_dylib_dl_and_buf_parse() {
+    let tektite = tektite_bin();
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1. Nested `((px - ord_px)).abs() <= 1e-9` + `i64.abs()` + safe `jit::fabs` & `jit::call_fn`
+    //    + scientific-notation `bytes::parse_f64_span` / `bytes::parse_i64_span` (NO SysRaw needed!)
+    let core_src = r#"
+import std::jit
+import std::bytes
+
+pub fn py_run_sim(n: i64, px: f64, ord_px: f64) -> f64 {
+    var acc = 0.0
+    var i = 0
+    while i < n {
+        if i % 2 == 0 {
+            if i % 4 == 0 {
+                if ((px - ord_px)).abs() <= 1e-9 {
+                    acc = acc + 1.0
+                } else if ((px + ord_px)).abs() <= 1e-9 {
+                    acc = acc + 2.0
+                } else {
+                    acc = acc + ((px - ord_px)).abs()
+                }
+            }
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+pub fn main() -> i64 {
+    // 1a. f64.abs() and i64.abs()
+    assert(py_run_sim(10, 1.5, 1.5) == 3.0)
+    assert(py_run_sim(10, 1.5, -1.5) == 6.0)
+    assert((py_run_sim(10, 2.5, 1.0) - 4.5).abs() < 1e-12)
+    assert((-42).abs() == 42)
+    assert((17).abs() == 17)
+
+    // 1b. Fast-isel `jit::ctx_new(0)` + `jit::fabs` + safe mixed-type JIT-to-JIT `jit::call_fn2`
+    let ctx = jit::ctx_new(0)
+    assert(ctx > 0)
+    // Helper JIT fn: (i64, f64) -> f64 : f64(a) + fabs(b)
+    // param_types_bits = (TY_F64(2) << 2) | TY_I64(1) = 9
+    assert(jit::fn_begin_sig(ctx, 9, 2, jit::TY_F64) == 1)
+    let ha = jit::cast(ctx, jit::CAST_I64_TO_F64, jit::param(ctx, 0))
+    let hb = jit::fabs(ctx, jit::param(ctx, 1))
+    let _ = jit::ret(ctx, jit::fbinop(ctx, jit::FBIN_ADD, ha, hb))
+    let f_helper = jit::fn_finalize(ctx)
+    assert(f_helper > 0)
+
+    // Caller JIT fn: (f64, f64) -> f64 : call_fn2(f_helper, 10, a - b)
+    assert(jit::fn_begin_sig(ctx, 10, 2, jit::TY_F64) == 1)
+    let diff = jit::fbinop(ctx, jit::FBIN_SUB, jit::param(ctx, 0), jit::param(ctx, 1))
+    let out = jit::call_fn2(ctx, f_helper, jit::iconst(ctx, 10), diff)
+    let _ = jit::ret(ctx, out)
+    let f_caller = jit::fn_finalize(ctx)
+    assert(f_caller > 0)
+    let got = jit::call_f64_2(ctx, f_caller, 2.5, 6.0)
+    assert((got - 13.5).abs() < 1e-12)
+    assert(jit::ctx_free(ctx) == 1)
+
+    // 1c. Zero-copy `bytes::parse_f64_span` (including scientific notation) & `bytes::parse_i64_span`
+    let b = buf_from_str("  -1.5e-4\t3.25E+6\t0.0000000000000000000000000\t-987654321\tbad")
+    let f1 = bytes::parse_f64_span(b, 0, 9, 0.0)
+    let f2 = bytes::parse_f64_span(b, 10, 17, 0.0)
+    let f3 = bytes::parse_f64_span(b, 18, 45, 99.0)
+    let i1 = bytes::parse_i64_span(b, 46, 56, 0)
+    let fbad = bytes::parse_f64_span(b, 57, 60, -7.5)
+    assert((f1 - (-0.00015)).abs() < 1e-15)
+    assert((f2 - 3250000.0).abs() < 1e-6)
+    assert(f3 == 0.0)
+    assert(i1 == -987654321)
+    assert(fbad == -7.5)
+    let _ = buf_free(b)
+    return 0
+}
+"#;
+    let core_path = td.path().join("dogfood_core.tek");
+    let core_bin = td.path().join("dogfood_core");
+    std::fs::write(&core_path, core_src).expect("write dogfood_core.tek");
+
+    let run_jit = Command::new(&tektite)
+        .args(["run", "--no-cache", core_path.to_str().unwrap()])
+        .output()
+        .expect("run dogfood_core JIT");
+    assert!(
+        run_jit.status.success(),
+        "dogfood_core JIT failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run_jit.stdout),
+        String::from_utf8_lossy(&run_jit.stderr)
+    );
+    let bld_rel = Command::new(&tektite)
+        .args([
+            "build",
+            "--release",
+            core_path.to_str().unwrap(),
+            "-o",
+            core_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build dogfood_core --release");
+    assert!(
+        bld_rel.status.success(),
+        "dogfood_core C11 --release failed:\nstderr={}",
+        String::from_utf8_lossy(&bld_rel.stderr)
+    );
+    let exec_rel = Command::new(&core_bin).output().expect("exec dogfood_core");
+    assert!(
+        exec_rel.status.success(),
+        "dogfood_core C11 run failed:\nstderr={}",
+        String::from_utf8_lossy(&exec_rel.stderr)
+    );
+
+    // 2. `tektite build --dylib --release` + `std::dl` (`dl::open`, `dl::sym`, `dl::close`) + `jit::call_ptr*`
+    let lib_src = r#"
+export(c)
+pub fn haot_add_mul(a: i64, b: i64) -> i64 {
+    return a * 10 + b
+}
+
+export(c)
+pub fn haot_abs_diff(x: f64, y: f64) -> f64 {
+    return ((x - y)).abs()
+}
+"#;
+    let lib_path = td.path().join("haot_math.tek");
+    let dylib_ext = if cfg!(target_os = "macos") {
+        "dylib"
+    } else if cfg!(target_os = "windows") {
+        "dll"
+    } else {
+        "so"
+    };
+    let lib_out = td.path().join(format!("libhaot_math.{dylib_ext}"));
+    std::fs::write(&lib_path, lib_src).expect("write haot_math.tek");
+
+    let dbld = Command::new(&tektite)
+        .args([
+            "build",
+            "--dylib",
+            "--release",
+            lib_path.to_str().unwrap(),
+            "-o",
+            lib_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build --dylib");
+    assert!(
+        dbld.status.success() && lib_out.is_file(),
+        "tektite build --dylib failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&dbld.stdout),
+        String::from_utf8_lossy(&dbld.stderr)
+    );
+
+    let host_src = format!(
+        r##"
+import std::dl
+import std::jit
+
+pub fn main() -> i64 needs {{ SysRaw }} {{
+    let bad = dl::open("/nonexistent/path/libnope.so")
+    assert(bad == 0)
+    assert(str_len(dl::error()) > 0)
+
+    let lib = dl::open({lib})
+    assert(lib > 0)
+    let p_add = dl::sym(lib, "haot_add_mul")
+    let p_abs = dl::sym(lib, "haot_abs_diff")
+    assert(p_add != 0)
+    assert(p_abs != 0)
+    assert(jit::call_ptr2(p_add, 7, 3) == 73)
+    assert((jit::call_ptr_f64_2(p_abs, 1.25, 4.75) - 3.5).abs() < 1e-12)
+    assert(dl::close(lib) == 1)
+    assert(dl::close(lib) == 0) // double-close is safely ignored
+    return 0
+}}
+"##,
+        lib = serde_json::to_string(lib_out.to_str().unwrap()).unwrap()
+    );
+    let host_path = td.path().join("dl_host.tek");
+    let host_bin = td.path().join("dl_host");
+    std::fs::write(&host_path, &host_src).expect("write dl_host.tek");
+
+    let host_jit = Command::new(&tektite)
+        .args([
+            "run",
+            "--no-cache",
+            "--allow-sys-raw",
+            host_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run dl_host JIT");
+    assert!(
+        host_jit.status.success(),
+        "dl_host JIT failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&host_jit.stdout),
+        String::from_utf8_lossy(&host_jit.stderr)
+    );
+    let host_bld = Command::new(&tektite)
+        .args([
+            "build",
+            "--release",
+            "--allow-sys-raw",
+            host_path.to_str().unwrap(),
+            "-o",
+            host_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build dl_host --release");
+    assert!(
+        host_bld.status.success(),
+        "dl_host C11 --release failed:\nstderr={}",
+        String::from_utf8_lossy(&host_bld.stderr)
+    );
+    let host_exec = Command::new(&host_bin).output().expect("exec dl_host");
+    assert!(
+        host_exec.status.success(),
+        "dl_host C11 run failed:\nstderr={}",
+        String::from_utf8_lossy(&host_exec.stderr)
+    );
+
+    // 3. Verify unprivileged `dl::open` is rejected with E0601
+    let deny_dl = td.path().join("deny_dl.tek");
+    std::fs::write(
+        &deny_dl,
+        "import std::dl\npub fn main() -> i64 { return dl::open(\"foo.so\") }\n",
+    )
+    .expect("write deny_dl.tek");
+    let deny_chk = Command::new(&tektite)
+        .args(["check", deny_dl.to_str().unwrap()])
+        .output()
+        .expect("check deny_dl");
+    assert!(
+        !deny_chk.status.success() && String::from_utf8_lossy(&deny_chk.stderr).contains("E0601"),
+        "expected E0601 for unprivileged dl::open, got:\n{}",
+        String::from_utf8_lossy(&deny_chk.stderr)
     );
 }

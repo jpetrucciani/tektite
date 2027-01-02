@@ -41,3 +41,29 @@ pub fn encode_base64_buf(b: ByteBuf, off: i64, len: i64) -> Str {
 pub fn decode_base64_to_buf(s: Str, out_buf: ByteBuf) -> i64 {
     return base64_decode_to_buf(s, out_buf)
 }
+
+/// Zero-copy parse signed `i64` from `buf[off .. off + len]` without allocating a `Str`.
+pub fn parse_i64_range(b: ByteBuf, off: i64, len: i64, default_val: i64) -> i64 {
+    return buf_parse_i64_range(b, off, len, default_val)
+}
+
+/// Zero-copy parse signed `i64` from half-open byte span `buf[start .. end]` without allocating a `Str`.
+pub fn parse_i64_span(b: ByteBuf, start: i64, end: i64, default_val: i64) -> i64 {
+    if end <= start {
+        return default_val
+    }
+    return buf_parse_i64_range(b, start, end - start, default_val)
+}
+
+/// Zero-copy parse IEEE-754 `f64` from `buf[off .. off + len]` without allocating a `Str`.
+pub fn parse_f64_range(b: ByteBuf, off: i64, len: i64, default_val: f64) -> f64 {
+    return buf_parse_f64_range(b, off, len, default_val)
+}
+
+/// Zero-copy parse IEEE-754 `f64` from half-open byte span `buf[start .. end]` without allocating a `Str`.
+pub fn parse_f64_span(b: ByteBuf, start: i64, end: i64, default_val: f64) -> f64 {
+    if end <= start {
+        return default_val
+    }
+    return buf_parse_f64_range(b, start, end - start, default_val)
+}

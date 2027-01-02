@@ -1706,6 +1706,10 @@ int64_t tk_rt_web_spawn_workers(int64_t a, int64_t b, int64_t c) { (void)a; (voi
 int64_t tk_rt_web_ws_accept(int64_t c) { (void)c; return 0; }
 int64_t tk_rt_web_ws_set_timeout(int64_t c, int64_t ms) { (void)c; (void)ms; return 0; }
 int64_t tk_rt_sys_open_url(int64_t u) { (void)u; return 0; }
+int64_t tk_rt_dl_open(int64_t p) { (void)p; return 0; }
+int64_t tk_rt_dl_sym(int64_t h, int64_t n) { (void)h; (void)n; return 0; }
+int64_t tk_rt_dl_close(int64_t h) { (void)h; return 0; }
+int64_t tk_rt_dl_error(void) { return tk_str_from_utf8("dl unsupported on wasm32", 22); }
 int64_t tk_rt_web_ws_recv(int64_t c) { (void)c; return 0; }
 int64_t tk_rt_web_ws_recv_raw(int64_t c, const uint8_t** op, int64_t* ol) { (void)c; if (op) *op = NULL; if (ol) *ol = 0; return 0; }
 int64_t tk_rt_web_ws_send(int64_t c, int64_t m) { (void)c; (void)m; return 0; }
@@ -2254,6 +2258,7 @@ int64_t tk_rt_jit_fn_begin(int64_t ctx, int64_t np, int64_t rty) { (void)ctx; (v
 int64_t tk_rt_jit_fn_begin_sig(int64_t ctx, int64_t bits, int64_t np, int64_t rty) { (void)ctx; (void)bits; (void)np; (void)rty; return 0; }
 int64_t tk_rt_jit_fn_finalize(int64_t ctx) { (void)ctx; return 0; }
 int64_t tk_rt_jit_fn_addr(int64_t ctx, int64_t fid) { (void)ctx; (void)fid; return 0; }
+int64_t tk_rt_jit_fn_code_ptr(int64_t ctx, int64_t fid) { (void)ctx; (void)fid; return 0; }
 int64_t tk_rt_jit_block_new(int64_t ctx) { (void)ctx; return -1; }
 int64_t tk_rt_jit_block_switch(int64_t ctx, int64_t bb) { (void)ctx; (void)bb; return 0; }
 int64_t tk_rt_jit_block_seal(int64_t ctx, int64_t bb) { (void)ctx; (void)bb; return 0; }
@@ -2265,6 +2270,7 @@ int64_t tk_rt_jit_var_use(int64_t ctx, int64_t vid) { (void)ctx; (void)vid; retu
 int64_t tk_rt_jit_iconst(int64_t ctx, int64_t imm) { (void)ctx; (void)imm; return 0; }
 int64_t tk_rt_jit_fconst(int64_t ctx, double imm) { (void)ctx; (void)imm; return 0; }
 int64_t tk_rt_jit_ibinop(int64_t ctx, int64_t op, int64_t l, int64_t r) { (void)ctx; (void)op; (void)l; (void)r; return 0; }
+int64_t tk_rt_jit_ibinop_ovf(int64_t ctx, int64_t op, int64_t l, int64_t r, int64_t obb) { (void)ctx; (void)op; (void)l; (void)r; (void)obb; return 0; }
 int64_t tk_rt_jit_fbinop(int64_t ctx, int64_t op, int64_t l, int64_t r) { (void)ctx; (void)op; (void)l; (void)r; return 0; }
 int64_t tk_rt_jit_funary(int64_t ctx, int64_t op, int64_t x) { (void)ctx; (void)op; (void)x; return 0; }
 int64_t tk_rt_jit_icmp(int64_t ctx, int64_t cc, int64_t l, int64_t r) { (void)ctx; (void)cc; (void)l; (void)r; return 0; }
@@ -2280,7 +2286,23 @@ int64_t tk_rt_jit_call_helper1(int64_t ctx, int64_t addr, int64_t rty, int64_t a
 int64_t tk_rt_jit_call_helper2(int64_t ctx, int64_t addr, int64_t rty, int64_t a0, int64_t a1) { (void)ctx; (void)addr; (void)rty; (void)a0; (void)a1; return 0; }
 int64_t tk_rt_jit_call_helper3(int64_t ctx, int64_t addr, int64_t rty, int64_t a0, int64_t a1, int64_t a2) { (void)ctx; (void)addr; (void)rty; (void)a0; (void)a1; (void)a2; return 0; }
 int64_t tk_rt_jit_call_helper4(int64_t ctx, int64_t addr, int64_t rty, int64_t a0, int64_t a1, int64_t a2, int64_t a3) { (void)ctx; (void)addr; (void)rty; (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+int64_t tk_rt_jit_call_helper5(int64_t ctx, int64_t addr, int64_t rty, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4) { (void)ctx; (void)addr; (void)rty; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
 int64_t tk_rt_jit_call_helper6(int64_t ctx, int64_t addr, int64_t rty, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5) { (void)ctx; (void)addr; (void)rty; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
+int64_t tk_rt_jit_call_self0(int64_t ctx) { (void)ctx; return 0; }
+int64_t tk_rt_jit_call_self1(int64_t ctx, int64_t a0) { (void)ctx; (void)a0; return 0; }
+int64_t tk_rt_jit_call_self2(int64_t ctx, int64_t a0, int64_t a1) { (void)ctx; (void)a0; (void)a1; return 0; }
+int64_t tk_rt_jit_call_self3(int64_t ctx, int64_t a0, int64_t a1, int64_t a2) { (void)ctx; (void)a0; (void)a1; (void)a2; return 0; }
+int64_t tk_rt_jit_call_self4(int64_t ctx, int64_t a0, int64_t a1, int64_t a2, int64_t a3) { (void)ctx; (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+int64_t tk_rt_jit_call_self5(int64_t ctx, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4) { (void)ctx; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
+int64_t tk_rt_jit_call_self6(int64_t ctx, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5) { (void)ctx; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
+int64_t tk_rt_jit_fabs(int64_t ctx, int64_t x) { (void)ctx; (void)x; return 0; }
+int64_t tk_rt_jit_call_fn0(int64_t ctx, int64_t fid) { (void)ctx; (void)fid; return 0; }
+int64_t tk_rt_jit_call_fn1(int64_t ctx, int64_t fid, int64_t a0) { (void)ctx; (void)fid; (void)a0; return 0; }
+int64_t tk_rt_jit_call_fn2(int64_t ctx, int64_t fid, int64_t a0, int64_t a1) { (void)ctx; (void)fid; (void)a0; (void)a1; return 0; }
+int64_t tk_rt_jit_call_fn3(int64_t ctx, int64_t fid, int64_t a0, int64_t a1, int64_t a2) { (void)ctx; (void)fid; (void)a0; (void)a1; (void)a2; return 0; }
+int64_t tk_rt_jit_call_fn4(int64_t ctx, int64_t fid, int64_t a0, int64_t a1, int64_t a2, int64_t a3) { (void)ctx; (void)fid; (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+int64_t tk_rt_jit_call_fn5(int64_t ctx, int64_t fid, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4) { (void)ctx; (void)fid; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
+int64_t tk_rt_jit_call_fn6(int64_t ctx, int64_t fid, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5) { (void)ctx; (void)fid; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
 int64_t tk_rt_jit_ret(int64_t ctx, int64_t v) { (void)ctx; (void)v; return 0; }
 int64_t tk_rt_jit_ret_void(int64_t ctx) { (void)ctx; return 0; }
 int64_t tk_rt_jit_call0(int64_t ctx, int64_t fid) { (void)ctx; (void)fid; return 0; }
@@ -2288,10 +2310,20 @@ int64_t tk_rt_jit_call1(int64_t ctx, int64_t fid, int64_t a0) { (void)ctx; (void
 int64_t tk_rt_jit_call2(int64_t ctx, int64_t fid, int64_t a0, int64_t a1) { (void)ctx; (void)fid; (void)a0; (void)a1; return 0; }
 int64_t tk_rt_jit_call3(int64_t ctx, int64_t fid, int64_t a0, int64_t a1, int64_t a2) { (void)ctx; (void)fid; (void)a0; (void)a1; (void)a2; return 0; }
 int64_t tk_rt_jit_call4(int64_t ctx, int64_t fid, int64_t a0, int64_t a1, int64_t a2, int64_t a3) { (void)ctx; (void)fid; (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+int64_t tk_rt_jit_call5(int64_t ctx, int64_t fid, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4) { (void)ctx; (void)fid; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
 int64_t tk_rt_jit_call6(int64_t ctx, int64_t fid, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5) { (void)ctx; (void)fid; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
 double tk_rt_jit_call_f64_1(int64_t ctx, int64_t fid, double a0) { (void)ctx; (void)fid; (void)a0; return 0.0; }
 double tk_rt_jit_call_f64_2(int64_t ctx, int64_t fid, double a0, double a1) { (void)ctx; (void)fid; (void)a0; (void)a1; return 0.0; }
 int64_t tk_rt_jit_call_ptr(int64_t ctx, int64_t fid, int64_t ptr) { (void)ctx; (void)fid; (void)ptr; return 0; }
+int64_t tk_rt_jit_call_ptr0(int64_t p) { (void)p; return 0; }
+int64_t tk_rt_jit_call_ptr1(int64_t p, int64_t a0) { (void)p; (void)a0; return 0; }
+int64_t tk_rt_jit_call_ptr2(int64_t p, int64_t a0, int64_t a1) { (void)p; (void)a0; (void)a1; return 0; }
+int64_t tk_rt_jit_call_ptr3(int64_t p, int64_t a0, int64_t a1, int64_t a2) { (void)p; (void)a0; (void)a1; (void)a2; return 0; }
+int64_t tk_rt_jit_call_ptr4(int64_t p, int64_t a0, int64_t a1, int64_t a2, int64_t a3) { (void)p; (void)a0; (void)a1; (void)a2; (void)a3; return 0; }
+int64_t tk_rt_jit_call_ptr5(int64_t p, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4) { (void)p; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
+int64_t tk_rt_jit_call_ptr6(int64_t p, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5) { (void)p; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
+double tk_rt_jit_call_ptr_f64_1(int64_t p, double a0) { (void)p; (void)a0; return 0.0; }
+double tk_rt_jit_call_ptr_f64_2(int64_t p, double a0, double a1) { (void)p; (void)a0; (void)a1; return 0.0; }
 
 // ============================================================================
 // 8. Exported Reactor Entrypoint (`tk_wasm_run_main`)

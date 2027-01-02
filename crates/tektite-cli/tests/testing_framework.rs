@@ -5252,20 +5252,24 @@ fn greet_wasm(name: Str) -> Str {
 }
 
 export(c)
-fn facet_alloc(n: i32) -> i32 {
-    return i32(mem_alloc(i64(n)))
+fn facet_alloc(n: i32) -> i32 needs { SysRaw } {
+    trusted { return i32(mem_alloc(i64(n))) }
 }
 
 export(c)
-fn facet_free(ptr: i32, _len: i32) {
-    let _ = mem_free(i64(ptr))
+fn facet_free(ptr: i32, _len: i32) needs { SysRaw } {
+    trusted { let _ = mem_free(i64(ptr)) }
 }
 
 export(c)
-fn facet_eval_buf(ptr: i32, len: i32, fuel: i64) -> i32 {
-    let b = buf_from_raw_ptr(i64(ptr), i64(len))
-    let p = buf_ptr(b)
-    let magic = mem_load_u32(p)
+fn facet_eval_buf(ptr: i32, len: i32, fuel: i64) -> i32 needs { SysRaw } {
+    var b: i64 = 0
+    var magic: i64 = 0
+    trusted {
+        b = buf_from_raw_ptr(i64(ptr), i64(len))
+        let p = buf_ptr(b)
+        magic = mem_load_u32(p)
+    }
     let blen = buf_len(b)
     let _ = buf_free(b)
     if fuel < 10 || blen != i64(len) {
@@ -5342,6 +5346,7 @@ fn main() -> i64 {
         .args([
             "build",
             "--target=wasm32-c11",
+            "--allow-sys-raw",
             src.to_str().unwrap(),
             "-o",
             out_wasm.to_str().unwrap(),
@@ -5704,25 +5709,29 @@ fn v048_facet_lz4_buf_ws_timeout_open_url_and_wasm_mem() {
     let wasm_src = td.path().join("arrow_decode.tek");
     std::fs::write(
         &wasm_src,
-        r##"pub fn decode_frame(ptr: i64) -> f64 {
-    let magic = mem_load_u32(ptr)
-    let rows = mem_load_i64(ptr + 4)
-    let val = mem_load_f64(ptr + 12)
-    let b0 = mem_load_u8(ptr + 20)
-    let s = mem_str_slice(ptr + 24, 4)
-    let slen = str_len(s)
-    if magic != 826491206 { return -1.0 }
-    if b0 != 255 { return -2.0 }
-    if slen != 4 { return -3.0 }
-    return f64(rows) + val
+        r##"pub fn decode_frame(ptr: i64) -> f64 needs { SysRaw } {
+    trusted {
+        let magic = mem_load_u32(ptr)
+        let rows = mem_load_i64(ptr + 4)
+        let val = mem_load_f64(ptr + 12)
+        let b0 = mem_load_u8(ptr + 20)
+        let s = mem_str_slice(ptr + 24, 4)
+        let slen = str_len(s)
+        if magic != 826491206 { return -1.0 }
+        if b0 != 255 { return -2.0 }
+        if slen != 4 { return -3.0 }
+        return f64(rows) + val
+    }
 }
 
-pub fn roundtrip_store() -> f64 {
-    let p = mem_alloc(32)
-    let _ = mem_store_u32(p, 42)
-    let _ = mem_store_i64(p + 8, 1000)
-    let _ = mem_store_f64(p + 16, 3.25)
-    return f64(mem_load_u32(p) + mem_load_i64(p + 8)) + mem_load_f64(p + 16)
+pub fn roundtrip_store() -> f64 needs { SysRaw } {
+    trusted {
+        let p = mem_alloc(32)
+        let _ = mem_store_u32(p, 42)
+        let _ = mem_store_i64(p + 8, 1000)
+        let _ = mem_store_f64(p + 16, 3.25)
+        return f64(mem_load_u32(p) + mem_load_i64(p + 8)) + mem_load_f64(p + 16)
+    }
 }
 "##,
     )
@@ -5733,6 +5742,7 @@ pub fn roundtrip_store() -> f64 {
         .args([
             "build",
             "--target=wasm32",
+            "--allow-sys-raw",
             wasm_src.to_str().unwrap(),
             "-o",
             wasm_out.to_str().unwrap(),

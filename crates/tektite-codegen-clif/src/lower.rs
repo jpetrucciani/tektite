@@ -775,6 +775,14 @@ pub(crate) fn lower_mir_fn_to_clif_with_sink(
                     let res = fb.ins().sqrt(v);
                     vregs.insert(*dst, res);
                 }
+                MirInst::Fabs(dst, src) => {
+                    let v = vregs
+                        .get(src)
+                        .copied()
+                        .unwrap_or_else(|| fb.ins().f64const(0.0));
+                    let res = fb.ins().fabs(v);
+                    vregs.insert(*dst, res);
+                }
                 MirInst::SimdSplatF64(dst, src) => {
                     let v = vregs
                         .get(src)

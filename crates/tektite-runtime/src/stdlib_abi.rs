@@ -15755,6 +15755,217 @@ pub extern "C" fn tk_rt_sys_open_url(url_id: i64) -> i64 {
     tektite_runtime_core::posix_sys::sys_open_url(&u)
 }
 
+static DL_HANDLES: OnceLock<Mutex<HashMap<i64, usize>>> = OnceLock::new();
+static NEXT_DL_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
+thread_local! {
+    static DL_LAST_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn dl_set_error(msg: String) {
+    DL_LAST_ERROR.with(|e| {
+        *e.borrow_mut() = msg;
+    });
+}
+
+fn dl_handles() -> &'static Mutex<HashMap<i64, usize>> {
+    DL_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dl_open(path_id: i64) -> i64 {
+    let path = get_str_cloned(path_id).unwrap_or_default();
+    let Ok(cpath) = std::ffi::CString::new(path) else {
+        dl_set_error("dl_open: path contains interior NUL byte".to_string());
+        return 0;
+    };
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn dlopen(
+                filename: *const std::ffi::c_char,
+                flag: std::ffi::c_int,
+            ) -> *mut std::ffi::c_void;
+            fn dlerror() -> *const std::ffi::c_char;
+        }
+        // RTLD_NOW (2) | RTLD_LOCAL (0) on Linux; RTLD_NOW (2) | RTLD_LOCAL (4) on macOS
+        #[cfg(target_os = "macos")]
+        const FLAGS: std::ffi::c_int = 2 | 4;
+        #[cfg(not(target_os = "macos"))]
+        const FLAGS: std::ffi::c_int = 2;
+        // SAFETY: Valid NUL-terminated path passed to POSIX `dlopen`.
+        let raw = unsafe { dlopen(cpath.as_ptr(), FLAGS) };
+        if raw.is_null() {
+            // SAFETY: `dlerror` returns a thread-local NUL-terminated string or NULL.
+            let err_ptr = unsafe { dlerror() };
+            let msg = if err_ptr.is_null() {
+                "dlopen failed".to_string()
+            } else {
+                // SAFETY: Non-null NUL-terminated C string from `dlerror`.
+                unsafe { std::ffi::CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            dl_set_error(msg);
+            return 0;
+        }
+        dl_set_error(String::new());
+        let id = NEXT_DL_ID.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = dl_handles().lock() {
+            map.insert(id, raw as usize);
+            id
+        } else {
+            0
+        }
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn LoadLibraryA(lp_lib_file_name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+        }
+        // SAFETY: Valid NUL-terminated path passed to Win32 `LoadLibraryA`.
+        let raw = unsafe { LoadLibraryA(cpath.as_ptr()) };
+        if raw.is_null() {
+            dl_set_error(format!(
+                "LoadLibraryA failed: {}",
+                std::io::Error::last_os_error()
+            ));
+            return 0;
+        }
+        dl_set_error(String::new());
+        let id = NEXT_DL_ID.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = dl_handles().lock() {
+            map.insert(id, raw as usize);
+            id
+        } else {
+            0
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = cpath;
+        dl_set_error("dl_open unsupported on this target".to_string());
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dl_sym(handle: i64, name_id: i64) -> i64 {
+    if handle <= 0 {
+        dl_set_error("dl_sym: invalid library handle".to_string());
+        return 0;
+    }
+    let raw_lib = match dl_handles().lock() {
+        Ok(map) => match map.get(&handle).copied() {
+            Some(p) if p != 0 => p as *mut std::ffi::c_void,
+            _ => {
+                dl_set_error("dl_sym: unknown or closed library handle".to_string());
+                return 0;
+            }
+        },
+        Err(_) => return 0,
+    };
+    let name = get_str_cloned(name_id).unwrap_or_default();
+    let Ok(cname) = std::ffi::CString::new(name) else {
+        dl_set_error("dl_sym: symbol name contains interior NUL byte".to_string());
+        return 0;
+    };
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn dlsym(
+                handle: *mut std::ffi::c_void,
+                symbol: *const std::ffi::c_char,
+            ) -> *mut std::ffi::c_void;
+            fn dlerror() -> *const std::ffi::c_char;
+        }
+        // Clear any previous error before calling dlsym.
+        unsafe {
+            let _ = dlerror();
+        }
+        // SAFETY: `raw_lib` came from a live `dlopen` handle in `DL_HANDLES`.
+        let sym = unsafe { dlsym(raw_lib, cname.as_ptr()) };
+        if sym.is_null() {
+            let err_ptr = unsafe { dlerror() };
+            if !err_ptr.is_null() {
+                let msg = unsafe { std::ffi::CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned();
+                dl_set_error(msg);
+            }
+            return 0;
+        }
+        dl_set_error(String::new());
+        sym as usize as i64
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetProcAddress(
+                h_module: *mut std::ffi::c_void,
+                lp_proc_name: *const std::ffi::c_char,
+            ) -> *mut std::ffi::c_void;
+        }
+        // SAFETY: `raw_lib` came from a live `LoadLibraryA` handle in `DL_HANDLES`.
+        let sym = unsafe { GetProcAddress(raw_lib, cname.as_ptr()) };
+        if sym.is_null() {
+            dl_set_error(format!(
+                "GetProcAddress failed: {}",
+                std::io::Error::last_os_error()
+            ));
+            return 0;
+        }
+        dl_set_error(String::new());
+        sym as usize as i64
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (raw_lib, cname);
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dl_close(handle: i64) -> i64 {
+    if handle <= 0 {
+        return 0;
+    }
+    let raw_lib = match dl_handles().lock() {
+        Ok(mut map) => match map.remove(&handle) {
+            Some(p) if p != 0 => p as *mut std::ffi::c_void,
+            _ => return 0,
+        },
+        Err(_) => return 0,
+    };
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn dlclose(handle: *mut std::ffi::c_void) -> std::ffi::c_int;
+        }
+        // SAFETY: Removed exclusively from `DL_HANDLES`, cannot double-close.
+        i64::from(unsafe { dlclose(raw_lib) } == 0)
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn FreeLibrary(h_lib_module: *mut std::ffi::c_void) -> std::ffi::c_int;
+        }
+        // SAFETY: Removed exclusively from `DL_HANDLES`, cannot double-close.
+        i64::from(unsafe { FreeLibrary(raw_lib) } != 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = raw_lib;
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tk_rt_dl_error() -> i64 {
+    let msg = DL_LAST_ERROR.with(|e| e.borrow().clone());
+    insert_str(msg)
+}
+
 /// # Safety
 /// When `len > 0`, `ptr` must point to `len` readable bytes.
 #[unsafe(no_mangle)]

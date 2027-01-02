@@ -161,6 +161,7 @@ pub fn can_emit_standalone_elf(mir: &MirModule) -> Result<(), String> {
                     | MirInst::F64ToBits(_, _)
                     | MirInst::I64ToF64Bits(_, _)
                     | MirInst::Sqrt(_, _)
+                    | MirInst::Fabs(_, _)
                     | MirInst::SimdSplatF64(_, _)
                     | MirInst::SimdSplatI64(_, _)
                     | MirInst::SimdLoadF64x2 { .. }

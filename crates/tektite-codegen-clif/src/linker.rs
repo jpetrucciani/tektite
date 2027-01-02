@@ -593,42 +593,58 @@ pub fn build_staticlib(
     Ok(())
 }
 
-/// Emit a shared library (`.so` / `.dylib`) from a [`MirModule`].
-/// When `opt_speed` is true and all exported functions lower cleanly to zero-runtime C11,
-/// compiles via `cc -O3 -shared -fPIC -fwrapv` (with automatic fallback to Cranelift).
+/// Emit a shared library (`.so` / `.dylib` / `.dll`) from a [`MirModule`].
+/// Compiles via `cc -shared -fPIC -fwrapv` (with `-O3` when `opt_speed` is true),
+/// linking `libtektite_runtime.a` automatically when exported functions use runtime services
+/// (with automatic fallback to Cranelift if C11 emission is declined).
 pub fn build_cdylib(mir: &MirModule, out_path: &Path, opt_speed: bool) -> Result<(), CodegenError> {
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if opt_speed && host_cc_available() {
+    if host_cc_available() {
         let roots: Vec<String> = mir
             .functions
             .iter()
             .filter(|f| f.export.is_some() && f.dataframe_plans.is_empty())
             .map(|f| f.name.clone())
             .collect();
-        if let Some(lib) = c_release::try_emit_c11_library(mir, &roots, true, false, false)
-            && lib.tier == c_release::RuntimeTier::None
-        {
-            let c_path = out_path.with_extension("cdylib.c");
-            std::fs::write(&c_path, &lib.c_source)?;
-            let mut cmd = Command::new("cc");
-            let (opt_flag, _) = resolve_c11_opt_flags();
-            cmd.args([opt_flag, "-shared", "-fPIC", "-fwrapv"]);
-            if should_use_march_native(false, false) {
-                cmd.arg("-march=native");
-            }
-            let status = cmd
-                .args([
-                    &c_path.display().to_string(),
-                    "-o",
-                    &out_path.display().to_string(),
-                    "-lm",
-                ])
-                .status();
-            let _ = std::fs::remove_file(&c_path);
-            if status.is_ok_and(|s| s.success()) {
-                return Ok(());
+        if let Some(lib) = c_release::try_emit_c11_library(mir, &roots, true, false, false) {
+            let need_rt = lib.tier != c_release::RuntimeTier::None;
+            let rt_lib = if need_rt {
+                find_named_staticlib("libtektite_runtime.a", opt_speed, None)
+            } else {
+                None
+            };
+            if !need_rt || rt_lib.is_some() {
+                let c_path = out_path.with_extension("cdylib.c");
+                std::fs::write(&c_path, &lib.c_source)?;
+                let mut cmd = Command::new("cc");
+                if opt_speed {
+                    let (opt_flag, _) = resolve_c11_opt_flags();
+                    cmd.arg(opt_flag);
+                } else {
+                    cmd.arg("-O0");
+                }
+                cmd.args(["-shared", "-fPIC", "-fwrapv"]);
+                if opt_speed && should_use_march_native(false, false) {
+                    cmd.arg("-march=native");
+                }
+                cmd.arg(&c_path);
+                if let Some(ref rt) = rt_lib {
+                    cmd.arg(rt);
+                }
+                cmd.args(["-o", &out_path.display().to_string(), "-lm"]);
+                if need_rt || lib.c_source.contains("TK_USES_THREADS") {
+                    #[cfg(target_os = "linux")]
+                    cmd.args(["-lpthread", "-ldl"]);
+                    #[cfg(target_os = "macos")]
+                    cmd.args(["-framework", "Security", "-framework", "CoreFoundation"]);
+                }
+                let status = cmd.status();
+                let _ = std::fs::remove_file(&c_path);
+                if status.is_ok_and(|s| s.success()) {
+                    return Ok(());
+                }
             }
         }
     }
@@ -1074,6 +1090,8 @@ int main(int argc, char** argv) {{
                 || hdr.contains("tk_buf_slots")
                 || hdr.contains("TK_NATIVE_STR")
                 || hdr.contains("TK_USES_THREADS")
+                || hdr.contains("tk_rt_jit_")
+                || c_unit.c_source.contains("tk_rt_jit_")
         }
     {
         let t_emit = t_emit0.elapsed();

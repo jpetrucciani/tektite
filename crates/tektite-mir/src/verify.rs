@@ -355,6 +355,7 @@ pub fn inst_def(inst: &MirInst) -> Option<VReg> {
         | MirInst::F64ToBits(d, _)
         | MirInst::I64ToF64Bits(d, _)
         | MirInst::Sqrt(d, _)
+        | MirInst::Fabs(d, _)
         | MirInst::SimdSplatF64(d, _)
         | MirInst::SimdSplatI64(d, _)
         | MirInst::SimdLoadF64x2 { dst: d, .. }
@@ -400,6 +401,7 @@ pub fn visit_inst_uses(inst: &MirInst, f: &mut impl FnMut(VReg)) {
         | MirInst::F64ToBits(_, s)
         | MirInst::I64ToF64Bits(_, s)
         | MirInst::Sqrt(_, s)
+        | MirInst::Fabs(_, s)
         | MirInst::SimdSplatF64(_, s)
         | MirInst::SimdSplatI64(_, s)
         | MirInst::SimdLoadF64x2 { idx: s, .. }

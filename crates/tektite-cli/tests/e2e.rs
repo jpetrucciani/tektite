@@ -366,15 +366,20 @@ output = "gen/mdp3.tek"
                 "std_{}.cas.json",
                 p.file_stem().unwrap().to_string_lossy()
             ));
-            let st = Command::new(&bin)
-                .args([
-                    "check",
-                    &p.display().to_string(),
-                    "--cache",
-                    &std_cache.display().to_string(),
-                ])
-                .status()
-                .expect("check std");
+            let mut cmd = Command::new(&bin);
+            cmd.args([
+                "check",
+                &p.display().to_string(),
+                "--cache",
+                &std_cache.display().to_string(),
+            ]);
+            if matches!(
+                p.file_stem().and_then(|s| s.to_str()),
+                Some("jit" | "sys_raw" | "dl")
+            ) {
+                cmd.arg("--allow-sys-raw");
+            }
+            let st = cmd.status().expect("check std");
             assert!(st.success(), "std file {} failed check", p.display());
         }
     }

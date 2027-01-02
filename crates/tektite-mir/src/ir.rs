@@ -212,6 +212,8 @@ pub enum MirInst {
     /// Exact IEEE-754 64-bit bit-preserving `i64 -> f64` reinterpret (single `vmovq`).
     I64ToF64Bits(VReg, VReg),
     Sqrt(VReg, VReg),
+    /// IEEE-754 `f64` absolute value (`fabs` / `f64.abs`).
+    Fabs(VReg, VReg),
     /// 128-bit SIMD: splat scalar `f64` into both lanes of `f64x2`.
     SimdSplatF64(VReg, VReg),
     /// 128-bit SIMD: splat scalar `i64` into both lanes of `i64x2`.

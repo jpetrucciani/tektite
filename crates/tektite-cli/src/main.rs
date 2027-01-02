@@ -99,6 +99,9 @@ enum Commands {
         target: Option<String>,
         #[arg(long, value_enum, default_value_t = EmitKind::Bin)]
         emit: EmitKind,
+        /// Shorthand for `--emit=cdylib` (build a shared library `.so` / `.dylib` / `.dll`)
+        #[arg(long)]
+        dylib: bool,
         /// Path to write generated C header (`.h`)
         #[arg(long)]
         header: Option<PathBuf>,
@@ -135,6 +138,9 @@ enum Commands {
         /// Enable C11 sanitizers (comma-separated: `address,undefined,leak,thread`)
         #[arg(long)]
         sanitize: Option<String>,
+        /// Allow SysRaw capability for standalone file builds
+        #[arg(long)]
+        allow_sys_raw: bool,
         /// Dependency path overrides (`name=path`) for Nix/offline builds
         #[arg(long = "dep")]
         deps: Vec<String>,
@@ -152,6 +158,9 @@ enum Commands {
         jit: bool,
         #[arg(long)]
         no_cache: bool,
+        /// Allow SysRaw capability for standalone file runs
+        #[arg(long)]
+        allow_sys_raw: bool,
         /// Dependency path overrides (`name=path`) for Nix/offline runs
         #[arg(long = "dep")]
         deps: Vec<String>,
@@ -332,9 +341,12 @@ enum Commands {
         path: PathBuf,
         #[arg(long)]
         json: bool,
-        /// Treat any lint warning as a non-zero exit code (for CI gates)
+        /// Treat any lint warning (excluding informational `note`s like `W006`) as a non-zero exit code
         #[arg(long)]
         deny_warnings: bool,
+        /// Suppress specific lint codes (e.g. `--allow W006`, repeatable or comma-separated)
+        #[arg(long = "allow", value_delimiter = ',')]
+        allow: Vec<String>,
         /// Flag bare `trusted { ... }` blocks that lack a `requires(...)` contract (`W007`)
         #[arg(long)]
         strict_trusted: bool,
@@ -606,6 +618,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             release,
             target,
             emit,
+            dylib,
             header,
             wheel,
             output,
@@ -618,10 +631,12 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             pgo_gen,
             pgo_use,
             sanitize,
+            allow_sys_raw,
             deps,
             deps_only,
             error_format,
         } => {
+            let emit = if dylib { EmitKind::Cdylib } else { emit };
             let dep_pairs = parse_dep_overrides(&deps)?;
             let resolve_opts = ResolveOptions::from_env_and_args(&dep_pairs);
 
@@ -798,7 +813,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             };
             let multi_bin = build_targets.len() > 1;
             for (build_entry, resolved_bin_name) in build_targets {
-                let unit = compile_unit_with_opts(&build_entry, false, &resolve_opts)?;
+                let unit = compile_unit_with_opts(&build_entry, allow_sys_raw, &resolve_opts)?;
                 if unit.diags.has_errors() {
                     emit_diagnostics(&unit.diags, &unit.sources, error_format);
                     return Ok(ExitCode::FAILURE);
@@ -1021,8 +1036,15 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                         println!("built staticlib: {}", out.display());
                     }
                     EmitKind::Cdylib => {
+                        let ext = if cfg!(target_os = "macos") {
+                            "dylib"
+                        } else if cfg!(target_os = "windows") {
+                            "dll"
+                        } else {
+                            "so"
+                        };
                         let out = output.clone().unwrap_or_else(|| {
-                            PathBuf::from(profile_dir).join(format!("lib{mod_name}.so"))
+                            PathBuf::from(profile_dir).join(format!("lib{mod_name}.{ext}"))
                         });
                         build_cdylib(&unit.mir, &out, release).map_err(|e| e.to_string())?;
                         println!("built cdylib: {}", out.display());
@@ -1102,13 +1124,17 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             path,
             jit,
             no_cache,
+            allow_sys_raw,
             deps,
             error_format,
             args,
         } => {
             let dep_pairs = parse_dep_overrides(&deps)?;
             let resolve_opts = ResolveOptions::from_env_and_args(&dep_pairs);
-            let (entry, run_policy) = resolve_entry_and_policy(&path)?;
+            let (entry, mut run_policy) = resolve_entry_and_policy(&path)?;
+            if allow_sys_raw {
+                run_policy.allow_sys_raw = true;
+            }
             let src = std::fs::read_to_string(&entry)
                 .map_err(|e| format!("failed to read {}: {e}", entry.display()))?;
 
@@ -1148,7 +1174,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
 
-            let unit = compile_unit_with_opts(&entry, false, &resolve_opts)?;
+            let unit = compile_unit_with_opts(&entry, allow_sys_raw, &resolve_opts)?;
             if unit.diags.has_errors() {
                 emit_diagnostics(&unit.diags, &unit.sources, error_format);
                 return Ok(ExitCode::FAILURE);
@@ -1869,9 +1895,15 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
             path,
             json: as_json,
             deny_warnings,
+            allow,
             strict_trusted,
             fix,
         } => {
+            let allowed_codes: std::collections::BTreeSet<String> = allow
+                .iter()
+                .map(|c| c.trim().to_ascii_uppercase())
+                .filter(|c| !c.is_empty())
+                .collect();
             let files = if path.is_dir() {
                 let discovered = discover_tek_files(&path)?;
                 if discovered.is_empty() {
@@ -1945,12 +1977,16 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                         );
                     }
                 }
+                if !allowed_codes.is_empty() {
+                    warnings.retain(|w| !allowed_codes.contains(w.code));
+                }
                 for w in &mut warnings {
                     w.file = Some(file.display().to_string());
                 }
                 all_warnings.extend(warnings);
             }
 
+            let warning_count = all_warnings.iter().filter(|w| w.severity != "note").count();
             if as_json {
                 println!(
                     "{}",
@@ -1987,7 +2023,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode, String> {
                     }
                 }
             }
-            if any_error || (deny_warnings && !all_warnings.is_empty()) {
+            if any_error || (deny_warnings && warning_count > 0) {
                 Ok(ExitCode::FAILURE)
             } else {
                 Ok(ExitCode::SUCCESS)
@@ -3182,6 +3218,7 @@ fn embedded_std_module(sub_path: &str) -> Option<&'static str> {
         "crypto" => Some(include_str!("../../../std/crypto.tek")),
         "decisions" => Some(include_str!("../../../std/decisions.tek")),
         "df" => Some(include_str!("../../../std/df.tek")),
+        "dl" => Some(include_str!("../../../std/dl.tek")),
         "dom" => Some(include_str!("../../../std/dom.tek")),
         "dom_charts" => Some(include_str!("../../../std/dom_charts.tek")),
         "dom_chat" => Some(include_str!("../../../std/dom_chat.tek")),
@@ -3451,6 +3488,9 @@ fn resolve_local_imports(
                 continue;
             }
             let fid = sources.add_file(vname, src.to_string());
+            // Official `std::*` modules may declare `needs { SysRaw }` wrapper functions
+            // whose callers still enforce `SysRaw` against the caller's own `FileId`.
+            policy.per_file_sys_raw.insert(fid.0, true);
             let parsed = parse(fid, src, diags);
             imported_mods.push((mod_ns, parsed.items));
             continue;
@@ -3476,7 +3516,9 @@ fn resolve_local_imports(
         let mod_src = std::fs::read_to_string(&found)
             .map_err(|e| format!("failed to read imported module `{}`: {e}", found.display()))?;
         let fid = sources.add_path(&found, mod_src.clone());
-        if let Some(allowed) = child_sys_raw {
+        if imp.path.first().map(String::as_str) == Some("std") {
+            policy.per_file_sys_raw.insert(fid.0, true);
+        } else if let Some(allowed) = child_sys_raw {
             policy.per_file_sys_raw.insert(fid.0, allowed);
             if !allowed {
                 policy.per_file_proc_exec.insert(fid.0, false);

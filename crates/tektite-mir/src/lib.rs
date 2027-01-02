@@ -3326,6 +3326,17 @@ impl<'a> MirBuilder<'a> {
                         self.push_inst(MirInst::ConstStr(r, s.clone()));
                         return (r, MirType::Str);
                     }
+                    let qname = format!("{ns}__{field}");
+                    if self.env.functions.contains_key(&qname) {
+                        let r = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::FnAddr(r, qname));
+                        return (r, MirType::I64);
+                    }
+                    if self.env.functions.contains_key(field) {
+                        let r = self.new_vreg(MirType::I64);
+                        self.push_inst(MirInst::FnAddr(r, field.clone()));
+                        return (r, MirType::I64);
+                    }
                 }
                 // BitStruct.SIZE compile-time constant
                 if let ExprKind::Ident(bs_name) = &base.kind
@@ -4314,6 +4325,10 @@ impl<'a> MirBuilder<'a> {
                         });
                         return (r, MirType::Str);
                     }
+                    if fname == "fn_addr" && args.len() == 1 {
+                        let (v, _) = self.lower_expr(&args[0].value);
+                        return (v, MirType::I64);
+                    }
                     if fname == "df_col_f64" && args.len() == 3 {
                         let (a0, _) = self.lower_expr(&args[0].value);
                         let (a1, _) = self.lower_expr(&args[1].value);
@@ -4609,6 +4624,24 @@ impl<'a> MirBuilder<'a> {
                     let dst = self.new_vreg(MirType::F64);
                     self.push_inst(MirInst::Sqrt(dst, rv));
                     return (dst, MirType::F64);
+                }
+                if method == "abs" && args.is_empty() {
+                    let (rv, rty) = self.lower_expr(receiver);
+                    if rty == MirType::F64 {
+                        let dst = self.new_vreg(MirType::F64);
+                        self.push_inst(MirInst::Fabs(dst, rv));
+                        return (dst, MirType::F64);
+                    }
+                    // Signed integer `.abs()` lowered via branchless `(x ^ (x >> 63)) - (x >> 63)`
+                    let c63 = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::ConstInt(c63, 63));
+                    let mask = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::BinOp(mask, MirBinOp::Shr, rv, c63));
+                    let xored = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::BinOp(xored, MirBinOp::BitXor, rv, mask));
+                    let dst = self.new_vreg(MirType::I64);
+                    self.push_inst(MirInst::BinOp(dst, MirBinOp::ISub, xored, mask));
+                    return (dst, MirType::I64);
                 }
                 if method == "to_json" && args.is_empty() {
                     let (rv, _) = self.lower_expr(receiver);

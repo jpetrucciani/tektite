@@ -144,7 +144,7 @@ export default defineConfig({
       text: 'Edit this page on GitHub',
     },
     footer: {
-      message: 'Released under the MIT License · Tektite v0.5.0',
+      message: 'Released under the MIT License · Tektite v0.5.1',
       copyright: 'Zero-GC Mutable Value Semantics · Built in Rust',
     },
   },

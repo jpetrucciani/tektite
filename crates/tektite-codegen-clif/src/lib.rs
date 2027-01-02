@@ -678,6 +678,22 @@ impl ClifJit {
             tektite_runtime::stdlib_abi::tk_rt_sys_open_url as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_dl_open",
+            tektite_runtime::stdlib_abi::tk_rt_dl_open as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dl_sym",
+            tektite_runtime::stdlib_abi::tk_rt_dl_sym as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dl_close",
+            tektite_runtime::stdlib_abi::tk_rt_dl_close as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_dl_error",
+            tektite_runtime::stdlib_abi::tk_rt_dl_error as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_web_ws_send_bin",
             tektite_runtime::stdlib_abi::tk_rt_web_ws_send_bin as *const u8,
         );
@@ -2894,6 +2910,10 @@ impl ClifJit {
             tektite_jit_rt::tk_rt_jit_fn_addr as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_jit_fn_code_ptr",
+            tektite_jit_rt::tk_rt_jit_fn_code_ptr as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_jit_block_new",
             tektite_jit_rt::tk_rt_jit_block_new as *const u8,
         );
@@ -2936,6 +2956,10 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_jit_ibinop",
             tektite_jit_rt::tk_rt_jit_ibinop as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_ibinop_ovf",
+            tektite_jit_rt::tk_rt_jit_ibinop_ovf as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_jit_fbinop",
@@ -2998,8 +3022,72 @@ impl ClifJit {
             tektite_jit_rt::tk_rt_jit_call_helper4 as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_jit_call_helper5",
+            tektite_jit_rt::tk_rt_jit_call_helper5 as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_jit_call_helper6",
             tektite_jit_rt::tk_rt_jit_call_helper6 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_self0",
+            tektite_jit_rt::tk_rt_jit_call_self0 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_self1",
+            tektite_jit_rt::tk_rt_jit_call_self1 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_self2",
+            tektite_jit_rt::tk_rt_jit_call_self2 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_self3",
+            tektite_jit_rt::tk_rt_jit_call_self3 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_self4",
+            tektite_jit_rt::tk_rt_jit_call_self4 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_self5",
+            tektite_jit_rt::tk_rt_jit_call_self5 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_self6",
+            tektite_jit_rt::tk_rt_jit_call_self6 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_fabs",
+            tektite_jit_rt::tk_rt_jit_fabs as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_fn0",
+            tektite_jit_rt::tk_rt_jit_call_fn0 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_fn1",
+            tektite_jit_rt::tk_rt_jit_call_fn1 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_fn2",
+            tektite_jit_rt::tk_rt_jit_call_fn2 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_fn3",
+            tektite_jit_rt::tk_rt_jit_call_fn3 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_fn4",
+            tektite_jit_rt::tk_rt_jit_call_fn4 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_fn5",
+            tektite_jit_rt::tk_rt_jit_call_fn5 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_fn6",
+            tektite_jit_rt::tk_rt_jit_call_fn6 as *const u8,
         );
         jit_builder.symbol("tk_rt_jit_ret", tektite_jit_rt::tk_rt_jit_ret as *const u8);
         jit_builder.symbol(
@@ -3027,6 +3115,10 @@ impl ClifJit {
             tektite_jit_rt::tk_rt_jit_call4 as *const u8,
         );
         jit_builder.symbol(
+            "tk_rt_jit_call5",
+            tektite_jit_rt::tk_rt_jit_call5 as *const u8,
+        );
+        jit_builder.symbol(
             "tk_rt_jit_call6",
             tektite_jit_rt::tk_rt_jit_call6 as *const u8,
         );
@@ -3041,6 +3133,42 @@ impl ClifJit {
         jit_builder.symbol(
             "tk_rt_jit_call_ptr",
             tektite_jit_rt::tk_rt_jit_call_ptr as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_ptr0",
+            tektite_jit_rt::tk_rt_jit_call_ptr0 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_ptr1",
+            tektite_jit_rt::tk_rt_jit_call_ptr1 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_ptr2",
+            tektite_jit_rt::tk_rt_jit_call_ptr2 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_ptr3",
+            tektite_jit_rt::tk_rt_jit_call_ptr3 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_ptr4",
+            tektite_jit_rt::tk_rt_jit_call_ptr4 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_ptr5",
+            tektite_jit_rt::tk_rt_jit_call_ptr5 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_ptr6",
+            tektite_jit_rt::tk_rt_jit_call_ptr6 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_ptr_f64_1",
+            tektite_jit_rt::tk_rt_jit_call_ptr_f64_1 as *const u8,
+        );
+        jit_builder.symbol(
+            "tk_rt_jit_call_ptr_f64_2",
+            tektite_jit_rt::tk_rt_jit_call_ptr_f64_2 as *const u8,
         );
         jit_builder.symbol(
             "tk_rt_gpu_fft_f64",
@@ -5510,6 +5638,10 @@ impl ClifJit {
                 &[types::I64, types::I64, types::I64],
             ),
             ("sys_open_url", "tk_rt_sys_open_url", &[types::I64]),
+            ("dl_open", "tk_rt_dl_open", &[types::I64]),
+            ("dl_sym", "tk_rt_dl_sym", &[types::I64, types::I64]),
+            ("dl_close", "tk_rt_dl_close", &[types::I64]),
+            ("dl_error", "tk_rt_dl_error", &[]),
             (
                 "web_ws_send_bin",
                 "tk_rt_web_ws_send_bin",
@@ -7200,6 +7332,11 @@ impl ClifJit {
                 "tk_rt_jit_fn_addr",
                 &[types::I64, types::I64],
             ),
+            (
+                "jit_fn_code_ptr",
+                "tk_rt_jit_fn_code_ptr",
+                &[types::I64, types::I64],
+            ),
             ("jit_block_new", "tk_rt_jit_block_new", &[types::I64]),
             (
                 "jit_block_switch",
@@ -7234,6 +7371,11 @@ impl ClifJit {
                 "jit_ibinop",
                 "tk_rt_jit_ibinop",
                 &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_ibinop_ovf",
+                "tk_rt_jit_ibinop_ovf",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
             ),
             (
                 "jit_fbinop",
@@ -7322,10 +7464,130 @@ impl ClifJit {
                 ],
             ),
             (
+                "jit_call_helper5",
+                "tk_rt_jit_call_helper5",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
                 "jit_call_helper6",
                 "tk_rt_jit_call_helper6",
                 &[
                     types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            ("jit_call_self0", "tk_rt_jit_call_self0", &[types::I64]),
+            (
+                "jit_call_self1",
+                "tk_rt_jit_call_self1",
+                &[types::I64, types::I64],
+            ),
+            (
+                "jit_call_self2",
+                "tk_rt_jit_call_self2",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call_self3",
+                "tk_rt_jit_call_self3",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call_self4",
+                "tk_rt_jit_call_self4",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call_self5",
+                "tk_rt_jit_call_self5",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "jit_call_self6",
+                "tk_rt_jit_call_self6",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            ("jit_fabs", "tk_rt_jit_fabs", &[types::I64, types::I64]),
+            (
+                "jit_call_fn0",
+                "tk_rt_jit_call_fn0",
+                &[types::I64, types::I64],
+            ),
+            (
+                "jit_call_fn1",
+                "tk_rt_jit_call_fn1",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call_fn2",
+                "tk_rt_jit_call_fn2",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call_fn3",
+                "tk_rt_jit_call_fn3",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call_fn4",
+                "tk_rt_jit_call_fn4",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "jit_call_fn5",
+                "tk_rt_jit_call_fn5",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "jit_call_fn6",
+                "tk_rt_jit_call_fn6",
+                &[
                     types::I64,
                     types::I64,
                     types::I64,
@@ -7367,6 +7629,19 @@ impl ClifJit {
                 ],
             ),
             (
+                "jit_call5",
+                "tk_rt_jit_call5",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
                 "jit_call6",
                 "tk_rt_jit_call6",
                 &[
@@ -7384,6 +7659,52 @@ impl ClifJit {
                 "jit_call_ptr",
                 "tk_rt_jit_call_ptr",
                 &[types::I64, types::I64, types::I64],
+            ),
+            ("jit_call_ptr0", "tk_rt_jit_call_ptr0", &[types::I64]),
+            (
+                "jit_call_ptr1",
+                "tk_rt_jit_call_ptr1",
+                &[types::I64, types::I64],
+            ),
+            (
+                "jit_call_ptr2",
+                "tk_rt_jit_call_ptr2",
+                &[types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call_ptr3",
+                "tk_rt_jit_call_ptr3",
+                &[types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call_ptr4",
+                "tk_rt_jit_call_ptr4",
+                &[types::I64, types::I64, types::I64, types::I64, types::I64],
+            ),
+            (
+                "jit_call_ptr5",
+                "tk_rt_jit_call_ptr5",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+            ),
+            (
+                "jit_call_ptr6",
+                "tk_rt_jit_call_ptr6",
+                &[
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
             ),
             ("gpu_backend_name", "tk_rt_gpu_backend_name", &[types::I64]),
             ("gpu_is_hardware", "tk_rt_gpu_is_hardware", &[types::I64]),
@@ -9474,6 +9795,24 @@ impl ClifJit {
                 &[types::F64],
             )?;
             funcs.insert("jit_call_f64_2".to_string(), fid);
+        }
+        if !funcs.contains_key("jit_call_ptr_f64_1") {
+            let fid = declare_rt_fn(
+                &mut module,
+                "tk_rt_jit_call_ptr_f64_1",
+                &[types::I64, types::F64],
+                &[types::F64],
+            )?;
+            funcs.insert("jit_call_ptr_f64_1".to_string(), fid);
+        }
+        if !funcs.contains_key("jit_call_ptr_f64_2") {
+            let fid = declare_rt_fn(
+                &mut module,
+                "tk_rt_jit_call_ptr_f64_2",
+                &[types::I64, types::F64, types::F64],
+                &[types::F64],
+            )?;
+            funcs.insert("jit_call_ptr_f64_2".to_string(), fid);
         }
 
         let mut buffers: Vec<Box<[u8]>> = Vec::new();

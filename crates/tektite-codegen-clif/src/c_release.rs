@@ -641,6 +641,7 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "jit_fn_begin_sig" => Some(("tk_rt_jit_fn_begin_sig", 4)),
         "jit_fn_finalize" => Some(("tk_rt_jit_fn_finalize", 1)),
         "jit_fn_addr" => Some(("tk_rt_jit_fn_addr", 2)),
+        "jit_fn_code_ptr" => Some(("tk_rt_jit_fn_code_ptr", 2)),
         "jit_block_new" => Some(("tk_rt_jit_block_new", 1)),
         "jit_block_switch" => Some(("tk_rt_jit_block_switch", 2)),
         "jit_block_seal" => Some(("tk_rt_jit_block_seal", 2)),
@@ -652,6 +653,7 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "jit_iconst" => Some(("tk_rt_jit_iconst", 2)),
         "jit_fconst" => Some(("tk_rt_jit_fconst", 2)),
         "jit_ibinop" => Some(("tk_rt_jit_ibinop", 4)),
+        "jit_ibinop_ovf" => Some(("tk_rt_jit_ibinop_ovf", 5)),
         "jit_fbinop" => Some(("tk_rt_jit_fbinop", 4)),
         "jit_funary" => Some(("tk_rt_jit_funary", 3)),
         "jit_icmp" => Some(("tk_rt_jit_icmp", 4)),
@@ -667,7 +669,23 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "jit_call_helper2" => Some(("tk_rt_jit_call_helper2", 5)),
         "jit_call_helper3" => Some(("tk_rt_jit_call_helper3", 6)),
         "jit_call_helper4" => Some(("tk_rt_jit_call_helper4", 7)),
+        "jit_call_helper5" => Some(("tk_rt_jit_call_helper5", 8)),
         "jit_call_helper6" => Some(("tk_rt_jit_call_helper6", 9)),
+        "jit_call_self0" => Some(("tk_rt_jit_call_self0", 1)),
+        "jit_call_self1" => Some(("tk_rt_jit_call_self1", 2)),
+        "jit_call_self2" => Some(("tk_rt_jit_call_self2", 3)),
+        "jit_call_self3" => Some(("tk_rt_jit_call_self3", 4)),
+        "jit_call_self4" => Some(("tk_rt_jit_call_self4", 5)),
+        "jit_call_self5" => Some(("tk_rt_jit_call_self5", 6)),
+        "jit_call_self6" => Some(("tk_rt_jit_call_self6", 7)),
+        "jit_fabs" => Some(("tk_rt_jit_fabs", 2)),
+        "jit_call_fn0" => Some(("tk_rt_jit_call_fn0", 2)),
+        "jit_call_fn1" => Some(("tk_rt_jit_call_fn1", 3)),
+        "jit_call_fn2" => Some(("tk_rt_jit_call_fn2", 4)),
+        "jit_call_fn3" => Some(("tk_rt_jit_call_fn3", 5)),
+        "jit_call_fn4" => Some(("tk_rt_jit_call_fn4", 6)),
+        "jit_call_fn5" => Some(("tk_rt_jit_call_fn5", 7)),
+        "jit_call_fn6" => Some(("tk_rt_jit_call_fn6", 8)),
         "jit_ret" => Some(("tk_rt_jit_ret", 2)),
         "jit_ret_void" => Some(("tk_rt_jit_ret_void", 1)),
         "jit_call0" => Some(("tk_rt_jit_call0", 2)),
@@ -675,15 +693,29 @@ fn stdlib_intrinsic_spec(name: &str) -> Option<(&'static str, usize)> {
         "jit_call2" => Some(("tk_rt_jit_call2", 4)),
         "jit_call3" => Some(("tk_rt_jit_call3", 5)),
         "jit_call4" => Some(("tk_rt_jit_call4", 6)),
+        "jit_call5" => Some(("tk_rt_jit_call5", 7)),
         "jit_call6" => Some(("tk_rt_jit_call6", 8)),
         "jit_call_f64_1" => Some(("tk_rt_jit_call_f64_1", 3)),
         "jit_call_f64_2" => Some(("tk_rt_jit_call_f64_2", 4)),
         "jit_call_ptr" => Some(("tk_rt_jit_call_ptr", 3)),
+        "jit_call_ptr0" => Some(("tk_rt_jit_call_ptr0", 1)),
+        "jit_call_ptr1" => Some(("tk_rt_jit_call_ptr1", 2)),
+        "jit_call_ptr2" => Some(("tk_rt_jit_call_ptr2", 3)),
+        "jit_call_ptr3" => Some(("tk_rt_jit_call_ptr3", 4)),
+        "jit_call_ptr4" => Some(("tk_rt_jit_call_ptr4", 5)),
+        "jit_call_ptr5" => Some(("tk_rt_jit_call_ptr5", 6)),
+        "jit_call_ptr6" => Some(("tk_rt_jit_call_ptr6", 7)),
+        "jit_call_ptr_f64_1" => Some(("tk_rt_jit_call_ptr_f64_1", 2)),
+        "jit_call_ptr_f64_2" => Some(("tk_rt_jit_call_ptr_f64_2", 3)),
         "lz4_compress_buf" => Some(("tk_rt_lz4_compress_buf", 4)),
         "lz4_decompress_buf" => Some(("tk_rt_lz4_decompress_buf", 4)),
         "buf_from_bytes" => Some(("tk_rt_buf_from_bytes", 1)),
         "bytes_from_buf" => Some(("tk_rt_bytes_from_buf", 3)),
         "sys_open_url" => Some(("tk_rt_sys_open_url", 1)),
+        "dl_open" => Some(("tk_rt_dl_open", 1)),
+        "dl_sym" => Some(("tk_rt_dl_sym", 2)),
+        "dl_close" => Some(("tk_rt_dl_close", 1)),
+        "dl_error" => Some(("tk_rt_dl_error", 0)),
         "parquet_read_json" => Some(("tk_rt_parquet_read_json", 2)),
         "http_get_status" => Some(("tk_rt_http_get_status", 1)),
         "http_get_body" => Some(("tk_rt_http_get_body", 1)),
@@ -1561,6 +1593,9 @@ fn is_native_c11_str_sym(c_sym: &str) -> bool {
 }
 
 fn is_heavy_runtime_sym(c_sym: &str) -> bool {
+    if c_sym.starts_with("tk_rt_dl_") {
+        return true;
+    }
     matches!(
         c_sym,
         "tk_rt_blake3_i64"
@@ -1878,6 +1913,7 @@ fn emit_c11_unit(
                     | MirInst::F64ToBits(..)
                     | MirInst::I64ToF64Bits(..)
                     | MirInst::Sqrt(..)
+                    | MirInst::Fabs(..)
                     | MirInst::SimdSplatF64(..)
                     | MirInst::SimdSplatI64(..)
                     | MirInst::SimdLoadF64x2 { .. }
@@ -2643,6 +2679,20 @@ static TK_NOINLINE uint64_t tk_c11_rand_u64(void) {
                 out.push_str(
                     "extern int64_t tk_rt_jit_last_error_raw(int64_t, uint8_t*, int64_t);\n",
                 );
+                continue;
+            }
+            if matches!(
+                c_sym,
+                "tk_rt_jit_call_ptr0"
+                    | "tk_rt_jit_call_ptr1"
+                    | "tk_rt_jit_call_ptr2"
+                    | "tk_rt_jit_call_ptr3"
+                    | "tk_rt_jit_call_ptr4"
+                    | "tk_rt_jit_call_ptr5"
+                    | "tk_rt_jit_call_ptr6"
+                    | "tk_rt_jit_call_ptr_f64_1"
+                    | "tk_rt_jit_call_ptr_f64_2"
+            ) {
                 continue;
             }
             let _ = write!(out, "extern int64_t {c_sym}(");
@@ -3945,6 +3995,41 @@ static inline int64_t tk_c11_base64_decode_to_buf(int64_t s_id, int64_t out_buf_
 #define tk_rt_jit_last_error tk_c11_jit_last_error\n",
         );
     }
+    if used_intrinsics.iter().any(|(s, _)| {
+        matches!(
+            *s,
+            "tk_rt_jit_call_ptr0"
+                | "tk_rt_jit_call_ptr1"
+                | "tk_rt_jit_call_ptr2"
+                | "tk_rt_jit_call_ptr3"
+                | "tk_rt_jit_call_ptr4"
+                | "tk_rt_jit_call_ptr5"
+                | "tk_rt_jit_call_ptr6"
+                | "tk_rt_jit_call_ptr_f64_1"
+                | "tk_rt_jit_call_ptr_f64_2"
+        )
+    }) {
+        out.push_str(
+            "static inline int64_t tk_c11_jit_call_ptr0(int64_t p) { return p ? ((int64_t(*)(void))(uintptr_t)p)() : 0LL; }\n\
+static inline int64_t tk_c11_jit_call_ptr1(int64_t p, int64_t a0) { return p ? ((int64_t(*)(int64_t))(uintptr_t)p)(a0) : 0LL; }\n\
+static inline int64_t tk_c11_jit_call_ptr2(int64_t p, int64_t a0, int64_t a1) { return p ? ((int64_t(*)(int64_t, int64_t))(uintptr_t)p)(a0, a1) : 0LL; }\n\
+static inline int64_t tk_c11_jit_call_ptr3(int64_t p, int64_t a0, int64_t a1, int64_t a2) { return p ? ((int64_t(*)(int64_t, int64_t, int64_t))(uintptr_t)p)(a0, a1, a2) : 0LL; }\n\
+static inline int64_t tk_c11_jit_call_ptr4(int64_t p, int64_t a0, int64_t a1, int64_t a2, int64_t a3) { return p ? ((int64_t(*)(int64_t, int64_t, int64_t, int64_t))(uintptr_t)p)(a0, a1, a2, a3) : 0LL; }\n\
+static inline int64_t tk_c11_jit_call_ptr5(int64_t p, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4) { return p ? ((int64_t(*)(int64_t, int64_t, int64_t, int64_t, int64_t))(uintptr_t)p)(a0, a1, a2, a3, a4) : 0LL; }\n\
+static inline int64_t tk_c11_jit_call_ptr6(int64_t p, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5) { return p ? ((int64_t(*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(uintptr_t)p)(a0, a1, a2, a3, a4, a5) : 0LL; }\n\
+static inline double tk_c11_jit_call_ptr_f64_1(int64_t p, double a0) { return p ? ((double(*)(double))(uintptr_t)p)(a0) : 0.0; }\n\
+static inline double tk_c11_jit_call_ptr_f64_2(int64_t p, double a0, double a1) { return p ? ((double(*)(double, double))(uintptr_t)p)(a0, a1) : 0.0; }\n\
+#define tk_rt_jit_call_ptr0 tk_c11_jit_call_ptr0\n\
+#define tk_rt_jit_call_ptr1 tk_c11_jit_call_ptr1\n\
+#define tk_rt_jit_call_ptr2 tk_c11_jit_call_ptr2\n\
+#define tk_rt_jit_call_ptr3 tk_c11_jit_call_ptr3\n\
+#define tk_rt_jit_call_ptr4 tk_c11_jit_call_ptr4\n\
+#define tk_rt_jit_call_ptr5 tk_c11_jit_call_ptr5\n\
+#define tk_rt_jit_call_ptr6 tk_c11_jit_call_ptr6\n\
+#define tk_rt_jit_call_ptr_f64_1 tk_c11_jit_call_ptr_f64_1\n\
+#define tk_rt_jit_call_ptr_f64_2 tk_c11_jit_call_ptr_f64_2\n",
+        );
+    }
     if !use_native_str_arena && tier != RuntimeTier::None {
         out.push_str("#ifndef __wasm__\n");
         out.push_str(
@@ -5087,6 +5172,7 @@ fn infer_vreg_types(
                 | MirInst::CastIntToFloat(d, _)
                 | MirInst::I64ToF64Bits(d, _)
                 | MirInst::Sqrt(d, _)
+                | MirInst::Fabs(d, _)
                 | MirInst::SimdReduceAddF64(d, _) => {
                     map.insert(*d, (MirType::F64, false));
                 }
@@ -5165,6 +5251,8 @@ fn infer_vreg_types(
                             | "gpu_reduce_f64"
                             | "jit_call_f64_1"
                             | "jit_call_f64_2"
+                            | "jit_call_ptr_f64_1"
+                            | "jit_call_ptr_f64_2"
                     ) {
                         MirType::F64
                     } else {
@@ -9700,6 +9788,9 @@ fn emit_fn_impl(
                     MirInst::Sqrt(d, s) => {
                         let _ = writeln!(out, "    v_{} = sqrt(v_{});", d.0, s.0);
                     }
+                    MirInst::Fabs(d, s) => {
+                        let _ = writeln!(out, "    v_{} = fabs(v_{});", d.0, s.0);
+                    }
                     MirInst::SimdSplatF64(d, s) => {
                         let _ =
                             writeln!(out, "    v_{} = (TkF64x2){{ v_{}, v_{} }};", d.0, s.0, s.0);
@@ -12780,6 +12871,7 @@ fn mir_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::F64ToBits(d, _)
         | MirInst::I64ToF64Bits(d, _)
         | MirInst::Sqrt(d, _)
+        | MirInst::Fabs(d, _)
         | MirInst::SimdSplatF64(d, _)
         | MirInst::SimdSplatI64(d, _)
         | MirInst::SimdLoadF64x2 { dst: d, .. }
@@ -12841,6 +12933,7 @@ fn mir_inst_uses_vreg(inst: &MirInst, target: VReg) -> bool {
         | MirInst::F64ToBits(_, s)
         | MirInst::I64ToF64Bits(_, s)
         | MirInst::Sqrt(_, s)
+        | MirInst::Fabs(_, s)
         | MirInst::SimdSplatF64(_, s)
         | MirInst::SimdSplatI64(_, s)
         | MirInst::SimdLoadF64x2 { idx: s, .. }

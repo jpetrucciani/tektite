@@ -35,6 +35,8 @@ pub const FBIN_MUL: i64 = 2
 pub const FBIN_DIV: i64 = 3
 pub const FBIN_MIN: i64 = 4
 pub const FBIN_MAX: i64 = 5
+pub const FBIN_POW: i64 = 6
+pub const FBIN_ATAN2: i64 = 7
 
 // Float unary op codes (`jit::funary`)
 pub const FUNARY_NEG: i64 = 0
@@ -43,6 +45,16 @@ pub const FUNARY_SQRT: i64 = 2
 pub const FUNARY_FLOOR: i64 = 3
 pub const FUNARY_CEIL: i64 = 4
 pub const FUNARY_TRUNC: i64 = 5
+pub const FUNARY_SIN: i64 = 6
+pub const FUNARY_COS: i64 = 7
+pub const FUNARY_TAN: i64 = 8
+pub const FUNARY_EXP: i64 = 9
+pub const FUNARY_LOG: i64 = 10
+pub const FUNARY_LOG2: i64 = 11
+pub const FUNARY_LOG10: i64 = 12
+pub const FUNARY_ASIN: i64 = 13
+pub const FUNARY_ACOS: i64 = 14
+pub const FUNARY_ATAN: i64 = 15
 
 // Integer comparison codes (`jit::icmp`)
 pub const CC_EQ: i64 = 0
@@ -114,9 +126,14 @@ pub fn fn_finalize(ctx: i64) -> i64 {
     return jit_fn_finalize(ctx)
 }
 
-/// Return the raw executable function pointer address for `fn_id`.
-pub fn fn_addr(ctx: i64, fn_id: i64) -> i64 {
-    return jit_fn_addr(ctx, fn_id)
+/// Return the raw executable function pointer address for `fn_id` (`SysRaw`).
+pub fn fn_addr(ctx: i64, fn_id: i64) -> i64 needs { SysRaw } {
+    trusted { return jit_fn_addr(ctx, fn_id) }
+}
+
+/// Alias for `fn_addr`: raw executable code pointer (`immutable` until `ctx_free`, `SysRaw`).
+pub fn fn_code_ptr(ctx: i64, fn_id: i64) -> i64 needs { SysRaw } {
+    trusted { return jit_fn_code_ptr(ctx, fn_id) }
 }
 
 pub fn block_new(ctx: i64) -> i64 {
@@ -163,12 +180,24 @@ pub fn ibinop(ctx: i64, op: i64, lhs: i64, rhs: i64) -> i64 {
     return jit_ibinop(ctx, op, lhs, rhs)
 }
 
+/// Hardware signed-overflow checked integer binary op (`IBIN_ADD`, `IBIN_SUB`, `IBIN_MUL`,
+/// plus trap-free `IBIN_SDIV` / `IBIN_SREM`): branches to `ovf_bb` on overflow or div-by-zero,
+/// otherwise continues in a fresh fallthrough block and returns the result SSA value.
+pub fn ibinop_ovf(ctx: i64, op: i64, lhs: i64, rhs: i64, ovf_bb: i64) -> i64 {
+    return jit_ibinop_ovf(ctx, op, lhs, rhs, ovf_bb)
+}
+
 pub fn fbinop(ctx: i64, op: i64, lhs: i64, rhs: i64) -> i64 {
     return jit_fbinop(ctx, op, lhs, rhs)
 }
 
 pub fn funary(ctx: i64, op: i64, x: i64) -> i64 {
     return jit_funary(ctx, op, x)
+}
+
+/// Native hardware `fabs(x)` (`f64 -> f64`).
+pub fn fabs(ctx: i64, x: i64) -> i64 {
+    return jit_fabs(ctx, x)
 }
 
 pub fn icmp(ctx: i64, cc: i64, lhs: i64, rhs: i64) -> i64 {
@@ -187,12 +216,12 @@ pub fn select(ctx: i64, cond: i64, tval: i64, fval: i64) -> i64 {
     return jit_select(ctx, cond, tval, fval)
 }
 
-pub fn load(ctx: i64, mem_ty: i64, base_ptr: i64, offset: i64) -> i64 {
-    return jit_load(ctx, mem_ty, base_ptr, offset)
+pub fn load(ctx: i64, mem_ty: i64, base_ptr: i64, offset: i64) -> i64 needs { SysRaw } {
+    trusted { return jit_load(ctx, mem_ty, base_ptr, offset) }
 }
 
-pub fn store(ctx: i64, mem_ty: i64, base_ptr: i64, offset: i64, val: i64) -> i64 {
-    return jit_store(ctx, mem_ty, base_ptr, offset, val)
+pub fn store(ctx: i64, mem_ty: i64, base_ptr: i64, offset: i64, val: i64) -> i64 needs { SysRaw } {
+    trusted { return jit_store(ctx, mem_ty, base_ptr, offset, val) }
 }
 
 pub fn jump(ctx: i64, target_bb: i64) -> i64 {
@@ -203,20 +232,27 @@ pub fn brif(ctx: i64, cond: i64, then_bb: i64, else_bb: i64) -> i64 {
     return jit_brif(ctx, cond, then_bb, else_bb)
 }
 
-pub fn call_helper0(ctx: i64, fn_addr: i64, ret_ty: i64) -> i64 {
-    return jit_call_helper0(ctx, fn_addr, ret_ty)
+pub fn call_helper0(ctx: i64, fn_addr: i64, ret_ty: i64) -> i64 needs { SysRaw } {
+    trusted { return jit_call_helper0(ctx, fn_addr, ret_ty) }
 }
 
-pub fn call_helper1(ctx: i64, fn_addr: i64, ret_ty: i64, a0: i64) -> i64 {
-    return jit_call_helper1(ctx, fn_addr, ret_ty, a0)
+pub fn call_helper1(ctx: i64, fn_addr: i64, ret_ty: i64, a0: i64) -> i64 needs { SysRaw } {
+    trusted { return jit_call_helper1(ctx, fn_addr, ret_ty, a0) }
 }
 
-pub fn call_helper2(ctx: i64, fn_addr: i64, ret_ty: i64, a0: i64, a1: i64) -> i64 {
-    return jit_call_helper2(ctx, fn_addr, ret_ty, a0, a1)
+pub fn call_helper2(ctx: i64, fn_addr: i64, ret_ty: i64, a0: i64, a1: i64) -> i64 needs { SysRaw } {
+    trusted { return jit_call_helper2(ctx, fn_addr, ret_ty, a0, a1) }
 }
 
-pub fn call_helper3(ctx: i64, fn_addr: i64, ret_ty: i64, a0: i64, a1: i64, a2: i64) -> i64 {
-    return jit_call_helper3(ctx, fn_addr, ret_ty, a0, a1, a2)
+pub fn call_helper3(
+    ctx: i64,
+    fn_addr: i64,
+    ret_ty: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+) -> i64 needs { SysRaw } {
+    trusted { return jit_call_helper3(ctx, fn_addr, ret_ty, a0, a1, a2) }
 }
 
 pub fn call_helper4(
@@ -227,8 +263,21 @@ pub fn call_helper4(
     a1: i64,
     a2: i64,
     a3: i64,
-) -> i64 {
-    return jit_call_helper4(ctx, fn_addr, ret_ty, a0, a1, a2, a3)
+) -> i64 needs { SysRaw } {
+    trusted { return jit_call_helper4(ctx, fn_addr, ret_ty, a0, a1, a2, a3) }
+}
+
+pub fn call_helper5(
+    ctx: i64,
+    fn_addr: i64,
+    ret_ty: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+) -> i64 needs { SysRaw } {
+    trusted { return jit_call_helper5(ctx, fn_addr, ret_ty, a0, a1, a2, a3, a4) }
 }
 
 pub fn call_helper6(
@@ -241,8 +290,84 @@ pub fn call_helper6(
     a3: i64,
     a4: i64,
     a5: i64,
+) -> i64 needs { SysRaw } {
+    trusted { return jit_call_helper6(ctx, fn_addr, ret_ty, a0, a1, a2, a3, a4, a5) }
+}
+
+/// Emit a direct colocated recursive call to the currently-open JIT function (`0..=6` args).
+pub fn call_self0(ctx: i64) -> i64 {
+    return jit_call_self0(ctx)
+}
+
+pub fn call_self1(ctx: i64, a0: i64) -> i64 {
+    return jit_call_self1(ctx, a0)
+}
+
+pub fn call_self2(ctx: i64, a0: i64, a1: i64) -> i64 {
+    return jit_call_self2(ctx, a0, a1)
+}
+
+pub fn call_self3(ctx: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    return jit_call_self3(ctx, a0, a1, a2)
+}
+
+pub fn call_self4(ctx: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    return jit_call_self4(ctx, a0, a1, a2, a3)
+}
+
+pub fn call_self5(ctx: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64 {
+    return jit_call_self5(ctx, a0, a1, a2, a3, a4)
+}
+
+pub fn call_self6(ctx: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
+    return jit_call_self6(ctx, a0, a1, a2, a3, a4, a5)
+}
+
+/// Safe direct JIT-to-JIT call targeting an already-finalized `target_fn_id` in the same `ctx`
+/// (supports arbitrary mixed `i64`/`f64` params and `Void`/`I64`/`F64` returns, strictly type-checked).
+pub fn call_fn0(ctx: i64, target_fn_id: i64) -> i64 {
+    return jit_call_fn0(ctx, target_fn_id)
+}
+
+pub fn call_fn1(ctx: i64, target_fn_id: i64, a0: i64) -> i64 {
+    return jit_call_fn1(ctx, target_fn_id, a0)
+}
+
+pub fn call_fn2(ctx: i64, target_fn_id: i64, a0: i64, a1: i64) -> i64 {
+    return jit_call_fn2(ctx, target_fn_id, a0, a1)
+}
+
+pub fn call_fn3(ctx: i64, target_fn_id: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    return jit_call_fn3(ctx, target_fn_id, a0, a1, a2)
+}
+
+pub fn call_fn4(ctx: i64, target_fn_id: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    return jit_call_fn4(ctx, target_fn_id, a0, a1, a2, a3)
+}
+
+pub fn call_fn5(
+    ctx: i64,
+    target_fn_id: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
 ) -> i64 {
-    return jit_call_helper6(ctx, fn_addr, ret_ty, a0, a1, a2, a3, a4, a5)
+    return jit_call_fn5(ctx, target_fn_id, a0, a1, a2, a3, a4)
+}
+
+pub fn call_fn6(
+    ctx: i64,
+    target_fn_id: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+    a5: i64,
+) -> i64 {
+    return jit_call_fn6(ctx, target_fn_id, a0, a1, a2, a3, a4, a5)
 }
 
 pub fn ret(ctx: i64, val: i64) -> i64 {
@@ -273,6 +398,10 @@ pub fn call4(ctx: i64, fn_id: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
     return jit_call4(ctx, fn_id, a0, a1, a2, a3)
 }
 
+pub fn call5(ctx: i64, fn_id: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64 {
+    return jit_call5(ctx, fn_id, a0, a1, a2, a3, a4)
+}
+
 pub fn call6(
     ctx: i64,
     fn_id: i64,
@@ -294,6 +423,58 @@ pub fn call_f64_2(ctx: i64, fn_id: i64, a0: f64, a1: f64) -> f64 {
     return jit_call_f64_2(ctx, fn_id, a0, a1)
 }
 
-pub fn call_ptr(ctx: i64, fn_id: i64, args_ptr: i64) -> i64 {
-    return jit_call_ptr(ctx, fn_id, args_ptr)
+pub fn call_ptr(ctx: i64, fn_id: i64, args_ptr: i64) -> i64 needs { SysRaw } {
+    trusted { return jit_call_ptr(ctx, fn_id, args_ptr) }
+}
+
+/// Lock-free direct native dispatch via `code_ptr = jit::fn_code_ptr(ctx, fn_id)` (~1.3 ns inline call in C11, `SysRaw`).
+pub fn call_ptr0(code_ptr: i64) -> i64 needs { SysRaw } {
+    trusted { return jit_call_ptr0(code_ptr) }
+}
+
+pub fn call_ptr1(code_ptr: i64, a0: i64) -> i64 needs { SysRaw } {
+    trusted { return jit_call_ptr1(code_ptr, a0) }
+}
+
+pub fn call_ptr2(code_ptr: i64, a0: i64, a1: i64) -> i64 needs { SysRaw } {
+    trusted { return jit_call_ptr2(code_ptr, a0, a1) }
+}
+
+pub fn call_ptr3(code_ptr: i64, a0: i64, a1: i64, a2: i64) -> i64 needs { SysRaw } {
+    trusted { return jit_call_ptr3(code_ptr, a0, a1, a2) }
+}
+
+pub fn call_ptr4(code_ptr: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 needs { SysRaw } {
+    trusted { return jit_call_ptr4(code_ptr, a0, a1, a2, a3) }
+}
+
+pub fn call_ptr5(
+    code_ptr: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+) -> i64 needs { SysRaw } {
+    trusted { return jit_call_ptr5(code_ptr, a0, a1, a2, a3, a4) }
+}
+
+pub fn call_ptr6(
+    code_ptr: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+    a5: i64,
+) -> i64 needs { SysRaw } {
+    trusted { return jit_call_ptr6(code_ptr, a0, a1, a2, a3, a4, a5) }
+}
+
+pub fn call_ptr_f64_1(code_ptr: i64, a0: f64) -> f64 needs { SysRaw } {
+    trusted { return jit_call_ptr_f64_1(code_ptr, a0) }
+}
+
+pub fn call_ptr_f64_2(code_ptr: i64, a0: f64, a1: f64) -> f64 needs { SysRaw } {
+    trusted { return jit_call_ptr_f64_2(code_ptr, a0, a1) }
 }

@@ -2379,7 +2379,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "tektite-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "clap",
@@ -2404,7 +2404,7 @@ dependencies = [
 
 [[package]]
 name = "tektite-codegen-clif"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "cranelift-codegen",
@@ -2428,7 +2428,7 @@ dependencies = [
 
 [[package]]
 name = "tektite-codegen-llvm"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "tektite-mir",
  "thiserror",
@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "tektite-diag"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "jsonschema",
  "serde",
@@ -2446,7 +2446,7 @@ dependencies = [
 
 [[package]]
 name = "tektite-ffi"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "tektite-codegen-clif",
  "tektite-diag",
@@ -2462,7 +2462,7 @@ dependencies = [
 
 [[package]]
 name = "tektite-hir"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "serde",
@@ -2474,7 +2474,7 @@ dependencies = [
 
 [[package]]
 name = "tektite-jit-rt"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -2484,7 +2484,7 @@ dependencies = [
 
 [[package]]
 name = "tektite-mir"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "brotli",
@@ -2499,7 +2499,7 @@ dependencies = [
 
 [[package]]
 name = "tektite-pkg"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "serde",
@@ -2512,7 +2512,7 @@ dependencies = [
 
 [[package]]
 name = "tektite-runtime"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aho-corasick",
  "arrow-array",
@@ -2544,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "tektite-runtime-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "rustls",
  "rustls-pki-types",
@@ -2553,14 +2553,14 @@ dependencies = [
 
 [[package]]
 name = "tektite-span"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "tektite-syntax"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "serde",
  "tektite-diag",
@@ -2569,7 +2569,7 @@ dependencies = [
 
 [[package]]
 name = "tektite-types"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "serde",
  "serde_json",

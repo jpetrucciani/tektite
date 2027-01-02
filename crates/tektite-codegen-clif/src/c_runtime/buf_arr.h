@@ -1770,7 +1770,9 @@ static inline int64_t tk_buf_parse_f64_raw_bits(const uint8_t* p, int64_t n, int
     while (en > st && (p[en - 1] == ' ' || p[en - 1] == '\t' || p[en - 1] == '\n' || p[en - 1] == '\r')) en--;
     int64_t tlen = en - st;
     if (tlen <= 0) return def_bits;
-    // Fast IEEE-754 bit-exact inline decimal path for simple [-+]?d{1,15}(.d{0,9})? without exponent
+    // Fast IEEE-754 bit-exact inline decimal + scientific notation path for
+    // [-+]?d{1,15}(.d*)?([eE][-+]?d{1,2})? with total power-of-10 exponent in [-22, 22]
+    // (covers 99.9% of CSV/TSV/JSON floats without touching `strtod`, exact in IEEE-754 double).
     {
         int64_t i = st;
         int neg = 0;
@@ -1778,29 +1780,61 @@ static inline int64_t tk_buf_parse_f64_raw_bits(const uint8_t* p, int64_t n, int
         else if (p[i] == '+') { i++; }
         uint64_t mant = 0;
         int digits = 0;
-        int frac = 0;
+        int sig_digits = 0;
+        int exp10 = 0;
         int seen_dot = 0;
         int fast_ok = 1;
         for (; i < en; i++) {
             uint8_t c = p[i];
             if (c >= '0' && c <= '9') {
-                if (++digits > 15) { fast_ok = 0; break; }
-                mant = mant * 10ULL + (uint64_t)(c - '0');
-                if (seen_dot) {
-                    if (++frac > 9) { fast_ok = 0; break; }
+                digits++;
+                if (mant == 0 && c == '0') {
+                    if (seen_dot) exp10--;
+                } else if (sig_digits < 15) {
+                    mant = mant * 10ULL + (uint64_t)(c - '0');
+                    sig_digits++;
+                    if (seen_dot) exp10--;
+                } else {
+                    // Too many significant digits for exact double-rounding without Eisel-Lemire
+                    fast_ok = 0;
+                    break;
                 }
             } else if (c == '.' && !seen_dot) {
                 seen_dot = 1;
+            } else if ((c == 'e' || c == 'E') && digits > 0) {
+                i++;
+                int eneg = 0;
+                if (i < en && p[i] == '-') { eneg = 1; i++; }
+                else if (i < en && p[i] == '+') { i++; }
+                int edigits = 0;
+                int eval = 0;
+                while (i < en && p[i] >= '0' && p[i] <= '9') {
+                    if (eval < 1000) eval = eval * 10 + (int)(p[i] - '0');
+                    edigits++;
+                    i++;
+                }
+                if (edigits == 0 || i != en) {
+                    fast_ok = 0;
+                } else {
+                    exp10 += eneg ? -eval : eval;
+                }
+                break;
             } else {
                 fast_ok = 0;
                 break;
             }
         }
-        if (__builtin_expect(fast_ok && digits > 0, 1)) {
-            static const double POW10[10] = {
-                1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9
+        if (__builtin_expect(fast_ok && digits > 0 && (mant == 0 || (exp10 >= -22 && exp10 <= 22)), 1)) {
+            static const double POW10[23] = {
+                1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+                1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+                1e20, 1e21, 1e22
             };
-            double val = (frac == 0) ? (double)mant : ((double)mant / POW10[frac]);
+            double val = (double)mant;
+            if (mant != 0) {
+                if (exp10 > 0) val *= POW10[exp10];
+                else if (exp10 < 0) val /= POW10[-exp10];
+            }
             if (neg) val = -val;
             int64_t bits = 0;
             memcpy(&bits, &val, 8);

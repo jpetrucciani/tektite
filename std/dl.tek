@@ -1,0 +1,27 @@
+//! std::dl — Capability-gated dynamic shared library loader (`dlopen` / `dlsym` / `dlclose`).
+//!
+//! Pairs with `tektite build --dylib` (`.so` / `.dylib` / `.dll`) and `std::jit::call_ptr*`
+//! / `std::jit::call_helper*` for nanosecond in-process FFI and hybrid AOT loading.
+//! All handle-opening and symbol-resolving operations require `needs { SysRaw }`.
+
+/// Load a shared library (`.so` / `.dylib` / `.dll`) by path (`RTLD_NOW | RTLD_LOCAL`).
+/// Returns a positive handle ID on success, or `0` on error (inspect via `dl::error()`).
+pub fn open(path: Str) -> i64 needs { SysRaw } {
+    trusted { return dl_open(path) }
+}
+
+/// Resolve an exported C symbol address from an open library handle (`0` if not found).
+/// The returned `i64` function pointer can be invoked via `jit::call_ptr*` or `jit::call_helper*`.
+pub fn sym(handle: i64, name: Str) -> i64 needs { SysRaw } {
+    trusted { return dl_sym(handle, name) }
+}
+
+/// Close an open shared library handle (`1` on success, `0` if invalid/already closed).
+pub fn close(handle: i64) -> i64 needs { SysRaw } {
+    trusted { return dl_close(handle) }
+}
+
+/// Return the last dynamic-linker error message on the current thread (or `""`).
+pub fn error() -> Str {
+    return dl_error()
+}

@@ -312,6 +312,7 @@ fn visit_vregs(inst: &MirInst, f: &mut impl FnMut(VReg)) {
         | MirInst::F64ToBits(d, p)
         | MirInst::I64ToF64Bits(d, p)
         | MirInst::Sqrt(d, p)
+        | MirInst::Fabs(d, p)
         | MirInst::SimdSplatF64(d, p)
         | MirInst::SimdSplatI64(d, p)
         | MirInst::SimdLoadF64x2 { dst: d, idx: p, .. }
@@ -419,6 +420,7 @@ fn remap_inst(
         MirInst::F64ToBits(d, s) => MirInst::F64ToBits(rv(*d), rv(*s)),
         MirInst::I64ToF64Bits(d, s) => MirInst::I64ToF64Bits(rv(*d), rv(*s)),
         MirInst::Sqrt(d, s) => MirInst::Sqrt(rv(*d), rv(*s)),
+        MirInst::Fabs(d, s) => MirInst::Fabs(rv(*d), rv(*s)),
         MirInst::SimdSplatF64(d, s) => MirInst::SimdSplatF64(rv(*d), rv(*s)),
         MirInst::SimdSplatI64(d, s) => MirInst::SimdSplatI64(rv(*d), rv(*s)),
         MirInst::SimdLoadF64x2 { dst, slice, idx } => MirInst::SimdLoadF64x2 {

@@ -2237,6 +2237,38 @@ impl<'a> FnChecker<'a> {
                     {
                         return Ty::Str;
                     }
+                    if let Some(finfo) = self
+                        .env
+                        .functions
+                        .get(&format!("{ns}__{field}"))
+                        .or_else(|| self.env.functions.get(field))
+                    {
+                        if finfo.visibility == tektite_syntax::ast::Visibility::Private
+                            && finfo.def_file != expr.span.file
+                        {
+                            self.diags.push(Diagnostic::error(
+                                "E0217",
+                                Category::Type,
+                                format!(
+                                    "function `{ns}::{field}` is private to another module and cannot be referenced here"
+                                ),
+                                expr.span,
+                            ));
+                        }
+                        if finfo.needs.iter().any(|e| e == "SysRaw")
+                            && !self.policy.allow_sys_raw_for(self.fn_sig_span.file)
+                        {
+                            self.diags.push(Diagnostic::error(
+                                "E0601",
+                                Category::Capability,
+                                format!(
+                                    "function `{ns}::{field}` requires `SysRaw` and cannot be referenced without `SysRaw` capability"
+                                ),
+                                expr.span,
+                            ));
+                        }
+                        return Ty::I64;
+                    }
                 }
                 let bty = self.check_expr(base);
                 match bty {
@@ -2347,9 +2379,6 @@ impl<'a> FnChecker<'a> {
                         | "arr_dot_f64_range"
                         | "json_get_f64"
                         | "df_col_f64"
-                        | "mem_load_f32"
-                        | "mem_load_f64"
-                        | "ptr_get_f64"
                         | "arr_sum_f64"
                         | "arr_min_f64"
                         | "arr_max_f64"
@@ -2357,6 +2386,11 @@ impl<'a> FnChecker<'a> {
                         | "gpu_reduce_f64"
                         | "jit_call_f64_1"
                         | "jit_call_f64_2" => {
+                            return Ty::F64;
+                        }
+                        "mem_load_f32" | "mem_load_f64" | "ptr_get_f64" | "jit_call_ptr_f64_1"
+                        | "jit_call_ptr_f64_2" => {
+                            self.require_sys_raw_trusted(fname, expr.span);
                             return Ty::F64;
                         }
                         "f32" => return Ty::F32,
@@ -2395,7 +2429,7 @@ impl<'a> FnChecker<'a> {
                         "arr_as_slice" => return Ty::Slice(Box::new(Ty::I64)),
                         "arr_as_mut_slice" => return Ty::SliceMut(Box::new(Ty::I64)),
                         "generate_synthetic_trades" => return Ty::Table(BTreeMap::new()),
-                        "buf_crc32" | "buf_crc32_range" | "f64_to_bits" | "arr_ptr" | "str_ptr"
+                        "buf_crc32" | "buf_crc32_range" | "f64_to_bits" | "str_ptr"
                         | "str_hash_i64" => return Ty::I64,
                         "smap_new" | "smap_named" => return Ty::Struct("StrMap".to_string()),
                         "svec_new" | "io_read_lines" | "sha256_files" | "fs_readdir"
@@ -2461,7 +2495,7 @@ impl<'a> FnChecker<'a> {
                         | "gpu_device_name"
                         | "gpu_backend_name"
                         | "jit_last_error"
-                        | "mem_str_slice"
+                        | "dl_error"
                         | "http_get_body"
                         | "cli_arg"
                         | "cli_subcommand"
@@ -2658,7 +2692,8 @@ impl<'a> FnChecker<'a> {
                         "sys_mount_9p_cmd"
                         | "sys_resolve_beneath_path"
                         | "sys_nix_closure"
-                        | "sys_write_resolv_conf" => {
+                        | "sys_write_resolv_conf"
+                        | "mem_str_slice" => {
                             self.require_sys_raw_trusted(fname, expr.span);
                             return Ty::Str;
                         }
@@ -2775,26 +2810,6 @@ impl<'a> FnChecker<'a> {
                         | "df_col_idx"
                         | "df_col_to_arr_i64"
                         | "df_col_to_arr_f64"
-                        | "mem_load_u8"
-                        | "mem_load_u16"
-                        | "mem_load_u32"
-                        | "mem_load_i32"
-                        | "mem_load_i64"
-                        | "mem_store_u8"
-                        | "mem_store_u32"
-                        | "mem_store_i64"
-                        | "mem_store_f64"
-                        | "mem_alloc"
-                        | "mem_free"
-                        | "buf_from_raw_ptr"
-                        | "arr_raw_ptr"
-                        | "ptr_get"
-                        | "ptr_get_i64"
-                        | "ptr_set"
-                        | "ptr_set_i64"
-                        | "ptr_get_u8"
-                        | "ptr_set_u8"
-                        | "ptr_set_f64"
                         | "buf_to_lower"
                         | "buf_to_upper"
                         | "buf_xor_mask"
@@ -2851,13 +2866,13 @@ impl<'a> FnChecker<'a> {
                         | "gpu_fft_f64"
                         | "gpu_radix_sort_u64"
                         | "gpu_dispatch"
+                        | "fn_addr"
                         | "jit_available"
                         | "jit_ctx_new"
                         | "jit_ctx_free"
                         | "jit_fn_begin"
                         | "jit_fn_begin_sig"
                         | "jit_fn_finalize"
-                        | "jit_fn_addr"
                         | "jit_block_new"
                         | "jit_block_switch"
                         | "jit_block_seal"
@@ -2869,22 +2884,30 @@ impl<'a> FnChecker<'a> {
                         | "jit_iconst"
                         | "jit_fconst"
                         | "jit_ibinop"
+                        | "jit_ibinop_ovf"
                         | "jit_fbinop"
                         | "jit_funary"
+                        | "jit_fabs"
                         | "jit_icmp"
                         | "jit_fcmp"
                         | "jit_cast"
                         | "jit_select"
-                        | "jit_load"
-                        | "jit_store"
                         | "jit_jump"
                         | "jit_brif"
-                        | "jit_call_helper0"
-                        | "jit_call_helper1"
-                        | "jit_call_helper2"
-                        | "jit_call_helper3"
-                        | "jit_call_helper4"
-                        | "jit_call_helper6"
+                        | "jit_call_self0"
+                        | "jit_call_self1"
+                        | "jit_call_self2"
+                        | "jit_call_self3"
+                        | "jit_call_self4"
+                        | "jit_call_self5"
+                        | "jit_call_self6"
+                        | "jit_call_fn0"
+                        | "jit_call_fn1"
+                        | "jit_call_fn2"
+                        | "jit_call_fn3"
+                        | "jit_call_fn4"
+                        | "jit_call_fn5"
+                        | "jit_call_fn6"
                         | "jit_ret"
                         | "jit_ret_void"
                         | "jit_call0"
@@ -2892,8 +2915,8 @@ impl<'a> FnChecker<'a> {
                         | "jit_call2"
                         | "jit_call3"
                         | "jit_call4"
+                        | "jit_call5"
                         | "jit_call6"
-                        | "jit_call_ptr"
                         | "http_get_status"
                         | "cli_arg_count"
                         | "test_seed"
@@ -3408,7 +3431,6 @@ impl<'a> FnChecker<'a> {
                         | "sbuf_push_svec_html"
                         | "sbuf_write_stdout"
                         | "buf_find_any3"
-                        | "buf_ptr"
                         | "skeymap_new"
                         | "skeymap_with_capacity"
                         | "skeymap_set"
@@ -3646,7 +3668,51 @@ impl<'a> FnChecker<'a> {
                         | "sys_fuse_mount"
                         | "sys_tun_open"
                         | "sys_net_if_up"
-                        | "sys_net_route_default" => {
+                        | "sys_net_route_default"
+                        | "arr_raw_ptr"
+                        | "arr_ptr"
+                        | "buf_ptr"
+                        | "buf_from_raw_ptr"
+                        | "ptr_get"
+                        | "ptr_get_i64"
+                        | "ptr_set"
+                        | "ptr_set_i64"
+                        | "ptr_get_u8"
+                        | "ptr_set_u8"
+                        | "ptr_set_f64"
+                        | "mem_load_u8"
+                        | "mem_load_u16"
+                        | "mem_load_u32"
+                        | "mem_load_i32"
+                        | "mem_load_i64"
+                        | "mem_store_u8"
+                        | "mem_store_u32"
+                        | "mem_store_i64"
+                        | "mem_store_f64"
+                        | "mem_alloc"
+                        | "mem_free"
+                        | "jit_load"
+                        | "jit_store"
+                        | "jit_call_helper0"
+                        | "jit_call_helper1"
+                        | "jit_call_helper2"
+                        | "jit_call_helper3"
+                        | "jit_call_helper4"
+                        | "jit_call_helper5"
+                        | "jit_call_helper6"
+                        | "jit_fn_addr"
+                        | "jit_fn_code_ptr"
+                        | "jit_call_ptr"
+                        | "jit_call_ptr0"
+                        | "jit_call_ptr1"
+                        | "jit_call_ptr2"
+                        | "jit_call_ptr3"
+                        | "jit_call_ptr4"
+                        | "jit_call_ptr5"
+                        | "jit_call_ptr6"
+                        | "dl_open"
+                        | "dl_sym"
+                        | "dl_close" => {
                             self.require_sys_raw_trusted(fname, expr.span);
                             return Ty::I64;
                         }
@@ -4176,6 +4242,7 @@ impl<'a> FnChecker<'a> {
                     ) => Ty::I64,
                     (Ty::Slice(_) | Ty::SliceMut(_), "to_str") => Ty::Str,
                     (Ty::F64, "sqrt" | "abs") => Ty::F64,
+                    (Ty::I64, "abs") => Ty::I64,
                     (Ty::Table(cols), "filter" | "sort_by" | "group_by" | "collect") => {
                         Ty::Table(cols.clone())
                     }
