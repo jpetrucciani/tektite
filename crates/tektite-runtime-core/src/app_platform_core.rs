@@ -1454,6 +1454,30 @@ impl ConnStream {
             Self::Tls(t) => t.sock.set_write_timeout(dur),
         }
     }
+
+    /// RFC 9112 §9.6 graceful error tear-down: flush the error response, send TCP `FIN`
+    /// (`SHUT_WR`), and drain up to 8 KiB of already-queued unread request bytes so BSD/macOS
+    /// kernels do not emit a `TCP RST` that truncates early 413/400 responses in the client.
+    fn graceful_error_teardown(&mut self) {
+        let _ = self.flush();
+        match self {
+            Self::Plain(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Write);
+                let _ = s.set_nonblocking(true);
+                let mut scratch = [0u8; 2048];
+                for _ in 0..4 {
+                    match s.read(&mut scratch) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+            #[cfg(feature = "tls")]
+            Self::Tls(t) => {
+                let _ = t.sock.shutdown(std::net::Shutdown::Write);
+            }
+        }
+    }
 }
 
 impl Read for ConnStream {
@@ -4723,6 +4747,7 @@ pub fn web_accept_dispatch(listener_id: i64, router_id: i64, timeout_ms: i64) ->
                     reason.len()
                 );
                 let _ = conn.stream.write_all(err_resp.as_bytes());
+                conn.stream.graceful_error_teardown();
                 conn.keep_alive = false;
                 TL_WEB.with(|cell| cell.borrow_mut().recycle_or_drop(conn));
                 continue;
@@ -4848,6 +4873,7 @@ pub fn web_req_read(conn_id: i64) -> String {
                     reason.len()
                 );
                 let _ = conn.stream.write_all(err_resp.as_bytes());
+                conn.stream.graceful_error_teardown();
                 conn.keep_alive = false;
                 String::new()
             }

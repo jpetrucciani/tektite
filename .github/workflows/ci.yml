@@ -3,14 +3,18 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
 
 jobs:
   rust:
@@ -65,6 +69,8 @@ jobs:
         with:
           components: clippy
 
+      - uses: taiki-e/install-action@nextest
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Clippy
@@ -74,12 +80,12 @@ jobs:
 
       - name: Build host runtime staticlibs for AOT integration tests
         run: |
-          cargo build --locked -p tektite-runtime -p tektite-jit-rt
+          cargo build --locked -p tektite-runtime -p tektite-jit-rt -p tektite-cli
           cargo build --profile release-core --locked --features "c_abi,tls" -p tektite-runtime-core
 
       - name: Tests
         run: |
-          cargo test --workspace --locked
+          cargo nextest run --profile ci --workspace --locked
           ./target/debug/tektite test examples/47_static_toolkit_cli
           ./target/debug/tektite test examples/46_workspace_multibin
 
@@ -93,6 +99,8 @@ jobs:
         with:
           components: clippy
 
+      - uses: taiki-e/install-action@nextest
+
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-arm64
@@ -104,8 +112,8 @@ jobs:
 
       - name: ARM64 Cranelift JIT & Multi-Module Tests
         run: |
-          cargo test -p tektite-codegen-clif --lib --locked
-          cargo test -p tektite-cli --test testing_framework --locked
+          cargo nextest run --profile ci -p tektite-codegen-clif --lib --locked
+          cargo nextest run --profile ci -p tektite-cli --test testing_framework --locked
           ./target/debug/tektite test examples/47_static_toolkit_cli
           ./target/debug/tektite test examples/46_workspace_multibin
 

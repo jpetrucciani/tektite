@@ -20,6 +20,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
 
 jobs:
   check:
@@ -114,7 +115,7 @@ jobs:
 
   cross-sysroots:
     name: Build Cross-Target Runtime Sysroot (${{ matrix.target }})
-    needs: [check, verify]
+    needs: [check]
     if: needs.check.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
@@ -205,7 +206,7 @@ jobs:
 
   build:
     name: Build (${{ matrix.target }})
-    needs: [check, verify, cross-sysroots]
+    needs: [check, cross-sysroots]
     if: needs.check.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
@@ -274,13 +275,19 @@ jobs:
           fi
           RUSTFLAGS="${EXTRA_FLAGS}" \
             cargo build --profile dist --locked --target "${TARGET}" -p tektite-runtime -p tektite-jit-rt -p tektite-cli
-          # Also build host `tektite-runtime-core` with `c_abi` (plus `tls` on Unix)
-          CORE_FEATURES="c_abi,tls"
-          if [[ "${IS_WINDOWS}" == "true" ]]; then
-            CORE_FEATURES="c_abi"
+          # Reuse prebuilt `libtektite_runtime_core.a` from `cross-sysroots` on Unix targets
+          # (avoids compiling fat-LTO `tektite-runtime-core` twice!); build MSVC core on Windows.
+          PREBUILT_CORE="bundled-sysroots/sysroot-${TARGET}/libtektite_runtime_core.a"
+          if [[ "${IS_WINDOWS}" != "true" && -f "${PREBUILT_CORE}" ]]; then
+            cp "${PREBUILT_CORE}" "target/${TARGET}/dist/libtektite_runtime_core.a"
+          else
+            CORE_FEATURES="c_abi,tls"
+            if [[ "${IS_WINDOWS}" == "true" ]]; then
+              CORE_FEATURES="c_abi"
+            fi
+            RUSTFLAGS="${EXTRA_FLAGS}" \
+              cargo build --profile dist --locked --features "${CORE_FEATURES}" --target "${TARGET}" -p tektite-runtime-core
           fi
-          RUSTFLAGS="${EXTRA_FLAGS}" \
-            cargo build --profile dist --locked --features "${CORE_FEATURES}" --target "${TARGET}" -p tektite-runtime-core
 
       - name: Verify and package release archive
         shell: bash
@@ -433,7 +440,7 @@ jobs:
 
   release:
     name: Create Tag & GitHub Release
-    needs: [check, build]
+    needs: [check, verify, build]
     if: needs.check.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -510,7 +517,7 @@ jobs:
 
   publish-static:
     name: Publish static.g7c.us (R2)
-    needs: [check, build]
+    needs: [check, verify, build]
     if: needs.check.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     environment: release

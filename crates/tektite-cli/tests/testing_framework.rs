@@ -5958,11 +5958,24 @@ fn main() -> i64 {{
                 "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            s.write_all(req_hdr.as_bytes()).expect("write hdr");
-            s.write_all(body).expect("write body");
-            s.flush().expect("flush");
+            let mut req = Vec::with_capacity(req_hdr.len() + body.len());
+            req.extend_from_slice(req_hdr.as_bytes());
+            req.extend_from_slice(body);
+            if let Err(e) = s.write_all(&req)
+                && !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                )
+            {
+                panic!("write req: {e:?}");
+            }
+            let _ = s.flush();
             let mut resp = Vec::new();
-            s.read_to_end(&mut resp).expect("read resp");
+            match s.read_to_end(&mut resp) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !resp.is_empty() => {}
+                Err(e) => panic!("read resp: {e:?}"),
+            }
             resp
         };
 
